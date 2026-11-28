@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import AgentCard from "./AgentCard";
 import { api } from "./api";
-import ChatExport from "./ChatExport";
+import ChatExport from "./ChatExport.tsx";
 import { readiness } from "./Composer";
 import {
   formatLastSeen,
@@ -37,7 +37,7 @@ import {
   type GroupChatUserMessageResponse,
 } from "./groupChat";
 import Markdown from "./Markdown";
-import Pet, { useMood } from "./Pet";
+import Pet, { useMood } from "./Pet.tsx";
 import { usePetRefJob, usePetRefSheet } from "./PetContext";
 import PetEditor from "./PetEditor";
 import type { PetRef } from "./profile";

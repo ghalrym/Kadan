@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { Palette, Pencil, Phone, Trash2, UserRound } from "lucide-react";
-import Pet from "./Pet";
+import Pet from "./Pet.tsx";
 import type { PetSheet, PetState } from "./pet";
 
 /** Space kept between the card and the bottom of the window. */

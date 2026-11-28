@@ -41,7 +41,7 @@ import {
   type GroupChatUserMessageResponse,
 } from "./groupChat";
 import Markdown from "./Markdown";
-import Pet from "./Pet";
+import Pet from "./Pet.tsx";
 import { ParticipantAvatar, UserAvatar } from "./PetAvatar";
 import { useAgentPet, usePetRefJob } from "./PetContext";
 import PetEditor from "./PetEditor";

@@ -67,7 +67,7 @@ function renderGroupChat({ stateValues = [], props = {}, desktop } = {}) {
     },
     "./groupChat": helpers,
     "./Markdown": { default: ({ children }) => ({ type: "Markdown", props: { children } }) },
-    "./Pet": { default: "Pet" },
+    "./Pet.tsx": { default: "Pet" },
     "./pet": { agentHue: () => 200 },
     "./PetAvatar": { ParticipantAvatar: "ParticipantAvatar", UserAvatar: "UserAvatar" },
     "./PetContext": { useAgentPet: () => null, usePetRefJob: () => null },

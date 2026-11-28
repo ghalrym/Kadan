@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Egg, FileArchive, FolderOpen, Plus, Sparkles, Upload, Wrench, X } from "lucide-react";
 import { agentPath, api, ApiError } from "./api";
-import { agentPet } from "./Pet";
+import { agentPet } from "./Pet.tsx";
 import { petSheet, usePetImage } from "./PetContext";
 import PetStage, { animationLabel } from "./PetStage";
 import { agentHue, cellPosition, COLUMNS, sheetRows, type PetSheet } from "./pet";

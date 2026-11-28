@@ -68,7 +68,7 @@ async function editor(t) {
   const modules = {
     react, "react/jsx-runtime": { jsx, jsxs: jsx }, "lucide-react": {},
     "./pet": pet, "./petImport": petImport, "./petCreation": petCreation,
-    "./Pet": { agentPet: () => ({ url: "hatchling", version: 2 }) },
+    "./Pet.tsx": { agentPet: () => ({ url: "hatchling", version: 2 }) },
     "./PetStage": { default: "PetStage" },
     "./PetContext": {
       petSheet: job => job?.manifest ? { url: "saved-sheet", version: 2 } : null,

@@ -2,9 +2,9 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } f
 import { ArrowUp, ArrowDown, ArrowUpRight, RotateCw, Search, X } from "lucide-react";
 import Markdown from "./Markdown";
 import Composer, { readiness } from "./Composer";
-import Pet, { useMood } from "./Pet";
+import Pet, { useMood } from "./Pet.tsx";
 import AgentCard from "./AgentCard";
-import ChatExport from "./ChatExport";
+import ChatExport from "./ChatExport.tsx";
 import { activeLabel } from "./presence";
 import { useAgentPet } from "./PetContext";
 import { agentPath, api } from "./api";

@@ -39,13 +39,14 @@ const mocks = {
   "lucide-react": moduleUrl("export const Menu='';"),
   "./api": moduleUrl("export const agentPath = () => ''; export const api = () => { throw Error('Unexpected request'); }; export const allResources = api;"),
   "./desktop": moduleUrl("export const isDesktopApp = () => false; export const getDesktopServerConfig = async () => ({ active_host: '', saved_servers: [] }); export const installDesktopUpdate = async () => ({ ok: true, target_version: null, restarting: false, message: '' });"),
-  "./Pet": moduleUrl("export default 'Pet'; export const agentPet = () => null; export const useMood = () => [];"),
+  "./Pet.tsx": moduleUrl("export default 'Pet'; export const agentPet = () => null; export const useMood = () => [];"),
+  "./GroupChat.tsx": moduleUrl("export default 'GroupChat';"),
   "./pet": moduleUrl("export const agentHue = () => 0;"),
   "./PetContext": moduleUrl("export const PetContext = { Provider: 'Provider' }; export const useAgentPet = () => null; export const usePetRefJob = () => null;"),
   "./community": moduleUrl("export const useProfile = () => ({ profile: { display_name: 'You', pet: null, version: 0 }, setProfile() {}, reload: async () => {} }); export const useGroupChatSummary = () => ({ summary: null, unread: false, onSnapshot() {} }); export const useChatUnread = () => false; export const useNavPreviews = () => ({ recentSpace: [], plugins: [] }); export const useDirectChats = () => ({ chats: [], loaded: true, unread: new Set(), onSnapshot() {} });"),
   "./profile": moduleUrl("export const saveProfile = async () => ({});"),
   "./work": moduleUrl("export const listWorkThreads = async () => []; export const organizeWorkThread = async () => null; export const parseWorkHash = () => null;"),
-  ...Object.fromEntries(["Chat", "DirectChat", "GroupChat", "PetEditor", "PersonaEditor", "RenameAgent", "DeleteAgent", "Plugins", "Sidebar", "SpaceLibrary", "ConfirmDialog", "SettingsPage", "WorkThreadView", "ProfileDialog"].map(name => [`./${name}`, moduleUrl(`export default '${name}';`)])),
+  ...Object.fromEntries(["Chat", "DirectChat", "PetEditor", "PersonaEditor", "RenameAgent", "DeleteAgent", "Plugins", "Sidebar", "SpaceLibrary", "ConfirmDialog", "SettingsPage", "WorkThreadView", "ProfileDialog"].map(name => [`./${name}`, moduleUrl(`export default '${name}';`)])),
   "./ServerSettings": moduleUrl("export default 'ServerSettings'; export const runLocationLabel = (config) => config.mode === 'connect' ? config.active_host : 'This computer';"),
 };
 const loader = registerHooks({

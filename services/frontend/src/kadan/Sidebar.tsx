@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import type { GroupChatSummary, NavPreviews } from "./community";
 import { isParticipantActive, type GroupChatDirectChat } from "./groupChat";
-import Pet from "./Pet";
+import Pet from "./Pet.tsx";
 import { NavTile, SpaceItemTile } from "./NavTile";
 import { ParticipantAvatar, UserAvatar } from "./PetAvatar";
 import PluginIcon from "./PluginIcon";

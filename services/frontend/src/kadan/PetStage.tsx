@@ -1,5 +1,5 @@
 import { useState } from "react";
-import Pet from "./Pet";
+import Pet from "./Pet.tsx";
 import type { PetSheet, PetState } from "./pet";
 
 const animations: { value: PetState; label: string }[] = [

@@ -1,6 +1,6 @@
 import type { CSSProperties } from "react";
 import type { GroupChatParticipant } from "./groupChat";
-import Pet from "./Pet";
+import Pet from "./Pet.tsx";
 import { agentHue, type PetSheet, type PetState } from "./pet";
 import { useAgentPet, usePetRefSheet } from "./PetContext";
 import { USER_SEED, type PetRef, type UserProfile } from "./profile";

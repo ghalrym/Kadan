@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { agentPath } from "./api";
-import { agentPet } from "./Pet";
+import { agentPet } from "./Pet.tsx";
 import type { PetSheet } from "./pet";
 import { loadPetRef, petRefKey, type PetRef } from "./profile";
 import type { PetJob } from "./types";

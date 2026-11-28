@@ -15,7 +15,7 @@ test("the agent card shows Call as disabled Coming soon, then Rename, Persona, E
     react: { useEffect() {}, useLayoutEffect() {}, useRef: current => ({ current }), useState: initial => [initial, () => {}] },
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "lucide-react": {},
-    "./Pet": { default: "Pet" },
+    "./Pet.tsx": { default: "Pet" },
     "./api": {},
   };
   const exports = {};
@@ -57,7 +57,7 @@ test("the agent card supports external agents with only Edit pet and a custom no
     react: { useEffect() {}, useLayoutEffect() {}, useRef: current => ({ current }), useState: initial => [initial, () => {}] },
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "lucide-react": {},
-    "./Pet": { default: "Pet" },
+    "./Pet.tsx": { default: "Pet" },
     "./api": {},
   };
   const exports = {};
