@@ -5,14 +5,11 @@ login hands the user a code on its web page, which Settings sends back here.
 """
 
 import asyncio
-import fcntl
 import os
-import pty
 import re
 import shutil
 import struct
 import tempfile
-import termios
 from contextlib import suppress
 from pathlib import Path
 
@@ -108,6 +105,14 @@ class LoginRun:
         env = {**os.environ, "HOME": str(self.home), "BROWSER": "true", "NO_COLOR": "1"}
         try:
             if self.provider == "claude":
+                if os.name == "nt":
+                    raise LoginFailure(
+                        "Claude sign-in is not available on Windows in this installation."
+                    )
+                import fcntl
+                import pty
+                import termios
+
                 env.update(COLUMNS="2000", LINES="50")
                 self.terminal, child = pty.openpty()
                 fcntl.ioctl(child, termios.TIOCSWINSZ, TERMINAL_SIZE)

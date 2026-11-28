@@ -1,5 +1,7 @@
 import json
+import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from api.services import subscription_login
@@ -64,6 +66,20 @@ class ParsingTests(unittest.TestCase):
 
 
 class FinishTests(unittest.IsolatedAsyncioTestCase):
+    async def test_windows_claude_sign_in_fails_without_starting_a_process(self):
+        run = LoginRun("claude")
+        with (
+            patch.object(
+                subscription_login, "os", SimpleNamespace(name="nt", environ=os.environ)
+            ),
+            patch.object(subscription_login.asyncio, "create_subprocess_exec") as spawn,
+        ):
+            state = await run.start()
+        self.assertEqual(state.status, "failed")
+        self.assertIn("not available on Windows", state.error)
+        spawn.assert_not_called()
+        self.assertFalse(run.home.exists())
+
     async def test_claude_token_is_saved_as_the_subscription(self):
         run = LoginRun("claude")
         run.state.status = "verifying"

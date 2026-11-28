@@ -109,3 +109,46 @@ def test_watchfiles_entry_point_runs_runner(monkeypatch):
     runner.run()
 
     main.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_windows_signal_fallback_stops_runner(monkeypatch, boundary, signum):
+    previous_handlers = {
+        signal.SIGINT: Mock(name="previous_sigint"),
+        signal.SIGTERM: Mock(name="previous_sigterm"),
+    }
+    installed_handlers = dict(previous_handlers)
+
+    def fake_signal(sig, handler):
+        previous = installed_handlers[sig]
+        installed_handlers[sig] = handler
+        return previous
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(
+            loop, "add_signal_handler", Mock(side_effect=NotImplementedError)
+        )
+        monkeypatch.setattr(
+            runner,
+            "signal",
+            SimpleNamespace(
+                SIGINT=signal.SIGINT,
+                SIGTERM=signal.SIGTERM,
+                Signals=signal.Signals,
+                signal=fake_signal,
+            ),
+        )
+
+        async def serve(client, settings, runner_settings, stop):
+            assert not stop.is_set()
+            installed_handlers[signum](signum, None)
+            await asyncio.wait_for(stop.wait(), timeout=1)
+
+        boundary.serve.side_effect = serve
+        await runner.main()
+
+    asyncio.run(run())
+    assert installed_handlers == previous_handlers
+    boundary.serve.assert_awaited_once()
+    boundary.shutdown.assert_awaited_once_with(boundary.provider)

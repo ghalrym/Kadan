@@ -17,9 +17,17 @@ async def main() -> None:
     provider = configure("kadan-runner")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(signum, stop.set)
+    previous_handlers: list[tuple[signal.Signals, object]] = []
     try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(signum, stop.set)
+            except NotImplementedError:
+                previous = signal.signal(
+                    signum, lambda *_: loop.call_soon_threadsafe(stop.set)
+                )
+                if previous is not None:
+                    previous_handlers.append((signum, previous))
         while not stop.is_set():
             try:
                 settings, runner_settings = Settings(), RunnerSettings()
@@ -37,6 +45,8 @@ async def main() -> None:
                 except TimeoutError:
                     pass
     finally:
+        for signum, previous in previous_handlers:
+            signal.signal(signum, previous)
         await shutdown(provider)
 
 

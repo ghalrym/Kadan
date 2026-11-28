@@ -1,0 +1,30 @@
+name: Windows services
+on:
+  pull_request:
+    paths:
+      - 'services/api/**'
+      - 'services/hikari/api/**'
+      - 'services/kadan/**'
+      - 'services/tsuchi/**'
+      - 'services/tracing/**'
+      - '.github/workflows/windows-services.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12.15'
+          cache: pip
+          cache-dependency-path: services/api/requirements.txt
+      - run: python -m pip install ./services/tracing -r services/api/requirements.txt pytest
+      - name: Windows startup, sign-in and storage unit tests
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "$PWD/services/hikari;$PWD/services/kadan;$PWD/services/tsuchi;$PWD/services/tracing"
+          python -m pytest -q services/hikari/api/tests/services/test_subscription_login.py services/kadan/kadan/api/tests/test_runner_main.py services/kadan/kadan/api/tests/test_work_auth_windows.py services/tsuchi/tests/test_file_storage_lock.py services/tsuchi/tests/test_services.py

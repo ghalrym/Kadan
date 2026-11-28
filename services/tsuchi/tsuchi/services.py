@@ -1,9 +1,10 @@
-import fcntl
+import errno
 import hashlib
 import json
 import mimetypes
 import os
 import tempfile
+import time
 import warnings
 import wave
 import zipfile
@@ -12,6 +13,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID, uuid4, uuid5
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from kadan_tracing import traced
 from PIL import Image, UnidentifiedImageError
@@ -98,14 +104,37 @@ class FileStorage:
         # for the same job. A crashed uploader releases its lock automatically.
         with (self.temp_dir / f"image-{job_id}.lock").open("a+b") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                if os.name == "nt":
+                    lock.seek(0)
+                    while True:
+                        try:
+                            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError as error:
+                            if error.errno not in (
+                                errno.EACCES,
+                                errno.EAGAIN,
+                                errno.EDEADLK,
+                            ):
+                                raise
+                            if not blocking:
+                                raise BlockingIOError from error
+                            time.sleep(0.05)
+                else:
+                    fcntl.flock(
+                        lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+                    )
             except BlockingIOError:
                 yield False
                 return
             try:
                 yield True
             finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
 
     def resolve_image_upload(self, key: str, job_id: UUID) -> ImageJob:
         with self._image_upload_lock(job_id, blocking=False) as acquired:
@@ -194,11 +223,14 @@ class FileStorage:
                         raise StorageError(
                             "This asset ID already contains different artwork", 409
                         ) from None
-            directory_descriptor = os.open(self.blob_dir, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
+            if hasattr(os, "O_DIRECTORY"):
+                directory_descriptor = os.open(
+                    self.blob_dir, os.O_RDONLY | os.O_DIRECTORY
+                )
+                try:
+                    os.fsync(directory_descriptor)
+                finally:
+                    os.close(directory_descriptor)
             # Retain a published immutable blob if the database write fails. A
             # retry with the same ID/content can finish registration after a crash.
             if image_job_id is not None:

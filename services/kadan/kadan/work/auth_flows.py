@@ -7,14 +7,11 @@ and stores credentials durably in Tsuchi's `/api/work/harnesses/{harness}` table
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import os
-import pty
 import re
 import shutil
 import struct
 import tempfile
-import termios
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -122,6 +119,14 @@ class CliLoginRun:
         env = {**os.environ, "HOME": str(self.home), "BROWSER": "true", "NO_COLOR": "1"}
         try:
             if self.provider == "claude":
+                if os.name == "nt":
+                    raise HarnessError(
+                        "Claude sign-in is not available on Windows in this installation."
+                    )
+                import fcntl
+                import pty
+                import termios
+
                 env.update(COLUMNS="2000", LINES="50")
                 self.terminal, child = pty.openpty()
                 fcntl.ioctl(child, termios.TIOCSWINSZ, TERMINAL_SIZE)
