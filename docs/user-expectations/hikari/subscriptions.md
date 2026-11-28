@@ -11,8 +11,6 @@ Claude and ChatGPT stay unavailable until the user signs in to them. Signing in 
 - **Claude:** select **Sign in**, open the Claude sign-in page, approve access, then paste the code that page shows back into Kadan Server.
 - **ChatGPT:** select **Sign in**, open the ChatGPT sign-in page and enter the code Kadan Server shows. Kadan Server notices when sign-in finishes.
 
-Claude sign-in is currently unavailable on Windows. Hikari reports this inside Kadan without interrupting local AI or ChatGPT sign-in.
-
 A sign-in that is cancelled, rejected or left unfinished for 15 minutes connects nothing, and the user can try again. Hikari keeps the sign-in until the user signs out. Signing out of a subscription that is serving a capability switches that capability back to this computer.
 
 The Language choice applies to every chat and screenshot request: Kadan agent conversations and direct chat API clients. Kadan treats language as ready while a subscription serves it, even if Inkling 2 Mini was never downloaded. Speech, transcription and decisions stay local.

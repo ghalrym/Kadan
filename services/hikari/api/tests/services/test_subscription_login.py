@@ -1,10 +1,20 @@
+import asyncio
 import json
 import os
+import sys
+import tempfile
 import unittest
-from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import patch
 
-from api.services import subscription_login
+from api.services import pty_process, subscription_login
+from api.services.pty_process import (
+    PtyProcess,
+    build_windows_environment_block,
+    login_env,
+    resolve_subprocess_args,
+    resolve_windows_command,
+)
 from api.services.subscription_login import (
     CLAUDE_URL,
     CODEX_CODE,
@@ -65,19 +75,234 @@ class ParsingTests(unittest.TestCase):
         )
 
 
-class FinishTests(unittest.IsolatedAsyncioTestCase):
-    async def test_windows_claude_sign_in_fails_without_starting_a_process(self):
-        run = LoginRun("claude")
-        with (
-            patch.object(
-                subscription_login, "os", SimpleNamespace(name="nt", environ=os.environ)
+class WindowsCommandHelpersTests(unittest.TestCase):
+    def test_login_env_sets_userprofile_and_deduplicates_case_on_windows(self):
+        home = Path("C:/tmp/hikari-home")
+        env = login_env(
+            home,
+            extra={"COLUMNS": "2000"},
+            base={
+                "UserProfile": "C:/Users/real",
+                "Home": "C:/Users/real",
+                "columns": "80",
+                "PATH": "C:/Windows/System32",
+            },
+            is_windows=True,
+        )
+        self.assertEqual(env["HOME"], str(home))
+        self.assertEqual(env["USERPROFILE"], str(home))
+        self.assertEqual(env["COLUMNS"], "2000")
+        self.assertNotIn("UserProfile", env)
+        self.assertNotIn("Home", env)
+        self.assertNotIn("columns", env)
+        self.assertEqual(env["PATH"], "C:/Windows/System32")
+
+    def test_resolve_windows_command_wraps_cmd_shims_and_preserves_exe(self):
+        comspec = r"C:\Windows\System32\cmd.exe"
+        app, cmdline = resolve_windows_command(
+            ["claude", "setup-token"],
+            environ={"ComSpec": comspec},
+            which=lambda name: (
+                r"C:\Program Files\npm\claude.cmd" if name == "claude" else None
             ),
-            patch.object(subscription_login.asyncio, "create_subprocess_exec") as spawn,
+            is_file=lambda _path: False,
+        )
+        self.assertEqual(app, comspec)
+        self.assertEqual(
+            cmdline,
+            f'"{comspec}" /d /s /c ""C:\\Program Files\\npm\\claude.cmd" setup-token"',
+        )
+
+        exe_app, exe_cmd = resolve_windows_command(
+            ["claude", "setup-token"],
+            environ={"ComSpec": comspec},
+            which=lambda name: r"C:\Tools\claude.exe" if name == "claude" else None,
+            is_file=lambda _path: False,
+        )
+        self.assertEqual(exe_app, r"C:\Tools\claude.exe")
+        self.assertEqual(exe_cmd, r"C:\Tools\claude.exe setup-token")
+
+        with self.assertRaises(FileNotFoundError):
+            resolve_windows_command(
+                ["missing-claude", "setup-token"],
+                which=lambda _name: None,
+                is_file=lambda _path: False,
+            )
+
+    def test_resolve_subprocess_args_wraps_cmd_on_windows_only(self):
+        comspec = r"C:\Windows\System32\cmd.exe"
+        self.assertEqual(
+            resolve_subprocess_args(
+                ["codex", "login", "--device-auth"],
+                environ={"ComSpec": comspec},
+                which=lambda _name: r"C:\npm\codex.cmd",
+                is_windows=True,
+            ),
+            [comspec, "/d", "/c", r"C:\npm\codex.cmd", "login", "--device-auth"],
+        )
+        self.assertEqual(
+            resolve_subprocess_args(
+                ["codex", "login", "--device-auth"],
+                which=lambda _name: r"C:\npm\codex.cmd",
+                is_windows=False,
+            ),
+            ["codex", "login", "--device-auth"],
+        )
+
+    def test_windows_environment_block_is_sorted_and_case_deduplicated(self):
+        block = build_windows_environment_block(
+            {"zeta": "1", "Alpha": "old", "ALPHA": "new", "Beta": "2"}
+        )
+        self.assertEqual(block, "ALPHA=new\0Beta=2\0zeta=1\0\0")
+        self.assertEqual(build_windows_environment_block({}), "\0\0")
+
+
+class FinishTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pty_process_runs_interactive_session_and_wide_columns(self):
+        script = (
+            "import os, sys\n"
+            "cols = os.get_terminal_size().columns\n"
+            "tty = sys.stdout.isatty()\n"
+            "long_q = 'x' * 220\n"
+            "print(f'TTY={tty} COLS={cols}', flush=True)\n"
+            "print(f'https://claude.com/cai/oauth/authorize?code=true&state={long_q}', flush=True)\n"
+            "code = sys.stdin.readline().strip()\n"
+            "print(f'sk-ant-oat01-{code}', flush=True)\n"
+        )
+        chunks: list[bytes] = []
+        changed = asyncio.Event()
+        closed = False
+
+        def on_output(data: bytes) -> None:
+            nonlocal closed
+            if data:
+                chunks.append(data)
+            else:
+                closed = True
+            changed.set()
+
+        with tempfile.TemporaryDirectory(prefix="hikari-pty-test-") as tmp:
+            pty = await PtyProcess.spawn(
+                [sys.executable, "-u", "-c", script],
+                env=login_env(Path(tmp), extra={"COLUMNS": "2000", "LINES": "50"}),
+                cwd=Path(tmp),
+                on_output=on_output,
+                cols=2000,
+                rows=50,
+            )
+            try:
+                async with asyncio.timeout(15):
+                    while not CLAUDE_URL.search(clean(b"".join(chunks))):
+                        if closed:
+                            self.fail(
+                                f"PTY closed before URL: {clean(b''.join(chunks))!r}"
+                            )
+                        changed.clear()
+                        await changed.wait()
+                text_so_far = clean(b"".join(chunks))
+                self.assertIn("TTY=True", text_so_far)
+                url = CLAUDE_URL.search(text_so_far).group(0)
+                self.assertIn("x" * 220, url)
+
+                await pty.write(b"Code_42\r")
+
+                async with asyncio.timeout(15):
+                    while not LoginRun._claude_token(clean(b"".join(chunks))):
+                        if closed:
+                            self.fail(
+                                f"PTY closed before token: {clean(b''.join(chunks))!r}"
+                            )
+                        changed.clear()
+                        await changed.wait()
+                self.assertEqual(
+                    LoginRun._claude_token(clean(b"".join(chunks))).group(0),
+                    "sk-ant-oat01-Code_42",
+                )
+            finally:
+                await pty.close()
+
+    async def test_pty_process_delivers_eof_on_early_exit(self):
+        chunks: list[bytes] = []
+        eof = asyncio.Event()
+
+        def on_output(data: bytes) -> None:
+            if data:
+                chunks.append(data)
+            else:
+                eof.set()
+
+        with tempfile.TemporaryDirectory(prefix="hikari-pty-eof-") as tmp:
+            pty = await PtyProcess.spawn(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; print('early failure boom', flush=True); sys.exit(1)",
+                ],
+                env=login_env(Path(tmp)),
+                cwd=Path(tmp),
+                on_output=on_output,
+            )
+            try:
+                async with asyncio.timeout(10):
+                    await eof.wait()
+                self.assertIn("early failure boom", clean(b"".join(chunks)))
+            finally:
+                await pty.close()
+
+    async def test_claude_login_run_completes_through_pty(self):
+        fake_script = (
+            "import sys\n"
+            "assert sys.argv[1:] == ['setup-token'], sys.argv\n"
+            "print('https://claude.com/cai/oauth/authorize?code=true&state=winpty', flush=True)\n"
+            "code = sys.stdin.readline().strip()\n"
+            "print(f'sk-ant-oat01-{code}', flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="hikari-fake-claude-") as bin_dir:
+            script_path = Path(bin_dir) / "fake_claude.py"
+            script_path.write_text(fake_script, encoding="utf-8")
+            if os.name == "nt":
+                shim = Path(bin_dir) / "claude.cmd"
+                shim.write_text(
+                    f'@echo off\r\n"{sys.executable}" -u "{script_path}" %*\r\n',
+                    encoding="utf-8",
+                )
+            else:
+                shim = Path(bin_dir) / "claude"
+                shim.write_text(
+                    f'#!/bin/sh\nexec "{sys.executable}" -u "{script_path}" "$@"\n',
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
+
+            run = LoginRun("claude")
+            original_path = os.environ.get("PATH", "")
+            with (
+                patch.dict(
+                    os.environ, {"PATH": f"{bin_dir}{os.pathsep}{original_path}"}
+                ),
+                patch.object(subscription_login.subscriptions, "store") as store,
+            ):
+                state = await run.start()
+                self.assertEqual(state.status, "waiting")
+                self.assertEqual(
+                    state.url,
+                    "https://claude.com/cai/oauth/authorize?code=true&state=winpty",
+                )
+                await run.submit_code("win_ok_99")
+                await asyncio.wait_for(asyncio.gather(*run.tasks), timeout=15)
+
+            store.assert_called_once_with("claude", "sk-ant-oat01-win_ok_99")
+            self.assertEqual(run.state.status, "complete")
+            self.assertFalse(run.home.exists())
+
+    async def test_missing_claude_cli_reports_plain_failure(self):
+        run = LoginRun("claude")
+        with patch.object(
+            pty_process.PtyProcess, "spawn", side_effect=FileNotFoundError
         ):
             state = await run.start()
         self.assertEqual(state.status, "failed")
-        self.assertIn("not available on Windows", state.error)
-        spawn.assert_not_called()
+        self.assertNotIn("CLI", state.error)
         self.assertFalse(run.home.exists())
 
     async def test_claude_token_is_saved_as_the_subscription(self):

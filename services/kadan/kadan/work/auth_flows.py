@@ -7,10 +7,8 @@ and stores credentials durably in Tsuchi's `/api/work/harnesses/{harness}` table
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import shutil
-import struct
 import tempfile
 from contextlib import suppress
 from pathlib import Path
@@ -18,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from ..api.config import ServiceError
 from .contract import HarnessAuthStatus, HarnessError
+from .pty_process import PtyProcess, login_env, resolve_subprocess_args
 
 if TYPE_CHECKING:
     from ..api.services import LocalServices
@@ -25,7 +24,8 @@ if TYPE_CHECKING:
 LOGIN_SECONDS = 15 * 60
 START_SECONDS = 30
 OUTPUT_BYTES = 1024 * 1024
-TERMINAL_SIZE = struct.pack("HHHH", 50, 2000, 0, 0)
+TERMINAL_COLS = 2000
+TERMINAL_ROWS = 50
 
 ANSI = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]"
@@ -64,7 +64,7 @@ class CliLoginRun:
         self.changed = asyncio.Event()
         self.home = Path(tempfile.mkdtemp(prefix=f"kadan-work-login-{provider}-"))
         self.process: asyncio.subprocess.Process | None = None
-        self.terminal: int | None = None
+        self.terminal: PtyProcess | None = None
         self.tasks: list[asyncio.Task[None]] = []
 
     def text(self) -> str:
@@ -76,17 +76,6 @@ class CliLoginRun:
         else:
             self.closed = True
         self.changed.set()
-
-    def _read_terminal(self) -> None:
-        assert self.terminal is not None
-        try:
-            data = os.read(self.terminal, 65536)
-        except OSError:
-            data = b""
-        if not data:
-            with suppress(ValueError, OSError):
-                asyncio.get_running_loop().remove_reader(self.terminal)
-        self._received(data)
 
     async def _read_pipe(self) -> None:
         assert self.process is not None and self.process.stdout is not None
@@ -116,43 +105,30 @@ class CliLoginRun:
         )
 
     async def start(self) -> HarnessAuthStatus:
-        env = {**os.environ, "HOME": str(self.home), "BROWSER": "true", "NO_COLOR": "1"}
         try:
             if self.provider == "claude":
-                if os.name == "nt":
-                    raise HarnessError(
-                        "Claude sign-in is not available on Windows in this installation."
-                    )
-                import fcntl
-                import pty
-                import termios
-
-                env.update(COLUMNS="2000", LINES="50")
-                self.terminal, child = pty.openpty()
-                fcntl.ioctl(child, termios.TIOCSWINSZ, TERMINAL_SIZE)
-                try:
-                    self.process = await asyncio.create_subprocess_exec(
-                        self.binary,
-                        "setup-token",
-                        stdin=child,
-                        stdout=child,
-                        stderr=child,
-                        env=env,
-                        cwd=self.home,
-                        start_new_session=True,
-                    )
-                finally:
-                    os.close(child)
-                os.set_blocking(self.terminal, False)
-                asyncio.get_running_loop().add_reader(
-                    self.terminal, self._read_terminal
+                env = login_env(
+                    self.home,
+                    extra={
+                        "COLUMNS": str(TERMINAL_COLS),
+                        "LINES": str(TERMINAL_ROWS),
+                    },
+                )
+                self.terminal = await PtyProcess.spawn(
+                    [self.binary, "setup-token"],
+                    env=env,
+                    cwd=self.home,
+                    on_output=self._received,
+                    cols=TERMINAL_COLS,
+                    rows=TERMINAL_ROWS,
                 )
             else:
-                env["CODEX_HOME"] = str(self.home)
+                env = login_env(self.home, extra={"CODEX_HOME": str(self.home)})
+                argv = resolve_subprocess_args(
+                    [self.binary, "login", "--device-auth"], environ=env
+                )
                 self.process = await asyncio.create_subprocess_exec(
-                    self.binary,
-                    "login",
-                    "--device-auth",
+                    *argv,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
@@ -182,7 +158,7 @@ class CliLoginRun:
                 f"{self.provider.title()} is not installed on this server."
             )
             return self.state
-        except (TimeoutError, HarnessError) as error:
+        except (TimeoutError, HarnessError, OSError) as error:
             await self._fail(
                 str(error) or "The sign-in page did not open. Please try again."
             )
@@ -197,7 +173,10 @@ class CliLoginRun:
             raise HarnessError("This sign-in is not waiting for a code.")
         if self.terminal is None:
             raise HarnessError("Sign-in session is no longer active.")
-        os.write(self.terminal, code.strip().encode() + b"\r")
+        try:
+            await self.terminal.write(code.strip().encode() + b"\r")
+        except OSError as error:
+            raise HarnessError("Sign-in session is no longer active.") from error
         self.state.status = "verifying"
         self.state.message = "Verifying your sign-in code…"
         return self.state
@@ -254,11 +233,9 @@ class CliLoginRun:
 
     async def close(self) -> None:
         if self.terminal is not None:
-            with suppress(ValueError, OSError):
-                asyncio.get_running_loop().remove_reader(self.terminal)
-            with suppress(OSError):
-                os.close(self.terminal)
+            terminal = self.terminal
             self.terminal = None
+            await terminal.close()
         if self.process is not None and self.process.returncode is None:
             with suppress(ProcessLookupError):
                 self.process.kill()

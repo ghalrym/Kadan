@@ -5,22 +5,22 @@ login hands the user a code on its web page, which Settings sends back here.
 """
 
 import asyncio
-import os
 import re
 import shutil
-import struct
 import tempfile
 from contextlib import suppress
 from pathlib import Path
 
 from api.pydantic_models.subscriptions import SubscriptionLogin, SubscriptionProvider
 from api.repositories import subscriptions
+from api.services.pty_process import PtyProcess, login_env, resolve_subprocess_args
 
 LOGIN_SECONDS = 15 * 60
 START_SECONDS = 30
 OUTPUT_BYTES = 1024 * 1024
 # Claude's sign-in is an interactive terminal UI; a wide terminal keeps its link on one line.
-TERMINAL_SIZE = struct.pack("HHHH", 50, 2000, 0, 0)
+TERMINAL_COLS = 2000
+TERMINAL_ROWS = 50
 
 ANSI = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]"
@@ -53,7 +53,7 @@ class LoginRun:
         self.changed = asyncio.Event()
         self.home = Path(tempfile.mkdtemp(prefix=f"hikari-login-{provider}-"))
         self.process: asyncio.subprocess.Process | None = None
-        self.terminal: int | None = None
+        self.terminal: PtyProcess | None = None
         self.tasks: list[asyncio.Task] = []
 
     def text(self) -> str:
@@ -65,15 +65,6 @@ class LoginRun:
         else:
             self.closed = True
         self.changed.set()
-
-    def _read_terminal(self) -> None:
-        try:
-            data = os.read(self.terminal, 65536)
-        except OSError:
-            data = b""
-        if not data:
-            asyncio.get_running_loop().remove_reader(self.terminal)
-        self._received(data)
 
     async def _read_pipe(self) -> None:
         while data := await self.process.stdout.read(65536):
@@ -102,43 +93,30 @@ class LoginRun:
         )
 
     async def start(self) -> SubscriptionLogin:
-        env = {**os.environ, "HOME": str(self.home), "BROWSER": "true", "NO_COLOR": "1"}
         try:
             if self.provider == "claude":
-                if os.name == "nt":
-                    raise LoginFailure(
-                        "Claude sign-in is not available on Windows in this installation."
-                    )
-                import fcntl
-                import pty
-                import termios
-
-                env.update(COLUMNS="2000", LINES="50")
-                self.terminal, child = pty.openpty()
-                fcntl.ioctl(child, termios.TIOCSWINSZ, TERMINAL_SIZE)
-                try:
-                    self.process = await asyncio.create_subprocess_exec(
-                        "claude",
-                        "setup-token",
-                        stdin=child,
-                        stdout=child,
-                        stderr=child,
-                        env=env,
-                        cwd=self.home,
-                        start_new_session=True,
-                    )
-                finally:
-                    os.close(child)
-                os.set_blocking(self.terminal, False)
-                asyncio.get_running_loop().add_reader(
-                    self.terminal, self._read_terminal
+                env = login_env(
+                    self.home,
+                    extra={
+                        "COLUMNS": str(TERMINAL_COLS),
+                        "LINES": str(TERMINAL_ROWS),
+                    },
+                )
+                self.terminal = await PtyProcess.spawn(
+                    ["claude", "setup-token"],
+                    env=env,
+                    cwd=self.home,
+                    on_output=self._received,
+                    cols=TERMINAL_COLS,
+                    rows=TERMINAL_ROWS,
                 )
             else:
-                env["CODEX_HOME"] = str(self.home)
+                env = login_env(self.home, extra={"CODEX_HOME": str(self.home)})
+                argv = resolve_subprocess_args(
+                    ["codex", "login", "--device-auth"], environ=env
+                )
                 self.process = await asyncio.create_subprocess_exec(
-                    "codex",
-                    "login",
-                    "--device-auth",
+                    *argv,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
@@ -157,7 +135,7 @@ class LoginRun:
         except FileNotFoundError:
             await self._fail("Sign-in is not available in this Hikari installation.")
             return self.state
-        except (TimeoutError, LoginFailure) as error:
+        except (TimeoutError, LoginFailure, OSError) as error:
             await self._fail(
                 str(error) or "The sign-in page did not open. Please try again."
             )
@@ -169,7 +147,12 @@ class LoginRun:
     async def submit_code(self, code: str) -> SubscriptionLogin:
         if self.provider != "claude" or self.state.status != "waiting":
             raise LoginFailure("This sign-in is not waiting for a code.")
-        os.write(self.terminal, code.strip().encode() + b"\r")
+        if self.terminal is None:
+            raise LoginFailure("Sign-in session is no longer active.")
+        try:
+            await self.terminal.write(code.strip().encode() + b"\r")
+        except OSError as error:
+            raise LoginFailure("Sign-in session is no longer active.") from error
         self.state.status = "verifying"
         return self.state
 
@@ -206,11 +189,9 @@ class LoginRun:
 
     async def close(self) -> None:
         if self.terminal is not None:
-            with suppress(ValueError, OSError):
-                asyncio.get_running_loop().remove_reader(self.terminal)
-            with suppress(OSError):
-                os.close(self.terminal)
+            terminal = self.terminal
             self.terminal = None
+            await terminal.close()
         if self.process is not None and self.process.returncode is None:
             with suppress(ProcessLookupError):
                 self.process.kill()
