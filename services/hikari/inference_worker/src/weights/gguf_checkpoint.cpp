@@ -206,10 +206,13 @@ struct File {
 HANDLE open_checkpoint(
     const std::filesystem::path& path, bool directory = false, bool = false
 ) {
+    const DWORD share = directory
+                            ? (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                            : FILE_SHARE_READ;
     return CreateFileW(
         path.c_str(),
         GENERIC_READ,
-        FILE_SHARE_READ,
+        share,
         nullptr,
         OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT

@@ -35,12 +35,11 @@ $env:PATH = "$CudaPath\bin;$CudaPath\bin\x64;$env:PATH"
     "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchitectures"
 if ($LASTEXITCODE) { throw 'Native worker configuration failed.' }
 
-# These targets exercise file I/O, hashing, cancellation and admission only.
-# POSIX-only test targets are not part of the Windows test set.
-& $cmake --build $BuildDirectory --target kadan-worker windows-file-io-tests packed-read-team-tests --parallel 8
+# Build the worker and all Windows-compatible C++ unit tests (unit tests only; no inference).
+& $cmake --build $BuildDirectory --parallel 8
 if ($LASTEXITCODE) { throw 'Native worker build failed.' }
 $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
-& $ctest --test-dir $BuildDirectory -R '^(windows-file-io|packed-read-team)$' --output-on-failure
+& $ctest --test-dir $BuildDirectory --output-on-failure
 if ($LASTEXITCODE) { throw 'Windows worker unit tests failed.' }
 & $cmake --install $BuildDirectory --component kadan-worker --prefix $InstallDirectory
 if ($LASTEXITCODE) { throw 'Native worker installation failed.' }

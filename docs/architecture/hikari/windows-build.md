@@ -17,14 +17,12 @@ From the Kadan repository, build and install all four native workloads:
 .\scripts\bundle-kadan-runtime.ps1 -WorkerBin .\build-worker-windows-install
 ```
 
-The first script builds the worker, runs only the Windows file-I/O and packed-read unit tests, installs its executable, catalog, dependencies and available license notices, and checks its compiled workload list without inference. `-CudaArchitectures` can restrict compilation to the intended deployment hardware. The existing Tauri packaging flow must include the staged runtime resources. The runtime bundler replaces its staging directory, so run it in a build checkout, never against an installation currently in use.
+The first script builds the worker and Windows unit tests, runs the CTest suite, installs its executable, catalog, dependencies and available license notices, and checks its compiled workload list without inference. `-CudaArchitectures` can restrict compilation to the intended deployment hardware. The existing Tauri packaging flow must include the staged runtime resources. The runtime bundler replaces its staging directory, so run it in a build checkout, never against an installation currently in use.
 
 Windows installation places the worker and dependent DLLs together in `bin`; the POSIX shell launcher and `libexec` layout remain exclusive to non-Windows builds. System DLLs and the NVIDIA driver are supplied by the operating system and installed driver. The desktop supervisor launches the worker once per ability. Model downloads remain separate and require license acknowledgement.
 
 ## Validation scope and remaining work
 
-The Windows port covers MSVC compilation, native checkpoint reads and identity, exclusive output creation, cancellation, download hashing, upload locks and service startup. Unit tests do not generate model output. Checkpoint reads retain independent offsets for concurrent readers, and packed-reader stack reservations remain included in memory admission. Download buffers use heap storage rather than overflowing the default Windows thread stack.
-
-Claude's interactive sign-in still requires POSIX terminal support and reports an unavailable message on Windows. Other local services can start without importing POSIX-only modules.
+The Windows port covers MSVC compilation, native checkpoint reads and identity, exclusive output creation, cancellation, download hashing, upload locks, Windows ConPTY interactive sign-in, and service startup. Unit tests do not generate model output. Checkpoint reads retain independent offsets for concurrent readers, and packed-reader stack reservations remain included in memory admission. Download buffers use heap storage rather than overflowing the default Windows thread stack.
 
 The scheduled release workflow still stages Windows builds without a worker until CUDA and dependency provisioning are added to that job. This source-build support does not claim a tested Windows installer release or validated inference performance. Maintainers must manually validate model execution and installer behavior before promoting full Windows release support.
