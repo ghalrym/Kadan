@@ -1,6 +1,6 @@
 ## Description
 
-<!-- Problem to solve. -->
+<!-- Problem to solve. Keep PRs scoped to one subsystem/layer. -->
 
 ## Why
 
@@ -9,6 +9,11 @@
 ## Solution
 
 <!-- Steps taken. -->
+
+## Parity and limitations
+
+- **New limitations or reduced platform parity (Linux / Windows / macOS):** None <!-- Must be "None" unless explicitly approved by the project owner. -->
+- **Tests skipped or excluded for any platform:** None <!-- List every excluded test and the exact technical reason. -->
 
 ## Verification steps
 

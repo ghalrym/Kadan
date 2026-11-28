@@ -4,6 +4,17 @@
 
 Work on `master` unless asked to work on a branch. Do not create feature branches or switch away from `master` on your own.
 
+When opening pull requests, keep each PR scoped to one subsystem or layer (for example: frontend, Python services, native C++ worker, or desktop shell). Do not bundle unrelated subsystems into one mega-PR.
+
+## Platform parity and no shortcuts
+
+Windows and Linux are first-class targets. Do not take shortcuts that degrade parity or leave arbitrary limitations behind:
+
+- Never stub out a feature, disable an existing flow, or add a new platform limitation (such as "not available on Windows") without explicit approval from the project owner. When a POSIX or platform-specific API is missing (for example `pty`, `fcntl`, `pread`, or `O_DIRECTORY`), implement the real native equivalent (such as Windows ConPTY, `msvcrt`, overlapped Win32 I/O, or platform-appropriate handling) rather than returning an unavailable error.
+- Never downgrade or weaken `docs/user-expectations/` to match an incomplete implementation. Updating expectations is for reflecting approved product changes, never for rubber-stamping a shortcut or regression.
+- If you encounter a genuine OS, hardware, or external blocker that truly cannot be solved cleanly, stop and ask the project owner before stubbing out behavior or documenting a limitation.
+- Do not silently swallow errors, skip cleanup, or leave half-ported paths behind when porting between platforms; audit every platform-specific call in the touched flow (imports, filesystem flags, path encoding, signals, process/handle teardown, and environment variables).
+
 ## Users are not technical
 
 Assume Kadan's users have no technical background. Kadan is a native desktop application (`apps/kadan/`, Tauri v2), not a standalone web app. Every user-facing flow must be completable entirely inside the Kadan desktop app UI.
@@ -31,7 +42,7 @@ Use documentation sparingly. Do not narrate code paths or document routine codin
 
 ### User expectations
 
-Before starting work, read the relevant current expectations in `docs/user-expectations/`. If the relevant expectations are missing or cannot be read, ask the project owner for the missing context before proceeding rather than inventing requirements. Update the relevant expectations in the same change whenever observable behavior, guarantees, limitations or recovery change. Keep expectations and implementation in sync. Separate open proposals and intended experience from behavior verified on master; a PR merged into another feature branch does not establish that its behavior reached master. Historical Space material remains history, not the canonical home. Do not publish private source URLs, identifiers, version evidence or unrelated private content in repository documentation or PRs.
+Before starting work, read the relevant current expectations in `docs/user-expectations/`. If the relevant expectations are missing or cannot be read, ask the project owner for the missing context before proceeding rather than inventing requirements. Update the relevant expectations in the same change whenever approved observable behavior, guarantees, limitations or recovery change—never use this to document an unapproved limitation or shortcut. Keep expectations and implementation in sync. Separate open proposals and intended experience from behavior verified on master; a PR merged into another feature branch does not establish that its behavior reached master. Historical Space material remains history, not the canonical home. Do not publish private source URLs, identifiers, version evidence or unrelated private content in repository documentation or PRs.
 
 Write for someone using the feature without knowing its implementation. Describe observable behavior, guarantees, limitations, and what happens when an operation waits, fails, or is cancelled. Name the service responsible for the feature.
 
@@ -121,3 +132,6 @@ Ai has full authority to speak on behalf of the user in codex threads. If Ai say
 # Testing
 
 Automated tests must be unit tests only, with no inference runs (including synthetic or tiny-model forward passes, generation, or decoding). Integration and end-to-end testing are performed manually by the project owner. Do not add or run automated integration tests.
+
+- Run the full compatible unit test suite and linters/formatters for every subsystem you touch. Do not cherry-pick a tiny subset of unit tests to hide failures in the rest of a service's test suite.
+- When adding cross-platform or Windows support, ensure the platform CI workflow actually exercises the modified paths (including storage, sign-in, and native I/O unit tests), not just import smoke tests.
