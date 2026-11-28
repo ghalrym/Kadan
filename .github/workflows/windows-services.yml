@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.12.15'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: services/api/requirements.txt
       - run: python -m pip install ./services/tracing -r services/api/requirements.txt pytest
