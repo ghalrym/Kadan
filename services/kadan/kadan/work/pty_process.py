@@ -22,6 +22,7 @@ from pathlib import Path
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 CREATE_SUSPENDED = 0x00000004
+STARTF_USESTDHANDLES = 0x00000100
 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -649,6 +650,9 @@ class _WindowsConPtyProcess(PtyProcess):
 
             startup_info = STARTUPINFOEXW()
             startup_info.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+            # Clear inherited redirected std handles so the child binds to the ConPTY
+            # even when the parent service runs under redirected pipes (e.g. Tauri/pytest).
+            startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES
             startup_info.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
 
             cmd_buf = ctypes.create_unicode_buffer(cmdline)
