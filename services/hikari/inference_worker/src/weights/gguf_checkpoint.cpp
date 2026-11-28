@@ -13,7 +13,11 @@
 #include <regex>
 #include <stdexcept>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <unistd.h>
+#else
+#include <windows.h>
+#endif
 #include <unordered_set>
 #include <utility>
 
@@ -44,6 +48,197 @@ std::uint64_t mul(std::uint64_t a, std::uint64_t b) {
     return a * b;
 }
 
+
+#ifdef _WIN32
+struct File {
+    HANDLE fd = INVALID_HANDLE_VALUE;
+
+    struct Time {
+        std::uint64_t tv_sec = 0, tv_nsec = 0;
+    };
+
+    struct Stat {
+        std::uint64_t st_dev = 0, st_ino = 0, st_size = 0;
+        Time st_mtim, st_ctim;
+    } initial;
+
+    static Stat inspect(HANDLE handle, bool directory) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle, &info))
+            throw std::runtime_error("gguf_stat_failed");
+        const bool is_directory =
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool is_symlink = false;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            FILE_ATTRIBUTE_TAG_INFO tag{};
+            if (!GetFileInformationByHandleEx(
+                    handle, FileAttributeTagInfo, &tag, sizeof(tag)
+                ))
+                throw std::runtime_error("gguf_stat_failed");
+            is_symlink = tag.ReparseTag == IO_REPARSE_TAG_SYMLINK;
+        }
+        require(is_directory == directory && !is_symlink, "gguf_not_regular_file");
+        Stat result;
+        result.st_dev = info.dwVolumeSerialNumber;
+        result.st_ino = (std::uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+        result.st_size = (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        result.st_mtim = {
+            info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime
+        };
+        result.st_ctim = {
+            info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime
+        };
+        require(directory || result.st_size >= 24, "gguf_not_regular_file");
+        return result;
+    }
+
+    File(HANDLE handle, bool directory = false) : fd(handle) {
+        if (fd == INVALID_HANDLE_VALUE)
+            throw std::runtime_error("gguf_open_failed");
+        try {
+            initial = inspect(fd, directory);
+        } catch (...) {
+            CloseHandle(fd);
+            fd = INVALID_HANDLE_VALUE;
+            throw;
+        }
+    }
+
+    File(File&& other) noexcept
+        : fd(std::exchange(other.fd, INVALID_HANDLE_VALUE)), initial(other.initial) {
+    }
+
+    File(const File&) = delete;
+
+    ~File() {
+        if (fd != INVALID_HANDLE_VALUE)
+            CloseHandle(fd);
+    }
+
+    void unchanged() const {
+        const auto now = inspect(fd, false);
+        require(
+            now.st_dev == initial.st_dev && now.st_ino == initial.st_ino
+                && now.st_size == initial.st_size
+                && now.st_mtim.tv_sec == initial.st_mtim.tv_sec
+                && now.st_mtim.tv_nsec == initial.st_mtim.tv_nsec
+                && now.st_ctim.tv_sec == initial.st_ctim.tv_sec
+                && now.st_ctim.tv_nsec == initial.st_ctim.tv_nsec,
+            "gguf_checkpoint_changed"
+        );
+    }
+
+    WeightIdentity identity() const {
+        const auto& s = initial;
+        return {
+            s.st_dev,
+            s.st_ino,
+            s.st_size,
+            s.st_mtim.tv_sec,
+            s.st_mtim.tv_nsec,
+            s.st_ctim.tv_sec,
+            s.st_ctim.tv_nsec,
+            0,
+            0
+        };
+    }
+
+    struct ThreadEvent {
+        HANDLE handle = nullptr;
+
+        ThreadEvent() = default;
+        ThreadEvent(const ThreadEvent&) = delete;
+        ThreadEvent& operator=(const ThreadEvent&) = delete;
+
+        ~ThreadEvent() {
+            if (handle)
+                CloseHandle(handle);
+        }
+
+        HANDLE get() {
+            if (!handle) {
+                handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (!handle)
+                    throw std::runtime_error("gguf_read_event");
+            }
+            if (!ResetEvent(handle))
+                throw std::runtime_error("gguf_read_event");
+            return handle;
+        }
+    };
+
+    void read(
+        std::uint64_t at,
+        std::span<std::uint8_t> output,
+        const std::atomic_bool* cancel = nullptr
+    ) const {
+        require(
+            at <= initial.st_size && output.size() <= initial.st_size - at,
+            "gguf_read_bounds"
+        );
+        thread_local ThreadEvent event;
+        while (!output.empty()) {
+            if (cancel)
+                stop(*cancel);
+            OVERLAPPED operation{};
+            operation.Offset = DWORD(at);
+            operation.OffsetHigh = DWORD(at >> 32);
+            operation.hEvent = event.get();
+            DWORD count = 0;
+            bool ok = ReadFile(
+                          fd,
+                          output.data(),
+                          DWORD(std::min(output.size(), std::size_t(1024 * 1024))),
+                          &count,
+                          &operation
+                      )
+                      != 0;
+            if (!ok && GetLastError() == ERROR_IO_PENDING)
+                ok = GetOverlappedResult(fd, &operation, &count, TRUE) != 0;
+            if (!ok || !count)
+                throw std::runtime_error("gguf_read_failed");
+            at += count;
+            output = output.subspan(count);
+        }
+    }
+};
+
+HANDLE open_checkpoint(
+    const std::filesystem::path& path, bool directory = false, bool = false
+) {
+    return CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT
+            | (directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OVERLAPPED),
+        nullptr
+    );
+}
+
+HANDLE open_checkpoint(
+    const std::string& path, bool directory = false, bool nonblock = false
+) {
+    return open_checkpoint(std::filesystem::path(path), directory, nonblock);
+}
+
+HANDLE open_checkpoint_child(const File& directory, const std::string& name) {
+    const DWORD size =
+        GetFinalPathNameByHandleW(directory.fd, nullptr, 0, FILE_NAME_NORMALIZED);
+    if (!size)
+        throw std::runtime_error("gguf_directory_path");
+    std::wstring path(size, L'\0');
+    const DWORD written = GetFinalPathNameByHandleW(
+        directory.fd, path.data(), size, FILE_NAME_NORMALIZED
+    );
+    if (!written || written >= size)
+        throw std::runtime_error("gguf_directory_path");
+    path.resize(written);
+    return open_checkpoint(std::filesystem::path(path) / name);
+}
+#else
 struct File {
     int fd;
     struct stat initial{};
@@ -122,6 +317,21 @@ struct File {
         }
     }
 };
+
+int open_checkpoint(
+    const std::string& path, bool directory = false, bool nonblock = false
+) {
+    return ::open(
+        path.c_str(),
+        O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (directory ? O_DIRECTORY : 0)
+            | (nonblock ? O_NONBLOCK : 0)
+    );
+}
+
+int open_checkpoint_child(const File& directory, const std::string& name) {
+    return ::openat(directory.fd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+}
+#endif
 
 struct ContextDeleter {
     void operator()(gguf_context* context) const {
@@ -441,8 +651,7 @@ GgufCheckpoint::GgufCheckpoint(const std::string& root, const std::atomic_bool& 
     std::vector<std::string> names;
     const std::filesystem::path root_path(root);
     const bool direct_file =
-        std::filesystem::is_regular_file(root_path)
-        && root_path.extension() == ".gguf";
+        std::filesystem::is_regular_file(root_path) && root_path.extension() == ".gguf";
     std::unique_ptr<File> directory;
     if (direct_file) {
         names.push_back(root_path.filename().string());
@@ -459,9 +668,7 @@ GgufCheckpoint::GgufCheckpoint(const std::string& root, const std::atomic_bool& 
         }
         require(!names.empty(), "gguf_missing_files");
         std::sort(names.begin(), names.end());
-        directory = std::make_unique<File>(
-            ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), true
-        );
+        directory = std::make_unique<File>(open_checkpoint(root, true), true);
     }
     std::string prefix;
     std::uint64_t total_tensors = 0, metadata_bytes = 0;
@@ -484,11 +691,8 @@ GgufCheckpoint::GgufCheckpoint(const std::string& root, const std::atomic_bool& 
             "gguf_split_name"
         );
         File opened(
-            direct_file
-                ? ::open(root.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                : ::openat(
-                      directory->fd, names[i].c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC
-                  )
+            direct_file ? open_checkpoint(root)
+                        : open_checkpoint_child(*directory, names[i])
         );
         impl_->files.push_back(std::move(opened));
         const auto& file = impl_->files.back();
@@ -847,7 +1051,7 @@ struct GgufMetadata::Impl {
 GgufMetadata::GgufMetadata(const std::string& path, const std::atomic_bool& cancel)
     : impl_(std::make_unique<Impl>()) {
     require(std::endian::native == std::endian::little, "gguf_host_endian");
-    File file(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    File file(open_checkpoint(path));
     Header header(file, cancel);
     impl_->metadata = parse_metadata(file, header);
     impl_->identity = file.identity();
@@ -861,7 +1065,7 @@ WeightIdentity GgufMetadata::identity() const {
 }
 
 WeightIdentity GgufMetadata::file_identity(const std::string& path) {
-    File file(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    File file(open_checkpoint(path, false, true));
     return file.identity();
 }
 

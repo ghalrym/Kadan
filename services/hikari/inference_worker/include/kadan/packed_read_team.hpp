@@ -9,7 +9,11 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <pthread.h>
+#endif
 #include <span>
 #include <system_error>
 #include <thread>
@@ -28,6 +32,30 @@ public:
     static constexpr Bytes metadata_bytes = 64 * 1024;
 
     static Bytes host_bytes() {
+#ifdef _WIN32
+        // std::thread uses the executable's default stack reservation on Windows.
+        const auto* image =
+            reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
+        if (!image)
+            throw std::runtime_error("packed_read_stack_image");
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+            throw std::runtime_error("packed_read_stack_image");
+        const auto* nt =
+            reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE)
+            throw std::runtime_error("packed_read_stack_image");
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t stack = ((std::max<std::size_t>(
+                                        nt->OptionalHeader.SizeOfStackReserve,
+                                        nt->OptionalHeader.SizeOfStackCommit
+                                    )
+                                    + info.dwAllocationGranularity - 1)
+                                   / info.dwAllocationGranularity)
+                                  * info.dwAllocationGranularity;
+        const std::size_t guard = info.dwPageSize;
+#else
         pthread_attr_t attributes;
         checked(pthread_getattr_default_np(&attributes));
         std::size_t stack = 0, guard = 0;
@@ -37,6 +65,7 @@ public:
         checked(stack_error);
         checked(guard_error);
         checked(destroy_error);
+#endif
         if (stack > (std::numeric_limits<Bytes>::max() - metadata_bytes) / 3
             || guard > (std::numeric_limits<Bytes>::max() - metadata_bytes) / 3 - stack)
             throw std::overflow_error("packed_read_stack_budget");

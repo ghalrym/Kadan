@@ -67,8 +67,7 @@ public:
             CloseHandle(value);
     }
 
-    Fd(Fd&& other) noexcept
-        : value(std::exchange(other.value, INVALID_HANDLE_VALUE)) {
+    Fd(Fd&& other) noexcept : value(std::exchange(other.value, INVALID_HANDLE_VALUE)) {
     }
 
     Fd(const Fd&) = delete;
@@ -650,10 +649,17 @@ WeightIdentity Shard::tensor_identity(std::string_view name) const {
         .device = std::uint64_t(s.st_dev),
         .inode = std::uint64_t(s.st_ino),
         .file_size = std::uint64_t(s.st_size),
+#ifdef _WIN32
+        .modified_seconds = s.mtime_hi,
+        .modified_nanoseconds = s.mtime_lo,
+        .changed_seconds = s.ctime_hi,
+        .changed_nanoseconds = s.ctime_lo,
+#else
         .modified_seconds = std::uint64_t(s.st_mtim.tv_sec),
         .modified_nanoseconds = std::uint64_t(s.st_mtim.tv_nsec),
         .changed_seconds = std::uint64_t(s.st_ctim.tv_sec),
         .changed_nanoseconds = std::uint64_t(s.st_ctim.tv_nsec),
+#endif
         .payload_begin = impl_->data_begin + t.begin,
         .payload_end = impl_->data_begin + t.end
     };

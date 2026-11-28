@@ -61,6 +61,8 @@ node_modules/
 
 # Build output (Python and frontend)
 build/
+/build-worker-windows/
+/build-worker-windows-install/
 dist/
 .next/
 out/

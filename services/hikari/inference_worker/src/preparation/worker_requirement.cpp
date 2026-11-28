@@ -133,7 +133,7 @@ Json worker_requirement(
                              ? std::min(store.default_llm_context(), supported)
                              : saved.get<std::size_t>();
     const std::atomic_bool cancel = false;
-    const auto layout = text::plan(root.c_str(), context, &cancel);
+    const auto layout = text::plan(root.string().c_str(), context, &cancel);
     const checkpoint::GgufCheckpoint gguf(root.string(), cancel);
     Bytes experts = 0;
     for (std::size_t i = 0; i < gguf.tensor_count(); ++i) {

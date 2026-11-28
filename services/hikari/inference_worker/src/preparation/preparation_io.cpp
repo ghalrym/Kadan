@@ -3,6 +3,7 @@
 #include <fstream>
 #include <memory>
 #include <openssl/evp.h>
+#include <vector>
 
 #include "kadan/platform.hpp"
 #include "kadan/preparation.hpp"
@@ -99,7 +100,8 @@ std::string file_digest(const fs::path& path, const std::atomic_bool& cancel) {
     );
     std::ifstream input(path, std::ios::binary);
     preparation_check(bool(input), "Cannot hash checkpoint");
-    std::array<char, 1024 * 1024> buffer{};
+    // Keep checkpoint buffers off the limited Windows thread stack.
+    std::vector<char> buffer(1024 * 1024);
     while (input) {
         preparation_cancel(cancel);
         input.read(buffer.data(), buffer.size());

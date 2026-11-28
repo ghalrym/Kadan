@@ -1,7 +1,11 @@
 #include <array>
 #include <cmath>
 #include <fcntl.h>
+#ifndef _WIN32
 #include <unistd.h>
+#else
+#include "kadan/windows_output.hpp"
+#endif
 
 #include "kadan/inference_engines.hpp"
 #include "kadan/preparation.hpp"
@@ -44,6 +48,17 @@ void publish_audio(
         word(44 + 2 * i, std::uint16_t(value), 2);
     }
     check_cancel(cancel);
+#ifdef _WIN32
+    kadan::platform::write_new_output(
+        path,
+        bytes,
+        cancel,
+        "tts_output_write",
+        "tts_output_create",
+        "tts_output_write",
+        "tts_output_close"
+    );
+#else
     int file =
         open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
     require(file >= 0, "tts_output_create");
@@ -61,6 +76,7 @@ void publish_audio(
         unlink(path.c_str());
         throw std::runtime_error("tts_output_close");
     }
+#endif
 }
 
 class SpeechEngine final : public InferenceEngine {

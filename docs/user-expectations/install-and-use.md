@@ -11,6 +11,8 @@ Kadan installed before this change keeps doing what it did: a computer that ran 
 
 Starting Kadan Server and downloading model checkpoints are separate steps. Open **AI models** in Kadan Server after startup to download the models you need; startup never runs inference or acquires models automatically. Downloads, license acknowledgements and subscription choices all happen there.
 
+On Windows, Kadan runs as a native desktop app and manages its own background services. Running AI models locally on Windows requires a compatible NVIDIA graphics card and separately downloaded models. Finishing a download confirms the files are complete and verified, though individual requests still depend on available memory. Claude sign-in is currently unavailable on Windows and reports that limitation inside the app.
+
 Kadan Server stores its settings, database, files, and downloaded models in a single data folder that you can change from Kadan Server's **Settings** on the hosting computer. Stopping or restarting Kadan Server preserves all saved data.
 
 Upgrades and service restarts can interrupt active requests. Saved conversations and durable work recover according to their feature's rules, while in-flight inference cancels cleanly when Hikari restarts. Refresh saved state before retrying uncertain work.

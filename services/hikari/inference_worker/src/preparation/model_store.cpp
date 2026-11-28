@@ -10,11 +10,12 @@
 #include <regex>
 #include <set>
 #include <thread>
+#include <vector>
 
 #include "../weights/metadata_json.hpp"
 #include "kadan/gguf_text.hpp"
-#include "kadan/platform.hpp"
 #include "kadan/inkling_variant.hpp"
+#include "kadan/platform.hpp"
 #include "kadan/preparation.hpp"
 
 namespace kadan::serving {
@@ -23,7 +24,8 @@ void validate_text_checkpoint(const fs::path& checkpoint) {
     try {
         const auto doc = read_document(checkpoint / "config.json");
         const auto text = doc.value("text_config", doc);
-        const std::string model_type = text.value("model_type", doc.value("model_type", std::string{}));
+        const std::string model_type =
+            text.value("model_type", doc.value("model_type", std::string{}));
         if (model_type == "lfm3" || model_type == "lfm2") {
             preparation_check(
                 text.at("max_position_embeddings").get<std::size_t>() > 0
@@ -231,7 +233,8 @@ void download(
     preparation_check(offset <= size, "Checkpoint partial exceeds expected size");
     if (offset) {
         std::ifstream input(path, std::ios::binary);
-        std::array<char, 1024 * 1024> buffer{};
+        // Windows worker threads have a 1 MiB default stack.
+        std::vector<char> buffer(1024 * 1024);
         std::uint64_t remaining = offset;
         while (remaining) {
             preparation_cancel(cancel);
@@ -862,7 +865,8 @@ fs::path ModelStore::acquire(const std::string& model, const std::atomic_bool& c
 std::string ModelStore::selected_llm_id() const {
     const auto selection_path = root_ / "llm-selection.json";
     if (fs::exists(selection_path)) {
-        const auto saved = read_document(selection_path).value("model_id", std::string{});
+        const auto saved =
+            read_document(selection_path).value("model_id", std::string{});
         if (saved == "inkling-2-mini-iq4-nl" || saved == "inkling-2-mini-q8-0"
             || saved == "inkling-2-mini-abliterated-iq4-nl"
             || saved == "inkling-2-mini-abliterated-q8-0") {
@@ -924,7 +928,8 @@ std::size_t ModelStore::default_llm_context() const {
         const auto value = std::stoull(text, &consumed, 10);
         preparation_check(
             consumed == text.size() && value >= 4096 && value <= 1048576,
-            "Invalid HIKARI_LLM_CONTEXT_LIMIT; expected integer between 4096 and 1048576.",
+            "Invalid HIKARI_LLM_CONTEXT_LIMIT; expected integer between 4096 and "
+            "1048576.",
             422
         );
         parsed = std::size_t(value);
@@ -932,7 +937,8 @@ std::size_t ModelStore::default_llm_context() const {
         throw;
     } catch (const std::exception&) {
         throw RequestError(
-            "Invalid HIKARI_LLM_CONTEXT_LIMIT; expected integer between 4096 and 1048576.",
+            "Invalid HIKARI_LLM_CONTEXT_LIMIT; expected integer between 4096 and "
+            "1048576.",
             422
         );
     }
@@ -985,11 +991,10 @@ Json ModelStore::architecture_context(const std::string& model) const {
 
 Json ModelStore::status() const {
     const auto active_llm = selected_llm_id();
-    const bool has_active_llm = std::any_of(
-        catalog_.begin(),
-        catalog_.end(),
-        [&](const auto& item) { return item.kind == "llm" && item.id == active_llm; }
-    );
+    const bool has_active_llm =
+        std::any_of(catalog_.begin(), catalog_.end(), [&](const auto& item) {
+            return item.kind == "llm" && item.id == active_llm;
+        });
     Json models = Json::array();
     for (const auto& item : catalog_) {
         if (has_active_llm && item.kind == "llm" && item.id != active_llm) {
@@ -1033,9 +1038,6 @@ Json ModelStore::status() const {
         }
         models.push_back(std::move(model));
     }
-    return {
-        {"models", models},
-        {"selected_model_id", active_llm}
-    };
+    return {{"models", models}, {"selected_model_id", active_llm}};
 }
 }  // namespace kadan::serving
