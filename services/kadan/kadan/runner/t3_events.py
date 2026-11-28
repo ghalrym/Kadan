@@ -55,10 +55,7 @@ def _extract_run_status(
         dict_runs = [run for run in runs if isinstance(run, dict)]
         if target_run_id:
             for run in dict_runs:
-                if (
-                    run.get("id") == target_run_id
-                    or run.get("runId") == target_run_id
-                ):
+                if run.get("id") == target_run_id or run.get("runId") == target_run_id:
                     st = run.get("status")
                     if isinstance(st, str) and st.strip():
                         return st.strip().lower()
@@ -66,9 +63,9 @@ def _extract_run_status(
             if any(_is_int(run.get("ordinal")) for run in dict_runs):
                 latest = max(
                     dict_runs,
-                    key=lambda run: run["ordinal"]
-                    if _is_int(run.get("ordinal"))
-                    else -1,
+                    key=lambda run: (
+                        run["ordinal"] if _is_int(run.get("ordinal")) else -1
+                    ),
                 )
             else:
                 latest = dict_runs[0]
@@ -122,9 +119,7 @@ def _extract_latest_reply(
     if any(_is_int(item.get("position")) for item in dict_items):
         ordered = sorted(
             dict_items,
-            key=lambda item: item["position"]
-            if _is_int(item.get("position"))
-            else -1,
+            key=lambda item: item["position"] if _is_int(item.get("position")) else -1,
             reverse=True,
         )
     else:
@@ -203,9 +198,7 @@ class T3ThreadEvents:
                     "Could not check T3 thread %s: %s", watch.thread_id, error
                 )
 
-    async def _check_watch(
-        self, server: McpServerRecord, watch: T3ThreadWatch
-    ) -> None:
+    async def _check_watch(self, server: McpServerRecord, watch: T3ThreadWatch) -> None:
         tool_names = {tool.name for tool in server.tools}
         env_args = (
             {"environmentId": watch.environment_id} if watch.environment_id else {}

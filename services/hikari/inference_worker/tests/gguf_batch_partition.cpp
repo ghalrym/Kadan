@@ -184,6 +184,7 @@ void dispatch(std::span<const Bytes> capacities) {
         }
     }
 }
+
 void plan_device_weights_tests() {
     constexpr Bytes mib = 1024ULL * 1024;
     constexpr Bytes gib = 1024ULL * mib;
@@ -202,7 +203,8 @@ void plan_device_weights_tests() {
         check(plan.fits);
         check(plan.state_device == 0);
         check(plan.weight_capacities.size() == 2 && plan.bank_bounds.size() == 2);
-        // Secondary GPU gets its full 7.13 GiB; primary GPU takes the remaining ~11.35 GiB.
+        // Secondary GPU gets its full 7.13 GiB; primary GPU takes the remaining ~11.35
+        // GiB.
         check(plan.weight_capacities[1] == caps[1]);
         check(plan.weight_capacities[0] == inventory - caps[1]);
         // Primary GPU keeps well over the full state_reserve unreserved in its ledger.

@@ -195,26 +195,55 @@ class FakeTsuchiAndMcp:
             rpc = json.loads(request.content)
             method = rpc.get("method")
             if method == "initialize":
-                payload = {"jsonrpc": "2.0", "id": rpc["id"], "result": {"protocolVersion": "2026-07-28"}}
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": {"protocolVersion": "2026-07-28"},
+                }
             elif method == "notifications/initialized":
                 if request.headers.get("mcp-protocol-version") != "2026-07-28":
                     return httpx.Response(
                         400,
-                        json={"jsonrpc": "2.0", "id": None, "error": {"code": -32022, "message": "Unsupported protocol version"}},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32022,
+                                "message": "Unsupported protocol version",
+                            },
+                        },
                     )
                 return httpx.Response(202)
             elif method == "tools/list":
                 if request.headers.get("mcp-protocol-version") != "2026-07-28":
                     return httpx.Response(
                         400,
-                        json={"jsonrpc": "2.0", "id": rpc["id"], "error": {"code": -32022, "message": "Unsupported protocol version"}},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": rpc["id"],
+                            "error": {
+                                "code": -32022,
+                                "message": "Unsupported protocol version",
+                            },
+                        },
                     )
-                payload = {"jsonrpc": "2.0", "id": rpc["id"], "result": {"tools": self.tools}}
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": {"tools": self.tools},
+                }
             elif method == "tools/call":
                 if request.headers.get("mcp-protocol-version") != "2026-07-28":
                     return httpx.Response(
                         400,
-                        json={"jsonrpc": "2.0", "id": rpc["id"], "error": {"code": -32022, "message": "Unsupported protocol version"}},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": rpc["id"],
+                            "error": {
+                                "code": -32022,
+                                "message": "Unsupported protocol version",
+                            },
+                        },
                     )
                 name = rpc["params"]["name"]
                 args = rpc["params"].get("arguments", {})
@@ -226,13 +255,19 @@ class FakeTsuchiAndMcp:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps({"ok": True, "called": name, "args": args}),
+                                "text": json.dumps(
+                                    {"ok": True, "called": name, "args": args}
+                                ),
                             }
                         ]
                     },
                 }
             else:
-                payload = {"jsonrpc": "2.0", "id": rpc["id"], "error": {"message": "Unknown"}}
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "error": {"message": "Unknown"},
+                }
 
             if self.use_sse:
                 sse = f"event: message\ndata: {json.dumps(payload)}\n\n"
@@ -254,15 +289,26 @@ class FakeTsuchiAndMcp:
 
 def make_services(mock: FakeTsuchiAndMcp) -> LocalServices:
     client = httpx.AsyncClient(transport=httpx.MockTransport(mock.handler))
-    settings = Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+    settings = Settings(
+        tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"
+    )
     return LocalServices(client, settings)
 
 
 def test_transport_url_rewrites_loopback_only_in_docker(monkeypatch):
     monkeypatch.setenv("KADAN_IN_DOCKER", "1")
-    assert transport_url("http://127.0.0.1:3773/mcp") == "http://host.docker.internal:3773/mcp"
-    assert transport_url("http://localhost:3773/mcp") == "http://host.docker.internal:3773/mcp"
-    assert transport_url("https://box.tailnet.ts.net/mcp") == "https://box.tailnet.ts.net/mcp"
+    assert (
+        transport_url("http://127.0.0.1:3773/mcp")
+        == "http://host.docker.internal:3773/mcp"
+    )
+    assert (
+        transport_url("http://localhost:3773/mcp")
+        == "http://host.docker.internal:3773/mcp"
+    )
+    assert (
+        transport_url("https://box.tailnet.ts.net/mcp")
+        == "https://box.tailnet.ts.net/mcp"
+    )
 
 
 def test_t3_preset_oauth_connect_callback_and_tool_sync():
@@ -304,7 +350,9 @@ def test_t3_preset_oauth_connect_callback_and_tool_sync():
         # Tool call with automatic refresh when token rotates on server
         mock.valid_token = mock.refreshed_token
         result = await mcp.call_tool(
-            completed, "t3_thread_launch", {"title": "Fix bug", "clientRequestId": "abc"}
+            completed,
+            "t3_thread_launch",
+            {"title": "Fix bug", "clientRequestId": "abc"},
         )
         assert result == {
             "ok": True,
@@ -318,7 +366,9 @@ def test_t3_preset_oauth_connect_callback_and_tool_sync():
 
 def test_mcp_routes_expose_redacted_servers_and_oauth_callback():
     mock = FakeTsuchiAndMcp(require_oauth=False)
-    app = create_app(Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"))
+    app = create_app(
+        Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+    )
 
     with TestClient(app) as client:
         app.state.services = make_services(mock)
@@ -346,7 +396,9 @@ def test_mcp_routes_expose_redacted_servers_and_oauth_callback():
 
 def test_lan_http_dcr_400_falls_back_to_localhost_and_completes_from_pasted_url():
     mock = FakeTsuchiAndMcp(require_oauth=True, strict_redirect_uris=True)
-    app = create_app(Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"))
+    app = create_app(
+        Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+    )
 
     with TestClient(app) as client:
         app.state.services = make_services(mock)
@@ -400,7 +452,9 @@ def test_lan_http_dcr_400_falls_back_to_localhost_and_completes_from_pasted_url(
 
 def test_callback_url_prefers_https_origin_and_re_registers_when_origin_changes():
     mock = FakeTsuchiAndMcp(require_oauth=True, strict_redirect_uris=True)
-    app = create_app(Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"))
+    app = create_app(
+        Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+    )
 
     with TestClient(app) as client:
         app.state.services = make_services(mock)
@@ -418,7 +472,10 @@ def test_callback_url_prefers_https_origin_and_re_registers_when_origin_changes(
         # Reverse proxy without X-Forwarded-Proto still sends browser Origin: https://...
         first = client.post(
             f"/api/mcp/servers/{server_id}/connect",
-            headers={"Host": "kadan.example.com", "Origin": "https://kadan.example.com"},
+            headers={
+                "Host": "kadan.example.com",
+                "Origin": "https://kadan.example.com",
+            },
         )
         assert first.status_code == 200
         assert first.json()["manual_callback"] is False
@@ -453,7 +510,9 @@ def test_callback_url_keeps_the_mount_prefix():
                 "root_path": "/kadan",
                 "server": ("api", 8000),
                 "query_string": b"",
-                "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+                "headers": [
+                    (k.lower().encode(), v.encode()) for k, v in headers.items()
+                ],
             }
         )
 

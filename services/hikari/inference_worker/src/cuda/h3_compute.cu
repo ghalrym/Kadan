@@ -585,10 +585,10 @@ __global__ void inkling_attention_kernel(
             const unsigned dist = pos_q - pos_k;
             float rel_dot = 0;
             if (dist < rel_extent) {
-                rel_dot = lane < rel_dim
-                              ? rel_query[lane]
-                                    * rel_bias[std::size_t(dist) * rel_dim + lane]
-                              : 0.0f;
+                rel_dot =
+                    lane < rel_dim
+                        ? rel_query[lane] * rel_bias[std::size_t(dist) * rel_dim + lane]
+                        : 0.0f;
                 for (unsigned offset = 16; offset; offset /= 2)
                     rel_dot += __shfl_down_sync(0xffffffffu, rel_dot, offset);
             }
@@ -1188,8 +1188,8 @@ public:
               },
               [](void* pointer) { checked(cudaFree(pointer)); }
           ),
-          weights(resources, device, workload, limit, *this),
-          ledger_(resources), device_(device), workload_(workload) {
+          weights(resources, device, workload, limit, *this), ledger_(resources),
+          device_(device), workload_(workload) {
     }
 
     ~CudaDeviceOperations() override {
@@ -1335,9 +1335,7 @@ public:
         const std::size_t elem_bytes = use_fp16 ? sizeof(__half) : sizeof(float);
         float* data = nullptr;
         Handle reservation = 0;
-        if (!admit_state(
-                Bytes(2) * capacity * width * elem_bytes, data, reservation
-            ))
+        if (!admit_state(Bytes(2) * capacity * width * elem_bytes, data, reservation))
             return nullptr;
         const auto valid = m.valid;
         if (valid) {
@@ -1398,9 +1396,11 @@ public:
         if (!admit_state(values.size_bytes(), r.data, r.reservation))
             return nullptr;
         r.floats = values.size();
-        checked(cuda_trace::copy(
-            r.data, values.data(), values.size_bytes(), cudaMemcpyHostToDevice
-        ));
+        checked(
+            cuda_trace::copy(
+                r.data, values.data(), values.size_bytes(), cudaMemcpyHostToDevice
+            )
+        );
         return r.data;
     }
 
@@ -2133,9 +2133,8 @@ class Compute final : public DenseCompute {
             tasks.push_back(
                 threads_[state_device_]->submit_work(
                     [&](DeviceWorkspace& workspace) {
-                        auto& ops = static_cast<CudaDeviceOperations&>(
-                            workspace.operations()
-                        );
+                        auto& ops =
+                            static_cast<CudaDeviceOperations&>(workspace.operations());
                         struct CancelScope {
                             CudaDeviceOperations& ops;
                             ~CancelScope() {
@@ -3433,9 +3432,8 @@ private:
                         locked_state_device = i;
                 })
                 .get();
-        const auto plan = plan_device_weights(
-            capacities, bytes, state_reserve_, locked_state_device
-        );
+        const auto plan =
+            plan_device_weights(capacities, bytes, state_reserve_, locked_state_device);
         state_device_ = plan.state_device;
         weight_capacities_ = plan.weight_capacities;
         for (std::size_t i = 0; i < threads_.size(); ++i)
@@ -4126,15 +4124,13 @@ public:
     ) override {
         require(!cancel.load(), "h3_cuda_cancelled");
         const auto width = a.kv_heads * a.dim, positions = a.position + a.rows;
-        if (!a.rows || a.rows > 65535 || !a.heads || !a.kv_heads
-            || a.heads % a.kv_heads || a.heads > 65535 || !a.dim
-            || a.dim > cached_attention_dim || !a.rel_dim || a.rel_dim > 32
-            || !a.rel_extent || a.rel_bias.size() != a.rel_extent * a.rel_dim
-            || a.q.size() != a.rows * a.heads * a.dim
-            || a.output.size() != a.q.size()
+        if (!a.rows || a.rows > 65535 || !a.heads || !a.kv_heads || a.heads % a.kv_heads
+            || a.heads > 65535 || !a.dim || a.dim > cached_attention_dim || !a.rel_dim
+            || a.rel_dim > 32 || !a.rel_extent
+            || a.rel_bias.size() != a.rel_extent * a.rel_dim
+            || a.q.size() != a.rows * a.heads * a.dim || a.output.size() != a.q.size()
             || a.rel_q.size() != a.rows * a.heads * a.rel_dim
-            || a.sinks.size() != a.rows * a.heads
-            || a.new_keys.size() != a.rows * width
+            || a.sinks.size() != a.rows * a.heads || a.new_keys.size() != a.rows * width
             || a.new_values.size() != a.rows * width)
             return false;
         if (a.window) {
@@ -4155,7 +4151,8 @@ public:
             require(std::isfinite(v), "h3_cuda_nonfinite_input");
         for (float v : a.sinks)
             require(std::isfinite(v), "h3_cuda_nonfinite_input");
-        const std::size_t longest = a.window ? std::min(positions, a.window) : positions;
+        const std::size_t longest =
+            a.window ? std::min(positions, a.window) : positions;
         const std::size_t ring_cap = a.window ? 2 * a.window : 0;
         const unsigned ring_mask =
             (ring_cap && (ring_cap & (ring_cap - 1)) == 0) ? unsigned(ring_cap - 1) : 0;
@@ -4174,26 +4171,30 @@ public:
                 admitted = true;
                 auto* m_keys = reinterpret_cast<__half*>(m->data);
                 auto* m_vals = m_keys + m->capacity * width;
-                auto upload_fp16 = [&](__half* dst, const float* src, std::size_t count) {
-                    if (!count)
-                        return;
-                    const std::size_t chunk_floats =
-                        std::max<std::size_t>(1, arena.scratch_limit / sizeof(float) / 2);
-                    for (std::size_t off = 0; off < count; off += chunk_floats) {
-                        const std::size_t n = std::min(chunk_floats, count - off);
-                        device_workspace.ensure(n * sizeof(float));
-                        checked(cuda_trace::copy(
-                            arena.at<void>(0),
-                            src + off,
-                            n * sizeof(float),
-                            cudaMemcpyHostToDevice
-                        ));
-                        f32_to_fp16_kernel<<<unsigned((n + 255) / 256), 256>>>(
-                            arena.at<float>(0), dst + off, n
+                auto upload_fp16 =
+                    [&](__half* dst, const float* src, std::size_t count) {
+                        if (!count)
+                            return;
+                        const std::size_t chunk_floats = std::max<std::size_t>(
+                            1, arena.scratch_limit / sizeof(float) / 2
                         );
-                        checked(cudaGetLastError());
-                    }
-                };
+                        for (std::size_t off = 0; off < count; off += chunk_floats) {
+                            const std::size_t n = std::min(chunk_floats, count - off);
+                            device_workspace.ensure(n * sizeof(float));
+                            checked(
+                                cuda_trace::copy(
+                                    arena.at<void>(0),
+                                    src + off,
+                                    n * sizeof(float),
+                                    cudaMemcpyHostToDevice
+                                )
+                            );
+                            f32_to_fp16_kernel<<<unsigned((n + 255) / 256), 256>>>(
+                                arena.at<float>(0), dst + off, n
+                            );
+                            checked(cudaGetLastError());
+                        }
+                    };
                 if (a.window) {
                     auto upload_ring = [&](std::span<const float> src_k,
                                            std::span<const float> src_v,
@@ -4201,12 +4202,20 @@ public:
                                            std::size_t n_rows) {
                         const std::size_t dst = start_pos % ring_cap;
                         const std::size_t first_part = std::min(n_rows, ring_cap - dst);
-                        upload_fp16(m_keys + dst * width, src_k.data(), first_part * width);
-                        upload_fp16(m_vals + dst * width, src_v.data(), first_part * width);
+                        upload_fp16(
+                            m_keys + dst * width, src_k.data(), first_part * width
+                        );
+                        upload_fp16(
+                            m_vals + dst * width, src_v.data(), first_part * width
+                        );
                         if (first_part < n_rows) {
                             const std::size_t rem = n_rows - first_part;
-                            upload_fp16(m_keys, src_k.data() + first_part * width, rem * width);
-                            upload_fp16(m_vals, src_v.data() + first_part * width, rem * width);
+                            upload_fp16(
+                                m_keys, src_k.data() + first_part * width, rem * width
+                            );
+                            upload_fp16(
+                                m_vals, src_v.data() + first_part * width, rem * width
+                            );
                         }
                     };
                     if (m->valid != a.position) {
@@ -4251,8 +4260,16 @@ public:
                     for (float v : a.past_values.subspan(first * width, count))
                         require(std::isfinite(v), "h3_cuda_nonfinite_input");
                     m->valid = first;
-                    upload_fp16(m_keys + first * width, a.past_keys.data() + first * width, count);
-                    upload_fp16(m_vals + first * width, a.past_values.data() + first * width, count);
+                    upload_fp16(
+                        m_keys + first * width,
+                        a.past_keys.data() + first * width,
+                        count
+                    );
+                    upload_fp16(
+                        m_vals + first * width,
+                        a.past_values.data() + first * width,
+                        count
+                    );
                     m->valid = positions;
                 }
                 const float* rel_bias_dev = arena.rel_bias(a.rel_layer, a.rel_bias);
@@ -4279,8 +4296,7 @@ public:
                            rel_q_off = l.add(a.rel_q.size_bytes()),
                            sinks_off = l.add(a.sinks.size_bytes()),
                            rel_bias_off = l.add(rel_bias_scratch_bytes),
-                           upload_end = l.bytes,
-                           result = l.add(a.output.size_bytes()),
+                           upload_end = l.bytes, result = l.add(a.output.size_bytes()),
                            partial = l.add(
                                group * a.heads * segments * (a.dim + 2) * sizeof(float)
                            );
@@ -4302,12 +4318,14 @@ public:
                             a.rel_bias.data(),
                             a.rel_bias.size_bytes()
                         );
-                    checked(cuda_trace::copy(
-                        arena.at<void>(query),
-                        upload.data(),
-                        upload.size(),
-                        cudaMemcpyHostToDevice
-                    ));
+                    checked(
+                        cuda_trace::copy(
+                            arena.at<void>(query),
+                            upload.data(),
+                            upload.size(),
+                            cudaMemcpyHostToDevice
+                        )
+                    );
                 }
                 const float* rb_ptr =
                     rel_bias_dev ? rel_bias_dev : arena.at<float>(rel_bias_off);
@@ -4362,12 +4380,14 @@ public:
                     );
                     checked(cudaGetLastError());
                 }
-                checked(cuda_trace::copy(
-                    a.output.data(),
-                    arena.at<void>(result),
-                    a.output.size_bytes(),
-                    cudaMemcpyDeviceToHost
-                ));
+                checked(
+                    cuda_trace::copy(
+                        a.output.data(),
+                        arena.at<void>(result),
+                        a.output.size_bytes(),
+                        cudaMemcpyDeviceToHost
+                    )
+                );
             }
         );
         if (admitted)
@@ -4382,10 +4402,13 @@ public:
         require(!cancel.load(), "h3_cuda_cancelled");
         if (threads_.size() != 1 || workload_ != Workload::llm)
             return nullptr;
-        auto runner_cb = [this](
-                             const std::atomic_bool& c,
-                             std::function<void(DeviceWorkspace&, const std::atomic_bool&)> fn
-                         ) { run_on_state_device(c, std::move(fn)); };
+        auto runner_cb =
+            [this](
+                const std::atomic_bool& c,
+                std::function<void(DeviceWorkspace&, const std::atomic_bool&)> fn
+            ) {
+                run_on_state_device(c, std::move(fn));
+            };
         auto exec = std::make_unique<inkling_gpu_detail::InklingGpuRunner>(
             std::move(runner_cb), std::move(desc)
         );

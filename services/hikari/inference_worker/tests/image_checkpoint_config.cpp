@@ -20,10 +20,7 @@ void check(bool ok, std::source_location at = std::source_location::current()) {
 
 struct Checkpoint {
     fs::path root;
-    Json pipeline{
-        {"_class_name", "Flux2KleinPipeline"},
-        {"is_distilled", true}
-    };
+    Json pipeline{{"_class_name", "Flux2KleinPipeline"}, {"is_distilled", true}};
     Json scheduler{
         {"_class_name", "FlowMatchEulerDiscreteScheduler"},
         {"shift", 1.0},
@@ -120,7 +117,10 @@ void klein_profile() {
     const auto config = checkpoint.load();
     check(config.text_files.size() == 2);
     check(config.text_files.front() == "model-00001-of-00002.safetensors");
-    check(config.denoiser_files == std::vector<std::string>{"diffusion_pytorch_model.safetensors"});
+    check(
+        config.denoiser_files
+        == std::vector<std::string>{"diffusion_pytorch_model.safetensors"}
+    );
     check(config.default_steps == 4);
     check(std::abs(config.batch_norm_eps - 1e-4f) < 1e-9f);
     const auto actual = config.sampling_schedule(4096, 4);
@@ -139,17 +139,20 @@ void rejected_profiles() {
         cp.pipeline["is_distilled"] = false;
         cp.rejects("image_pipeline_contract");
     }
-    for (const auto& field : {"hidden_size", "num_hidden_layers", "intermediate_size", "rope_theta"}) {
+    for (const auto& field :
+         {"hidden_size", "num_hidden_layers", "intermediate_size", "rope_theta"}) {
         Checkpoint cp;
         cp.text[field] = 1;
         cp.rejects("image_text_config_contract");
     }
-    for (const auto& field : {"latent_channels", "layers_per_block", "batch_norm_eps"}) {
+    for (const auto& field :
+         {"latent_channels", "layers_per_block", "batch_norm_eps"}) {
         Checkpoint cp;
         cp.vae[field] = 0;
         cp.rejects("image_vae_config_contract");
     }
-    for (const auto& field : {"num_layers", "num_single_layers", "in_channels", "joint_attention_dim"}) {
+    for (const auto& field :
+         {"num_layers", "num_single_layers", "in_channels", "joint_attention_dim"}) {
         Checkpoint cp;
         cp.transformer[field] = 1;
         cp.rejects("image_transformer_contract");
@@ -159,11 +162,13 @@ void rejected_profiles() {
         cp.transformer["guidance_embeds"] = true;
         cp.rejects("image_transformer_contract");
     }
-    for (const auto& field : {"use_dynamic_shifting", "shift_terminal", "use_karras_sigmas"}) {
+    for (const auto& field :
+         {"use_dynamic_shifting", "shift_terminal", "use_karras_sigmas"}) {
         Checkpoint cp;
         cp.scheduler[field] = std::string_view(field) == "shift_terminal" ? Json(.02)
-                            : std::string_view(field) == "use_dynamic_shifting" ? Json(false)
-                            : Json(true);
+                              : std::string_view(field) == "use_dynamic_shifting"
+                                  ? Json(false)
+                                  : Json(true);
         cp.rejects("image_scheduler_contract");
     }
 }

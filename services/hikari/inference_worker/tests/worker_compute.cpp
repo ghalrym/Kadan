@@ -139,10 +139,7 @@ void image_attention_precision() {
 
 void projection_math() {
     for (auto workload :
-         {Workload::llm,
-          Workload::image,
-          Workload::speech,
-          Workload::tts})
+         {Workload::llm, Workload::image, Workload::speech, Workload::tts})
         for (int major : {7, 8, 9})
             for (bool precise : {false, true}) {
                 check(!projection_uses_tf32(

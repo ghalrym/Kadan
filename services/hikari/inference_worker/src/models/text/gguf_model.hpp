@@ -178,9 +178,8 @@ public:
     }
 
     // Describes one bound matrix (or expert slice) for GPU-resident admission.
-    InklingMatrixDesc describe_matrix(
-        const std::string& name, std::size_t expert = 0
-    ) const;
+    InklingMatrixDesc
+    describe_matrix(const std::string& name, std::size_t expert = 0) const;
 
     // Active checkpoint backing `name` (shared base gguf_ or swapped variant_gguf_).
     const checkpoint::GgufCheckpoint& tensor_checkpoint(std::string_view name) const;
@@ -307,6 +306,7 @@ public:
     virtual void reset() = 0;
     virtual ModelState take_state() = 0;
     virtual void restore_state(ModelState) = 0;
+
     // Returns a compacted copy of the live prefix state without invalidating
     // resident device state (used by CheckpointPool boundary saves).
     virtual ModelState snapshot_state(std::size_t tokens, std::size_t context) {
@@ -321,6 +321,7 @@ public:
         restore_state(std::move(state));
         return compacted;
     }
+
     // Rows at positions position..position+tokens.size()-1. Image spans whose
     // offset falls within [position, position+tokens.size()) override those
     // rows' input embeddings without applying token_embd_norm. Returns the last
@@ -361,7 +362,8 @@ public:
     }
 
     // Optional GPU-side argmax fast path (avoids copying full vocab logits to host).
-    // Returns std::nullopt when unsupported so Engine falls back to forward() + select().
+    // Returns std::nullopt when unsupported so Engine falls back to forward() +
+    // select().
     virtual std::optional<unsigned> forward_argmax(
         std::span<const unsigned> /*tokens*/,
         std::size_t /*position*/,

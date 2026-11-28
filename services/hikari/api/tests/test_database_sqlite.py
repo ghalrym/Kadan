@@ -72,7 +72,9 @@ class HikariSqliteDatabaseTests(unittest.TestCase):
                             loaded_answer = session.get(DecisionAnswer, answer.id)
                             self.assertIsNotNone(loaded_answer)
                             assert loaded_answer is not None
-                            self.assertEqual(loaded_answer.probabilities, {"low": 0.05, "high": 0.95})
+                            self.assertEqual(
+                                loaded_answer.probabilities, {"low": 0.05, "high": 0.95}
+                            )
                     finally:
                         engine.dispose()
             finally:

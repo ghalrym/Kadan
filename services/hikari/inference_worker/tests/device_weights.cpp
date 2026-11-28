@@ -1,9 +1,10 @@
 #include "kadan/device_weights.hpp"
-#include "kadan/weight_slab_pool.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <iostream>
+
+#include "kadan/weight_slab_pool.hpp"
 using namespace kadan;
 
 void check(bool b) {
@@ -281,6 +282,7 @@ void device_copy_failures_preserve_ownership() {
 
 void weight_slab_pool_tests() {
     constexpr Bytes mib = 1024ULL * 1024;
+
     struct FakeRaw {
         std::map<void*, Bytes> live;
         std::uintptr_t cursor = 0x10000000ULL;
@@ -295,7 +297,8 @@ void weight_slab_pool_tests() {
                 return nullptr;
             // Keep fake slab addresses 256-byte aligned and strictly disjoint.
             const Bytes step = ((bytes + 4095) / 4096) * 4096;
-            auto* ptr = reinterpret_cast<void*>(cursor);  // NOLINT(performance-no-int-to-ptr)
+            auto* ptr =
+                reinterpret_cast<void*>(cursor);  // NOLINT(performance-no-int-to-ptr)
             cursor += step;
             live.emplace(ptr, bytes);
             used += bytes;
@@ -316,8 +319,12 @@ void weight_slab_pool_tests() {
     // Invalid configuration rejected.
     {
         FakeRaw raw;
-        auto a = [&](Bytes b) { return raw.alloc(b); };
-        auto f = [&](void* p) { raw.free(p); };
+        auto a = [&](Bytes b) {
+            return raw.alloc(b);
+        };
+        auto f = [&](void* p) {
+            raw.free(p);
+        };
         fails([&] { WeightSlabPool({}, f); });
         fails([&] { WeightSlabPool(a, {}); });
         fails([&] { WeightSlabPool(a, f, 0); });
@@ -329,8 +336,7 @@ void weight_slab_pool_tests() {
     {
         FakeRaw raw;
         WeightSlabPool pool(
-            [&](Bytes b) { return raw.alloc(b); },
-            [&](void* p) { raw.free(p); }
+            [&](Bytes b) { return raw.alloc(b); }, [&](void* p) { raw.free(p); }
         );
         check(pool.allocate(0) == nullptr);
         pool.free(nullptr);
@@ -348,7 +354,9 @@ void weight_slab_pool_tests() {
             intervals.emplace_back(addr, addr + slice_bytes);
         }
         // 32 MiB / 864 KiB = 37 slices per slab -> 200 slices fit in 6 slabs!
-        check(raw.alloc_calls == 6 && pool.slab_count() == 6 && pool.direct_count() == 0);
+        check(
+            raw.alloc_calls == 6 && pool.slab_count() == 6 && pool.direct_count() == 0
+        );
         std::sort(intervals.begin(), intervals.end());
         for (std::size_t i = 1; i < intervals.size(); ++i)
             check(intervals[i - 1].second <= intervals[i].first);
@@ -357,8 +365,7 @@ void weight_slab_pool_tests() {
             pool.free(p);
         check(
             pool.slab_count() == 0 && pool.direct_count() == 0
-            && pool.largest_free_block() == 0 && raw.live.empty()
-            && raw.free_calls == 6
+            && pool.largest_free_block() == 0 && raw.live.empty() && raw.free_calls == 6
         );
     }
 
@@ -377,14 +384,18 @@ void weight_slab_pool_tests() {
         void* d = pool.allocate(512);
         check(pool.slab_count() == 1 && pool.largest_free_block() == 2048);
 
-        // Free a and c (two separate 512-byte holes), then free b to coalesce all three into 1536 bytes.
+        // Free a and c (two separate 512-byte holes), then free b to coalesce all three
+        // into 1536 bytes.
         pool.free(a);
         pool.free(c);
         check(pool.largest_free_block() == 2048);
         pool.free(b);
-        // Best-fit for 1536 must reuse the coalesced [0, 1536) block rather than splitting the 2048 tail!
+        // Best-fit for 1536 must reuse the coalesced [0, 1536) block rather than
+        // splitting the 2048 tail!
         void* merged = pool.allocate(1536);
-        check(merged == a && pool.slab_count() == 1 && pool.largest_free_block() == 2048);
+        check(
+            merged == a && pool.slab_count() == 1 && pool.largest_free_block() == 2048
+        );
 
         pool.free(merged);
         pool.free(d);
@@ -406,7 +417,8 @@ void weight_slab_pool_tests() {
         pool.free(big);
         check(pool.direct_count() == 0 && raw.live.empty());
 
-        // Restrict remaining raw capacity to 1 MiB (< 4 MiB slab): small alloc falls back to direct.
+        // Restrict remaining raw capacity to 1 MiB (< 4 MiB slab): small alloc falls
+        // back to direct.
         raw.cap = 1 * mib;
         void* fallback = pool.allocate(512 * 1024);
         check(
@@ -418,7 +430,8 @@ void weight_slab_pool_tests() {
         check(pool.direct_count() == 0 && raw.live.empty());
     }
 
-    // If raw_free throws on last slice, slab remains tracked rather than leaked silently.
+    // If raw_free throws on last slice, slab remains tracked rather than leaked
+    // silently.
     {
         FakeRaw raw;
         WeightSlabPool pool(

@@ -57,7 +57,8 @@ std::vector<std::pair<std::string, std::uint32_t>> resolve_choice_aliases(
 
 // Renders a single decision question using Inkling 2 Mini's native chat template
 // ending directly at <|message_model|><|content_text|> with zero thinking tokens.
-// User-supplied text is tracked in `literal_ranges` so control tokens cannot be injected.
+// User-supplied text is tracked in `literal_ranges` so control tokens cannot be
+// injected.
 DecisionPrompt render_inkling_decision_prompt(
     std::string_view state,
     const DecisionQuestion& question,
@@ -74,7 +75,8 @@ std::vector<std::vector<std::uint32_t>> decision_readout_groups(
 );
 
 // Numerically stable temperature-scaled softmax over group log-probabilities.
-std::vector<double> softmax_scores(std::span<const double> scores, double temperature = 1.0);
+std::vector<double>
+softmax_scores(std::span<const double> scores, double temperature = 1.0);
 
 // Evaluates a single question's next-token vocabulary logits via log-softmax over
 // candidate token groups and returns the typed DecisionAnswer JSON object.
@@ -88,9 +90,8 @@ Json score_decision_logits(
 // Returns the longest common token prefix shared by all sequences (strictly less
 // than the shortest sequence so every sequence retains at least one suffix token
 // for next-token logit evaluation). Returns 0 when fewer than two sequences exist.
-std::size_t shared_token_prefix_length(
-    std::span<const PreparedDecisionQuestion> questions
-);
+std::size_t
+shared_token_prefix_length(std::span<const PreparedDecisionQuestion> questions);
 
 // Renders, tokenizes, and resolves readout groups for 1..8 decision questions.
 // Rejects any sequence exceeding `max_context_tokens` or combined total exceeding

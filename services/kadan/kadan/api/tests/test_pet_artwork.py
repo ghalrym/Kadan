@@ -266,7 +266,9 @@ def test_strip_prompts_and_running_sprout_motif():
     running_row = next(row for row in ROWS if row.name == "running")
     running_text = strip_prompt("Watercolor fox", running_row)
     assert "sprout" in running_text.lower()
-    assert "first reference strip" in running_text and "second reference" in running_text
+    assert (
+        "first reference strip" in running_text and "second reference" in running_text
+    )
 
 
 def test_prepare_still_and_compose_on_magenta_roundtrip():
@@ -301,7 +303,10 @@ def test_slice_strip_preserves_jump_lift_and_grounds_grounded_rows():
         BytesIO(prepare_strip(synthetic_strip(idle_row, lifted_index=2), idle_row))
     )
     idle_cells = slice_strip(idle_strip, idle_row)
-    assert idle_cells[0].getchannel("A").getbbox()[3] == idle_cells[2].getchannel("A").getbbox()[3]
+    assert (
+        idle_cells[0].getchannel("A").getbbox()[3]
+        == idle_cells[2].getchannel("A").getbbox()[3]
+    )
 
 
 def test_assemble_atlas_from_strips_builds_exact_v2_webp():
@@ -315,6 +320,9 @@ def test_assemble_atlas_from_strips_builds_exact_v2_webp():
     assert unused.getchannel("A").getbbox() is None
     assert unused.getpixel((10, 10)) == (0, 0, 0, 0)
     # Look rows (9 and 10) must be populated across all 8 columns.
-    assert atlas.crop((192 * 7, 208 * 10, 1536, 2288)).getchannel("A").getbbox() is not None
+    assert (
+        atlas.crop((192 * 7, 208 * 10, 1536, 2288)).getchannel("A").getbbox()
+        is not None
+    )
     with pytest.raises(ValueError, match="11 animation"):
         assemble_atlas_from_strips({k: v for k, v in strips.items() if k != "look-1"})

@@ -289,13 +289,10 @@ public:
                 idle = true;
             if (!release && !idle) {
                 if (loaded_ && !waiting_admission_ && !queue_.front()->cancel.load()) {
-                    const bool has_background = std::any_of(
-                        queue_.begin(),
-                        queue_.end(),
-                        [](const auto& item) {
+                    const bool has_background =
+                        std::any_of(queue_.begin(), queue_.end(), [](const auto& item) {
                             return item->request.priority == Priority::background;
-                        }
-                    );
+                        });
                     if (queue_.front()->request.priority == Priority::background) {
                         if (interactive_streak_ < max_priority_streak_) {
                             const auto it = std::find_if(

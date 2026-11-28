@@ -56,29 +56,86 @@ def test_direct_room_is_stable_private_and_only_for_external_agents(client):
     assert direct["kind"] == "direct"
     assert direct["direct_participant_id"] == dot["id"]
     assert direct["title"] == "Dot"
-    assert client.post(f"/api/group-chat/participants/{dot['id']}/direct-room").json() == direct
+    assert (
+        client.post(f"/api/group-chat/participants/{dot['id']}/direct-room").json()
+        == direct
+    )
     assert direct["id"] != room["id"]
 
-    assert client.post(f"/api/group-chat/participants/{kadan['id']}/direct-room").status_code == 409
+    assert (
+        client.post(
+            f"/api/group-chat/participants/{kadan['id']}/direct-room"
+        ).status_code
+        == 409
+    )
 
     # Dot can post in its own direct room; Sol and Kadan's agent cannot.
-    assert _message(client, direct["id"], sender_kind="user", sender_name="You", content="Hi Dot",
-                    handoff_to_participant_ids=[dot["id"]]).status_code == 201
-    assert _message(client, direct["id"], sender_kind="external_agent", participant_id=dot["id"],
-                    sender_name="Dot", content="Hi!").status_code == 201
-    assert _message(client, direct["id"], sender_kind="external_agent", participant_id=sol["id"],
-                    sender_name="Sol", content="Let me in").status_code == 404
-    assert _message(client, direct["id"], sender_kind="kadan_agent", participant_id=kadan["id"],
-                    sender_name="Kadan", content="Peek").status_code == 404
-    assert _message(client, direct["id"], sender_kind="user", sender_name="You", content="Tag Sol",
-                    handoff_to_participant_ids=[sol["id"]]).status_code == 404
+    assert (
+        _message(
+            client,
+            direct["id"],
+            sender_kind="user",
+            sender_name="You",
+            content="Hi Dot",
+            handoff_to_participant_ids=[dot["id"]],
+        ).status_code
+        == 201
+    )
+    assert (
+        _message(
+            client,
+            direct["id"],
+            sender_kind="external_agent",
+            participant_id=dot["id"],
+            sender_name="Dot",
+            content="Hi!",
+        ).status_code
+        == 201
+    )
+    assert (
+        _message(
+            client,
+            direct["id"],
+            sender_kind="external_agent",
+            participant_id=sol["id"],
+            sender_name="Sol",
+            content="Let me in",
+        ).status_code
+        == 404
+    )
+    assert (
+        _message(
+            client,
+            direct["id"],
+            sender_kind="kadan_agent",
+            participant_id=kadan["id"],
+            sender_name="Kadan",
+            content="Peek",
+        ).status_code
+        == 404
+    )
+    assert (
+        _message(
+            client,
+            direct["id"],
+            sender_kind="user",
+            sender_name="You",
+            content="Tag Sol",
+            handoff_to_participant_ids=[sol["id"]],
+        ).status_code
+        == 404
+    )
 
     # Group Chat history is untouched by the direct conversation.
-    group_messages = client.get(f"/api/group-chat/rooms/{room['id']}/messages").json()["messages"]
+    group_messages = client.get(f"/api/group-chat/rooms/{room['id']}/messages").json()[
+        "messages"
+    ]
     assert group_messages == []
 
     summaries = client.get("/api/group-chat/direct-rooms").json()
-    assert [(item["room"]["id"], item["latest_seq"]) for item in summaries] == [(direct["id"], 2)]
+    assert [(item["room"]["id"], item["latest_seq"]) for item in summaries] == [
+        (direct["id"], 2)
+    ]
     assert summaries[0]["last_message_at"]
 
 
@@ -99,15 +156,29 @@ def test_direct_messages_wake_the_agent_through_its_group_subscription(client):
     direct = client.post(f"/api/group-chat/participants/{dot['id']}/direct-room").json()
 
     # Both rooms start at seq 1; the same subscription must get both deliveries.
-    group = _message(client, room["id"], sender_kind="user", sender_name="You", content="@dot group",
-                     handoff_to_participant_ids=[dot["id"]])
-    private = _message(client, direct["id"], sender_kind="user", sender_name="You", content="private",
-                       handoff_to_participant_ids=[dot["id"]])
+    group = _message(
+        client,
+        room["id"],
+        sender_kind="user",
+        sender_name="You",
+        content="@dot group",
+        handoff_to_participant_ids=[dot["id"]],
+    )
+    private = _message(
+        client,
+        direct["id"],
+        sender_kind="user",
+        sender_name="You",
+        content="private",
+        handoff_to_participant_ids=[dot["id"]],
+    )
     assert group.json()["message"]["seq"] == private.json()["message"]["seq"] == 1
     assert len(group.json()["enqueued_delivery_ids"]) == 1
     assert len(private.json()["enqueued_delivery_ids"]) == 1
 
-    deliveries = client.get("/api/group-chat/webhook-deliveries", params={"status": "pending"}).json()
+    deliveries = client.get(
+        "/api/group-chat/webhook-deliveries", params={"status": "pending"}
+    ).json()
     by_room = {item["room_id"]: item for item in deliveries}
     assert by_room[direct["id"]]["payload"]["room_kind"] == "direct"
     assert by_room[direct["id"]]["payload"]["message"]["content"] == "private"
@@ -137,7 +208,9 @@ def test_old_delivery_uniqueness_is_migrated_without_losing_rows(tmp_path):
             "SELECT sql FROM sqlite_master WHERE name = 'group_chat_webhook_deliveries'"
         ).fetchone()[0]
         assert "UNIQUE(subscription_id, room_id, seq)" in sql
-        assert db.execute("SELECT id FROM group_chat_webhook_deliveries").fetchall() == [("d1",)]
+        assert db.execute(
+            "SELECT id FROM group_chat_webhook_deliveries"
+        ).fetchall() == [("d1",)]
         db.execute(
             "INSERT INTO group_chat_webhook_deliveries VALUES ('d2', 's1', 'r2', 'p1', 1, 'pending', 't', 't', '{}')"
         )

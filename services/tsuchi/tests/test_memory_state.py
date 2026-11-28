@@ -148,7 +148,9 @@ def test_compaction_atomically_refreshes_core_memories_snapshot(repository):
     assert updated.core_memories_refreshed_at == refreshed
 
 
-def test_manual_memory_edits_invalidate_snapshot_while_background_preserves_it(tmp_path):
+def test_manual_memory_edits_invalidate_snapshot_while_background_preserves_it(
+    tmp_path,
+):
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         client.post("/api/agents", json={"key": "alpha", "name": "Alpha"})
@@ -196,7 +198,9 @@ def test_manual_memory_edits_invalidate_snapshot_while_background_preserves_it(t
             },
         ).json()
         reloaded = client.get(f"/api/agents/alpha/resources/{conv['id']}").json()
-        assert reloaded["core_memories_snapshot"] == "Core memories:\n- **User**: Andrew"
+        assert (
+            reloaded["core_memories_snapshot"] == "Core memories:\n- **User**: Andrew"
+        )
 
         # Non-memory resource creation does not invalidate snapshot.
         client.post(
@@ -204,7 +208,9 @@ def test_manual_memory_edits_invalidate_snapshot_while_background_preserves_it(t
             json={"kind": "space", "title": "Doc", "markdown": "Notes"},
         )
         reloaded = client.get(f"/api/agents/alpha/resources/{conv['id']}").json()
-        assert reloaded["core_memories_snapshot"] == "Core memories:\n- **User**: Andrew"
+        assert (
+            reloaded["core_memories_snapshot"] == "Core memories:\n- **User**: Andrew"
+        )
 
         # Manual memory update (default preserve_memory_snapshot=false) clears snapshot.
         updated_mem = client.put(
@@ -252,7 +258,10 @@ def test_manual_memory_edits_invalidate_snapshot_while_background_preserves_it(t
                 "expected_version": before_rename["version"],
             },
         ).json()
-        assert renamed["core_memories_snapshot"] == "Core memories:\n- **Favorite tea**: Matcha"
+        assert (
+            renamed["core_memories_snapshot"]
+            == "Core memories:\n- **Favorite tea**: Matcha"
+        )
         assert renamed["memory_extracted_through_message_id"] == msg1
 
 

@@ -39,9 +39,7 @@ inline bool images_match_prefix(
         ++ci;
         ++pi;
     }
-    if (pi < current.size() && current[pi].offset < prefix_len)
-        return false;
-    return true;
+    return !(pi < current.size() && current[pi].offset < prefix_len);
 }
 
 inline std::vector<ImageTag>
@@ -87,8 +85,7 @@ public:
 
     // Continues a miss from a checkpoint of an earlier prompt's leading tokens.
     void resume(
-        std::span<const unsigned> tokens,
-        std::string_view reason = "checkpoint_hit"
+        std::span<const unsigned> tokens, std::string_view reason = "checkpoint_hit"
     ) {
         commit(tokens);
         reason_ = reason;
@@ -268,9 +265,7 @@ public:
 
         while (used_bytes_ + entry.bytes > budget_bytes_ && !entries_.empty()) {
             auto victim = std::min_element(
-                entries_.begin(),
-                entries_.end(),
-                [](const Entry& a, const Entry& b) {
+                entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
                     return a.last_used < b.last_used;
                 }
             );

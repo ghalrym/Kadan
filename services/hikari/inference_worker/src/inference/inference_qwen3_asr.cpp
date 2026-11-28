@@ -46,9 +46,8 @@ public:
     ) override {
     }
 
-    Json execute(
-        const InferenceRequest& request, const std::atomic_bool& cancel
-    ) override {
+    Json
+    execute(const InferenceRequest& request, const std::atomic_bool& cancel) override {
         const auto& input = std::get<TranscriptionRequest>(request.input);
         check_cancel(cancel);
         const auto bins = model_->config().audio.num_mel_bins;

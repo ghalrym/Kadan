@@ -69,10 +69,10 @@ std::vector<float> sinusoids_position_embedding(
     std::size_t length, std::size_t channels, double max_timescale = 10000.0
 );
 std::optional<std::string> normalize_language_hint(std::string_view hint);
-std::string detect_and_fix_repetitions(std::string_view text, std::size_t threshold = 20);
-Qwen3AsrResult parse_asr_output(
-    std::string_view raw, std::string_view forced_language = {}
-);
+std::string
+detect_and_fix_repetitions(std::string_view text, std::size_t threshold = 20);
+Qwen3AsrResult
+parse_asr_output(std::string_view raw, std::string_view forced_language = {});
 
 // Native C++20/CUDA Qwen3-ASR 1.7B model (AuT audio encoder + Qwen3 causal decoder).
 class Qwen3Asr {
@@ -80,8 +80,7 @@ public:
     static constexpr std::size_t max_new_tokens = 512;
 
     Qwen3Asr(
-        std::shared_ptr<Resources> resources,
-        std::shared_ptr<DenseCompute> compute = {}
+        std::shared_ptr<Resources> resources, std::shared_ptr<DenseCompute> compute = {}
     );
     ~Qwen3Asr();
     Qwen3Asr(const Qwen3Asr&) = delete;

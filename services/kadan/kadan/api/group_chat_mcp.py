@@ -314,7 +314,7 @@ GROUP_CHAT_MCP_EVENTS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["group", "direct"],
                     "description": (
-                        'Use direct_chat_read_messages / direct_chat_send_message when this '
+                        "Use direct_chat_read_messages / direct_chat_send_message when this "
                         'is "direct", and group_chat_* tools when this is "group".'
                     ),
                 },
@@ -496,7 +496,7 @@ class GroupChatMcpHandler:
                         "Group Chat room (pass handoff_to only to hand the turn to another agent). "
                         "Use direct_chat_read_messages and direct_chat_send_message for your "
                         "private 1-on-1 chat with the user. Subscribe via events/subscribe for "
-                        'push wake-ups, and reply with direct_chat_send_message when room_kind is '
+                        "push wake-ups, and reply with direct_chat_send_message when room_kind is "
                         '"direct" or group_chat_send_message when room_kind is "group".'
                     ),
                 },

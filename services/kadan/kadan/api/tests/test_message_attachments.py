@@ -19,7 +19,9 @@ from kadan.api.services import LocalServices
 def test_attachment_list_preserves_order_and_defaults_to_no_files(model):
     ids = [uuid4(), uuid4()]
     assert (
-        model(content="See files", expected_version=1, attachment_ids=ids).attachment_ids
+        model(
+            content="See files", expected_version=1, attachment_ids=ids
+        ).attachment_ids
         == ids
     )
     assert model(content="A note", expected_version=1).attachment_ids == []

@@ -26,7 +26,8 @@ void prepare_input(
     request.model = "qwen3-asr-1.7b";
     const auto checkpoint = store.require_local(request.model, cancel);
     const auto tokenizer =
-        store.root() / "speech-tokenizer" / (request.model + "-" + store.entry(request.model).revision);
+        store.root() / "speech-tokenizer"
+        / (request.model + "-" + store.entry(request.model).revision);
     if (!fs::exists(tokenizer))
         export_speech_tokenizer(checkpoint, tokenizer, cancel);
     preparation_check(

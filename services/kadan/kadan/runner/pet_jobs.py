@@ -377,7 +377,10 @@ class PetJobs(PetClient):
     async def validate_completed_row(
         self, job: PetJob, output: bytes, row: PetRow | None, frame: int
     ) -> None:
-        if row is None or getattr(job, "reference_mode", "single_image") == "template_strips":
+        if (
+            row is None
+            or getattr(job, "reference_mode", "single_image") == "template_strips"
+        ):
             return
         saved = {step.name: step for step in job.steps}
         names = [frame_name(row, index) for index in range(row.frame_count)]
@@ -431,7 +434,9 @@ class PetJobs(PetClient):
                 width, height = STRIP_SIZE
         else:
             if canonical:
-                prompt = "Reuse the canonical neutral artwork without altering its pose."
+                prompt = (
+                    "Reuse the canonical neutral artwork without altering its pose."
+                )
             elif row is not None:
                 prompt = frame_prompt(
                     job.prompt, row, frame, character_sheet=sheet_mode
@@ -444,7 +449,9 @@ class PetJobs(PetClient):
                     if sheet_mode
                     else base_prompt(job.prompt)
                 )
-            reference_name = "base" if canonical or not sheet_mode else "character-sheet"
+            reference_name = (
+                "base" if canonical or not sheet_mode else "character-sheet"
+            )
             reference = next(
                 (step for step in job.steps if step.name == reference_name), None
             )
@@ -659,7 +666,9 @@ class PetJobs(PetClient):
             # can then fence all siblings even if this process disappears.
             first_row, first_frame = cohort[0]
             if first_row is None:
-                stage_label = f"Generating {step_name(first_row, first_frame).replace('-', ' ')}"
+                stage_label = (
+                    f"Generating {step_name(first_row, first_frame).replace('-', ' ')}"
+                )
             elif strip_mode:
                 stage_label = f"Generating {first_row.name} animation strip"
             else:

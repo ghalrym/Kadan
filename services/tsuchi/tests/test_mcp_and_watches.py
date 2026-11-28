@@ -143,7 +143,9 @@ def test_mcp_oauth_state_is_single_use_and_expires(client):
     )
     assert expired.status_code == 201
     assert (
-        client.post(f"/api/mcp-oauth-states/{expired.json()['state']}/consume").status_code
+        client.post(
+            f"/api/mcp-oauth-states/{expired.json()['state']}/consume"
+        ).status_code
         == 410
     )
 

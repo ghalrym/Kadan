@@ -23,7 +23,9 @@ def request_for(services, receive=connected):
 
 def test_transcription_uses_existing_hikari_endpoint_without_enqueuing_a_chat():
     services = SimpleNamespace(
-        json_request=AsyncMock(return_value={"text": "Hello agent", "model": "qwen3-asr-1.7b"})
+        json_request=AsyncMock(
+            return_value={"text": "Hello agent", "model": "qwen3-asr-1.7b"}
+        )
     )
     request = request_for(services)
     result = asyncio.run(

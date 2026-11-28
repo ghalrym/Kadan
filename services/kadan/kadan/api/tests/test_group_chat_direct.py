@@ -81,7 +81,9 @@ class FakeTsuchi:
     def handle(self, request: httpx.Request) -> httpx.Response:
         path, method = request.url.path, request.method
         if path == "/api/profile":
-            return httpx.Response(200, json={"display_name": "Andrew", "pet": None, "version": 1})
+            return httpx.Response(
+                200, json={"display_name": "Andrew", "pet": None, "version": 1}
+            )
         if path == "/api/group-chat/participants/authenticate" and method == "POST":
             return httpx.Response(200, json=self.dot)
         if path == "/api/group-chat/rooms/default":
@@ -137,7 +139,8 @@ class FakeTsuchi:
                 "participant_id": body.get("participant_id"),
                 "sender_name": body["sender_name"],
                 "content": body["content"],
-                "handoff_to_participant_ids": body.get("handoff_to_participant_ids") or [],
+                "handoff_to_participant_ids": body.get("handoff_to_participant_ids")
+                or [],
                 "handoff_suppressed": False,
                 "reply_to_message_id": body.get("reply_to_message_id"),
                 "client_request_id": body.get("client_request_id"),
@@ -149,14 +152,18 @@ class FakeTsuchi:
                 json={
                     "message": message,
                     "room": room,
-                    "effective_handoff_to_participant_ids": message["handoff_to_participant_ids"],
+                    "effective_handoff_to_participant_ids": message[
+                        "handoff_to_participant_ids"
+                    ],
                     "turn_cap_reached": False,
                     "handoff_suppressed": False,
                     "idempotent_replay": False,
                     "enqueued_delivery_ids": [],
                 },
             )
-        if path.startswith("/api/group-chat/rooms/") and path.endswith("/subscriptions"):
+        if path.startswith("/api/group-chat/rooms/") and path.endswith(
+            "/subscriptions"
+        ):
             return httpx.Response(200, json=[])
         if path.startswith("/api/group-chat/rooms/"):
             return httpx.Response(200, json=self.rooms[path.split("/")[-1]])
@@ -176,8 +183,13 @@ def test_browser_direct_chats_list_open_and_always_ask_the_agent_to_reply():
         app.state.services = _services(tsuchi)
 
         listed = client.get("/api/group-chat/direct").json()
-        assert [item["participant"]["display_name"] for item in listed] == ["Dot", "Sol"]
-        assert all(item["room_id"] is None and item["latest_seq"] == 0 for item in listed)
+        assert [item["participant"]["display_name"] for item in listed] == [
+            "Dot",
+            "Sol",
+        ]
+        assert all(
+            item["room_id"] is None and item["latest_seq"] == 0 for item in listed
+        )
 
         snapshot = client.get(f"/api/group-chat/direct/{tsuchi.dot['id']}").json()
         assert snapshot["room"]["kind"] == "direct"
@@ -195,11 +207,16 @@ def test_browser_direct_chats_list_open_and_always_ask_the_agent_to_reply():
         assert tsuchi.messages[str(HOME)] == []
 
         listed = client.get("/api/group-chat/direct").json()
-        dot_entry = next(item for item in listed if item["participant"]["id"] == tsuchi.dot["id"])
+        dot_entry = next(
+            item for item in listed if item["participant"]["id"] == tsuchi.dot["id"]
+        )
         assert dot_entry["latest_seq"] == 1
         assert dot_entry["room_id"] == snapshot["room"]["id"]
 
-        assert client.get(f"/api/group-chat/direct/{tsuchi.kadan['id']}").status_code == 404
+        assert (
+            client.get(f"/api/group-chat/direct/{tsuchi.kadan['id']}").status_code
+            == 404
+        )
         assert (
             client.post(
                 f"/api/group-chat/direct/{tsuchi.paused['id']}/messages",
@@ -235,7 +252,9 @@ def test_mcp_room_argument_reads_and_replies_in_the_direct_room_without_moving_t
             }
         )
 
-        read, is_error = await handler.call_tool(dot, "group_chat_read_messages", {"room": "direct"})
+        read, is_error = await handler.call_tool(
+            dot, "group_chat_read_messages", {"room": "direct"}
+        )
         assert not is_error
         assert read["room"] == "direct"
         assert [m["content"] for m in read["messages"]] == ["Private question"]
@@ -250,17 +269,25 @@ def test_mcp_room_argument_reads_and_replies_in_the_direct_room_without_moving_t
         assert sent["room"] == "direct"
         assert tsuchi.messages[direct["id"]][-1]["content"] == "Private answer"
         assert tsuchi.messages[str(HOME)] == []
-        assert tsuchi.touches and all("cursor_seq" not in touch for touch in tsuchi.touches)
+        assert tsuchi.touches and all(
+            "cursor_seq" not in touch for touch in tsuchi.touches
+        )
 
-        roster, _ = await handler.call_tool(dot, "group_chat_list_participants", {"room": "direct"})
+        roster, _ = await handler.call_tool(
+            dot, "group_chat_list_participants", {"room": "direct"}
+        )
         assert [p["handle"] for p in roster["participants"]] == ["user", "dot"]
 
         group, _ = await handler.call_tool(dot, "group_chat_read_messages", {})
         assert group["room"] == "group"
 
-        denied, is_error = await handler.call_tool(kadan, "group_chat_read_messages", {"room": "direct"})
+        denied, is_error = await handler.call_tool(
+            kadan, "group_chat_read_messages", {"room": "direct"}
+        )
         assert is_error and denied["code"] == "invalid_arguments"
-        bad, is_error = await handler.call_tool(dot, "group_chat_read_messages", {"room": "elsewhere"})
+        bad, is_error = await handler.call_tool(
+            dot, "group_chat_read_messages", {"room": "elsewhere"}
+        )
         assert is_error and bad["code"] == "invalid_arguments"
 
     asyncio.run(scenario())
@@ -302,11 +329,26 @@ def test_mcp_http_exposes_dedicated_direct_chat_tools_and_isolates_rooms():
             "direct_chat_send_message",
             "direct_chat_wait_for_messages",
         }
-        assert "room" not in by_name["group_chat_send_message"]["inputSchema"]["properties"]
-        assert "handoff_to" not in by_name["direct_chat_send_message"]["inputSchema"]["properties"]
-        assert "room" not in by_name["direct_chat_send_message"]["inputSchema"]["properties"]
-        assert "direct_chat_send_message" in by_name["group_chat_send_message"]["description"]
-        assert "direct_chat_read_messages" in by_name["group_chat_read_messages"]["description"]
+        assert (
+            "room"
+            not in by_name["group_chat_send_message"]["inputSchema"]["properties"]
+        )
+        assert (
+            "handoff_to"
+            not in by_name["direct_chat_send_message"]["inputSchema"]["properties"]
+        )
+        assert (
+            "room"
+            not in by_name["direct_chat_send_message"]["inputSchema"]["properties"]
+        )
+        assert (
+            "direct_chat_send_message"
+            in by_name["group_chat_send_message"]["description"]
+        )
+        assert (
+            "direct_chat_read_messages"
+            in by_name["group_chat_read_messages"]["description"]
+        )
 
         # User sends a DM to Dot.
         posted = client.post(
@@ -333,8 +375,12 @@ def test_mcp_http_exposes_dedicated_direct_chat_tools_and_isolates_rooms():
         assert read_dm["isError"] is False
         assert read_dm["structuredContent"]["room"] == "direct"
         assert read_dm["structuredContent"]["room_id"] == direct_id
-        assert [m["content"] for m in read_dm["structuredContent"]["messages"]] == ["Ping in DM"]
-        assert tsuchi.touches and all("cursor_seq" not in touch for touch in tsuchi.touches)
+        assert [m["content"] for m in read_dm["structuredContent"]["messages"]] == [
+            "Ping in DM"
+        ]
+        assert tsuchi.touches and all(
+            "cursor_seq" not in touch for touch in tsuchi.touches
+        )
 
         # Dot replies privately with direct_chat_send_message; Group Chat stays untouched.
         reply_dm = client.post(
@@ -384,8 +430,16 @@ def test_mcp_http_exposes_dedicated_direct_chat_tools_and_isolates_rooms():
         # direct_chat_* tools refuse attempts to target Group Chat or hand off to another agent.
         for req_id, tool_name, bad_args in (
             (6, "direct_chat_send_message", {"content": "No leak", "room": "group"}),
-            (7, "direct_chat_send_message", {"content": "No leak", "room_id": str(HOME)}),
-            (8, "direct_chat_send_message", {"content": "No handoff", "handoff_to": "kadan"}),
+            (
+                7,
+                "direct_chat_send_message",
+                {"content": "No leak", "room_id": str(HOME)},
+            ),
+            (
+                8,
+                "direct_chat_send_message",
+                {"content": "No handoff", "handoff_to": "kadan"},
+            ),
             (9, "direct_chat_read_messages", {"room": "group"}),
         ):
             res = client.post(
@@ -420,7 +474,9 @@ def test_mcp_http_exposes_dedicated_direct_chat_tools_and_isolates_rooms():
         ).json()["result"]
         assert group_reply["isError"] is False
         assert group_reply["structuredContent"]["room"] == "group"
-        assert [m["content"] for m in tsuchi.messages[str(HOME)]] == ["Hello Group Chat"]
+        assert [m["content"] for m in tsuchi.messages[str(HOME)]] == [
+            "Hello Group Chat"
+        ]
 
         # Backwards-compatible room_id routing on group_chat_* still works and never leaks on invalid/conflicting IDs.
         compat_reply = client.post(

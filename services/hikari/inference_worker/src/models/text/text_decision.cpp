@@ -35,8 +35,9 @@ std::vector<std::uint32_t> encode_short(
     if (text.empty())
         return {};
     std::vector<std::uint32_t> buf(std::max<std::size_t>(64, text.size() * 2));
-    const std::size_t n =
-        tokenizer.encode(text, buf, cancel, std::max<std::size_t>(32000, text.size() + 64));
+    const std::size_t n = tokenizer.encode(
+        text, buf, cancel, std::max<std::size_t>(32000, text.size() + 64)
+    );
     buf.resize(n);
     return buf;
 }
@@ -175,7 +176,9 @@ DecisionPrompt render_inkling_decision_prompt(
         }
         body += "\n\nReply with the option code only.";
     } else if (q.kind == DecisionQuestion::Kind::score) {
-        check(q.levels.size() >= 2 && q.levels.size() <= 10, "decision_score_level_bounds");
+        check(
+            q.levels.size() >= 2 && q.levels.size() <= 10, "decision_score_level_bounds"
+        );
         body = q.instructions + "\n\n";
         for (std::size_t i = 0; i < q.levels.size(); ++i) {
             if (i > 0)
@@ -196,7 +199,8 @@ DecisionPrompt render_inkling_decision_prompt(
     // <|message_model|><|content_text|> so the very next token distribution is the
     // direct answer token (no thinking block, zero autoregressive decoding).
     DecisionPrompt prompt;
-    prompt.text += "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>";
+    prompt.text +=
+        "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>";
     prompt.text += "<|message_user|><|content_text|>";
     const std::size_t literal_start = prompt.text.size();
     prompt.text += state;
@@ -231,7 +235,9 @@ std::vector<std::vector<std::uint32_t>> decision_readout_groups(
         return groups;
     }
     if (q.kind == DecisionQuestion::Kind::score) {
-        check(q.levels.size() >= 2 && q.levels.size() <= 10, "decision_score_level_bounds");
+        check(
+            q.levels.size() >= 2 && q.levels.size() <= 10, "decision_score_level_bounds"
+        );
         std::set<std::uint32_t> used;
         std::vector<std::uint32_t> primary;
         primary.reserve(q.levels.size());
@@ -244,7 +250,8 @@ std::vector<std::vector<std::uint32_t>> decision_readout_groups(
         groups.reserve(q.levels.size());
         for (std::size_t i = 0; i < q.levels.size(); ++i) {
             std::vector<std::uint32_t> g{primary[i]};
-            if (auto spaced = single_token_id(tokenizer, " " + std::to_string(i), cancel);
+            if (auto spaced =
+                    single_token_id(tokenizer, " " + std::to_string(i), cancel);
                 spaced && !used.contains(*spaced)) {
                 used.insert(*spaced);
                 g.push_back(*spaced);
@@ -379,9 +386,8 @@ Json score_decision_logits(
     };
 }
 
-std::size_t shared_token_prefix_length(
-    std::span<const PreparedDecisionQuestion> questions
-) {
+std::size_t
+shared_token_prefix_length(std::span<const PreparedDecisionQuestion> questions) {
     if (questions.size() < 2)
         return 0;
     std::size_t limit = questions[0].tokens.size();
@@ -389,7 +395,8 @@ std::size_t shared_token_prefix_length(
         limit = std::min(limit, questions[i].tokens.size());
     if (limit <= 1)
         return 0;
-    // Leave at least one suffix token so every question runs prefill_logits on its ending.
+    // Leave at least one suffix token so every question runs prefill_logits on its
+    // ending.
     const std::size_t max_shared = limit - 1;
     std::size_t shared = 0;
     while (shared < max_shared) {
@@ -438,14 +445,16 @@ std::vector<PreparedDecisionQuestion> prepare_inkling_decisions(
                 choice_codes.push_back(code);
         }
         auto prompt = render_inkling_decision_prompt(state, q, choice_codes);
-        const std::size_t byte_limit = std::max<std::size_t>(65536, prompt.text.size() + 64);
+        const std::size_t byte_limit =
+            std::max<std::size_t>(65536, prompt.text.size() + 64);
         std::vector<std::uint32_t> tokens(max_context_tokens);
         const std::size_t count = tokenizer.encode(
             prompt.text, tokens, cancel, byte_limit, prompt.literal_ranges
         );
         check(
             count > 0 && count <= max_context_tokens,
-            "Decision input exceeds the language model context limit; nothing was truncated."
+            "Decision input exceeds the language model context limit; nothing was "
+            "truncated."
         );
         tokens.resize(count);
         total_tokens += count;

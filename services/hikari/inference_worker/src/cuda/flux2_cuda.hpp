@@ -127,7 +127,9 @@ public:
         Dtype target_dtype = Dtype::fp32
     );
     static Tensor from_cpu_int64(
-        int device, std::vector<std::int64_t> shape, std::span<const std::int64_t> values
+        int device,
+        std::vector<std::int64_t> shape,
+        std::span<const std::int64_t> values
     );
     std::vector<float> to_cpu_float() const;
 
@@ -170,9 +172,8 @@ Tensor embedding_bf16_to_fp32(const Tensor& weight, const Tensor& indices_i64);
 Tensor rms_norm(const Tensor& x, const Tensor& gamma, float eps = 1e-6f);
 Tensor transpose_to_heads(const Tensor& x, std::int64_t heads, std::int64_t head_dim);
 Tensor unheads(const Tensor& x);
-Tensor text_rope_fp32(
-    const Tensor& x, const Tensor& cos_table, const Tensor& sin_table
-);
+Tensor
+text_rope_fp32(const Tensor& x, const Tensor& cos_table, const Tensor& sin_table);
 Tensor sdpa_qwen3_fp32(
     const Tensor& q, const Tensor& k, const Tensor& v, std::int64_t active_count
 );
@@ -201,14 +202,16 @@ ModulationTriple split_single_modulation(const Tensor& projected_bf16);
 std::pair<Tensor, Tensor> split_out_modulation(const Tensor& projected_bf16);
 
 Tensor flux2_modulated_norm_bf16(
-    const Tensor& x_bf16, const Tensor& shift_fp32, const Tensor& scale_fp32, float eps = 1e-6f
+    const Tensor& x_bf16,
+    const Tensor& shift_fp32,
+    const Tensor& scale_fp32,
+    float eps = 1e-6f
 );
 void flux2_gated_residual_bf16(
     Tensor& x_bf16, const Tensor& delta_bf16, const Tensor& gate_bf16
 );
-Tensor flux2_rope_bf16(
-    const Tensor& x_bf16, const Tensor& cos_fp32, const Tensor& sin_fp32
-);
+Tensor
+flux2_rope_bf16(const Tensor& x_bf16, const Tensor& cos_fp32, const Tensor& sin_fp32);
 Tensor sdpa_flux2_bf16(const Tensor& q, const Tensor& k, const Tensor& v);
 Tensor flux2_swiglu_bf16(const Tensor& x_bf16);
 
@@ -243,25 +246,17 @@ Tensor group_norm_32_fp32(
     float eps = 1e-6f
 );
 Tensor conv2d_fp32(
-    const Tensor& x,
-    const Tensor& weight,
-    const Tensor& bias,
-    bool downsample = false
+    const Tensor& x, const Tensor& weight, const Tensor& bias, bool downsample = false
 );
 Tensor upsample_nearest2d_fp32(const Tensor& x);
 Tensor vae_sdpa_fp32(
-    const Tensor& q,
-    const Tensor& k,
-    const Tensor& v,
-    const std::atomic_bool& cancel
+    const Tensor& q, const Tensor& k, const Tensor& v, const std::atomic_bool& cancel
 );
 Tensor nchw_to_seq_fp32(const Tensor& x);
-Tensor seq_to_nchw_fp32(const Tensor& x, std::int64_t c, std::int64_t h, std::int64_t w);
+Tensor
+seq_to_nchw_fp32(const Tensor& x, std::int64_t c, std::int64_t h, std::int64_t w);
 Tensor vae_patchify_bn_norm_fp32(
-    const Tensor& x_32,
-    const Tensor& bn_mean,
-    const Tensor& bn_var,
-    float bn_eps
+    const Tensor& x_32, const Tensor& bn_mean, const Tensor& bn_var, float bn_eps
 );
 Tensor vae_bn_denorm_unpatchify_fp32(
     const Tensor& latent_hw_128,
@@ -272,7 +267,8 @@ Tensor vae_bn_denorm_unpatchify_fp32(
     float bn_eps
 );
 Tensor vae_clamp_rgba_fp32(const Tensor& rgb);
-Tensor slice_channel_fp32(const Tensor& x_nchw, std::int64_t c_start, std::int64_t c_len);
+Tensor
+slice_channel_fp32(const Tensor& x_nchw, std::int64_t c_start, std::int64_t c_len);
 Tensor crop_2d_fp32(
     const Tensor& x_nchw,
     std::int64_t y_start,

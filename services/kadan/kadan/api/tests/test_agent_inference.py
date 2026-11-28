@@ -280,7 +280,8 @@ def test_multiple_actions_are_rejected_before_execution():
 )
 def test_replies_without_a_tool_call_finish_the_run_when_unbound(reply):
     assert invoke(
-        completed(reply), bound_tools=[tool for tool in TOOLS if tool.name == "read_task_status"]
+        completed(reply),
+        bound_tools=[tool for tool in TOOLS if tool.name == "read_task_status"],
     ).command == ToolCommand(tool="finish")
 
 
@@ -472,7 +473,12 @@ def test_priority_and_visible_text_deltas():
         deltas.append(text)
 
     async def check():
-        stream = chunk("Hello ") + chunk("world!") + chunk(finish="stop") + "data: [DONE]\n\n"
+        stream = (
+            chunk("Hello ")
+            + chunk("world!")
+            + chunk(finish="stop")
+            + "data: [DONE]\n\n"
+        )
 
         def respond(request):
             seen.append(json.loads(request.content))
@@ -497,7 +503,6 @@ def test_priority_and_visible_text_deltas():
     asyncio.run(check())
     assert seen[0]["priority"] == "background"
     assert deltas == ["Hello ", "world!"]
-
 
 
 def test_hikari_chat_model_rejects_unknown_content_parts():
@@ -574,7 +579,11 @@ def test_evaluate_decisions_local_and_subscription_fallback():
                     200,
                     json={
                         "answers": [
-                            {"key": "should_save_memory", "type": "Noul", "value": 0.87},
+                            {
+                                "key": "should_save_memory",
+                                "type": "Noul",
+                                "value": 0.87,
+                            },
                             {"key": "is_core_memory", "type": "Noul", "value": 0.12},
                         ]
                     },

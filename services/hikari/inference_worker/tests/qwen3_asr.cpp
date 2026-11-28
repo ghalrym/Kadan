@@ -1,3 +1,5 @@
+#include "kadan/qwen3_asr.hpp"
+
 #include <cassert>
 #include <cmath>
 #include <filesystem>
@@ -8,7 +10,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include "kadan/qwen3_asr.hpp"
 #include "kadan/stt.hpp"
 
 namespace {
@@ -73,8 +74,7 @@ void test_parse_asr_output() {
         assert(r.text.empty());
     }
     {
-        const auto r =
-            kadan::stt::parse_asr_output("Direct forced output.", "English");
+        const auto r = kadan::stt::parse_asr_output("Direct forced output.", "English");
         assert(r.language == "English");
         assert(r.text == "Direct forced output.");
     }
@@ -114,7 +114,8 @@ void test_catalog_all_apache_2() {
 }
 
 void test_config_parsing() {
-    const auto dir = std::filesystem::temp_directory_path() / "kadan-qwen3-asr-cfg-test";
+    const auto dir =
+        std::filesystem::temp_directory_path() / "kadan-qwen3-asr-cfg-test";
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     nlohmann::json cfg = {

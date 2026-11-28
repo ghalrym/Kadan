@@ -438,10 +438,8 @@ inline DeviceWeightPlan plan_device_weights(
             weight_boundary(inventory_bytes, plan.weight_capacities, i + 1)
             - weight_boundary(inventory_bytes, plan.weight_capacities, i);
         // A 16MiB ceiling per bank leaves room for tensor channel rounding.
-        plan.bank_bounds[i] = std::min(
-            avail[i],
-            sat_add(share, Bytes(16) * 1024 * 1024)
-        );
+        plan.bank_bounds[i] =
+            std::min(avail[i], sat_add(share, Bytes(16) * 1024 * 1024));
     }
     plan.fits = total_avail >= inventory_bytes;
     return plan;

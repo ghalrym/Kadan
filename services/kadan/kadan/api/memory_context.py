@@ -283,7 +283,10 @@ def format_core_memories_section(
 async def fetch_active_memories(
     services: LocalServices, agent_key: str, *, limit: int = 100
 ) -> list[Resource]:
-    if not hasattr(services, "list_resource_kinds") or getattr(services, "client", object()) is None:
+    if (
+        not hasattr(services, "list_resource_kinds")
+        or getattr(services, "client", object()) is None
+    ):
         return []
     try:
         return await services.list_resource_kinds(
@@ -347,7 +350,9 @@ async def persist_memory_state(
     return parse_resource(value)
 
 
-def extract_recall_terms(text: str, *, max_terms: int = RECALL_MAX_SEARCH_TERMS) -> list[str]:
+def extract_recall_terms(
+    text: str, *, max_terms: int = RECALL_MAX_SEARCH_TERMS
+) -> list[str]:
     """Extract distinctive search terms from a user message, skipping stop words/greetings."""
     raw_tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9'_-]{2,}", text.casefold())
     candidates: list[str] = []
@@ -386,7 +391,10 @@ async def recall_archival_memories(
     max_chars: int = RECALL_MAX_CHARS,
 ) -> list[dict[str, object]]:
     """Search non-core active memories relevant to the triggering user message."""
-    if not hasattr(services, "list_resource_kinds") or getattr(services, "client", object()) is None:
+    if (
+        not hasattr(services, "list_resource_kinds")
+        or getattr(services, "client", object()) is None
+    ):
         return []
     terms = extract_recall_terms(user_text)
     if not terms:
@@ -419,10 +427,7 @@ async def recall_archival_memories(
             candidates[item.id] = item
     if not candidates:
         return []
-    scored = [
-        (_score_candidate(item, terms), item)
-        for item in candidates.values()
-    ]
+    scored = [(_score_candidate(item, terms), item) for item in candidates.values()]
     scored = [(score, item) for score, item in scored if score > 0]
     scored.sort(
         key=lambda pair: (

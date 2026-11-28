@@ -152,9 +152,7 @@ class AgentMemories:
         )
         return memory_content(self.checked(value, memory_id=memory_id))
 
-    async def forget(
-        self, memory_id: UUID, expected_version: int | None
-    ) -> dict:
+    async def forget(self, memory_id: UUID, expected_version: int | None) -> dict:
         current = await self.get(memory_id)
         resolved_version = (
             current.version if expected_version is None else expected_version

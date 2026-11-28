@@ -250,9 +250,7 @@ async def _maybe_register_t3_watch(
     if tool_name == "t3_thread_launch" and not arguments.get("message"):
         return False
     thread_id = (
-        result.get("threadId")
-        or result.get("thread_id")
-        or arguments.get("threadId")
+        result.get("threadId") or result.get("thread_id") or arguments.get("threadId")
     )
     if not isinstance(thread_id, str) or not thread_id.strip():
         return False
@@ -271,7 +269,9 @@ async def _maybe_register_t3_watch(
                 "server_id": str(server.id),
                 "thread_id": thread_id.strip(),
                 "run_id": run_id if isinstance(run_id, str) and run_id else None,
-                "environment_id": env_id if isinstance(env_id, str) and env_id else None,
+                "environment_id": env_id
+                if isinstance(env_id, str) and env_id
+                else None,
                 "thread_link": link if isinstance(link, str) and link else None,
                 "thread_title": title if isinstance(title, str) and title else None,
                 "origin_agent_key": origin.agent_key,
@@ -281,7 +281,9 @@ async def _maybe_register_t3_watch(
         )
         return True
     except ServiceError as error:
-        logger.warning("Could not register T3 thread watch for %s: %s", thread_id, error)
+        logger.warning(
+            "Could not register T3 thread watch for %s: %s", thread_id, error
+        )
         return False
 
 

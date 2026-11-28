@@ -30,7 +30,8 @@ struct InklingGeometry {
     static constexpr std::size_t n_block_size = 6;
     static constexpr std::size_t n_conv = 4;
     static constexpr std::size_t n_conv_hist = n_conv - 1;  // 3
-    static constexpr std::size_t n_conv_channels = 2 * n_embd_k_gqa + 2 * n_embd;  // 6656
+    static constexpr std::size_t n_conv_channels =
+        2 * n_embd_k_gqa + 2 * n_embd;  // 6656
     static constexpr std::size_t n_vocab_padded = 201024;
     static constexpr std::size_t n_vocab_unpadded = 200058;
     static constexpr std::size_t n_experts = 128;
@@ -42,7 +43,8 @@ struct InklingGeometry {
     static constexpr std::size_t loop_passes = 3;
     static constexpr std::size_t loop_gate_rank = 64;
     static constexpr std::size_t loop_ctrl_count = 4;
-    static constexpr std::size_t n_slots = n_phys + (loop_passes - 1) * loop_core_len;  // 48
+    static constexpr std::size_t n_slots =
+        n_phys + (loop_passes - 1) * loop_core_len;  // 48
     static constexpr std::size_t n_swa_slots = 40;
     static constexpr std::size_t n_gpu_boundary_slots = 2;
 
@@ -54,12 +56,15 @@ struct InklingGeometry {
         return slot < n_phys ? slot : loop_start + (slot - n_phys) % loop_core_len;
     }
 
-    static constexpr std::size_t slot_kv_capacity(std::size_t slot, std::size_t context) {
+    static constexpr std::size_t
+    slot_kv_capacity(std::size_t slot, std::size_t context) {
         return is_swa_phys(slot_phys(slot)) ? std::min(context, n_swa_window) : context;
     }
 
-    static constexpr std::size_t slot_ring_capacity(std::size_t slot, std::size_t context) {
-        return is_swa_phys(slot_phys(slot)) ? 2 * slot_kv_capacity(slot, context) : context;
+    static constexpr std::size_t
+    slot_ring_capacity(std::size_t slot, std::size_t context) {
+        return is_swa_phys(slot_phys(slot)) ? 2 * slot_kv_capacity(slot, context)
+                                            : context;
     }
 };
 
@@ -171,7 +176,9 @@ inline InklingSwapTier select_inkling_swap_tier(
 // `max_rows` (up to 512) of GPU-resident Inkling 2 Mini execution.
 inline std::size_t inkling_gpu_scratch_bytes(std::size_t max_rows) {
     constexpr std::size_t align = 256;
-    auto up = [](std::size_t n) { return (n + align - 1) / align * align; };
+    auto up = [](std::size_t n) {
+        return (n + align - 1) / align * align;
+    };
     using G = InklingGeometry;
     const std::size_t rows = std::max<std::size_t>(max_rows, 1);
     const std::size_t expert_rows = rows * G::n_experts_used;
@@ -182,29 +189,36 @@ inline std::size_t inkling_gpu_scratch_bytes(std::size_t max_rows) {
     // 14.16 MiB), Q8 quantized input buffer, routing metadata, output logits,
     // attention partials (32 MiB), and cuBLAS workspace (8 MiB).
     std::size_t total = 0;
-    total += 9 * up(rows * G::n_embd * sizeof(float));             // cur_a/b, prelude, bank0/out, blocks[0..3]
-    total += 7 * up(rows * G::n_embd * sizeof(float));             // inputs[3] + messages[4]
-    total += 3 * up(rows * G::n_embd_q * sizeof(float));           // q, gate, attn_out
-    total += 4 * up(rows * G::n_embd_k_gqa * sizeof(float));       // k_raw, v_raw, k, v
-    total += up(rows * G::n_heads * G::n_rel * sizeof(float));     // r_cur
-    total += up(rows * G::n_heads * sizeof(float));                // sinks
+    total += 9
+             * up(
+                 rows * G::n_embd * sizeof(float)
+             );  // cur_a/b, prelude, bank0/out, blocks[0..3]
+    total += 7 * up(rows * G::n_embd * sizeof(float));        // inputs[3] + messages[4]
+    total += 3 * up(rows * G::n_embd_q * sizeof(float));      // q, gate, attn_out
+    total += 4 * up(rows * G::n_embd_k_gqa * sizeof(float));  // k_raw, v_raw, k, v
+    total += up(rows * G::n_heads * G::n_rel * sizeof(float));          // r_cur
+    total += up(rows * G::n_heads * sizeof(float));                     // sinks
     total += 2 * up(rows * G::n_conv * G::n_kv_heads * sizeof(float));  // dyn conv taps
-    total += up(rows * 2 * G::n_embd * sizeof(float));             // ctrl concat
-    total += up(rows * G::loop_gate_rank * sizeof(float));         // ctrl gate
-    total += 2 * up(rows * G::n_embd * sizeof(float));             // ctrl gain/forget
-    total += up(rows * G::n_experts * sizeof(float));              // router logits
-    total += up(expert_rows * G::n_embd * sizeof(float));          // moe gather / down_out
-    total += up(expert_rows * G::n_embd * sizeof(std::uint16_t));  // moe gather fp16
-    total += up(expert_rows * 2 * G::n_ff_exp * sizeof(float));    // gate_up_out
-    total += up(expert_rows * G::n_ff_exp * sizeof(float));        // act_out f32
+    total += up(rows * 2 * G::n_embd * sizeof(float));                  // ctrl concat
+    total += up(rows * G::loop_gate_rank * sizeof(float));              // ctrl gate
+    total += 2 * up(rows * G::n_embd * sizeof(float));     // ctrl gain/forget
+    total += up(rows * G::n_experts * sizeof(float));      // router logits
+    total += up(expert_rows * G::n_embd * sizeof(float));  // moe gather / down_out
+    total += up(expert_rows * G::n_embd * sizeof(std::uint16_t));    // moe gather fp16
+    total += up(expert_rows * 2 * G::n_ff_exp * sizeof(float));      // gate_up_out
+    total += up(expert_rows * G::n_ff_exp * sizeof(float));          // act_out f32
     total += up(expert_rows * G::n_ff_exp * sizeof(std::uint16_t));  // act_out fp16
-    total += up(rows * 2 * G::n_embd * sizeof(std::uint16_t));     // dense / ctrl concat fp16 input
-    total += up(G::n_embd_q * G::n_embd * sizeof(std::uint16_t));  // decoded fp16 weight tile
-    total += up(expert_rows * (G::n_embd / 32) * 36);              // Q8 quantized input buffer
-    total += up(G::n_vocab_unpadded * sizeof(float));              // final logits
-    total += up(32ULL * 1024 * 1024);                              // attention partials
-    total += up(8ULL * 1024 * 1024);                               // cuBLAS workspace
-    total += up(2ULL * 1024 * 1024);                               // routing/indices/staging
+    total +=
+        up(rows * 2 * G::n_embd
+           * sizeof(std::uint16_t));  // dense / ctrl concat fp16 input
+    total +=
+        up(G::n_embd_q * G::n_embd
+           * sizeof(std::uint16_t));                   // decoded fp16 weight tile
+    total += up(expert_rows * (G::n_embd / 32) * 36);  // Q8 quantized input buffer
+    total += up(G::n_vocab_unpadded * sizeof(float));  // final logits
+    total += up(32ULL * 1024 * 1024);                  // attention partials
+    total += up(8ULL * 1024 * 1024);                   // cuBLAS workspace
+    total += up(2ULL * 1024 * 1024);                   // routing/indices/staging
     return total;
 }
 

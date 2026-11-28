@@ -331,18 +331,17 @@ std::vector<Vec> GgufWeights::project(
         outputs[i].resize(request.input.size() / m.columns * m.rows);
         const auto row_bytes = bytes / m.rows;
         // RAM slices are looked up when read: later placements may evict them.
-        auto source = [this,
-                       key,
-                       row_bytes](std::size_t first, std::span<std::byte> to) {
-            const auto cached = ram_.find(key);
-            if (cached != ram_.end())
-                std::memcpy(
-                    to.data(), cached->second.data() + first * row_bytes, to.size()
-                );
-            else
-                tensor_checkpoint(key.tensor)
-                    .read_packed_rows(key.tensor, key.expert, first, to, *cancel_);
-        };
+        auto source =
+            [this, key, row_bytes](std::size_t first, std::span<std::byte> to) {
+                const auto cached = ram_.find(key);
+                if (cached != ram_.end())
+                    std::memcpy(
+                        to.data(), cached->second.data() + first * row_bytes, to.size()
+                    );
+                else
+                    tensor_checkpoint(key.tensor)
+                        .read_packed_rows(key.tensor, key.expert, first, to, *cancel_);
+            };
         auto identity = identities_.find(key);
         if (identity == identities_.end())
             identity =
@@ -726,9 +725,8 @@ void GgufWeights::commit_variant_checkpoint(
     variant_gguf_ = std::move(target);
 }
 
-InklingMatrixDesc GgufWeights::describe_matrix(
-    const std::string& name, std::size_t expert
-) const {
+InklingMatrixDesc
+GgufWeights::describe_matrix(const std::string& name, std::size_t expert) const {
     const auto it = matrices_.find(name);
     need(it != matrices_.end(), "gguf_text_missing_matrix");
     const auto& m = it->second;

@@ -50,9 +50,7 @@ async def mcp_search_tools(
 
 
 @conversation_tool
-async def mcp_call_tool(
-    args: McpCallArguments, conversation: McpConversation
-) -> dict:
+async def mcp_call_tool(args: McpCallArguments, conversation: McpConversation) -> dict:
     """Call a tool discovered via mcp_search_tools on a connected MCP server."""
     return await conversation.call_mcp_tool(args)
 

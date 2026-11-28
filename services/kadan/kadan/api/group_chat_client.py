@@ -178,7 +178,9 @@ class GroupChatClient:
     async def direct_room(self, participant_id: UUID) -> GroupChatRoom:
         """The private room between the user and one external agent, created on first use."""
         data = await self.services.json_request(
-            "Tsuchi", "POST", f"/api/group-chat/participants/{participant_id}/direct-room"
+            "Tsuchi",
+            "POST",
+            f"/api/group-chat/participants/{participant_id}/direct-room",
         )
         return GroupChatRoom.model_validate(data)
 

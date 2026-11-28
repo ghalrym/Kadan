@@ -43,7 +43,8 @@ void supported_canvases() {
 }
 
 void klein_four_step_golden_values() {
-    // Verified directly against Diffusers FlowMatchEulerDiscreteScheduler + compute_empirical_mu.
+    // Verified directly against Diffusers FlowMatchEulerDiscreteScheduler +
+    // compute_empirical_mu.
     {
         const auto s = kadan::image::schedule(1024, 4);
         check(std::abs(s.sigma[0] - 1.0f) < 1e-6f);

@@ -36,7 +36,9 @@ BOOL WINAPI win32_ctrl_handler(DWORD) {
 class PhysicalMemory {
 public:
     // CPU-only programs run without an NVIDIA driver and report no GPUs.
-    explicit PhysicalMemory(bool uses_gpu, std::optional<int> selected_gpu = std::nullopt)
+    explicit PhysicalMemory(
+        bool uses_gpu, std::optional<int> selected_gpu = std::nullopt
+    )
         : selected_gpu_(selected_gpu) {
         library_ = platform::DynamicLibrary(platform::nvml_library_name());
         if (!library_) {
@@ -51,7 +53,8 @@ public:
         uuid_ = symbol<int (*)(void*, char*, unsigned)>("nvmlDeviceGetUUID");
         unsigned total = 0;
         require(
-            initialize_() == 0 && count_(&total) == 0 && total <= Resources::max_devices,
+            initialize_() == 0 && count_(&total) == 0
+                && total <= Resources::max_devices,
             "nvml_initialize"
         );
         if (selected_gpu_) {
@@ -79,7 +82,8 @@ public:
             void* device = nullptr;
             Memory memory{};
             require(
-                device_(device_indices_[i], &device) == 0 && memory_(device, &memory) == 0,
+                device_(device_indices_[i], &device) == 0
+                    && memory_(device, &memory) == 0,
                 "device_memory_probe"
             );
             constexpr Bytes margin = 512ULL * 1024 * 1024;
@@ -106,7 +110,8 @@ public:
             void* device = nullptr;
             Memory memory{};
             require(
-                device_(device_indices_[i], &device) == 0 && memory_(device, &memory) == 0,
+                device_(device_indices_[i], &device) == 0
+                    && memory_(device, &memory) == 0,
                 "device_memory_probe"
             );
             std::array<char, 96> uuid{};
@@ -200,9 +205,10 @@ int serve(const WorkerProgram& program, const WorkerConfig& config) {
     const auto machine_name = !config.machine_name.empty()
                                   ? config.machine_name
                                   : environment("HIKARI_WORKER_MACHINE");
-    const auto instance = !config.instance.empty()
-                              ? config.instance
-                              : environment("HIKARI_WORKER_INSTANCE", platform::host_name());
+    const auto instance =
+        !config.instance.empty()
+            ? config.instance
+            : environment("HIKARI_WORKER_INSTANCE", platform::host_name());
 
     std::thread stdin_watcher;
     if (config.watch_stdin) {
@@ -350,10 +356,14 @@ int serve(const WorkerProgram& program, const WorkerConfig& config) {
 WorkerConfig parse_worker_config(int argc, char** argv) {
     WorkerConfig cfg;
     std::string config_path;
-    auto take_value = [&](int& i, std::string_view arg, std::string_view prefix) -> std::optional<std::string> {
+    auto take_value = [&](int& i,
+                          std::string_view arg,
+                          std::string_view prefix) -> std::optional<std::string> {
         if (arg == prefix) {
             if (i + 1 >= argc)
-                throw std::invalid_argument(std::string("missing value for ") + std::string(prefix));
+                throw std::invalid_argument(
+                    std::string("missing value for ") + std::string(prefix)
+                );
             return std::string(argv[++i]);
         }
         const std::string eq = std::string(prefix) + "=";

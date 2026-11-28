@@ -57,8 +57,22 @@ def test_t3_watcher_wakes_on_pending_question_then_completion():
         "status_error": None,
         "pinned_tools": ["t3_thread_read", "t3_pending_request"],
         "tools": [
-            {"name": "t3_thread_read", "description": "Read thread", "input_schema": {}, "read_only": True, "idempotent": True, "accepts_client_request_id": False},
-            {"name": "t3_pending_request", "description": "Pending requests", "input_schema": {}, "read_only": False, "idempotent": False, "accepts_client_request_id": False},
+            {
+                "name": "t3_thread_read",
+                "description": "Read thread",
+                "input_schema": {},
+                "read_only": True,
+                "idempotent": True,
+                "accepts_client_request_id": False,
+            },
+            {
+                "name": "t3_pending_request",
+                "description": "Pending requests",
+                "input_schema": {},
+                "read_only": False,
+                "idempotent": False,
+                "accepts_client_request_id": False,
+            },
         ],
         "tools_synced_at": now,
         "version": 1,
@@ -73,7 +87,9 @@ def test_t3_watcher_wakes_on_pending_question_then_completion():
         path = request.url.path
         if request.url.host == "tsuchi.test":
             if path == "/api/t3-watches" and request.method == "GET":
-                return httpx.Response(200, json=[watch] if watch["status"] == "watching" else [])
+                return httpx.Response(
+                    200, json=[watch] if watch["status"] == "watching" else []
+                )
             if path == "/api/mcp-servers" and request.method == "GET":
                 return httpx.Response(200, json=[server])
             if path == f"/api/t3-watches/{watch_id}" and request.method == "PUT":
@@ -87,7 +103,10 @@ def test_t3_watcher_wakes_on_pending_question_then_completion():
                     }
                 )
                 return httpx.Response(200, json=watch)
-            if path == f"/api/agents/mi/resources/{convo_id}/event-runs" and request.method == "POST":
+            if (
+                path == f"/api/agents/mi/resources/{convo_id}/event-runs"
+                and request.method == "POST"
+            ):
                 body = json.loads(request.content)
                 queued_events.append(body)
                 return httpx.Response(201, json={"id": body["id"]})
@@ -97,14 +116,20 @@ def test_t3_watcher_wakes_on_pending_question_then_completion():
             rpc = json.loads(request.content)
             method = rpc.get("method")
             if method == "initialize":
-                return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": {}})
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": {}}
+                )
             if method == "notifications/initialized":
                 return httpx.Response(202)
             if method == "tools/call":
                 name = rpc["params"]["name"]
                 args = rpc["params"]["arguments"]
                 if name == "t3_pending_request" and args["action"] == "list":
-                    data = {"requestIds": ["req-abc"]} if phase["step"] == "question" else {"requestIds": []}
+                    data = (
+                        {"requestIds": ["req-abc"]}
+                        if phase["step"] == "question"
+                        else {"requestIds": []}
+                    )
                 elif name == "t3_pending_request" and args["action"] == "read":
                     data = {"requestId": "req-abc", "question": "Keep old endpoint?"}
                 elif name == "t3_thread_read":
@@ -112,7 +137,9 @@ def test_t3_watcher_wakes_on_pending_question_then_completion():
                         "status": "completed" if phase["step"] == "done" else "running",
                         "link": "https://t3.example/threads/th-99",
                         "title": "Ship MCP",
-                        "messages": [{"role": "assistant", "text": "All unit tests pass!"}],
+                        "messages": [
+                            {"role": "assistant", "text": "All unit tests pass!"}
+                        ],
                     }
                 else:
                     data = {}
@@ -121,7 +148,9 @@ def test_t3_watcher_wakes_on_pending_question_then_completion():
                     json={
                         "jsonrpc": "2.0",
                         "id": rpc["id"],
-                        "result": {"content": [{"type": "text", "text": json.dumps(data)}]},
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(data)}]
+                        },
                     },
                 )
         return httpx.Response(404)
@@ -129,7 +158,8 @@ def test_t3_watcher_wakes_on_pending_question_then_completion():
     async def scenario():
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         services = LocalServices(
-            client, Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+            client,
+            Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"),
         )
         watcher = T3ThreadEvents(services)
 
@@ -221,7 +251,14 @@ def test_t3_watcher_drops_watch_when_server_deleted_or_conversation_trashed():
         "status_error": None,
         "pinned_tools": ["t3_thread_read"],
         "tools": [
-            {"name": "t3_thread_read", "description": "Read thread", "input_schema": {}, "read_only": True, "idempotent": True, "accepts_client_request_id": False},
+            {
+                "name": "t3_thread_read",
+                "description": "Read thread",
+                "input_schema": {},
+                "read_only": True,
+                "idempotent": True,
+                "accepts_client_request_id": False,
+            },
         ],
         "tools_synced_at": now,
         "version": 1,
@@ -233,7 +270,9 @@ def test_t3_watcher_drops_watch_when_server_deleted_or_conversation_trashed():
         path = request.url.path
         if request.url.host == "tsuchi.test":
             if path == "/api/t3-watches" and request.method == "GET":
-                return httpx.Response(200, json=[w for w in watches.values() if w["status"] == "watching"])
+                return httpx.Response(
+                    200, json=[w for w in watches.values() if w["status"] == "watching"]
+                )
             if path == "/api/mcp-servers" and request.method == "GET":
                 return httpx.Response(200, json=[server])
             if path.startswith("/api/t3-watches/") and request.method == "PUT":
@@ -243,12 +282,17 @@ def test_t3_watcher_drops_watch_when_server_deleted_or_conversation_trashed():
                 watches[wid]["version"] += 1
                 return httpx.Response(200, json=watches[wid])
             if path.endswith("/event-runs") and request.method == "POST":
-                return httpx.Response(409, json={"detail": "Restore this item from trash before editing it"})
+                return httpx.Response(
+                    409,
+                    json={"detail": "Restore this item from trash before editing it"},
+                )
             return httpx.Response(404)
         if path == "/mcp":
             rpc = json.loads(request.content)
             if rpc.get("method") == "initialize":
-                return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": {}})
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": {}}
+                )
             if rpc.get("method") == "notifications/initialized":
                 return httpx.Response(202)
             return httpx.Response(
@@ -256,7 +300,16 @@ def test_t3_watcher_drops_watch_when_server_deleted_or_conversation_trashed():
                 json={
                     "jsonrpc": "2.0",
                     "id": rpc["id"],
-                    "result": {"content": [{"type": "text", "text": json.dumps({"status": "completed", "messages": []})}]},
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"status": "completed", "messages": []}
+                                ),
+                            }
+                        ]
+                    },
                 },
             )
         return httpx.Response(404)
@@ -264,7 +317,8 @@ def test_t3_watcher_drops_watch_when_server_deleted_or_conversation_trashed():
     async def scenario():
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         services = LocalServices(
-            client, Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+            client,
+            Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"),
         )
         watcher = T3ThreadEvents(services)
         await watcher.poll_once()
@@ -336,7 +390,9 @@ def test_t3_watcher_parses_nested_thread_recent_runs_and_typed_items():
         path = request.url.path
         if request.url.host == "tsuchi.test":
             if path == "/api/t3-watches" and request.method == "GET":
-                return httpx.Response(200, json=[watch] if watch["status"] == "watching" else [])
+                return httpx.Response(
+                    200, json=[watch] if watch["status"] == "watching" else []
+                )
             if path == "/api/mcp-servers" and request.method == "GET":
                 return httpx.Response(200, json=[server])
             if path == f"/api/t3-watches/{watch_id}" and request.method == "PUT":
@@ -351,7 +407,10 @@ def test_t3_watcher_parses_nested_thread_recent_runs_and_typed_items():
                     }
                 )
                 return httpx.Response(200, json=watch)
-            if path == f"/api/agents/mi/resources/{convo_id}/event-runs" and request.method == "POST":
+            if (
+                path == f"/api/agents/mi/resources/{convo_id}/event-runs"
+                and request.method == "POST"
+            ):
                 body = json.loads(request.content)
                 queued_events.append(body)
                 return httpx.Response(201, json={"id": body["id"]})
@@ -361,7 +420,9 @@ def test_t3_watcher_parses_nested_thread_recent_runs_and_typed_items():
             rpc = json.loads(request.content)
             method = rpc.get("method")
             if method == "initialize":
-                return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": {}})
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": {}}
+                )
             if method == "notifications/initialized":
                 return httpx.Response(202)
             if method == "tools/call":
@@ -406,7 +467,9 @@ def test_t3_watcher_parses_nested_thread_recent_runs_and_typed_items():
                     json={
                         "jsonrpc": "2.0",
                         "id": rpc["id"],
-                        "result": {"content": [{"type": "text", "text": json.dumps(data)}]},
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(data)}]
+                        },
                     },
                 )
         return httpx.Response(404)
@@ -414,7 +477,8 @@ def test_t3_watcher_parses_nested_thread_recent_runs_and_typed_items():
     async def scenario():
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         services = LocalServices(
-            client, Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+            client,
+            Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"),
         )
         watcher = T3ThreadEvents(services)
         await watcher.poll_once()
@@ -430,10 +494,16 @@ def test_t3_watcher_parses_nested_thread_recent_runs_and_typed_items():
         assert len(queued_events) == 1
         payload = json.loads(queued_events[0]["event"]["content"])
         assert payload["status"] == "completed"
-        assert payload["thread_link"] == "https://app.t3.codes/threads/env/mcp%3Alaunch%3Aabc"
+        assert (
+            payload["thread_link"]
+            == "https://app.t3.codes/threads/env/mcp%3Alaunch%3Aabc"
+        )
         assert payload["thread_title"] == "Refined Pet Animations Title"
         assert payload["message"] == "Full final report with all nine animations."
-        assert watch_updates[0]["thread_link"] == "https://app.t3.codes/threads/env/mcp%3Alaunch%3Aabc"
+        assert (
+            watch_updates[0]["thread_link"]
+            == "https://app.t3.codes/threads/env/mcp%3Alaunch%3Aabc"
+        )
         assert watch_updates[0]["thread_title"] == "Refined Pet Animations Title"
         await client.aclose()
 
@@ -448,7 +518,12 @@ def test_t3_extractors_handle_multi_run_recent_runs_and_avoid_stale_replies():
             {"runId": "run-2", "ordinal": 2, "status": "running"},
         ],
         "items": [
-            {"position": 1, "runId": "run-1", "type": "assistant_message", "text": "Old reply"},
+            {
+                "position": 1,
+                "runId": "run-1",
+                "type": "assistant_message",
+                "text": "Old reply",
+            },
         ],
     }
     # Matches target run in recentRuns

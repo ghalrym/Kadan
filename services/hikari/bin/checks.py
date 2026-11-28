@@ -60,6 +60,7 @@ INFERENCE_WORKER_UNIT_TARGETS = [
     "preparation-tests",
     "chat-load-tests",
     "text-tokenizer-tests",
+    "text-decision-tests",
     "inference-worker-text-tests",
 ]
 

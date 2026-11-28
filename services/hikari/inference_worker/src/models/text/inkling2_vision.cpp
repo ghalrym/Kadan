@@ -14,7 +14,7 @@ namespace {
 constexpr std::size_t v_image_size = 640;
 constexpr std::size_t v_patch_size = 20;
 constexpr std::size_t v_merge = 2;
-constexpr std::size_t v_align = v_patch_size * v_merge;  // 40
+constexpr std::size_t v_align = v_patch_size * v_merge;           // 40
 constexpr std::size_t v_grid_base = v_image_size / v_patch_size;  // 32
 constexpr std::size_t v_max_merged_tokens = 4096;
 constexpr std::size_t v_max_pixels = v_max_merged_tokens * v_align * v_align;
@@ -82,9 +82,8 @@ std::size_t align_up(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
-RgbImage resize_bilinear_rgb(
-    const RgbImage& src, std::size_t dst_w, std::size_t dst_h
-) {
+RgbImage
+resize_bilinear_rgb(const RgbImage& src, std::size_t dst_w, std::size_t dst_h) {
     RgbImage dst;
     dst.width = dst_w;
     dst.height = dst_h;
@@ -92,12 +91,15 @@ RgbImage resize_bilinear_rgb(
     const float scale_x = float(src.width) / float(dst_w);
     const float scale_y = float(src.height) / float(dst_h);
     for (std::size_t y = 0; y < dst_h; ++y) {
-        const float fy = std::clamp((float(y) + 0.5f) * scale_y - 0.5f, 0.0f, float(src.height - 1));
+        const float fy =
+            std::clamp((float(y) + 0.5f) * scale_y - 0.5f, 0.0f, float(src.height - 1));
         const std::size_t y0 = std::size_t(std::floor(fy));
         const std::size_t y1 = std::min(y0 + 1, src.height - 1);
         const float wy = fy - float(y0);
         for (std::size_t x = 0; x < dst_w; ++x) {
-            const float fx = std::clamp((float(x) + 0.5f) * scale_x - 0.5f, 0.0f, float(src.width - 1));
+            const float fx = std::clamp(
+                (float(x) + 0.5f) * scale_x - 0.5f, 0.0f, float(src.width - 1)
+            );
             const std::size_t x0 = std::size_t(std::floor(fx));
             const std::size_t x1 = std::min(x0 + 1, src.width - 1);
             const float wx = fx - float(x0);
@@ -153,8 +155,8 @@ float gelu_erf(float x) {
     return 0.5f * x * (1.0f + std::erff(x * inv_sqrt2));
 }
 
-// 2D axial RoPE matching mtmd_graph::build_rope_2d(..., freq_base=10000, interleave=false):
-// First half [0..32) uses paired (2i, 2i+1) rotation with pos_w;
+// 2D axial RoPE matching mtmd_graph::build_rope_2d(..., freq_base=10000,
+// interleave=false): First half [0..32) uses paired (2i, 2i+1) rotation with pos_w;
 // Second half [32..64) uses paired (32+2i, 32+2i+1) rotation with pos_h.
 void apply_rope_2d(
     std::span<float> x,
@@ -240,10 +242,11 @@ struct InklingVision::Impl {
         weights->vector("v.pre_ln.weight", {v_embd});
         weights->vector("v.pre_ln.bias", {v_embd});
 
-        auto track_matrix = [&](const std::string& name, std::size_t rows, std::size_t cols) {
-            weights->matrix(name, rows, cols);
-            matrix_identities.push_back(g.identity(name, 0));
-        };
+        auto track_matrix =
+            [&](const std::string& name, std::size_t rows, std::size_t cols) {
+                weights->matrix(name, rows, cols);
+                matrix_identities.push_back(g.identity(name, 0));
+            };
 
         blocks.resize(v_layers);
         for (std::size_t i = 0; i < v_layers; ++i) {
@@ -316,11 +319,13 @@ struct InklingVision::Impl {
                 std::sqrt(double(v_max_pixels) / double(src.width * src.height));
             const std::size_t new_w = std::max<std::size_t>(
                 v_align,
-                std::size_t(std::floor(double(src.width) * scale / double(v_align))) * v_align
+                std::size_t(std::floor(double(src.width) * scale / double(v_align)))
+                    * v_align
             );
             const std::size_t new_h = std::max<std::size_t>(
                 v_align,
-                std::size_t(std::floor(double(src.height) * scale / double(v_align))) * v_align
+                std::size_t(std::floor(double(src.height) * scale / double(v_align)))
+                    * v_align
             );
             src = resize_bilinear_rgb(src, new_w, new_h);
             aligned_w = align_up(src.width, v_align);
@@ -333,7 +338,8 @@ struct InklingVision::Impl {
             for (std::size_t x = 0; x < src.width; ++x) {
                 for (std::size_t c = 0; c < 3; ++c) {
                     const std::uint8_t u = src.rgb[(y * src.width + x) * 3 + c];
-                    pixels[(y * aligned_w + x) * 3 + c] = 2.0f * float(u) / 255.0f - 1.0f;
+                    pixels[(y * aligned_w + x) * 3 + c] =
+                        2.0f * float(u) / 255.0f - 1.0f;
                 }
             }
         }
@@ -343,8 +349,9 @@ struct InklingVision::Impl {
         const std::size_t n_patches = grid_w * grid_h;
         const std::size_t n_pos = n_patches + 1;
 
-        // Patch embedding conv2d (20x20, stride 20) + resized 32x32 position embeddings.
-        // Layout: row 0 = CLS token, rows 1..n_patches = patches in row-major order.
+        // Patch embedding conv2d (20x20, stride 20) + resized 32x32 position
+        // embeddings. Layout: row 0 = CLS token, rows 1..n_patches = patches in
+        // row-major order.
         Vec cur(n_pos * v_embd, 0.0f);
         for (std::size_t d = 0; d < v_embd; ++d)
             cur[d] = class_embd[d] + class_pos_embd[d];
@@ -381,8 +388,8 @@ struct InklingVision::Impl {
             for (std::size_t oc = 0; oc < v_embd; ++oc) {
                 float acc = 0.0f;
                 for (std::size_t c = 0; c < 3; ++c) {
-                    const float* kw =
-                        patch_embd.data() + (oc * 3 + c) * (v_patch_size * v_patch_size);
+                    const float* kw = patch_embd.data()
+                                      + (oc * 3 + c) * (v_patch_size * v_patch_size);
                     for (std::size_t ky = 0; ky < v_patch_size; ++ky) {
                         const std::size_t iy = py * v_patch_size + ky;
                         const float* krow = kw + ky * v_patch_size;
@@ -416,6 +423,7 @@ struct InklingVision::Impl {
         struct ReleaseGuard {
             DenseCompute& compute;
             const std::vector<WeightIdentity>& ids;
+
             ~ReleaseGuard() {
                 if (!ids.empty())
                     compute.release_weights(ids);
@@ -508,10 +516,18 @@ struct InklingVision::Impl {
                 const std::size_t p01 = (2 * by) * grid_w + (2 * bx + 1) + 1;
                 const std::size_t p10 = (2 * by + 1) * grid_w + (2 * bx) + 1;
                 const std::size_t p11 = (2 * by + 1) * grid_w + (2 * bx + 1) + 1;
-                std::memcpy(dst + 0 * v_embd, cur.data() + p00 * v_embd, v_embd * sizeof(float));
-                std::memcpy(dst + 1 * v_embd, cur.data() + p01 * v_embd, v_embd * sizeof(float));
-                std::memcpy(dst + 2 * v_embd, cur.data() + p10 * v_embd, v_embd * sizeof(float));
-                std::memcpy(dst + 3 * v_embd, cur.data() + p11 * v_embd, v_embd * sizeof(float));
+                std::memcpy(
+                    dst + 0 * v_embd, cur.data() + p00 * v_embd, v_embd * sizeof(float)
+                );
+                std::memcpy(
+                    dst + 1 * v_embd, cur.data() + p01 * v_embd, v_embd * sizeof(float)
+                );
+                std::memcpy(
+                    dst + 2 * v_embd, cur.data() + p10 * v_embd, v_embd * sizeof(float)
+                );
+                std::memcpy(
+                    dst + 3 * v_embd, cur.data() + p11 * v_embd, v_embd * sizeof(float)
+                );
             }
         }
 
@@ -573,15 +589,18 @@ std::size_t image_token_count(std::span<const std::uint8_t> png_bytes) {
     std::size_t aligned_w = align_up(image.width, v_align);
     std::size_t aligned_h = align_up(image.height, v_align);
     if (aligned_w * aligned_h > v_max_pixels) {
-        const double scale =
-            std::sqrt(double(v_max_pixels) / double(std::size_t(image.width) * image.height));
+        const double scale = std::sqrt(
+            double(v_max_pixels) / double(std::size_t(image.width) * image.height)
+        );
         aligned_w = std::max<std::size_t>(
             v_align,
-            std::size_t(std::floor(double(image.width) * scale / double(v_align))) * v_align
+            std::size_t(std::floor(double(image.width) * scale / double(v_align)))
+                * v_align
         );
         aligned_h = std::max<std::size_t>(
             v_align,
-            std::size_t(std::floor(double(image.height) * scale / double(v_align))) * v_align
+            std::size_t(std::floor(double(image.height) * scale / double(v_align)))
+                * v_align
         );
     }
     return (aligned_w / v_align) * (aligned_h / v_align);

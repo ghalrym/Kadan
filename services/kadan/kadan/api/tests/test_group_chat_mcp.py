@@ -44,7 +44,11 @@ class FakeTsuchiGroupChat:
         self.subscriptions: dict[str, dict[str, Any]] = {}
         self.event_runs: list[dict[str, Any]] = []
         self.webhook_deliveries: list[dict[str, Any]] = []
-        self.profile: dict[str, Any] = {"display_name": "You", "pet": None, "version": 0}
+        self.profile: dict[str, Any] = {
+            "display_name": "You",
+            "pet": None,
+            "version": 0,
+        }
         self.profile_puts: list[dict[str, Any]] = []
 
     def add_participant(
@@ -1120,7 +1124,9 @@ def test_browser_group_chat_routes_create_rotate_revoke_and_redact_secrets():
 
 def test_profile_names_user_messages_and_participants_carry_pets():
     tsuchi = FakeTsuchiGroupChat()
-    settings = Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+    settings = Settings(
+        tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"
+    )
     app = create_app(settings)
     with TestClient(app) as client:
         mock_http = httpx.AsyncClient(
@@ -1145,7 +1151,8 @@ def test_profile_names_user_messages_and_participants_carry_pets():
         }
         assert (
             client.put(
-                "/api/profile", json={"pet": pet, "clear_pet": True, "expected_version": 1}
+                "/api/profile",
+                json={"pet": pet, "clear_pet": True, "expected_version": 1},
             ).status_code
             == 422
         )

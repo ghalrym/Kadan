@@ -28,9 +28,7 @@ class BuildTests(unittest.TestCase):
         ) as execute:
             self.assertTrue(run.build({}, "tts"))
         install = execute.call_args_list[1].args[0]
-        self.assertEqual(
-            install[install.index("--component") + 1], "kadan-worker-tts"
-        )
+        self.assertEqual(install[install.index("--component") + 1], "kadan-worker-tts")
 
     def test_unknown_worker_is_rejected(self):
         with self.assertRaises(typer.BadParameter):

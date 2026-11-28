@@ -69,8 +69,7 @@ slaney_mel_filters(std::size_t bins, std::size_t sample_rate, std::size_t n_fft)
     const double mel_max = hz_to_mel(f_max);
     std::vector<double> mel_f(bins + 2);
     for (std::size_t i = 0; i < bins + 2; ++i) {
-        const double m =
-            mel_min + (mel_max - mel_min) * double(i) / double(bins + 1);
+        const double m = mel_min + (mel_max - mel_min) * double(i) / double(bins + 1);
         mel_f[i] = mel_to_hz(m);
     }
     std::vector<double> fft_freqs(freqs);

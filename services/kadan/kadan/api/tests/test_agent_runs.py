@@ -249,7 +249,14 @@ class Commands:
         self.call_kwargs = []
 
     async def call(
-        self, messages, model_id, conversation_key, tools, *, priority="interactive", **kwargs
+        self,
+        messages,
+        model_id,
+        conversation_key,
+        tools,
+        *,
+        priority="interactive",
+        **kwargs,
     ):
         self.calls.append(messages)
         self.tools.append([tool.name for tool in tools])
@@ -525,7 +532,10 @@ def test_repaired_instructions_allow_a_new_queued_run(boundary):
     assert boundary.current.transcript[0].content.startswith("Repaired instructions.")
     assert 'You are "Test Agent".' in boundary.current.transcript[0].content
     assert len(boundary.controller.inference.calls) == 1
-    assert boundary.controller.inference.calls[0][0].content == boundary.current.transcript[0].content
+    assert (
+        boundary.controller.inference.calls[0][0].content
+        == boundary.current.transcript[0].content
+    )
     assert boundary.deliveries == []
 
 
@@ -2081,4 +2091,3 @@ def test_persona_chat_routes_to_abliterated_via_task_class_when_available(bounda
     asyncio.run(boundary.controller.process(boundary.current))
     assert seen_calls == [(None, "persona_chat")]
     assert boundary.current.status == "completed"
-

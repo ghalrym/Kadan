@@ -59,7 +59,12 @@ def make_memory(
 def test_core_memories_selection_prefers_core_tag_and_falls_back_under_five():
     base = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     m1 = make_memory("User Name", "Andrew", tags=["CORE"], updated_at=base)
-    m2 = make_memory("Greenhouse", "Cedar frame", tags=["project"], updated_at=base + timedelta(minutes=1))
+    m2 = make_memory(
+        "Greenhouse",
+        "Cedar frame",
+        tags=["project"],
+        updated_at=base + timedelta(minutes=1),
+    )
 
     selected = select_core_memories([m1, m2])
     assert [item.id for item in selected] == [m1.id]
@@ -98,7 +103,10 @@ def test_starter_persona_includes_users_name_and_single_call_onboarding():
     assert '"core"' in STARTER_PERSONA_MARKDOWN
     assert "only once" in STARTER_PERSONA_MARKDOWN
     assert "Do **not** call `create_memory` on every turn" in STARTER_PERSONA_MARKDOWN
-    assert "Do **not** call `update_persona` on every individual onboarding turn" in STARTER_PERSONA_MARKDOWN
+    assert (
+        "Do **not** call `update_persona` on every individual onboarding turn"
+        in STARTER_PERSONA_MARKDOWN
+    )
 
 
 def test_single_call_update_persona_resolves_current_version_when_omitted():
@@ -288,9 +296,15 @@ class HybridBoundary:
         params = kwargs.get("params", {})
         if path == "/api/agent-runs" and method == "GET":
             return [run.model_dump(mode="json") for run in self.active_runs]
-        if path == f"/api/agents/alpha/resources/{self.conversation.id}/runs" and method == "GET":
+        if (
+            path == f"/api/agents/alpha/resources/{self.conversation.id}/runs"
+            and method == "GET"
+        ):
             return []
-        if path == f"/api/agents/alpha/resources/{self.conversation.id}/memory-state" and method == "PUT":
+        if (
+            path == f"/api/agents/alpha/resources/{self.conversation.id}/memory-state"
+            and method == "PUT"
+        ):
             self.memory_state_requests.append(body)
             updates = {}
             if "memory_extracted_through_message_id" in body:
@@ -310,11 +324,16 @@ class HybridBoundary:
                     )
             self.conversation = self.conversation.model_copy(update=updates)
             return self.conversation.model_dump(mode="json")
-        if path == f"/api/agents/alpha/resources/{self.conversation.id}/compaction" and method == "PUT":
+        if (
+            path == f"/api/agents/alpha/resources/{self.conversation.id}/compaction"
+            and method == "PUT"
+        ):
             self.compaction_requests.append(body)
             updates = {
                 "compacted_summary": body["compacted_summary"],
-                "compacted_through_message_id": UUID(body["compacted_through_message_id"]),
+                "compacted_through_message_id": UUID(
+                    body["compacted_through_message_id"]
+                ),
                 "compacted_at": datetime.now(UTC),
                 "version": self.conversation.version + 1,
             }
@@ -352,7 +371,12 @@ def test_epoch_frozen_core_memories_and_tail_archival_recall(tmp_path):
     instructions = tmp_path / "AGENT.md"
     instructions.write_text("Base instructions.")
     base = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
-    m1 = Message(id=uuid4(), role="user", content="Tell me about my greenhouse irrigation plan.", created_at=base)
+    m1 = Message(
+        id=uuid4(),
+        role="user",
+        content="Tell me about my greenhouse irrigation plan.",
+        created_at=base,
+    )
     core_mem = make_memory("User Name", "Andrew", tags=["core"])
     archival_mem = make_memory(
         "Greenhouse Irrigation",
@@ -362,7 +386,9 @@ def test_epoch_frozen_core_memories_and_tail_archival_recall(tmp_path):
     boundary = HybridBoundary(instructions, [m1], memories=[core_mem, archival_mem])
 
     # Turn 1: builds and freezes core_memories_snapshot, recalls archival at tail.
-    ctx1 = asyncio.run(boundary.controller.context(boundary.make_run(m1.id), limit=20000))
+    ctx1 = asyncio.run(
+        boundary.controller.context(boundary.make_run(m1.id), limit=20000)
+    )
     system1 = ctx1[0].content
     assert "**User Name**: Andrew" in system1
     assert "Greenhouse Irrigation" not in system1
@@ -375,14 +401,23 @@ def test_epoch_frozen_core_memories_and_tail_archival_recall(tmp_path):
     assert ctx1[-1].data["memories"][0]["title"] == "Greenhouse Irrigation"
 
     # Background adds a new core memory mid-epoch WITHOUT clearing snapshot.
-    boundary.memories.append(make_memory("Coffee", "Loves pour-over coffee", tags=["core"]))
-    m2 = Message(id=uuid4(), role="user", content="Thanks!", created_at=base + timedelta(minutes=2))
+    boundary.memories.append(
+        make_memory("Coffee", "Loves pour-over coffee", tags=["core"])
+    )
+    m2 = Message(
+        id=uuid4(),
+        role="user",
+        content="Thanks!",
+        created_at=base + timedelta(minutes=2),
+    )
     boundary.conversation = boundary.conversation.model_copy(
         update={"messages": [*boundary.conversation.messages, m2]}
     )
 
     # Turn 2: reuses frozen snapshot byte-identically (KV cache stays hot!) and skips recall on greeting.
-    ctx2 = asyncio.run(boundary.controller.context(boundary.make_run(m2.id), limit=20000))
+    ctx2 = asyncio.run(
+        boundary.controller.context(boundary.make_run(m2.id), limit=20000)
+    )
     assert ctx2[0].content == system1
     assert "pour-over coffee" not in ctx2[0].content
     assert not any(
@@ -403,15 +438,24 @@ def test_epoch_frozen_core_memories_and_tail_archival_recall(tmp_path):
     assert "core_memories_snapshot" in boundary.compaction_requests[0]
 
     # Turn 3 in the new epoch sees the refreshed Core Memories + summary!
-    m3 = Message(id=uuid4(), role="user", content="Good morning!", created_at=base + timedelta(hours=3))
+    m3 = Message(
+        id=uuid4(),
+        role="user",
+        content="Good morning!",
+        created_at=base + timedelta(hours=3),
+    )
     boundary.conversation = boundary.conversation.model_copy(
         update={"messages": [*boundary.conversation.messages, m3]}
     )
-    ctx3 = asyncio.run(boundary.controller.context(boundary.make_run(m3.id), limit=20000))
+    ctx3 = asyncio.run(
+        boundary.controller.context(boundary.make_run(m3.id), limit=20000)
+    )
     assert "pour-over coffee" in ctx3[0].content
     assert "Rolling summary of greenhouse chat." in ctx3[0].content
     # Ordering: persona -> Core Memories -> compacted_summary.
-    assert ctx3[0].content.index("Core memories") < ctx3[0].content.index("Summary of earlier conversation")
+    assert ctx3[0].content.index("Core memories") < ctx3[0].content.index(
+        "Summary of earlier conversation"
+    )
 
 
 def test_memory_queue_fast_gate_no_spends_zero_generation_tokens(tmp_path):
@@ -420,7 +464,12 @@ def test_memory_queue_fast_gate_no_spends_zero_generation_tokens(tmp_path):
     base = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     messages = [
         Message(id=uuid4(), role="user", content="Hey, what's 2 + 2?", created_at=base),
-        Message(id=uuid4(), role="assistant", content="4!", created_at=base + timedelta(seconds=5)),
+        Message(
+            id=uuid4(),
+            role="assistant",
+            content="4!",
+            created_at=base + timedelta(seconds=5),
+        ),
     ]
     boundary = HybridBoundary(instructions, messages)
     fake_inf = SimpleNamespace(
@@ -628,7 +677,9 @@ def test_memory_queue_preempt_cancels_inflight_work_without_advancing_cursor(tmp
     instructions.write_text("Base instructions.")
     base = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     messages = [
-        Message(id=uuid4(), role="user", content="I love pour-over coffee.", created_at=base),
+        Message(
+            id=uuid4(), role="user", content="I love pour-over coffee.", created_at=base
+        ),
         Message(
             id=uuid4(),
             role="assistant",
@@ -691,7 +742,9 @@ def test_memory_queue_preempt_cancels_inflight_work_without_advancing_cursor(tmp
         )
         retried = await queue.poll_once()
         assert retried == 1
-        assert boundary.conversation.memory_extracted_through_message_id == messages[-1].id
+        assert (
+            boundary.conversation.memory_extracted_through_message_id == messages[-1].id
+        )
         assert len(boundary.memory_writes) == 1
 
     asyncio.run(run_scenario())

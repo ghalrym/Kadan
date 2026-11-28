@@ -35,7 +35,9 @@ def make_t3_server(pinned: list[str] | None = None) -> McpServerRecord:
         auth_type="oauth",
         enabled=True,
         status="connected",
-        pinned_tools=pinned if pinned is not None else ["t3_project_list", "t3_thread_launch"],
+        pinned_tools=pinned
+        if pinned is not None
+        else ["t3_project_list", "t3_thread_launch"],
         tools=[
             McpToolInfo(
                 name="t3_project_list",
@@ -61,7 +63,10 @@ def make_t3_server(pinned: list[str] | None = None) -> McpServerRecord:
             McpToolInfo(
                 name="pull_request_list",
                 description="List pull requests in a repository",
-                input_schema={"type": "object", "properties": {"state": {"type": "string"}}},
+                input_schema={
+                    "type": "object",
+                    "properties": {"state": {"type": "string"}},
+                },
                 read_only=True,
             ),
         ],
@@ -92,7 +97,9 @@ def test_build_mcp_tools_binds_pinned_plus_gateway_and_validates_schema():
 
     # Valid call passes validation
     assert (
-        validate(ToolCommand(tool="t3_thread_launch", arguments={"title": "Fix"}), tools)
+        validate(
+            ToolCommand(tool="t3_thread_launch", arguments={"title": "Fix"}), tools
+        )
         is None
     )
 
@@ -114,12 +121,23 @@ def test_execute_mcp_tool_injects_client_request_id_registers_watch_and_bounds_r
         if request.url.host == "tsuchi.test" and request.url.path == "/api/t3-watches":
             body = json.loads(request.content)
             watches_posted.append(body)
-            return httpx.Response(201, json={**body, "status": "watching", "version": 1, "created_at": datetime.now(UTC).isoformat(), "updated_at": datetime.now(UTC).isoformat()})
+            return httpx.Response(
+                201,
+                json={
+                    **body,
+                    "status": "watching",
+                    "version": 1,
+                    "created_at": datetime.now(UTC).isoformat(),
+                    "updated_at": datetime.now(UTC).isoformat(),
+                },
+            )
         if request.url.path == "/mcp":
             rpc = json.loads(request.content)
             method = rpc.get("method")
             if method == "initialize":
-                return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": {}})
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": {}}
+                )
             if method == "notifications/initialized":
                 return httpx.Response(202)
             if method == "tools/call":
@@ -140,7 +158,9 @@ def test_execute_mcp_tool_injects_client_request_id_registers_watch_and_bounds_r
                     json={
                         "jsonrpc": "2.0",
                         "id": rpc["id"],
-                        "result": {"content": [{"type": "text", "text": json.dumps(payload)}]},
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(payload)}]
+                        },
                     },
                 )
         return httpx.Response(404)
@@ -148,7 +168,8 @@ def test_execute_mcp_tool_injects_client_request_id_registers_watch_and_bounds_r
     async def scenario():
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         services = LocalServices(
-            client, Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test")
+            client,
+            Settings(tsuchi_url="http://tsuchi.test", hikari_url="http://hikari.test"),
         )
         action_id = uuid4()
         origin = McpOrigin(agent_key="mi", conversation_id=uuid4(), run_id=uuid4())
@@ -171,9 +192,17 @@ def test_execute_mcp_tool_injects_client_request_id_registers_watch_and_bounds_r
         assert watches_posted[0]["run_id"] == "run-7"
 
         # Non-idempotent tool without clientRequestId is blocked on replay
-        non_idem = McpToolInfo(name="send_email", description="Send email", read_only=False)
+        non_idem = McpToolInfo(
+            name="send_email", description="Send email", read_only=False
+        )
         blocked = await execute_mcp_tool(
-            services, server, non_idem, {}, action_id=uuid4(), replayed=True, origin=origin
+            services,
+            server,
+            non_idem,
+            {},
+            action_id=uuid4(),
+            replayed=True,
+            origin=origin,
         )
         assert "restarted" in blocked["error"]
 

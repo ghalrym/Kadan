@@ -2931,8 +2931,12 @@ class Repository:
             return
         db.execute(
             row[0]
-            .replace("group_chat_webhook_deliveries", "group_chat_webhook_deliveries_next", 1)
-            .replace("UNIQUE(subscription_id, seq)", "UNIQUE(subscription_id, room_id, seq)")
+            .replace(
+                "group_chat_webhook_deliveries", "group_chat_webhook_deliveries_next", 1
+            )
+            .replace(
+                "UNIQUE(subscription_id, seq)", "UNIQUE(subscription_id, room_id, seq)"
+            )
         )
         db.execute(
             "INSERT INTO group_chat_webhook_deliveries_next SELECT * FROM group_chat_webhook_deliveries"
@@ -2956,7 +2960,8 @@ class Repository:
         if participant_id != room.direct_participant_id:
             raise StorageError("Group chat participant not found", 404)
         row = db.execute(
-            "SELECT data FROM group_chat_participants WHERE id = ?", (str(participant_id),)
+            "SELECT data FROM group_chat_participants WHERE id = ?",
+            (str(participant_id),),
         ).fetchone()
         if not row:
             raise StorageError("Group chat participant not found", 404)
@@ -3091,10 +3096,13 @@ class Repository:
             self._save_group_chat_room(db, room)
             return room
 
-    def get_or_create_direct_group_chat_room(self, participant_id: UUID) -> GroupChatRoom:
+    def get_or_create_direct_group_chat_room(
+        self, participant_id: UUID
+    ) -> GroupChatRoom:
         with self.connect(write=True) as db:
             row = db.execute(
-                "SELECT data FROM group_chat_participants WHERE id = ?", (str(participant_id),)
+                "SELECT data FROM group_chat_participants WHERE id = ?",
+                (str(participant_id),),
             ).fetchone()
             if not row:
                 raise StorageError("Group chat participant not found", 404)

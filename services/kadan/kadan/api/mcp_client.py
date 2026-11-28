@@ -53,7 +53,9 @@ def transport_url(url: str) -> str:
         return url
     port = f":{parsed.port}" if parsed.port else ""
     netloc = f"host.docker.internal{port}"
-    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    return urlunsplit(
+        (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+    )
 
 
 def _origin(url: str) -> str:
@@ -400,7 +402,8 @@ class McpClient:
                 json={
                     "client_name": "Kadan",
                     "redirect_uris": [redirect_uri],
-                    "grant_types": grant_types or ["authorization_code", "refresh_token"],
+                    "grant_types": grant_types
+                    or ["authorization_code", "refresh_token"],
                     "response_types": ["code"],
                     "token_endpoint_auth_method": "none",
                 },
@@ -442,9 +445,7 @@ class McpClient:
         secret = data.get("client_secret")
         return client_id, secret if isinstance(secret, str) and secret else None
 
-    async def connect(
-        self, server_id: UUID, redirect_uri: str
-    ) -> McpConnectResponse:
+    async def connect(self, server_id: UUID, redirect_uri: str) -> McpConnectResponse:
         """Connect to an MCP server: sync tools directly or begin browser OAuth 2.1."""
         server = await self.get_server(server_id)
         if server.auth_type != "oauth":
@@ -542,7 +543,9 @@ class McpClient:
                 "scope": scope,
             }
         )
-        server = await self._save_server(server.model_copy(update={"auth_state": updated_auth}))
+        server = await self._save_server(
+            server.model_copy(update={"auth_state": updated_auth})
+        )
 
         verifier, challenge = _pkce_pair()
         state = secrets.token_urlsafe(32)
@@ -856,11 +859,15 @@ class McpClient:
         session_id = init_resp.headers.get("mcp-session-id")
         init_result = init_msg.get("result")
         negotiated_version = (
-            init_result.get("protocolVersion")
-            if isinstance(init_result, dict)
-            and isinstance(init_result.get("protocolVersion"), str)
-            else None
-        ) or init_resp.headers.get("mcp-protocol-version") or MCP_PROTOCOL_VERSION
+            (
+                init_result.get("protocolVersion")
+                if isinstance(init_result, dict)
+                and isinstance(init_result.get("protocolVersion"), str)
+                else None
+            )
+            or init_resp.headers.get("mcp-protocol-version")
+            or MCP_PROTOCOL_VERSION
+        )
 
         # 2. Best-effort notifications/initialized
         try:
@@ -895,7 +902,9 @@ class McpClient:
             detail = ""
             try:
                 err_body = resp.json()
-                if isinstance(err_body, dict) and isinstance(err_body.get("error"), dict):
+                if isinstance(err_body, dict) and isinstance(
+                    err_body.get("error"), dict
+                ):
                     detail = str(err_body["error"].get("message") or "")
             except ValueError:
                 pass

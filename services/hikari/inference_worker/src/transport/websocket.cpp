@@ -69,7 +69,8 @@ int poll_socket(int s, short events, int timeout_ms, short* revents_out = nullpt
 
 constexpr int kSendFlags = 0;
 #else
-void ensure_winsock() {}
+void ensure_winsock() {
+}
 
 int close_socket(int s) {
     return ::close(s);
@@ -355,9 +356,8 @@ Client::Client(const Url& url, const std::string& token, std::size_t maximum)
     );
     for (auto* address = addresses; address; address = address->ai_next) {
 #ifdef _WIN32
-        const SOCKET s = ::socket(
-            address->ai_family, address->ai_socktype, address->ai_protocol
-        );
+        const SOCKET s =
+            ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
         if (s == INVALID_SOCKET)
             continue;
         socket_ = static_cast<int>(s);
@@ -370,7 +370,8 @@ Client::Client(const Url& url, const std::string& token, std::size_t maximum)
         if (socket_ < 0)
             continue;
 #endif
-        if (::connect(socket_, address->ai_addr, static_cast<int>(address->ai_addrlen)) == 0)
+        if (::connect(socket_, address->ai_addr, static_cast<int>(address->ai_addrlen))
+            == 0)
             break;
         close_socket(socket_);
         socket_ = -1;
@@ -427,7 +428,9 @@ Client::Client(const Url& url, const std::string& token, std::size_t maximum)
             need(response.size() < 64 * 1024, "websocket_handshake_bound");
             const auto count =
                 tls_ ? SSL_read(tls(tls_), buffer.data(), int(buffer.size()))
-                     : ::recv(socket_, buffer.data(), static_cast<int>(buffer.size()), 0);
+                     : ::recv(
+                           socket_, buffer.data(), static_cast<int>(buffer.size()), 0
+                       );
             need(count > 0, "websocket_handshake_read");
             response.append(buffer.data(), std::size_t(count));
             header_end = response.find("\r\n\r\n");

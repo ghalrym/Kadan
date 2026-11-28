@@ -5,14 +5,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
-#include <psapi.h>
-
 #include <array>
 #include <cstdlib>
+#include <psapi.h>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <windows.h>
 
 namespace kadan::platform {
 namespace {

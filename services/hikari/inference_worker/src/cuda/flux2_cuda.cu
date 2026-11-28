@@ -1,16 +1,16 @@
-#include "flux2_cuda.hpp"
-
-#include <cublas_v2.h>
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cuda_bf16.h>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+
+#include "flux2_cuda.hpp"
 
 namespace kadan::image::gpu {
 namespace {
@@ -19,9 +19,7 @@ constexpr int kMaxTrackedDevices = 16;
 
 void cuda_check(cudaError_t err, const char* context) {
     if (err != cudaSuccess)
-        throw std::runtime_error(
-            std::string(context) + ": " + cudaGetErrorString(err)
-        );
+        throw std::runtime_error(std::string(context) + ": " + cudaGetErrorString(err));
 }
 
 void blas_check(cublasStatus_t status, const char* context) {
@@ -105,7 +103,10 @@ std::size_t shape_numel(const std::vector<std::int64_t>& shape) {
         if (d == 0)
             return 0;
         const auto ud = std::size_t(d);
-        need(total <= std::numeric_limits<std::size_t>::max() / ud, "flux2_shape_overflow");
+        need(
+            total <= std::numeric_limits<std::size_t>::max() / ud,
+            "flux2_shape_overflow"
+        );
         total *= ud;
     }
     return total;
@@ -117,23 +118,22 @@ inline int div_ceil(std::size_t n, int block) {
 
 // ---------- Basic elementwise & conversion kernels ----------
 
-__global__ void cast_bf16_to_fp32_kernel(
-    const __nv_bfloat16* src, float* dst, std::size_t n
-) {
+__global__ void
+cast_bf16_to_fp32_kernel(const __nv_bfloat16* src, float* dst, std::size_t n) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n)
         dst[i] = __bfloat162float(src[i]);
 }
 
-__global__ void cast_fp32_to_bf16_kernel(
-    const float* src, __nv_bfloat16* dst, std::size_t n
-) {
+__global__ void
+cast_fp32_to_bf16_kernel(const float* src, __nv_bfloat16* dst, std::size_t n) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n)
         dst[i] = __float2bfloat16(src[i]);
 }
 
-__global__ void add_bias_fp32_kernel(float* y, const float* bias, std::size_t rows, std::size_t cols) {
+__global__ void
+add_bias_fp32_kernel(float* y, const float* bias, std::size_t rows, std::size_t cols) {
     const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < rows * cols)
         y[idx] += bias[idx % cols];
@@ -149,7 +149,8 @@ __global__ void add_bias_bf16_kernel(
         );
 }
 
-__global__ void add_fp32_kernel(const float* a, const float* b, float* out, std::size_t n) {
+__global__ void
+add_fp32_kernel(const float* a, const float* b, float* out, std::size_t n) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n)
         out[i] = a[i] + b[i];
@@ -185,7 +186,9 @@ __global__ void embedding_bf16_to_fp32_kernel(
     const std::int64_t d = std::int64_t(idx % std::size_t(dim));
     const std::int64_t tok = ids[s];
     if (tok >= 0 && tok < vocab)
-        out[idx] = __bfloat162float(weight[std::size_t(tok) * std::size_t(dim) + std::size_t(d)]);
+        out[idx] = __bfloat162float(
+            weight[std::size_t(tok) * std::size_t(dim) + std::size_t(d)]
+        );
     else
         out[idx] = 0.0f;
 }
@@ -320,9 +323,8 @@ __global__ void text_rope_fp32_kernel(
     out[base + d + half] = b * c + a * sn;
 }
 
-__global__ void silu_mul_fp32_kernel(
-    const float* gate, const float* up, float* out, std::size_t n
-) {
+__global__ void
+silu_mul_fp32_kernel(const float* gate, const float* up, float* out, std::size_t n) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
         const float g = gate[i];
@@ -400,7 +402,8 @@ __global__ void sdpa_qwen3_fp32_kernel(
             : (S < std::size_t(active_count) ? S : std::size_t(active_count));
 
     for (std::size_t k_start = 0; k_start < k_limit; k_start += kBK) {
-        // Cooperatively load kBK rows of K and V (kBK * 128 floats = 2048 floats; 128 threads -> 16 each).
+        // Cooperatively load kBK rows of K and V (kBK * 128 floats = 2048 floats; 128
+        // threads -> 16 each).
         for (int idx = tid; idx < kBK * kD; idx += blockDim.x) {
             const int r = idx / kD;
             const int c = idx % kD;
@@ -455,7 +458,8 @@ __global__ void sdpa_qwen3_fp32_kernel(
 
 // ---------- FLUX.2 Denoiser kernels ----------
 
-__global__ void silu_bf16_kernel(const __nv_bfloat16* x, __nv_bfloat16* out, std::size_t n) {
+__global__ void
+silu_bf16_kernel(const __nv_bfloat16* x, __nv_bfloat16* out, std::size_t n) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
         const float v = __bfloat162float(x[i]);
@@ -620,7 +624,8 @@ __global__ void sdpa_flux2_bf16_kernel(
     float l_val = 0.0f;
 
     for (std::size_t k_start = 0; k_start < S; k_start += kBK) {
-        // 32 * 128 = 4096 bf16s = 1024 uint64 chunks? Keep clean bf16 loads (32 per thread).
+        // 32 * 128 = 4096 bf16s = 1024 uint64 chunks? Keep clean bf16 loads (32 per
+        // thread).
         for (int idx = tid; idx < kBK * kD; idx += blockDim.x) {
             const int r = idx / kD;
             const int c = idx % kD;
@@ -651,10 +656,14 @@ __global__ void sdpa_flux2_bf16_kernel(
                 const float p = expf(score - m_new);
                 l_val = l_val * alpha + p;
                 m_val = m_new;
-                o_reg[0] = o_reg[0] * alpha + p * __bfloat162float(v_smem[j][lane * 4 + 0]);
-                o_reg[1] = o_reg[1] * alpha + p * __bfloat162float(v_smem[j][lane * 4 + 1]);
-                o_reg[2] = o_reg[2] * alpha + p * __bfloat162float(v_smem[j][lane * 4 + 2]);
-                o_reg[3] = o_reg[3] * alpha + p * __bfloat162float(v_smem[j][lane * 4 + 3]);
+                o_reg[0] =
+                    o_reg[0] * alpha + p * __bfloat162float(v_smem[j][lane * 4 + 0]);
+                o_reg[1] =
+                    o_reg[1] * alpha + p * __bfloat162float(v_smem[j][lane * 4 + 1]);
+                o_reg[2] =
+                    o_reg[2] * alpha + p * __bfloat162float(v_smem[j][lane * 4 + 2]);
+                o_reg[3] =
+                    o_reg[3] * alpha + p * __bfloat162float(v_smem[j][lane * 4 + 3]);
             }
         }
         __syncthreads();
@@ -735,9 +744,8 @@ __global__ void broadcast_batch_bf16_kernel(
         dst[idx] = src[idx % elems];
 }
 
-__global__ void euler_step_fp32_kernel(
-    float* latent, const float* velocity, float dt, std::size_t n
-) {
+__global__ void
+euler_step_fp32_kernel(float* latent, const float* velocity, float dt, std::size_t n) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n)
         latent[i] += velocity[i] * dt;
@@ -815,7 +823,8 @@ __global__ void group_norm_32_fp32_kernel(
             smem[threadIdx.x] += smem[threadIdx.x + stride];
         __syncthreads();
     }
-    const float inv_std = float(1.0 / sqrt(smem[0] / double(group_elems) + double(eps)));
+    const float inv_std =
+        float(1.0 / sqrt(smem[0] / double(group_elems) + double(eps)));
     const float mean_f = float(mean);
 
     for (std::size_t i = threadIdx.x; i < group_elems; i += blockDim.x) {
@@ -971,9 +980,8 @@ __global__ void vae_sdpa_fp32_kernel(
     }
 }
 
-__global__ void nchw_to_seq_kernel(
-    const float* x, float* out, std::size_t C, std::size_t HW
-) {
+__global__ void
+nchw_to_seq_kernel(const float* x, float* out, std::size_t C, std::size_t HW) {
     const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= C * HW)
         return;
@@ -982,9 +990,8 @@ __global__ void nchw_to_seq_kernel(
     out[p * C + c] = x[c * HW + p];
 }
 
-__global__ void seq_to_nchw_kernel(
-    const float* x, float* out, std::size_t C, std::size_t HW
-) {
+__global__ void
+seq_to_nchw_kernel(const float* x, float* out, std::size_t C, std::size_t HW) {
     const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= C * HW)
         return;
@@ -1022,7 +1029,8 @@ __global__ void vae_patchify_bn_norm_kernel(
 }
 
 // BN denormalize + 2x2 unpatchify: latent[h*w, 128] -> out[32, h*2, w*2]
-// Matches reshape({1,128,h,w}) * bn_std + bn_mean -> reshape({1,32,2,2,h,w}).permute({0,1,4,2,5,3}).reshape({1,32,h*2,w*2}).
+// Matches reshape({1,128,h,w}) * bn_std + bn_mean ->
+// reshape({1,32,2,2,h,w}).permute({0,1,4,2,5,3}).reshape({1,32,h*2,w*2}).
 __global__ void vae_bn_denorm_unpatchify_kernel(
     const float* latent,
     const float* bn_mean,
@@ -1049,9 +1057,7 @@ __global__ void vae_bn_denorm_unpatchify_kernel(
     out[idx] = v * sqrtf(bn_var[ch128] + bn_eps) + bn_mean[ch128];
 }
 
-__global__ void vae_clamp_rgba_kernel(
-    const float* rgb, float* rgba, std::size_t HW
-) {
+__global__ void vae_clamp_rgba_kernel(const float* rgb, float* rgba, std::size_t HW) {
     const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= 4 * HW)
         return;
@@ -1301,7 +1307,9 @@ Tensor Tensor::to(int target_device, Dtype target_dtype) const {
             {
                 DeviceGuard g2(target_device);
                 cuda_check(
-                    cudaMemcpy(dst.data_, bounce.data(), bytes_, cudaMemcpyHostToDevice),
+                    cudaMemcpy(
+                        dst.data_, bounce.data(), bytes_, cudaMemcpyHostToDevice
+                    ),
                     "tensor_peer_h2d"
                 );
             }
@@ -1349,9 +1357,7 @@ Tensor Tensor::from_cpu_float(
 }
 
 Tensor Tensor::from_cpu_int64(
-    int device,
-    std::vector<std::int64_t> shape,
-    std::span<const std::int64_t> values
+    int device, std::vector<std::int64_t> shape, std::span<const std::int64_t> values
 ) {
     // Stored as raw 8-byte elements inside an fp32-typed buffer of 2x elements
     // (only used transiently for Qwen3 token indices).
@@ -1417,8 +1423,7 @@ Tensor linear(const Tensor& x, const Tensor& weight, const Tensor* bias) {
     Tensor out(dev, dtype, std::move(out_shape));
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    const cudaDataType_t cuda_type =
-        dtype == Dtype::fp32 ? CUDA_R_32F : CUDA_R_16BF;
+    const cudaDataType_t cuda_type = dtype == Dtype::fp32 ? CUDA_R_32F : CUDA_R_16BF;
 
     cublasHandle_t blas = get_blas(dev);
     blas_check(
@@ -1504,8 +1509,9 @@ Tensor rms_norm(const Tensor& x, const Tensor& gamma, float eps) {
     DeviceGuard guard(dev);
     Tensor out(dev, x.dtype(), x.shape());
     if (x.dtype() == Dtype::fp32) {
-        const float* gf =
-            gamma.dtype() == Dtype::fp32 ? static_cast<const float*>(gamma.data()) : nullptr;
+        const float* gf = gamma.dtype() == Dtype::fp32
+                              ? static_cast<const float*>(gamma.data())
+                              : nullptr;
         const __nv_bfloat16* gb = gamma.dtype() == Dtype::bf16
                                       ? static_cast<const __nv_bfloat16*>(gamma.data())
                                       : nullptr;
@@ -1602,9 +1608,8 @@ Tensor unheads(const Tensor& x) {
     return out;
 }
 
-Tensor text_rope_fp32(
-    const Tensor& x, const Tensor& cos_table, const Tensor& sin_table
-) {
+Tensor
+text_rope_fp32(const Tensor& x, const Tensor& cos_table, const Tensor& sin_table) {
     need(x.dim() == 4 && x.size(0) == 1 && x.size(3) == 128, "flux2_text_rope_shape");
     const std::size_t H = std::size_t(x.size(1));
     const std::size_t S = std::size_t(x.size(2));
@@ -1689,8 +1694,11 @@ Tensor add_tensors(const Tensor& a, const Tensor& b) {
 }
 
 void add_inplace_fp32(Tensor& dst, const Tensor& src) {
-    need(dst.numel() == src.numel() && dst.dtype() == Dtype::fp32 && src.dtype() == Dtype::fp32,
-         "flux2_add_inplace_shape");
+    need(
+        dst.numel() == src.numel() && dst.dtype() == Dtype::fp32
+            && src.dtype() == Dtype::fp32,
+        "flux2_add_inplace_shape"
+    );
     DeviceGuard guard(dst.device());
     add_inplace_fp32_kernel<<<div_ceil(dst.numel(), 256), 256>>>(
         static_cast<float*>(dst.data()),
@@ -1701,8 +1709,10 @@ void add_inplace_fp32(Tensor& dst, const Tensor& src) {
 }
 
 Tensor concat_last_3_fp32(const Tensor& a, const Tensor& b, const Tensor& c) {
-    need(a.dim() == 2 && b.shape() == a.shape() && c.shape() == a.shape(),
-         "flux2_concat3_shape");
+    need(
+        a.dim() == 2 && b.shape() == a.shape() && c.shape() == a.shape(),
+        "flux2_concat3_shape"
+    );
     const std::size_t rows = std::size_t(a.size(0));
     const std::size_t d = std::size_t(a.size(1));
     const int dev = a.device();
@@ -1857,9 +1867,8 @@ void flux2_gated_residual_bf16(
     cuda_check(cudaGetLastError(), "flux2_gated_residual_bf16");
 }
 
-Tensor flux2_rope_bf16(
-    const Tensor& x_bf16, const Tensor& cos_fp32, const Tensor& sin_fp32
-) {
+Tensor
+flux2_rope_bf16(const Tensor& x_bf16, const Tensor& cos_fp32, const Tensor& sin_fp32) {
     need(x_bf16.dim() == 4 && x_bf16.size(3) == 128, "flux2_rope_shape");
     const std::size_t BH = std::size_t(x_bf16.size(0)) * std::size_t(x_bf16.size(1));
     const std::size_t S = std::size_t(x_bf16.size(2));
@@ -1919,8 +1928,11 @@ Tensor flux2_swiglu_bf16(const Tensor& x_bf16) {
 }
 
 Tensor concat_axis1_bf16(const Tensor& a, const Tensor& b) {
-    need(a.dim() == 3 && b.dim() == 3 && a.size(0) == b.size(0) && a.size(2) == b.size(2),
-         "flux2_cat1_shape");
+    need(
+        a.dim() == 3 && b.dim() == 3 && a.size(0) == b.size(0)
+            && a.size(2) == b.size(2),
+        "flux2_cat1_shape"
+    );
     const std::size_t outer = std::size_t(a.size(0));
     const std::size_t la = std::size_t(a.size(1));
     const std::size_t lb = std::size_t(b.size(1));
@@ -1942,16 +1954,20 @@ Tensor concat_axis1_bf16(const Tensor& a, const Tensor& b) {
 }
 
 Tensor concat_axis2_bf16(const Tensor& a, const Tensor& b) {
-    need(a.dim() == 4 && b.dim() == 4 && a.size(0) == b.size(0) && a.size(1) == b.size(1)
-             && a.size(3) == b.size(3),
-         "flux2_cat2_shape");
+    need(
+        a.dim() == 4 && b.dim() == 4 && a.size(0) == b.size(0) && a.size(1) == b.size(1)
+            && a.size(3) == b.size(3),
+        "flux2_cat2_shape"
+    );
     const std::size_t outer = std::size_t(a.size(0)) * std::size_t(a.size(1));
     const std::size_t la = std::size_t(a.size(2));
     const std::size_t lb = std::size_t(b.size(2));
     const std::size_t inner = std::size_t(a.size(3));
     const int dev = a.device();
     DeviceGuard guard(dev);
-    Tensor out(dev, Dtype::bf16, {a.size(0), a.size(1), a.size(2) + b.size(2), a.size(3)});
+    Tensor out(
+        dev, Dtype::bf16, {a.size(0), a.size(1), a.size(2) + b.size(2), a.size(3)}
+    );
     concat_axis1_bf16_kernel<<<div_ceil(out.numel(), 256), 256>>>(
         static_cast<const __nv_bfloat16*>(a.data()),
         static_cast<const __nv_bfloat16*>(b.data()),
@@ -1966,8 +1982,10 @@ Tensor concat_axis2_bf16(const Tensor& a, const Tensor& b) {
 }
 
 Tensor slice_axis1_bf16(const Tensor& x, std::int64_t start, std::int64_t len) {
-    need(x.dim() == 3 && start >= 0 && len >= 0 && start + len <= x.size(1),
-         "flux2_slice1_shape");
+    need(
+        x.dim() == 3 && start >= 0 && len >= 0 && start + len <= x.size(1),
+        "flux2_slice1_shape"
+    );
     const int dev = x.device();
     DeviceGuard guard(dev);
     Tensor out(dev, Dtype::bf16, {x.size(0), len, x.size(2)});
@@ -1985,8 +2003,10 @@ Tensor slice_axis1_bf16(const Tensor& x, std::int64_t start, std::int64_t len) {
 }
 
 Tensor slice_last_bf16(const Tensor& x, std::int64_t start, std::int64_t len) {
-    need(x.dim() >= 2 && start >= 0 && len >= 0 && start + len <= x.size(-1),
-         "flux2_slicelast_shape");
+    need(
+        x.dim() >= 2 && start >= 0 && len >= 0 && start + len <= x.size(-1),
+        "flux2_slicelast_shape"
+    );
     const std::size_t outer = x.numel() / std::size_t(x.size(-1));
     auto out_shape = x.shape();
     out_shape.back() = len;
@@ -2007,8 +2027,11 @@ Tensor slice_last_bf16(const Tensor& x, std::int64_t start, std::int64_t len) {
 }
 
 Tensor concat_last_bf16(const Tensor& a, const Tensor& b) {
-    need(a.dim() == 3 && b.dim() == 3 && a.size(0) == b.size(0) && a.size(1) == b.size(1),
-         "flux2_catlast_shape");
+    need(
+        a.dim() == 3 && b.dim() == 3 && a.size(0) == b.size(0)
+            && a.size(1) == b.size(1),
+        "flux2_catlast_shape"
+    );
     const std::size_t outer = std::size_t(a.size(0)) * std::size_t(a.size(1));
     const std::size_t la = std::size_t(a.size(2));
     const std::size_t lb = std::size_t(b.size(2));
@@ -2084,8 +2107,10 @@ void euler_step_fp32(Tensor& latent, const Tensor& velocity, float dt) {
 void mix_source_noise_fp32(
     Tensor& latent, const Tensor& source, const Tensor& noise, float sigma
 ) {
-    need(latent.numel() == source.numel() && latent.numel() == noise.numel(),
-         "flux2_mix_shape");
+    need(
+        latent.numel() == source.numel() && latent.numel() == noise.numel(),
+        "flux2_mix_shape"
+    );
     DeviceGuard guard(latent.device());
     mix_source_noise_fp32_kernel<<<div_ceil(latent.numel(), 256), 256>>>(
         static_cast<float*>(latent.data()),
@@ -2169,7 +2194,9 @@ Tensor conv2d_fp32(
 
     if (kH == 1 && kW == 1 && !downsample) {
         const std::size_t HW = H * W;
-        Tensor out(dev, Dtype::fp32, {1, std::int64_t(C_out), std::int64_t(H), std::int64_t(W)});
+        Tensor out(
+            dev, Dtype::fp32, {1, std::int64_t(C_out), std::int64_t(H), std::int64_t(W)}
+        );
         blas_check(
             cublasGemmEx(
                 blas,
@@ -2214,7 +2241,9 @@ Tensor conv2d_fp32(
     const int pad_left = downsample ? 0 : 1;
 
     Tensor out(
-        dev, Dtype::fp32, {1, std::int64_t(C_out), std::int64_t(H_out), std::int64_t(W_out)}
+        dev,
+        Dtype::fp32,
+        {1, std::int64_t(C_out), std::int64_t(H_out), std::int64_t(W_out)}
     );
 
     // Cap im2col scratch at 128 MiB so full-resolution 1024x1024 layers stay tight.
@@ -2286,21 +2315,14 @@ Tensor upsample_nearest2d_fp32(const Tensor& x) {
     DeviceGuard guard(dev);
     Tensor out(dev, Dtype::fp32, {1, x.size(1), x.size(2) * 2, x.size(3) * 2});
     upsample_nearest2d_kernel<<<div_ceil(out.numel(), 256), 256>>>(
-        static_cast<const float*>(x.data()),
-        static_cast<float*>(out.data()),
-        C,
-        H,
-        W
+        static_cast<const float*>(x.data()), static_cast<float*>(out.data()), C, H, W
     );
     cuda_check(cudaGetLastError(), "upsample_nearest2d");
     return out;
 }
 
 Tensor vae_sdpa_fp32(
-    const Tensor& q,
-    const Tensor& k,
-    const Tensor& v,
-    const std::atomic_bool& cancel
+    const Tensor& q, const Tensor& k, const Tensor& v, const std::atomic_bool& cancel
 ) {
     need(q.dim() == 2 && q.size(1) == 512, "flux2_vae_sdpa_shape");
     const std::size_t points = std::size_t(q.size(0));
@@ -2339,9 +2361,8 @@ Tensor nchw_to_seq_fp32(const Tensor& x) {
     return out;
 }
 
-Tensor seq_to_nchw_fp32(
-    const Tensor& x, std::int64_t c, std::int64_t h, std::int64_t w
-) {
+Tensor
+seq_to_nchw_fp32(const Tensor& x, std::int64_t c, std::int64_t h, std::int64_t w) {
     const std::size_t C = std::size_t(c);
     const std::size_t HW = std::size_t(h) * std::size_t(w);
     need(x.numel() == C * HW, "flux2_seq_to_nchw");
@@ -2415,9 +2436,8 @@ Tensor vae_clamp_rgba_fp32(const Tensor& rgb) {
     return out;
 }
 
-Tensor slice_channel_fp32(
-    const Tensor& x_nchw, std::int64_t c_start, std::int64_t c_len
-) {
+Tensor
+slice_channel_fp32(const Tensor& x_nchw, std::int64_t c_start, std::int64_t c_len) {
     need(
         x_nchw.dim() == 4 && x_nchw.size(0) == 1 && c_start >= 0 && c_len > 0
             && c_start + c_len <= x_nchw.size(1),
@@ -2476,7 +2496,8 @@ void paste_2d_fp32(
     std::int64_t w_len
 ) {
     need(
-        dst_nchw.dim() == 4 && src_nchw.dim() == 4 && dst_nchw.size(1) == src_nchw.size(1),
+        dst_nchw.dim() == 4 && src_nchw.dim() == 4
+            && dst_nchw.size(1) == src_nchw.size(1),
         "flux2_paste_shape"
     );
     DeviceGuard guard(dst_nchw.device());

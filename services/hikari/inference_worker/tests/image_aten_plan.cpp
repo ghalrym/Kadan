@@ -59,7 +59,8 @@ void reference_budget_units() {
     using namespace kadan;
     using namespace kadan::image;
     constexpr Bytes gib = 1024ULL * 1024 * 1024;
-    // Strip generation (1536x512 = 3072 cells) with 2 references (3072 + 2496 = 5568 cells).
+    // Strip generation (1536x512 = 3072 cells) with 2 references (3072 + 2496 = 5568
+    // cells).
     constexpr Bytes points = 96 * 32, ref_points = 96 * 32 + 48 * 52, text_tokens = 512;
     const auto plain =
         aten_stage_workspace(AtenImageStage::denoiser, points, text_tokens);
@@ -205,8 +206,7 @@ int main() {
         check(aten_stage_device(snapshot, {1, 0}, 20 * gib) == 0);
 
         const auto text = aten_stage_workspace(AtenImageStage::text, 4096, 512);
-        const auto denoiser =
-            aten_stage_workspace(AtenImageStage::denoiser, 4096, 512);
+        const auto denoiser = aten_stage_workspace(AtenImageStage::denoiser, 4096, 512);
         const auto vae = aten_stage_workspace(AtenImageStage::vae, 4096, 512);
         check(text > 2 * gib && 8 * gib + text < 16 * gib);
         check(denoiser > 2 * gib && 8 * gib + denoiser < 16 * gib);

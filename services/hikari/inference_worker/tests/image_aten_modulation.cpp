@@ -37,9 +37,8 @@ void double_and_single_modulation() {
     check(dmod.mlp.scale[0] == 2.0f);
     check(bf16_to_float(dmod.mlp.gate[0]) == -0.5f);
 
-    const auto normed = flux2_modulated_norm_cpu(
-        x, 6, 4, dmod.attention.shift, dmod.attention.scale
-    );
+    const auto normed =
+        flux2_modulated_norm_cpu(x, 6, 4, dmod.attention.shift, dmod.attention.scale);
     check(normed.size() == x.size());
     for (std::size_t i = 0; i < 12; ++i)
         check(normed[i] == normed[12 + i]);
@@ -60,6 +59,5 @@ void double_and_single_modulation() {
 
 int main() {
     double_and_single_modulation();
-    std::cout
-        << "image modulation arithmetic units passed (CPU only, no inference)\n";
+    std::cout << "image modulation arithmetic units passed (CPU only, no inference)\n";
 }

@@ -79,7 +79,9 @@ HostTensor encode_text(
         auto q = gpu::text_rope_fp32(
             stage.rms(
                 p + "self_attn.q_norm",
-                gpu::transpose_to_heads(stage.linear(p + "self_attn.q_proj", normalized), 32, 128)
+                gpu::transpose_to_heads(
+                    stage.linear(p + "self_attn.q_proj", normalized), 32, 128
+                )
             ),
             rotary.cosine,
             rotary.sine
@@ -87,7 +89,9 @@ HostTensor encode_text(
         auto k = gpu::text_rope_fp32(
             stage.rms(
                 p + "self_attn.k_norm",
-                gpu::transpose_to_heads(stage.linear(p + "self_attn.k_proj", normalized), 8, 128)
+                gpu::transpose_to_heads(
+                    stage.linear(p + "self_attn.k_proj", normalized), 8, 128
+                )
             ),
             rotary.cosine,
             rotary.sine
@@ -120,9 +124,8 @@ HostTensor encode_text(
     return cpu_float(gpu::concat_last_3_fp32(tapped[0], tapped[1], tapped[2]));
 }
 
-Rotary flux2_rotary(
-    int device, const std::vector<std::array<std::int64_t, 4>>& coordinates
-) {
+Rotary
+flux2_rotary(int device, const std::vector<std::array<std::int64_t, 4>>& coordinates) {
     const std::size_t seq = coordinates.size();
     std::vector<float> cos_host(seq * 64);
     std::vector<float> sin_host(seq * 64);
@@ -143,8 +146,12 @@ Rotary flux2_rotary(
         }
     }
     return {
-        Tensor::from_cpu_float(device, {std::int64_t(seq), 64}, cos_host, gpu::Dtype::fp32),
-        Tensor::from_cpu_float(device, {std::int64_t(seq), 64}, sin_host, gpu::Dtype::fp32)
+        Tensor::from_cpu_float(
+            device, {std::int64_t(seq), 64}, cos_host, gpu::Dtype::fp32
+        ),
+        Tensor::from_cpu_float(
+            device, {std::int64_t(seq), 64}, sin_host, gpu::Dtype::fp32
+        )
     };
 }
 
@@ -153,7 +160,8 @@ std::vector<ImageGrid> reference_grids(const ImageRequest& request) {
     if (!request.reference)
         return grids;
     grids.push_back(
-        {std::int64_t(request.source_height / 16), std::int64_t(request.source_width / 16)}
+        {std::int64_t(request.source_height / 16),
+         std::int64_t(request.source_width / 16)}
     );
     for (const auto& extra : request.references)
         grids.push_back(
@@ -239,9 +247,8 @@ HostTensor denoise_batch(
     std::vector<Tensor> projected_texts;
     projected_texts.reserve(requests.size());
     for (std::int64_t i = 0; i < batch; ++i) {
-        auto cond = conditions_cpu[std::size_t(i)].to_device(
-            stage.device, gpu::Dtype::bf16
-        );
+        auto cond =
+            conditions_cpu[std::size_t(i)].to_device(stage.device, gpu::Dtype::bf16);
         projected_texts.push_back(stage.linear("context_embedder", cond));
     }
     auto base_txt = gpu::stack_batch_bf16(projected_texts);
@@ -292,22 +299,31 @@ HostTensor denoise_batch(
 
             auto img_q = stage.rms(
                 p + "attn.norm_q",
-                gpu::transpose_to_heads(stage.linear(p + "attn.to_q", norm_img), 24, 128)
+                gpu::transpose_to_heads(
+                    stage.linear(p + "attn.to_q", norm_img), 24, 128
+                )
             );
             auto img_k = stage.rms(
                 p + "attn.norm_k",
-                gpu::transpose_to_heads(stage.linear(p + "attn.to_k", norm_img), 24, 128)
+                gpu::transpose_to_heads(
+                    stage.linear(p + "attn.to_k", norm_img), 24, 128
+                )
             );
-            auto img_v =
-                gpu::transpose_to_heads(stage.linear(p + "attn.to_v", norm_img), 24, 128);
+            auto img_v = gpu::transpose_to_heads(
+                stage.linear(p + "attn.to_v", norm_img), 24, 128
+            );
 
             auto txt_q = stage.rms(
                 p + "attn.norm_added_q",
-                gpu::transpose_to_heads(stage.linear(p + "attn.add_q_proj", norm_txt), 24, 128)
+                gpu::transpose_to_heads(
+                    stage.linear(p + "attn.add_q_proj", norm_txt), 24, 128
+                )
             );
             auto txt_k = stage.rms(
                 p + "attn.norm_added_k",
-                gpu::transpose_to_heads(stage.linear(p + "attn.add_k_proj", norm_txt), 24, 128)
+                gpu::transpose_to_heads(
+                    stage.linear(p + "attn.add_k_proj", norm_txt), 24, 128
+                )
             );
             auto txt_v = gpu::transpose_to_heads(
                 stage.linear(p + "attn.add_v_proj", norm_txt), 24, 128
@@ -350,7 +366,9 @@ HostTensor denoise_batch(
             );
             auto txt_ff = stage.linear(
                 p + "ff_context.linear_out",
-                gpu::flux2_swiglu_bf16(stage.linear(p + "ff_context.linear_in", norm_txt))
+                gpu::flux2_swiglu_bf16(
+                    stage.linear(p + "ff_context.linear_in", norm_txt)
+                )
             );
             gpu::flux2_gated_residual_bf16(
                 encoder_hidden_states, txt_ff, mod_txt.mlp.gate
@@ -369,14 +387,15 @@ HostTensor denoise_batch(
             if (hook)
                 hook("block_started", 5 + layer);
             auto p = "single_transformer_blocks." + std::to_string(layer) + ".attn.";
-            auto n = gpu::flux2_modulated_norm_bf16(
-                x, mod_single.shift, mod_single.scale
-            );
+            auto n =
+                gpu::flux2_modulated_norm_bf16(x, mod_single.shift, mod_single.scale);
             auto proj = stage.linear(p + "to_qkv_mlp_proj", n);
             auto q = gpu::flux2_rope_bf16(
                 stage.rms(
                     p + "norm_q",
-                    gpu::transpose_to_heads(gpu::slice_last_bf16(proj, 0, 3072), 24, 128)
+                    gpu::transpose_to_heads(
+                        gpu::slice_last_bf16(proj, 0, 3072), 24, 128
+                    )
                 ),
                 rotary.cosine,
                 rotary.sine
@@ -384,12 +403,16 @@ HostTensor denoise_batch(
             auto k = gpu::flux2_rope_bf16(
                 stage.rms(
                     p + "norm_k",
-                    gpu::transpose_to_heads(gpu::slice_last_bf16(proj, 3072, 3072), 24, 128)
+                    gpu::transpose_to_heads(
+                        gpu::slice_last_bf16(proj, 3072, 3072), 24, 128
+                    )
                 ),
                 rotary.cosine,
                 rotary.sine
             );
-            auto v = gpu::transpose_to_heads(gpu::slice_last_bf16(proj, 6144, 3072), 24, 128);
+            auto v = gpu::transpose_to_heads(
+                gpu::slice_last_bf16(proj, 6144, 3072), 24, 128
+            );
             auto mlp_in = gpu::slice_last_bf16(proj, 9216, proj.size(-1) - 9216);
             proj.reset();
 
@@ -428,17 +451,15 @@ HostTensor denoise_batch(
     return cpu_float(latent);
 }
 
-Tensor vae_group_norm(
-    Stage& stage, const std::string& p, const Tensor& x, bool activate
-) {
+Tensor
+vae_group_norm(Stage& stage, const std::string& p, const Tensor& x, bool activate) {
     const auto w = stage.weight(p + ".weight");
     const auto b = stage.weight(p + ".bias");
     return gpu::group_norm_32_fp32(x, w.get(), b.get(), activate, 1e-6f);
 }
 
-Tensor vae_conv(
-    Stage& stage, const std::string& p, const Tensor& x, bool downsample = false
-) {
+Tensor
+vae_conv(Stage& stage, const std::string& p, const Tensor& x, bool downsample = false) {
     const auto w = stage.weight(p + ".weight");
     const auto b = stage.weight(p + ".bias");
     return gpu::conv2d_fp32(x, w.get(), b.get(), downsample);
@@ -448,7 +469,8 @@ Tensor vae_residual(
     Stage& stage, const std::string& p, const Tensor& x, const std::atomic_bool& cancel
 ) {
     stop(cancel);
-    auto y = vae_conv(stage, p + ".conv1", vae_group_norm(stage, p + ".norm1", x, true));
+    auto y =
+        vae_conv(stage, p + ".conv1", vae_group_norm(stage, p + ".norm1", x, true));
     stop(cancel);
     y = vae_conv(stage, p + ".conv2", vae_group_norm(stage, p + ".norm2", y, true));
     if (x.size(1) == y.size(1)) {
@@ -477,7 +499,8 @@ Tensor vae_attention(
     q.reset();
     k.reset();
     v.reset();
-    auto out = gpu::seq_to_nchw_fp32(stage.linear_bias(p + ".to_out.0", mix), c, gh, gw);
+    auto out =
+        gpu::seq_to_nchw_fp32(stage.linear_bias(p + ".to_out.0", mix), c, gh, gw);
     gpu::add_inplace_fp32(out, x);
     return out;
 }
@@ -551,7 +574,9 @@ HostTensor encode_pixels(
     x = vae_attention(stage, "encoder.mid_block.attentions.0", x, cancel);
     x = vae_residual(stage, "encoder.mid_block.resnets.1", x, cancel);
     x = vae_conv(
-        stage, "encoder.conv_out", vae_group_norm(stage, "encoder.conv_norm_out", x, true)
+        stage,
+        "encoder.conv_out",
+        vae_group_norm(stage, "encoder.conv_norm_out", x, true)
     );
     x = gpu::slice_channel_fp32(vae_conv(stage, "quant_conv", x), 0, 32);
     const auto bn_mean = stage.weight("bn.running_mean");
@@ -579,7 +604,9 @@ Tensor decode_vae_blocks(
             hook("vae_up_block", i);
     }
     x = vae_conv(
-        stage, "decoder.conv_out", vae_group_norm(stage, "decoder.conv_norm_out", x, true)
+        stage,
+        "decoder.conv_out",
+        vae_group_norm(stage, "decoder.conv_norm_out", x, true)
     );
     stop(cancel);
     return gpu::vae_clamp_rgba_fp32(x);
@@ -611,7 +638,9 @@ HostTensor decode(
 
     const std::int64_t full_h = h * 16;
     const std::int64_t full_w = w * 16;
-    HostTensor output{{1, 4, full_h, full_w}, std::vector<float>(std::size_t(4 * full_h * full_w))};
+    HostTensor output{
+        {1, 4, full_h, full_w}, std::vector<float>(std::size_t(4 * full_h * full_w))
+    };
     for (std::int64_t y = 0; y < h; y += vae_tile_core) {
         const auto rows = vae_tile_axis(y, h, vae_decode_halo);
         for (std::int64_t column = 0; column < w; column += vae_tile_core) {
@@ -639,10 +668,11 @@ HostTensor decode(
             const std::size_t dst_x0 = std::size_t(cols.begin * 16);
             for (std::size_t c = 0; c < 4; ++c) {
                 for (std::size_t dy = 0; dy < tile_h; ++dy) {
-                    const float* src_row =
-                        &tile_host.data[(c * tile_h + dy) * tile_w];
-                    float* dst_row =
-                        &output.data[(c * std::size_t(full_h) + (dst_y0 + dy)) * std::size_t(full_w) + dst_x0];
+                    const float* src_row = &tile_host.data[(c * tile_h + dy) * tile_w];
+                    float* dst_row = &output.data
+                                          [(c * std::size_t(full_h) + (dst_y0 + dy))
+                                               * std::size_t(full_w)
+                                           + dst_x0];
                     std::copy_n(src_row, tile_w, dst_row);
                 }
             }
@@ -976,8 +1006,9 @@ ImageBatchPlan AtenGenerator::admission_plan(
     for (const auto* inventory : inventories) {
         stop(cancel);
         const auto tokens = Bytes(image_prompt_length);
-        const auto stage_points =
-            inventory->stage == AtenImageStage::vae_encoder ? max_encoder_points : points;
+        const auto stage_points = inventory->stage == AtenImageStage::vae_encoder
+                                      ? max_encoder_points
+                                      : points;
         Footprint stage(footprint.size());
         if (inventory->stage == AtenImageStage::denoiser
             && (request.source.empty() || request.reference)) {
@@ -1174,13 +1205,14 @@ void AtenGenerator::generate_batch(
     std::vector<HostTensor> reference_latents;
     if (!request.source.empty()
         && (request.reference || request.strength < 1 || !request.mask.empty())) {
-        Bytes max_source_points =
-            request.reference ? (request.source_height / 16) * (request.source_width / 16)
-                              : points;
+        Bytes max_source_points = request.reference ? (request.source_height / 16)
+                                                          * (request.source_width / 16)
+                                                    : points;
         if (request.reference) {
             for (const auto& extra : request.references)
                 max_source_points = std::max(
-                    max_source_points, Bytes(extra.height / 16) * Bytes(extra.width / 16)
+                    max_source_points,
+                    Bytes(extra.height / 16) * Bytes(extra.width / 16)
                 );
         }
         auto started = Clock::now();
@@ -1206,7 +1238,13 @@ void AtenGenerator::generate_batch(
             reference_latents.push_back(std::move(first_encoded));
             for (const auto& extra : request.references) {
                 reference_latents.push_back(encode_pixels(
-                    stage, extra.pixels, extra.width, extra.height, m.config, cancel, hook
+                    stage,
+                    extra.pixels,
+                    extra.width,
+                    extra.height,
+                    m.config,
+                    cancel,
+                    hook
                 ));
             }
         } else {
@@ -1262,7 +1300,8 @@ void AtenGenerator::generate_batch(
         const auto editing = !request.source.empty() && !request.reference;
         const auto lanes =
             editing
-                ? std::vector<AtenDenoiserLane>{{0, 1, m.device_cache.plan(snapshot, devices_, *m.denoiser, aten_stage_workspace(AtenImageStage::denoiser, points, text_tokens, true))}}
+                ? std::vector<
+                      AtenDenoiserLane>{{0, 1, m.device_cache.plan(snapshot, devices_, *m.denoiser, aten_stage_workspace(AtenImageStage::denoiser, points, text_tokens, true))}}
                 : m.denoiser_plan(
                       snapshot,
                       devices_,
@@ -1320,7 +1359,9 @@ void AtenGenerator::generate_batch(
             try {
                 gpu::DeviceGuard guard(stage.device);
                 HostTensor lane_latent;
-                lane_latent.shape = {std::int64_t(lane.images), std::int64_t(points), 128};
+                lane_latent.shape = {
+                    std::int64_t(lane.images), std::int64_t(points), 128
+                };
                 lane_latent.data.reserve(lane.images * points * 128);
                 for (std::size_t i = lane.begin; i < lane.begin + lane.images; ++i)
                     lane_latent.data.insert(

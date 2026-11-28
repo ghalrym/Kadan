@@ -25,7 +25,7 @@ constexpr std::size_t n_rel_extent = 1024;
 constexpr std::size_t n_swa_window = 1024;
 constexpr std::size_t n_block_size = 6;
 constexpr std::size_t n_conv = 4;
-constexpr std::size_t n_conv_hist = n_conv - 1;  // 3
+constexpr std::size_t n_conv_hist = n_conv - 1;                         // 3
 constexpr std::size_t n_conv_channels = 2 * n_embd_k_gqa + 2 * n_embd;  // 6656
 constexpr std::size_t n_vocab_padded = 201024;
 constexpr std::size_t n_vocab_unpadded = 200058;
@@ -68,9 +68,7 @@ std::string blk(std::size_t i, const char* suffix) {
     return "blk." + std::to_string(i) + "." + suffix;
 }
 
-constexpr std::array<const char*, loop_ctrl_count> ctrl_names = {
-    "q", "k", "v", "ffn"
-};
+constexpr std::array<const char*, loop_ctrl_count> ctrl_names = {"q", "k", "v", "ffn"};
 
 bool close_to(double actual, double expected, double tol) {
     return std::isfinite(actual) && std::abs(actual - expected) <= tol;
@@ -87,7 +85,8 @@ template <class Metadata> void validate_inkling2_metadata(const Metadata& m) {
     need(heads.size() == n_phys && kv_heads.size() == n_phys, "gguf_text_metadata");
     for (std::size_t i = 0; i < n_phys; ++i)
         need(
-            heads[i] == std::int64_t(n_heads) && kv_heads[i] == std::int64_t(n_kv_heads),
+            heads[i] == std::int64_t(n_heads)
+                && kv_heads[i] == std::int64_t(n_kv_heads),
             "gguf_text_metadata"
         );
 
@@ -103,9 +102,7 @@ template <class Metadata> void validate_inkling2_metadata(const Metadata& m) {
         "gguf_text_metadata"
     );
     need(
-        close_to(
-            m.number("inkling2_loop.attention.qk_clip"), qk_clip_threshold, 1e-3
-        ),
+        close_to(m.number("inkling2_loop.attention.qk_clip"), qk_clip_threshold, 1e-3),
         "gguf_text_metadata"
     );
     need(
@@ -136,7 +133,10 @@ template <class Metadata> void validate_inkling2_metadata(const Metadata& m) {
     for (std::size_t i = 0; i < n_phys; ++i)
         need(swa[i] == is_swa_phys(i), "gguf_text_metadata");
 
-    need(m.integer("inkling2_loop.attn_res.block_size") == n_block_size, "gguf_text_metadata");
+    need(
+        m.integer("inkling2_loop.attn_res.block_size") == n_block_size,
+        "gguf_text_metadata"
+    );
     need(m.integer("inkling2_loop.shortconv.l_cache") == n_conv, "gguf_text_metadata");
     need(
         m.integer("inkling2_loop.vocab_size") == n_vocab_padded
@@ -178,7 +178,9 @@ template <class Metadata> void validate_inkling2_metadata(const Metadata& m) {
     if (m.has("inkling2_loop.loop.varying"))
         need(!m.boolean("inkling2_loop.loop.varying"), "gguf_text_metadata");
     if (m.has("tokenizer.ggml.eos_token_id"))
-        need(m.integer("tokenizer.ggml.eos_token_id") == eos_token, "gguf_text_metadata");
+        need(
+            m.integer("tokenizer.ggml.eos_token_id") == eos_token, "gguf_text_metadata"
+        );
 }
 
 void bind_small_2d_or_1d(
@@ -198,7 +200,8 @@ Vec load_small_2d_or_1d(const GgufWeights& w, const std::string& name) {
 }
 
 struct ConvWeights {
-    std::array<Vec, n_conv> tap;  // tap[k][c] = weight[c * n_conv + k] (t-3, t-2, t-1, t)
+    std::array<Vec, n_conv>
+        tap;  // tap[k][c] = weight[c * n_conv + k] (t-3, t-2, t-1, t)
 };
 
 ConvWeights transpose_conv(const Vec& raw, std::size_t channels) {
@@ -317,7 +320,8 @@ std::vector<Vec> mix_states(
             double sum_sq = 0.0;
             for (std::size_t d = 0; d < n_embd; ++d)
                 sum_sq += double(src[d]) * double(src[d]);
-            const float inv = 1.0f / std::sqrt(float(sum_sq / double(n_embd)) + rms_eps);
+            const float inv =
+                1.0f / std::sqrt(float(sum_sq / double(n_embd)) + rms_eps);
             for (std::size_t d = 0; d < n_embd; ++d)
                 dst[d] = src[d] * inv;
         }
@@ -379,8 +383,7 @@ Vec convolve(
     std::size_t channel_offset
 ) {
     Vec out(rows * channels);
-    const float scale =
-        1.0f / std::sqrt(float((dynamic ? 2 : 1) * n_conv + 1));
+    const float scale = 1.0f / std::sqrt(float((dynamic ? 2 : 1) * n_conv + 1));
     const float* w0 = weight.tap[0].data();
     const float* w1 = weight.tap[1].data();
     const float* w2 = weight.tap[2].data();
@@ -439,7 +442,8 @@ Vec convolve(
 
     const std::size_t head_width = dyn_heads ? channels / dyn_heads : 0;
     const auto do_row = [&](std::size_t r) {
-        const float* x0 = r >= 3 ? cur.data() + (r - 3) * channels : hist_rows[r].data();
+        const float* x0 =
+            r >= 3 ? cur.data() + (r - 3) * channels : hist_rows[r].data();
         const float* x1 =
             r >= 2 ? cur.data() + (r - 2) * channels : hist_rows[r + 1].data();
         const float* x2 =
@@ -474,7 +478,8 @@ Vec convolve(
             do_row(r);
 
     // Commit the trailing 3 rows back into conv_state.
-    const float* n0 = rows >= 3 ? cur.data() + (rows - 3) * channels : hist_rows[rows].data();
+    const float* n0 =
+        rows >= 3 ? cur.data() + (rows - 3) * channels : hist_rows[rows].data();
     const float* n1 =
         rows >= 2 ? cur.data() + (rows - 2) * channels : hist_rows[rows + 1].data();
     const float* n2 = cur.data() + (rows - 1) * channels;
@@ -494,9 +499,9 @@ struct PhysLayer {
     Vec attn_k_inp_norm;  // Full only
     Vec attn_v_inp_norm;  // Full only
 
-    Vec attn_q_clip;      // [n_heads, head_dim]
-    Vec attn_rel_bias;    // [n_rel_extent, n_rel]
-    Vec attn_rel_clip;    // [n_heads, n_rel]
+    Vec attn_q_clip;    // [n_heads, head_dim]
+    Vec attn_rel_bias;  // [n_rel_extent, n_rel]
+    Vec attn_rel_clip;  // [n_heads, n_rel]
 
     ConvWeights attn_k_conv;     // 4 x [n_embd_k_gqa]
     ConvWeights attn_v_conv;     // 4 x [n_embd_k_gqa]
@@ -504,9 +509,9 @@ struct PhysLayer {
     ConvWeights ffn_post_conv;   // 4 x [n_embd]
 
     bool has_attn_res = false;
-    Vec attn_res_query;   // [1 or 3, n_embd]
-    Vec ffn_res_query;    // [n_embd]
-    Vec ffn_norm;         // [n_embd]
+    Vec attn_res_query;  // [1 or 3, n_embd]
+    Vec ffn_res_query;   // [n_embd]
+    Vec ffn_norm;        // [n_embd]
     bool has_exp_bias = false;
     Vec ffn_exp_probs_b;  // [n_experts]
 
@@ -565,12 +570,15 @@ public:
             l.attn_q_clip = weights_.decode(blk(i, "attn_q_clip.weight"));
             l.attn_rel_bias = weights_.decode(blk(i, "attn_rel_bias.weight"));
             l.attn_rel_clip = weights_.decode(blk(i, "attn_rel_clip.weight"));
-            l.attn_k_conv =
-                transpose_conv(weights_.decode(blk(i, "attn_k_conv.weight")), n_embd_k_gqa);
-            l.attn_v_conv =
-                transpose_conv(weights_.decode(blk(i, "attn_v_conv.weight")), n_embd_k_gqa);
-            l.attn_post_conv =
-                transpose_conv(weights_.decode(blk(i, "attn_post_conv.weight")), n_embd);
+            l.attn_k_conv = transpose_conv(
+                weights_.decode(blk(i, "attn_k_conv.weight")), n_embd_k_gqa
+            );
+            l.attn_v_conv = transpose_conv(
+                weights_.decode(blk(i, "attn_v_conv.weight")), n_embd_k_gqa
+            );
+            l.attn_post_conv = transpose_conv(
+                weights_.decode(blk(i, "attn_post_conv.weight")), n_embd
+            );
             l.ffn_post_conv =
                 transpose_conv(weights_.decode(blk(i, "ffn_post_conv.weight")), n_embd);
 
@@ -593,7 +601,8 @@ public:
             auto& ll = loop_layers_[ip - loop_start];
             ll.msg_query = weights_.decode(blk(ip, "loop_msg_query.weight"));
             for (std::size_t c = 0; c < loop_ctrl_count; ++c) {
-                const std::string prefix = std::string("loop_") + ctrl_names[c] + "_ctrl_";
+                const std::string prefix =
+                    std::string("loop_") + ctrl_names[c] + "_ctrl_";
                 ll.ctrl_down[c] = blk(ip, (prefix + "down.weight").c_str());
                 ll.ctrl_gain[c] = blk(ip, (prefix + "gain.weight").c_str());
                 ll.ctrl_forget[c] = blk(ip, (prefix + "forget.weight").c_str());
@@ -621,7 +630,9 @@ public:
         } else {
             for (auto& slot : slots_) {
                 std::fill(slot.attention.keys.begin(), slot.attention.keys.end(), 0.0f);
-                std::fill(slot.attention.values.begin(), slot.attention.values.end(), 0.0f);
+                std::fill(
+                    slot.attention.values.begin(), slot.attention.values.end(), 0.0f
+                );
                 std::fill(slot.conv.begin(), slot.conv.end(), 0.0f);
             }
         }
@@ -830,7 +841,14 @@ public:
         Vec unused_logits;
         unsigned chosen = 0;
         if (gpu_->forward(
-                cur, rows, position, true, unused_logits, progress, weights_.cancel(), &chosen
+                cur,
+                rows,
+                position,
+                true,
+                unused_logits,
+                progress,
+                weights_.cancel(),
+                &chosen
             )) {
             weights_.check_unchanged();
             gpu_valid_tokens_ = position + rows;
@@ -885,7 +903,8 @@ public:
                 host_state_stale_ = true;
                 return gpu_logits;
             }
-            // Device could not grow state; sync back to host and fall back cleanly to Strata.
+            // Device could not grow state; sync back to host and fall back cleanly to
+            // Strata.
             if (host_state_stale_) {
                 gpu_->sync_to_host(slots_, gpu_valid_tokens_, weights_.cancel());
                 host_state_stale_ = false;
@@ -897,7 +916,9 @@ public:
         Vec tau(rows);
         for (std::size_t r = 0; r < rows; ++r) {
             const float pos1 = float(position + r + 1);
-            tau[r] = 1.0f + log_scale_alpha * std::log(std::max(1.0f, pos1 / log_scale_floor));
+            tau[r] =
+                1.0f
+                + log_scale_alpha * std::log(std::max(1.0f, pos1 / log_scale_floor));
         }
 
         // Block residual stream history.
@@ -915,7 +936,9 @@ public:
 
         // 2. Prelude: physical layers 0..5 (slots 0..5)
         for (std::size_t ip = 0; ip < loop_start; ++ip) {
-            cur = run_layer(ip, ip, cur, block_storage, nullptr, nullptr, position, rows, tau);
+            cur = run_layer(
+                ip, ip, cur, block_storage, nullptr, nullptr, position, rows, tau
+            );
             if (progress)
                 progress("layer", ++visit);
         }
@@ -942,15 +965,36 @@ public:
                               : n_phys + (pass - 1) * loop_core_len + (ip - loop_start);
                 if (pass == 0) {
                     cur = run_layer(
-                        slot, ip, cur, block_storage, nullptr, nullptr, position, rows, tau
+                        slot,
+                        ip,
+                        cur,
+                        block_storage,
+                        nullptr,
+                        nullptr,
+                        position,
+                        rows,
+                        tau
                     );
                 } else {
                     const auto& loop = loop_layers_[ip - loop_start];
                     auto messages = mix_states(
-                        weights_, bank_refs, bank_out, loop.msg_query, loop_ctrl_count, rows
+                        weights_,
+                        bank_refs,
+                        bank_out,
+                        loop.msg_query,
+                        loop_ctrl_count,
+                        rows
                     );
                     cur = run_layer(
-                        slot, ip, cur, block_storage, &messages, &loop, position, rows, tau
+                        slot,
+                        ip,
+                        cur,
+                        block_storage,
+                        &messages,
+                        &loop,
+                        position,
+                        rows,
+                        tau
                     );
                 }
                 if (progress)
@@ -960,7 +1004,9 @@ public:
 
         // 4. Coda: physical layers 18..23 (slots 18..23)
         for (std::size_t ip = loop_end; ip < n_phys; ++ip) {
-            cur = run_layer(ip, ip, cur, block_storage, nullptr, nullptr, position, rows, tau);
+            cur = run_layer(
+                ip, ip, cur, block_storage, nullptr, nullptr, position, rows, tau
+            );
             if (progress)
                 progress("layer", ++visit);
         }
@@ -977,9 +1023,7 @@ public:
             last_blocks.emplace_back(
                 b.begin() + std::ptrdiff_t((rows - 1) * n_embd), b.end()
             );
-        Vec last_cur(
-            cur.begin() + std::ptrdiff_t((rows - 1) * n_embd), cur.end()
-        );
+        Vec last_cur(cur.begin() + std::ptrdiff_t((rows - 1) * n_embd), cur.end());
         auto mixed_out = mix_states(
             weights_, block_ptrs(last_blocks), last_cur, out_res_query_, 1, 1
         );
@@ -1034,9 +1078,8 @@ private:
         return cur;
     }
 
-    static bool has_tensor(
-        const checkpoint::GgufCheckpoint& gguf, std::string_view name
-    ) {
+    static bool
+    has_tensor(const checkpoint::GgufCheckpoint& gguf, std::string_view name) {
         for (std::size_t i = 0; i < gguf.tensor_count(); ++i)
             if (gguf.tensor_at(i).name == name)
                 return true;
@@ -1193,8 +1236,12 @@ private:
         }
 
         const std::span<const float> in_q = inputs[0];
-        const std::span<const float> in_k = shared_swa_input ? std::span<const float>(inputs[0]) : std::span<const float>(inputs[1]);
-        const std::span<const float> in_v = shared_swa_input ? std::span<const float>(inputs[0]) : std::span<const float>(inputs[2]);
+        const std::span<const float> in_k = shared_swa_input
+                                                ? std::span<const float>(inputs[0])
+                                                : std::span<const float>(inputs[1]);
+        const std::span<const float> in_v = shared_swa_input
+                                                ? std::span<const float>(inputs[0])
+                                                : std::span<const float>(inputs[2]);
 
         // Batched Q, K, V, R, sink, gate (+ dynamic conv taps on full-attention layers)
         std::vector<GgufWeights::Projection> attn_jobs;
@@ -1242,14 +1289,20 @@ private:
             n_embd_k_gqa
         );
         weights_.add_recurrent(
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - conv_started)
+            std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - conv_started
+            )
                 .count()
         );
 
-        clip_heads(weights_, q, rows, n_heads, head_dim, &l.attn_q_clip, qk_clip_threshold);
+        clip_heads(
+            weights_, q, rows, n_heads, head_dim, &l.attn_q_clip, qk_clip_threshold
+        );
         clip_heads(weights_, k, rows, n_kv_heads, head_dim, nullptr, qk_clip_threshold);
         rms_norm_rows(weights_, v, head_dim, rows * n_kv_heads, rms_eps);
-        clip_heads(weights_, r_cur, rows, n_heads, n_rel, &l.attn_rel_clip, rel_clip_threshold);
+        clip_heads(
+            weights_, r_cur, rows, n_heads, n_rel, &l.attn_rel_clip, rel_clip_threshold
+        );
 
         if (!l.is_swa) {
             const auto scale_row = [&](std::size_t r) {
@@ -1299,7 +1352,8 @@ private:
                 attn_out
             };
             if (!compute_.attend_inkling_cached(req, weights_.cancel())) {
-                // Host fallback reads directly from host ring + new chunk (zero 8 MiB copy).
+                // Host fallback reads directly from host ring + new chunk (zero 8 MiB
+                // copy).
                 weights_.parallel(rows * n_heads, [&](std::size_t work) {
                     const std::size_t r = work / n_heads;
                     const std::size_t h = work % n_heads;
@@ -1322,8 +1376,11 @@ private:
                         const float* kv =
                             pos_k < position
                                 ? st.attention.keys.data()
-                                      + ((pos_k % swa_win) * n_kv_heads + kv_h) * head_dim
-                                : k.data() + ((pos_k - position) * n_kv_heads + kv_h) * head_dim;
+                                      + ((pos_k % swa_win) * n_kv_heads + kv_h)
+                                            * head_dim
+                                : k.data()
+                                      + ((pos_k - position) * n_kv_heads + kv_h)
+                                            * head_dim;
                         float dot = 0.0f;
                         for (std::size_t d = 0; d < head_dim; ++d)
                             dot += qv[d] * kv[d];
@@ -1349,8 +1406,11 @@ private:
                         const float* vv =
                             pos_k < position
                                 ? st.attention.values.data()
-                                      + ((pos_k % swa_win) * n_kv_heads + kv_h) * head_dim
-                                : v.data() + ((pos_k - position) * n_kv_heads + kv_h) * head_dim;
+                                      + ((pos_k % swa_win) * n_kv_heads + kv_h)
+                                            * head_dim
+                                : v.data()
+                                      + ((pos_k - position) * n_kv_heads + kv_h)
+                                            * head_dim;
                         for (std::size_t d = 0; d < head_dim; ++d)
                             out[d] += p * vv[d];
                     }
@@ -1423,8 +1483,8 @@ private:
                     scores.resize(visible);
                     float max_score = sink_logit;
                     for (std::size_t t = 0; t < visible; ++t) {
-                        const float* kv =
-                            st.attention.keys.data() + (t * n_kv_heads + kv_h) * head_dim;
+                        const float* kv = st.attention.keys.data()
+                                          + (t * n_kv_heads + kv_h) * head_dim;
                         float dot = 0.0f;
                         for (std::size_t d = 0; d < head_dim; ++d)
                             dot += qv[d] * kv[d];
@@ -1450,8 +1510,8 @@ private:
                     float* out = attn_out.data() + (r * n_heads + h) * head_dim;
                     for (std::size_t t = 0; t < visible; ++t) {
                         const float p = scores[t] * inv_denom;
-                        const float* vv =
-                            st.attention.values.data() + (t * n_kv_heads + kv_h) * head_dim;
+                        const float* vv = st.attention.values.data()
+                                          + (t * n_kv_heads + kv_h) * head_dim;
                         for (std::size_t d = 0; d < head_dim; ++d)
                             out[d] += p * vv[d];
                     }
@@ -1459,7 +1519,9 @@ private:
             }
         }
         weights_.add_attention(
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - attn_started)
+            std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - attn_started
+            )
                 .count()
         );
 
@@ -1491,7 +1553,8 @@ private:
         );
 
         // Block residual stream update:
-        // First layer of each 6-layer block pushes inpSA to blocks and starts a fresh stream.
+        // First layer of each 6-layer block pushes inpSA to blocks and starts a fresh
+        // stream.
         Vec ffn_inp;
         if (ip % n_block_size == 0) {
             block_storage.push_back(cur_in);
@@ -1512,11 +1575,13 @@ private:
                     add_row(r);
         }
 
-        // MoE FFN input: mix(blocks, ffn_inp, ffn_res_query) -> optional loop ctrl -> ffn_norm
+        // MoE FFN input: mix(blocks, ffn_inp, ffn_res_query) -> optional loop ctrl ->
+        // ffn_norm
         block_refs.clear();
         for (const auto& b : block_storage)
             block_refs.push_back(&b);
-        auto ffn_mixed = mix_states(weights_, block_refs, ffn_inp, l.ffn_res_query, 1, rows);
+        auto ffn_mixed =
+            mix_states(weights_, block_refs, ffn_inp, l.ffn_res_query, 1, rows);
         Vec ffn_h = std::move(ffn_mixed[0]);
         if (messages) {
             std::array<Vec, 1> target{std::move(ffn_h)};
@@ -1534,10 +1599,12 @@ private:
         // MoE routing: sigmoid(h @ ffn_gate_inp), top-8 by (probs + bias),
         // normalize selected probs by (sum + 1e-20), scale by 8.0.
         Vec router_logits = weights_.project(compute_, l.wffn_router, ffn_h);
+
         struct RowChoice {
             std::size_t expert;
             float weight;
         };
+
         std::vector<std::array<RowChoice, n_experts_used>> row_choices(rows);
         {
             const auto route_row = [&](std::size_t r) {
@@ -1580,11 +1647,13 @@ private:
             std::size_t row;
             float weight;
         };
+
         struct ScatterRef {
             std::size_t active_idx;
             std::size_t slot_in_expert;
             float weight;
         };
+
         std::array<std::vector<Route>, n_experts> assignments;
         std::array<std::size_t, n_experts> expert_to_active;
         expert_to_active.fill(n_experts);
@@ -1599,7 +1668,8 @@ private:
             }
         }
 
-        // Pack active experts for batched Strata projection (VRAM + RAM-CPU + Disk-stream).
+        // Pack active experts for batched Strata projection (VRAM + RAM-CPU +
+        // Disk-stream).
         std::vector<std::size_t> active_experts;
         active_experts.reserve(n_experts);
         for (std::size_t e = 0; e < n_experts; ++e) {
@@ -1613,7 +1683,8 @@ private:
         std::vector<GgufWeights::Projection> gate_up_jobs;
         gate_up_jobs.reserve(active_experts.size());
         if (rows == 1) {
-            // Single decode row: all 8 experts share ffn_h so dense_gguf_batch uploads once.
+            // Single decode row: all 8 experts share ffn_h so dense_gguf_batch uploads
+            // once.
             for (std::size_t i = 0; i < active_experts.size(); ++i)
                 gate_up_jobs.push_back({l.wffn_gate_up, ffn_h, active_experts[i]});
         } else {
@@ -1630,7 +1701,9 @@ private:
                     );
             });
             for (std::size_t i = 0; i < active_experts.size(); ++i)
-                gate_up_jobs.push_back({l.wffn_gate_up, expert_inputs[i], active_experts[i]});
+                gate_up_jobs.push_back(
+                    {l.wffn_gate_up, expert_inputs[i], active_experts[i]}
+                );
         }
         auto gate_up_outs = weights_.project(compute_, gate_up_jobs);
 
@@ -1654,8 +1727,7 @@ private:
                     const float u = up_p[d];
                     const float g_act =
                         situ_beta * std::tanh(g * inv_beta) * sigmoid(g);
-                    const float u_act =
-                        situ_linear_beta * std::tanh(u * inv_lb);
+                    const float u_act = situ_linear_beta * std::tanh(u * inv_lb);
                     dst[d] = g_act * u_act;
                 }
             }
@@ -1863,7 +1935,9 @@ void bind_inkling2_loop(GgufWeights& w) {
         }
 
         if (i > 0)
-            bind_small_2d_or_1d(w, blk(i, "attn_res_query.weight"), swa ? 1 : 3, n_embd);
+            bind_small_2d_or_1d(
+                w, blk(i, "attn_res_query.weight"), swa ? 1 : 3, n_embd
+            );
         w.vector(blk(i, "ffn_res_query.weight"), {n_embd});
         w.vector(blk(i, "ffn_norm.weight"), {n_embd});
         w.matrix(blk(i, "ffn_gate_inp.weight"), n_experts, n_embd);
@@ -1883,9 +1957,13 @@ void bind_inkling2_loop(GgufWeights& w) {
         w.table(blk(ip, "loop_msg_query.weight"), loop_ctrl_count, n_embd);
         for (std::size_t c = 0; c < loop_ctrl_count; ++c) {
             const std::string prefix = std::string("loop_") + ctrl_names[c] + "_ctrl_";
-            w.matrix(blk(ip, (prefix + "down.weight").c_str()), loop_gate_rank, 2 * n_embd);
+            w.matrix(
+                blk(ip, (prefix + "down.weight").c_str()), loop_gate_rank, 2 * n_embd
+            );
             w.matrix(blk(ip, (prefix + "gain.weight").c_str()), n_embd, loop_gate_rank);
-            w.matrix(blk(ip, (prefix + "forget.weight").c_str()), n_embd, loop_gate_rank);
+            w.matrix(
+                blk(ip, (prefix + "forget.weight").c_str()), n_embd, loop_gate_rank
+            );
         }
     }
     w.finish();
@@ -1907,13 +1985,13 @@ std::size_t inkling2_loop_device_state_bytes(std::size_t context) {
     // states each) for zero-reupload prefix rewind across turns.
     std::size_t total = 0;
     for (std::size_t s = 0; s < n_slots; ++s) {
-        const std::size_t cap = is_swa_phys(slot_phys(s))
-                                    ? 2 * slot_kv_capacity(s, context)
-                                    : context;
+        const std::size_t cap =
+            is_swa_phys(slot_phys(s)) ? 2 * slot_kv_capacity(s, context) : context;
         total += 2 * cap * n_embd_k_gqa * sizeof(std::uint16_t);
         total += n_conv_hist * n_conv_channels * sizeof(float);
     }
-    total += InklingGeometry::n_gpu_boundary_slots * inkling_gpu_boundary_bytes(context);
+    total +=
+        InklingGeometry::n_gpu_boundary_slots * inkling_gpu_boundary_bytes(context);
     total += n_phys * n_rel_extent * n_rel * sizeof(float);
     total += 16ULL * 1024 * 1024;  // small layer params, pointer tables & step state
     return total;

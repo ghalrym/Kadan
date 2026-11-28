@@ -73,9 +73,7 @@ def test_list_agents_route_delegates_to_services_bootstrap_helper():
         {
             "type": "http",
             "app": SimpleNamespace(
-                state=SimpleNamespace(
-                    services=SimpleNamespace(list_agents=list_helper)
-                )
+                state=SimpleNamespace(services=SimpleNamespace(list_agents=list_helper))
             ),
         }
     )

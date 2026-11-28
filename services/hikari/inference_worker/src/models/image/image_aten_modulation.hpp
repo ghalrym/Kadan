@@ -75,7 +75,8 @@ struct Flux2CpuSingleModulation {
     }
 };
 
-// Normalize and apply (1 + scale) * LayerNorm(x) + shift in FP32, then cast once to BF16.
+// Normalize and apply (1 + scale) * LayerNorm(x) + shift in FP32, then cast once to
+// BF16.
 inline std::vector<std::uint16_t> flux2_modulated_norm_cpu(
     std::span<const std::uint16_t> x,
     std::size_t rows,
@@ -84,7 +85,8 @@ inline std::vector<std::uint16_t> flux2_modulated_norm_cpu(
     std::span<const float> scale,
     float eps = 1e-6f
 ) {
-    if (x.size() != rows * dim || shift.size() != dim || scale.size() != dim || dim == 0)
+    if (x.size() != rows * dim || shift.size() != dim || scale.size() != dim
+        || dim == 0)
         throw std::invalid_argument("flux2_modulated_norm_shape");
     std::vector<std::uint16_t> out(x.size());
     for (std::size_t r = 0; r < rows; ++r) {
@@ -115,8 +117,8 @@ inline void flux2_gated_residual_cpu(
         throw std::invalid_argument("flux2_gated_residual_shape");
     const std::size_t d = gate.size();
     for (std::size_t i = 0; i < x.size(); ++i) {
-        const float v = bf16_to_float(x[i])
-                        + bf16_to_float(delta[i]) * bf16_to_float(gate[i % d]);
+        const float v =
+            bf16_to_float(x[i]) + bf16_to_float(delta[i]) * bf16_to_float(gate[i % d]);
         x[i] = float_to_bf16(v);
     }
 }

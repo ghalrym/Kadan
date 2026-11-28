@@ -71,7 +71,8 @@ private:
 // Returns the platform NVML shared library filename.
 const char* nvml_library_name();
 
-// Exclusive file lock (non-blocking or blocking). Automatically unlocked on destruction.
+// Exclusive file lock (non-blocking or blocking). Automatically unlocked on
+// destruction.
 class FileLock {
 public:
     FileLock() = default;

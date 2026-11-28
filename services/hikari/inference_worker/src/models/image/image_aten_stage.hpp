@@ -54,13 +54,12 @@ struct Inventory {
         AtenImageStage component,
         const std::atomic_bool& cancel
     )
-        : stage(component),
-          dtype(
-              component == AtenImageStage::vae
-                      || component == AtenImageStage::vae_encoder
-                  ? gpu::Dtype::fp32
-                  : gpu::Dtype::bf16
-          ) {
+        : stage(component), dtype(
+                                component == AtenImageStage::vae
+                                        || component == AtenImageStage::vae_encoder
+                                    ? gpu::Dtype::fp32
+                                    : gpu::Dtype::bf16
+                            ) {
         const std::string_view prefix =
             component == AtenImageStage::text ? text_prefix : "";
         for (const auto& file : files) {
@@ -472,8 +471,7 @@ public:
     void verify(int device) const {
         const auto stats = gpu::device_stats(device);
         need(
-            stats.allocated == allocated_bytes(device),
-            "image_aten_cleanup_unconfirmed"
+            stats.allocated == allocated_bytes(device), "image_aten_cleanup_unconfirmed"
         );
     }
 
@@ -490,8 +488,7 @@ public:
         const Key key{entry.inventory, device};
         const auto stats = gpu::device_stats(device);
         need(
-            stats.allocated == allocated_bytes(device),
-            "image_aten_cleanup_unconfirmed"
+            stats.allocated == allocated_bytes(device), "image_aten_cleanup_unconfirmed"
         );
         report("eviction", entry);
         resources_.released(handle);
@@ -693,11 +690,10 @@ public:
                     stop(cancel_);
                     cached_->bank.emplace(
                         name,
-                        resident_source
-                            ? resident_source->cached_->bank.at(name).to(
-                                  device, inventory_.dtype
-                              )
-                            : read_weight(name)
+                        resident_source ? resident_source->cached_->bank.at(name).to(
+                                              device, inventory_.dtype
+                                          )
+                                        : read_weight(name)
                     );
                 }
                 sync();

@@ -149,9 +149,11 @@ void round_trip() {
         (40ULL * 2 * (2 * 1024) + 8ULL * 2 * 2048) * 1024 * sizeof(std::uint16_t)
         + 48ULL * 3 * 6656 * sizeof(float)
         + 2ULL * kadan::inkling_gpu_boundary_bytes(2048)
-        + 24ULL * 1024 * 16 * sizeof(float)
-        + (16ULL * 1024 * 1024);
-    check(model->device_state_bytes() == expected_device_state, "inkling_device_state_bytes");
+        + 24ULL * 1024 * 16 * sizeof(float) + (16ULL * 1024 * 1024);
+    check(
+        model->device_state_bytes() == expected_device_state,
+        "inkling_device_state_bytes"
+    );
     auto state = model->take_state();
     check(state.layers.size() == 48, "inkling_slot_count");
     std::size_t swa_slots = 0, full_slots = 0;
@@ -199,7 +201,8 @@ void round_trip() {
 
 void checkpoint_copy() {
     ModelState state;
-    // Full-attention slot: 9 positions, 2 floats/position -> prefix 8 compacts to 16 floats.
+    // Full-attention slot: 9 positions, 2 floats/position -> prefix 8 compacts to 16
+    // floats.
     state.layers.emplace_back(
         InklingLayerState{{Vec(18, 1.f), Vec(18, 2.f)}, Vec{10.f, 11.f}, false}
     );
@@ -212,8 +215,10 @@ void checkpoint_copy() {
     check(state_memory_bytes(compact) < full_bytes, "compact_reduces_bytes");
     const auto& c_full = std::get<InklingLayerState>(compact.layers[0]);
     check(!c_full.sliding_window, "checkpoint_full_flag");
-    check(c_full.attention.keys.size() == 16 && c_full.attention.values.size() == 16,
-          "checkpoint_full_compact_size");
+    check(
+        c_full.attention.keys.size() == 16 && c_full.attention.values.size() == 16,
+        "checkpoint_full_compact_size"
+    );
     check(c_full.attention.keys[15] == 1.f, "checkpoint_full_key_prefix");
     check(c_full.attention.values[15] == 2.f, "checkpoint_full_value_prefix");
     check(c_full.conv == Vec({10.f, 11.f}), "checkpoint_full_conv");
@@ -264,16 +269,23 @@ void inkling_gpu_geometry_and_scratch() {
     // the 1 GiB LLM scratch envelope.
     const std::size_t decode_scratch = kadan::inkling_gpu_scratch_bytes(1);
     const std::size_t prefill_scratch = kadan::inkling_gpu_scratch_bytes(512);
-    check(decode_scratch > 0 && decode_scratch < prefill_scratch, "inkling_scratch_monotonic");
+    check(
+        decode_scratch > 0 && decode_scratch < prefill_scratch,
+        "inkling_scratch_monotonic"
+    );
     check(prefill_scratch < (512ULL << 20), "inkling_prefill_scratch_bounded");
     // At 65,536 context, FP16 KV mirrors + F32 conv + 2 GPU boundary snapshots
     // + params must stay well below 3 GiB so IQ4_NL (16.4 GiB) fits on 24 GiB.
     const std::size_t bnd_2k = kadan::inkling_gpu_boundary_bytes(2048);
     const std::size_t bnd_65k = kadan::inkling_gpu_boundary_bytes(65536);
-    check(bnd_2k == bnd_65k && bnd_2k % sizeof(float) == 0, "inkling_gpu_boundary_bytes");
+    check(
+        bnd_2k == bnd_65k && bnd_2k % sizeof(float) == 0, "inkling_gpu_boundary_bytes"
+    );
     const std::size_t dev_65k = inkling2_loop_device_state_bytes(65536);
     check(dev_65k < (3ULL << 30), "inkling_65k_device_state_fits_single_24g");
-    check(dev_65k < inkling2_loop_state_bytes(65536), "inkling_fp16_smaller_than_host_f32");
+    check(
+        dev_65k < inkling2_loop_state_bytes(65536), "inkling_fp16_smaller_than_host_f32"
+    );
 }
 }  // namespace
 

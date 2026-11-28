@@ -58,10 +58,12 @@ struct Lease {
 
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
+
     Lease(Lease&& other) noexcept
         : resources(std::exchange(other.resources, nullptr)),
           handle(std::exchange(other.handle, 0)) {
     }
+
     Lease& operator=(Lease&&) = delete;
 };
 
@@ -151,7 +153,8 @@ void layer_norm_rows(
             const double d = double(src[c]) - mean;
             var += d * d;
         }
-        const float inv = static_cast<float>(1.0 / std::sqrt(var / double(width) + eps));
+        const float inv =
+            static_cast<float>(1.0 / std::sqrt(var / double(width) + eps));
         for (std::size_t c = 0; c < width; ++c)
             dst[c] = (src[c] - static_cast<float>(mean)) * inv * weight[c] + bias[c];
     }
@@ -334,7 +337,9 @@ std::string fix_pattern_repeats(
                 while (end_index + k <= s.size() && s.substr(end_index, k) == pattern)
                     end_index += k;
                 out.append(pattern);
-                out.append(fix_pattern_repeats(s.substr(end_index), threshold, max_len));
+                out.append(
+                    fix_pattern_repeats(s.substr(end_index), threshold, max_len)
+                );
                 return out;
             }
         }
@@ -368,10 +373,9 @@ void validate_config(const Qwen3AsrConfig& cfg) {
             && t.num_hidden_layers <= 64 && t.num_attention_heads > 0
             && t.num_key_value_heads > 0
             && t.num_attention_heads % t.num_key_value_heads == 0 && t.head_dim > 0
-            && t.head_dim <= 256 && t.head_dim % 2 == 0
-            && t.max_position_embeddings > 0 && t.rms_norm_eps > 0.0f
-            && std::isfinite(t.rms_norm_eps) && t.rope_theta > 0.0
-            && std::isfinite(t.rope_theta),
+            && t.head_dim <= 256 && t.head_dim % 2 == 0 && t.max_position_embeddings > 0
+            && t.rms_norm_eps > 0.0f && std::isfinite(t.rms_norm_eps)
+            && t.rope_theta > 0.0 && std::isfinite(t.rope_theta),
         "qwen3_asr_text_config"
     );
     need(
@@ -402,8 +406,7 @@ Qwen3AsrConfig read_qwen3_asr_config(
         static_cast<std::size_t>(ac.at("encoder_ffn_dim").integer());
     cfg.audio.encoder_layers =
         static_cast<std::size_t>(ac.at("encoder_layers").integer());
-    cfg.audio.num_mel_bins =
-        static_cast<std::size_t>(ac.at("num_mel_bins").integer());
+    cfg.audio.num_mel_bins = static_cast<std::size_t>(ac.at("num_mel_bins").integer());
     cfg.audio.max_source_positions =
         static_cast<std::size_t>(ac.at("max_source_positions").integer());
     cfg.audio.n_window = static_cast<std::size_t>(ac.at("n_window").integer());
@@ -453,7 +456,9 @@ Qwen3AsrConfig read_qwen3_asr_config(
                 cfg.eos_token_ids.push_back(static_cast<std::uint32_t>(eos->integer()));
             else if (eos->kind == checkpoint::json::Value::Kind::array)
                 for (const auto& id : eos->children)
-                    cfg.eos_token_ids.push_back(static_cast<std::uint32_t>(id.integer()));
+                    cfg.eos_token_ids.push_back(
+                        static_cast<std::uint32_t>(id.integer())
+                    );
         }
     } catch (...) {
         // Default EOS token IDs remain {151645, 151643}.
@@ -476,7 +481,9 @@ std::size_t feat_extract_output_length(std::size_t mel_frames) {
 std::vector<float> sinusoids_position_embedding(
     std::size_t length, std::size_t channels, double max_timescale
 ) {
-    need(channels > 0 && channels % 2 == 0 && max_timescale > 1.0, "qwen3_asr_sinusoid");
+    need(
+        channels > 0 && channels % 2 == 0 && max_timescale > 1.0, "qwen3_asr_sinusoid"
+    );
     const std::size_t half = channels / 2;
     const double log_inc = std::log(max_timescale) / double(half - 1);
     std::vector<double> inv(half);
@@ -498,36 +505,67 @@ std::optional<std::string> normalize_language_hint(std::string_view hint) {
     if (clean.empty() || clean == "auto")
         return std::nullopt;
     static const std::unordered_map<std::string_view, std::string_view> aliases = {
-        {"zh", "Chinese"},       {"chinese", "Chinese"},
-        {"en", "English"},       {"english", "English"},
-        {"yue", "Cantonese"},    {"cantonese", "Cantonese"},
-        {"ar", "Arabic"},        {"arabic", "Arabic"},
-        {"de", "German"},        {"german", "German"},
-        {"fr", "French"},        {"french", "French"},
-        {"es", "Spanish"},       {"spanish", "Spanish"},
-        {"pt", "Portuguese"},    {"portuguese", "Portuguese"},
-        {"id", "Indonesian"},    {"indonesian", "Indonesian"},
-        {"it", "Italian"},       {"italian", "Italian"},
-        {"ko", "Korean"},        {"korean", "Korean"},
-        {"ru", "Russian"},       {"russian", "Russian"},
-        {"th", "Thai"},          {"thai", "Thai"},
-        {"vi", "Vietnamese"},    {"vietnamese", "Vietnamese"},
-        {"ja", "Japanese"},      {"japanese", "Japanese"},
-        {"tr", "Turkish"},       {"turkish", "Turkish"},
-        {"hi", "Hindi"},         {"hindi", "Hindi"},
-        {"ms", "Malay"},         {"malay", "Malay"},
-        {"nl", "Dutch"},         {"dutch", "Dutch"},
-        {"sv", "Swedish"},       {"swedish", "Swedish"},
-        {"da", "Danish"},        {"danish", "Danish"},
-        {"fi", "Finnish"},       {"finnish", "Finnish"},
-        {"pl", "Polish"},        {"polish", "Polish"},
-        {"cs", "Czech"},         {"czech", "Czech"},
-        {"tl", "Filipino"},      {"fil", "Filipino"},      {"filipino", "Filipino"},
-        {"fa", "Persian"},       {"persian", "Persian"},
-        {"el", "Greek"},         {"greek", "Greek"},
-        {"ro", "Romanian"},      {"romanian", "Romanian"},
-        {"hu", "Hungarian"},     {"hungarian", "Hungarian"},
-        {"mk", "Macedonian"},    {"macedonian", "Macedonian"},
+        {"zh", "Chinese"},
+        {"chinese", "Chinese"},
+        {"en", "English"},
+        {"english", "English"},
+        {"yue", "Cantonese"},
+        {"cantonese", "Cantonese"},
+        {"ar", "Arabic"},
+        {"arabic", "Arabic"},
+        {"de", "German"},
+        {"german", "German"},
+        {"fr", "French"},
+        {"french", "French"},
+        {"es", "Spanish"},
+        {"spanish", "Spanish"},
+        {"pt", "Portuguese"},
+        {"portuguese", "Portuguese"},
+        {"id", "Indonesian"},
+        {"indonesian", "Indonesian"},
+        {"it", "Italian"},
+        {"italian", "Italian"},
+        {"ko", "Korean"},
+        {"korean", "Korean"},
+        {"ru", "Russian"},
+        {"russian", "Russian"},
+        {"th", "Thai"},
+        {"thai", "Thai"},
+        {"vi", "Vietnamese"},
+        {"vietnamese", "Vietnamese"},
+        {"ja", "Japanese"},
+        {"japanese", "Japanese"},
+        {"tr", "Turkish"},
+        {"turkish", "Turkish"},
+        {"hi", "Hindi"},
+        {"hindi", "Hindi"},
+        {"ms", "Malay"},
+        {"malay", "Malay"},
+        {"nl", "Dutch"},
+        {"dutch", "Dutch"},
+        {"sv", "Swedish"},
+        {"swedish", "Swedish"},
+        {"da", "Danish"},
+        {"danish", "Danish"},
+        {"fi", "Finnish"},
+        {"finnish", "Finnish"},
+        {"pl", "Polish"},
+        {"polish", "Polish"},
+        {"cs", "Czech"},
+        {"czech", "Czech"},
+        {"tl", "Filipino"},
+        {"fil", "Filipino"},
+        {"filipino", "Filipino"},
+        {"fa", "Persian"},
+        {"persian", "Persian"},
+        {"el", "Greek"},
+        {"greek", "Greek"},
+        {"ro", "Romanian"},
+        {"romanian", "Romanian"},
+        {"hu", "Hungarian"},
+        {"hungarian", "Hungarian"},
+        {"mk", "Macedonian"},
+        {"macedonian", "Macedonian"},
     };
     const auto it = aliases.find(clean);
     if (it == aliases.end())
@@ -542,9 +580,8 @@ std::string detect_and_fix_repetitions(std::string_view text, std::size_t thresh
     return fix_pattern_repeats(chars_fixed, threshold);
 }
 
-Qwen3AsrResult parse_asr_output(
-    std::string_view raw, std::string_view forced_language
-) {
+Qwen3AsrResult
+parse_asr_output(std::string_view raw, std::string_view forced_language) {
     auto cleaned = trim(raw);
     if (cleaned.empty())
         return {"", std::string(forced_language)};
@@ -654,7 +691,8 @@ struct Qwen3Asr::Impl {
         const std::size_t rows = h_out * w_out;
         const std::size_t cols = c_in * 9;
         need(
-            input.size() == c_in * h_in * w_in && output.size() == c_out * h_out * w_out,
+            input.size() == c_in * h_in * w_in
+                && output.size() == c_out * h_out * w_out,
             "qwen3_asr_conv_shape"
         );
         FloatBuffer im2col(*resources, rows * cols);
@@ -714,8 +752,7 @@ struct Qwen3Asr::Impl {
         );
         const std::size_t chunk_cap = a.n_window * 2;  // 100
         const std::size_t num_chunks = (mel_frames + chunk_cap - 1) / chunk_cap;
-        const std::size_t max_chunk_len =
-            num_chunks > 1 ? chunk_cap : mel_frames;
+        const std::size_t max_chunk_len = num_chunks > 1 ? chunk_cap : mel_frames;
         const std::size_t t1 = (max_chunk_len + 1) / 2;
         const std::size_t t2 = (t1 + 1) / 2;
         const std::size_t max_t3 = (t2 + 1) / 2;
@@ -737,8 +774,7 @@ struct Qwen3Asr::Impl {
         for (std::size_t b = 0; b < num_chunks; ++b) {
             check_cancel(cancel);
             const std::size_t src_start = b * chunk_cap;
-            const std::size_t chunk_len =
-                std::min(chunk_cap, mel_frames - src_start);
+            const std::size_t chunk_len = std::min(chunk_cap, mel_frames - src_start);
             const std::size_t valid_t3 = feat_extract_output_length(chunk_len);
             std::fill(chunk_in.values.begin(), chunk_in.values.end(), 0.0f);
             for (std::size_t m = 0; m < a.num_mel_bins; ++m) {
@@ -784,8 +820,7 @@ struct Qwen3Asr::Impl {
                 float* dst = perm.values.data() + t * cf;
                 for (std::size_t c = 0; c < a.downsample_hidden_size; ++c)
                     for (std::size_t f = 0; f < f3; ++f)
-                        dst[c * f3 + f] =
-                            c3.values[(c * f3 + f) * max_t3 + t];
+                        dst[c * f3 + f] = c3.values[(c * f3 + f) * max_t3 + t];
             }
             project(
                 "thinker.audio_tower.conv_out.weight",
@@ -830,22 +865,56 @@ struct Qwen3Asr::Impl {
             check_cancel(cancel);
             if (progress)
                 progress("encode", layer + 1);
-            const std::string p =
-                "thinker.audio_tower.layers." + std::to_string(layer);
+            const std::string p = "thinker.audio_tower.layers." + std::to_string(layer);
             {
-                const auto w = read_vec(p + ".self_attn_layer_norm.weight", a.d_model, cancel);
-                const auto b = read_vec(p + ".self_attn_layer_norm.bias", a.d_model, cancel);
+                const auto w =
+                    read_vec(p + ".self_attn_layer_norm.weight", a.d_model, cancel);
+                const auto b =
+                    read_vec(p + ".self_attn_layer_norm.bias", a.d_model, cancel);
                 layer_norm_rows(
-                    hidden.cspan(), w, b, total_tokens, a.d_model, layer_norm_eps, norm.span()
+                    hidden.cspan(),
+                    w,
+                    b,
+                    total_tokens,
+                    a.d_model,
+                    layer_norm_eps,
+                    norm.span()
                 );
             }
             {
-                const auto qb = read_vec(p + ".self_attn.q_proj.bias", a.d_model, cancel);
-                const auto kb = read_vec(p + ".self_attn.k_proj.bias", a.d_model, cancel);
-                const auto vb = read_vec(p + ".self_attn.v_proj.bias", a.d_model, cancel);
-                project(p + ".self_attn.q_proj.weight", qb, norm.cspan(), a.d_model, a.d_model, q.span(), cancel);
-                project(p + ".self_attn.k_proj.weight", kb, norm.cspan(), a.d_model, a.d_model, k.span(), cancel);
-                project(p + ".self_attn.v_proj.weight", vb, norm.cspan(), a.d_model, a.d_model, v.span(), cancel);
+                const auto qb =
+                    read_vec(p + ".self_attn.q_proj.bias", a.d_model, cancel);
+                const auto kb =
+                    read_vec(p + ".self_attn.k_proj.bias", a.d_model, cancel);
+                const auto vb =
+                    read_vec(p + ".self_attn.v_proj.bias", a.d_model, cancel);
+                project(
+                    p + ".self_attn.q_proj.weight",
+                    qb,
+                    norm.cspan(),
+                    a.d_model,
+                    a.d_model,
+                    q.span(),
+                    cancel
+                );
+                project(
+                    p + ".self_attn.k_proj.weight",
+                    kb,
+                    norm.cspan(),
+                    a.d_model,
+                    a.d_model,
+                    k.span(),
+                    cancel
+                );
+                project(
+                    p + ".self_attn.v_proj.weight",
+                    vb,
+                    norm.cspan(),
+                    a.d_model,
+                    a.d_model,
+                    v.span(),
+                    cancel
+                );
             }
             for (std::size_t w = 0; w + 1 < cu_seqlens.size(); ++w) {
                 const std::size_t start = cu_seqlens[w];
@@ -878,49 +947,100 @@ struct Qwen3Asr::Impl {
                 }
             }
             {
-                const auto ob = read_vec(p + ".self_attn.out_proj.bias", a.d_model, cancel);
-                project(p + ".self_attn.out_proj.weight", ob, attn.cspan(), a.d_model, a.d_model, norm.span(), cancel);
+                const auto ob =
+                    read_vec(p + ".self_attn.out_proj.bias", a.d_model, cancel);
+                project(
+                    p + ".self_attn.out_proj.weight",
+                    ob,
+                    attn.cspan(),
+                    a.d_model,
+                    a.d_model,
+                    norm.span(),
+                    cancel
+                );
             }
             add_residual(hidden.span(), norm.cspan());
 
             {
-                const auto w = read_vec(p + ".final_layer_norm.weight", a.d_model, cancel);
-                const auto b = read_vec(p + ".final_layer_norm.bias", a.d_model, cancel);
+                const auto w =
+                    read_vec(p + ".final_layer_norm.weight", a.d_model, cancel);
+                const auto b =
+                    read_vec(p + ".final_layer_norm.bias", a.d_model, cancel);
                 layer_norm_rows(
-                    hidden.cspan(), w, b, total_tokens, a.d_model, layer_norm_eps, norm.span()
+                    hidden.cspan(),
+                    w,
+                    b,
+                    total_tokens,
+                    a.d_model,
+                    layer_norm_eps,
+                    norm.span()
                 );
             }
             {
                 const auto b1 = read_vec(p + ".fc1.bias", a.encoder_ffn_dim, cancel);
-                project(p + ".fc1.weight", b1, norm.cspan(), a.d_model, a.encoder_ffn_dim, ffn.span(), cancel);
+                project(
+                    p + ".fc1.weight",
+                    b1,
+                    norm.cspan(),
+                    a.d_model,
+                    a.encoder_ffn_dim,
+                    ffn.span(),
+                    cancel
+                );
             }
             for (float& val : ffn.values)
                 val = gelu_exact(val);
             {
                 const auto b2 = read_vec(p + ".fc2.bias", a.d_model, cancel);
-                project(p + ".fc2.weight", b2, ffn.cspan(), a.encoder_ffn_dim, a.d_model, norm.span(), cancel);
+                project(
+                    p + ".fc2.weight",
+                    b2,
+                    ffn.cspan(),
+                    a.encoder_ffn_dim,
+                    a.d_model,
+                    norm.span(),
+                    cancel
+                );
             }
             add_residual(hidden.span(), norm.cspan());
         }
 
         // ln_post -> proj1 -> GELU -> proj2 -> [total_tokens, output_dim]
         {
-            const auto w = read_vec("thinker.audio_tower.ln_post.weight", a.d_model, cancel);
-            const auto b = read_vec("thinker.audio_tower.ln_post.bias", a.d_model, cancel);
+            const auto w =
+                read_vec("thinker.audio_tower.ln_post.weight", a.d_model, cancel);
+            const auto b =
+                read_vec("thinker.audio_tower.ln_post.bias", a.d_model, cancel);
             layer_norm_rows(
-                hidden.cspan(), w, b, total_tokens, a.d_model, layer_norm_eps, norm.span()
+                hidden.cspan(),
+                w,
+                b,
+                total_tokens,
+                a.d_model,
+                layer_norm_eps,
+                norm.span()
             );
         }
         {
-            const auto b1 = read_vec("thinker.audio_tower.proj1.bias", a.d_model, cancel);
-            project("thinker.audio_tower.proj1.weight", b1, norm.cspan(), a.d_model, a.d_model, hidden.span(), cancel);
+            const auto b1 =
+                read_vec("thinker.audio_tower.proj1.bias", a.d_model, cancel);
+            project(
+                "thinker.audio_tower.proj1.weight",
+                b1,
+                norm.cspan(),
+                a.d_model,
+                a.d_model,
+                hidden.span(),
+                cancel
+            );
         }
         for (float& val : hidden.values)
             val = gelu_exact(val);
 
         FloatBuffer audio_embeds(*resources, total_tokens * a.output_dim);
         {
-            const auto b2 = read_vec("thinker.audio_tower.proj2.bias", a.output_dim, cancel);
+            const auto b2 =
+                read_vec("thinker.audio_tower.proj2.bias", a.output_dim, cancel);
             project(
                 "thinker.audio_tower.proj2.weight",
                 b2,
@@ -938,7 +1058,9 @@ struct Qwen3Asr::Impl {
         std::uint32_t token, std::span<float> dst, const std::atomic_bool& cancel
     ) const {
         const auto h = config.text.hidden_size;
-        need(token < config.text.vocab_size && dst.size() == h, "qwen3_asr_embed_token");
+        need(
+            token < config.text.vocab_size && dst.size() == h, "qwen3_asr_embed_token"
+        );
         const auto& shard = shard_for("thinker.model.embed_tokens.weight");
         shard.read_float_tensor(
             "thinker.model.embed_tokens.weight", std::size_t(token) * h, dst, cancel
@@ -991,14 +1113,16 @@ void Qwen3Asr::load(const char* root, const std::atomic_bool& cancel) {
                 root, "model.safetensors.index.json", 4 * 1024 * 1024, budget
             );
             const auto& wm = index.at("weight_map");
-            need(wm.kind == checkpoint::json::Value::Kind::object, "qwen3_asr_weight_map");
+            need(
+                wm.kind == checkpoint::json::Value::Kind::object, "qwen3_asr_weight_map"
+            );
             std::map<std::string, bool> unique;
             for (const auto& child : wm.children)
                 unique[std::string(child.string())] = true;
             for (const auto& [name, _] : unique)
                 shard_names.push_back(name);
         } catch (...) {
-            shard_names.push_back("model.safetensors");
+            shard_names.emplace_back("model.safetensors");
         }
         need(!shard_names.empty(), "qwen3_asr_no_shards");
 
@@ -1007,9 +1131,8 @@ void Qwen3Asr::load(const char* root, const std::atomic_bool& cancel) {
         Bytes total_weight_bytes = 0;
         for (std::size_t s = 0; s < shard_names.size(); ++s) {
             check_cancel(cancel);
-            auto shard = std::make_unique<checkpoint::Shard>(
-                root, shard_names[s], budget
-            );
+            auto shard =
+                std::make_unique<checkpoint::Shard>(root, shard_names[s], budget);
             for (std::size_t i = 0; i < shard->tensor_count(); ++i) {
                 const auto info = shard->tensor_at(i);
                 need(
@@ -1034,15 +1157,25 @@ void Qwen3Asr::load(const char* root, const std::atomic_bool& cancel) {
         };
         const auto& a = cfg.audio;
         const auto& t = cfg.text;
-        const std::size_t f_after =
-            (((a.num_mel_bins + 1) / 2 + 1) / 2 + 1) / 2;
-        expect_tensor("thinker.audio_tower.conv2d1.weight", {a.downsample_hidden_size, 1, 3, 3});
+        const std::size_t f_after = (((a.num_mel_bins + 1) / 2 + 1) / 2 + 1) / 2;
+        expect_tensor(
+            "thinker.audio_tower.conv2d1.weight", {a.downsample_hidden_size, 1, 3, 3}
+        );
         expect_tensor("thinker.audio_tower.conv2d1.bias", {a.downsample_hidden_size});
-        expect_tensor("thinker.audio_tower.conv2d2.weight", {a.downsample_hidden_size, a.downsample_hidden_size, 3, 3});
+        expect_tensor(
+            "thinker.audio_tower.conv2d2.weight",
+            {a.downsample_hidden_size, a.downsample_hidden_size, 3, 3}
+        );
         expect_tensor("thinker.audio_tower.conv2d2.bias", {a.downsample_hidden_size});
-        expect_tensor("thinker.audio_tower.conv2d3.weight", {a.downsample_hidden_size, a.downsample_hidden_size, 3, 3});
+        expect_tensor(
+            "thinker.audio_tower.conv2d3.weight",
+            {a.downsample_hidden_size, a.downsample_hidden_size, 3, 3}
+        );
         expect_tensor("thinker.audio_tower.conv2d3.bias", {a.downsample_hidden_size});
-        expect_tensor("thinker.audio_tower.conv_out.weight", {a.d_model, a.downsample_hidden_size * f_after});
+        expect_tensor(
+            "thinker.audio_tower.conv_out.weight",
+            {a.d_model, a.downsample_hidden_size * f_after}
+        );
         for (std::size_t l = 0; l < a.encoder_layers; ++l) {
             const std::string p = "thinker.audio_tower.layers." + std::to_string(l);
             expect_tensor(p + ".self_attn_layer_norm.weight", {a.d_model});
@@ -1069,7 +1202,9 @@ void Qwen3Asr::load(const char* root, const std::atomic_bool& cancel) {
         expect_tensor("thinker.audio_tower.proj2.weight", {a.output_dim, a.d_model});
         expect_tensor("thinker.audio_tower.proj2.bias", {a.output_dim});
 
-        expect_tensor("thinker.model.embed_tokens.weight", {t.vocab_size, t.hidden_size});
+        expect_tensor(
+            "thinker.model.embed_tokens.weight", {t.vocab_size, t.hidden_size}
+        );
         expect_tensor("thinker.lm_head.weight", {t.vocab_size, t.hidden_size});
         expect_tensor("thinker.model.norm.weight", {t.hidden_size});
         const std::size_t q_dim = t.num_attention_heads * t.head_dim;
@@ -1084,13 +1219,18 @@ void Qwen3Asr::load(const char* root, const std::atomic_bool& cancel) {
             expect_tensor(p + ".self_attn.o_proj.weight", {t.hidden_size, q_dim});
             expect_tensor(p + ".self_attn.q_norm.weight", {t.head_dim});
             expect_tensor(p + ".self_attn.k_norm.weight", {t.head_dim});
-            expect_tensor(p + ".mlp.gate_proj.weight", {t.intermediate_size, t.hidden_size});
-            expect_tensor(p + ".mlp.up_proj.weight", {t.intermediate_size, t.hidden_size});
-            expect_tensor(p + ".mlp.down_proj.weight", {t.hidden_size, t.intermediate_size});
+            expect_tensor(
+                p + ".mlp.gate_proj.weight", {t.intermediate_size, t.hidden_size}
+            );
+            expect_tensor(
+                p + ".mlp.up_proj.weight", {t.intermediate_size, t.hidden_size}
+            );
+            expect_tensor(
+                p + ".mlp.down_proj.weight", {t.hidden_size, t.intermediate_size}
+            );
         }
 
-        auto pos_emb =
-            sinusoids_position_embedding(a.max_source_positions, a.d_model);
+        auto pos_emb = sinusoids_position_embedding(a.max_source_positions, a.d_model);
         std::vector<float> inv_freq(t.head_dim / 2);
         math::inverse_frequencies(t.rope_theta, inv_freq);
 
@@ -1207,9 +1347,8 @@ Qwen3AsrResult Qwen3Asr::transcribe(
     FloatBuffer hidden(*impl_->resources, prompt_len * t.hidden_size);
     for (std::size_t i = 0; i < prompt_len; ++i) {
         check_cancel(cancel);
-        auto dst = std::span<float>(
-            hidden.values.data() + i * t.hidden_size, t.hidden_size
-        );
+        auto dst =
+            std::span<float>(hidden.values.data() + i * t.hidden_size, t.hidden_size);
         if (i >= audio_start_idx && i < audio_start_idx + audio_tokens) {
             std::copy_n(
                 audio_embeds.values.data() + (i - audio_start_idx) * t.hidden_size,
@@ -1246,14 +1385,18 @@ Qwen3AsrResult Qwen3Asr::transcribe(
         auto k_span = std::span<float>(k_buf.values.data(), rows * kv_dim);
         auto v_span = std::span<float>(v_buf.values.data(), rows * kv_dim);
         auto a_span = std::span<float>(attn_buf.values.data(), rows * q_dim);
-        auto g_span = std::span<float>(gate_buf.values.data(), rows * t.intermediate_size);
-        auto u_span = std::span<float>(up_buf.values.data(), rows * t.intermediate_size);
+        auto g_span =
+            std::span<float>(gate_buf.values.data(), rows * t.intermediate_size);
+        auto u_span =
+            std::span<float>(up_buf.values.data(), rows * t.intermediate_size);
 
         for (std::size_t l = 0; l < t.num_hidden_layers; ++l) {
             check_cancel(cancel);
             const std::string p = "thinker.model.layers." + std::to_string(l);
             {
-                const auto w = impl_->read_vec(p + ".input_layernorm.weight", t.hidden_size, cancel);
+                const auto w = impl_->read_vec(
+                    p + ".input_layernorm.weight", t.hidden_size, cancel
+                );
                 math::rms_norm(
                     {rows, t.hidden_size, t.rms_norm_eps, math::NormScale::direct},
                     h_span,
@@ -1261,21 +1404,53 @@ Qwen3AsrResult Qwen3Asr::transcribe(
                     n_span
                 );
             }
-            impl_->project(p + ".self_attn.q_proj.weight", {}, n_span, t.hidden_size, q_dim, q_span, cancel);
-            impl_->project(p + ".self_attn.k_proj.weight", {}, n_span, t.hidden_size, kv_dim, k_span, cancel);
-            impl_->project(p + ".self_attn.v_proj.weight", {}, n_span, t.hidden_size, kv_dim, v_span, cancel);
+            impl_->project(
+                p + ".self_attn.q_proj.weight",
+                {},
+                n_span,
+                t.hidden_size,
+                q_dim,
+                q_span,
+                cancel
+            );
+            impl_->project(
+                p + ".self_attn.k_proj.weight",
+                {},
+                n_span,
+                t.hidden_size,
+                kv_dim,
+                k_span,
+                cancel
+            );
+            impl_->project(
+                p + ".self_attn.v_proj.weight",
+                {},
+                n_span,
+                t.hidden_size,
+                kv_dim,
+                v_span,
+                cancel
+            );
 
             {
-                const auto qw = impl_->read_vec(p + ".self_attn.q_norm.weight", t.head_dim, cancel);
-                const auto kw = impl_->read_vec(p + ".self_attn.k_norm.weight", t.head_dim, cancel);
+                const auto qw =
+                    impl_->read_vec(p + ".self_attn.q_norm.weight", t.head_dim, cancel);
+                const auto kw =
+                    impl_->read_vec(p + ".self_attn.k_norm.weight", t.head_dim, cancel);
                 math::rms_norm(
-                    {rows * t.num_attention_heads, t.head_dim, t.rms_norm_eps, math::NormScale::direct},
+                    {rows * t.num_attention_heads,
+                     t.head_dim,
+                     t.rms_norm_eps,
+                     math::NormScale::direct},
                     q_span,
                     qw,
                     q_span
                 );
                 math::rms_norm(
-                    {rows * t.num_key_value_heads, t.head_dim, t.rms_norm_eps, math::NormScale::direct},
+                    {rows * t.num_key_value_heads,
+                     t.head_dim,
+                     t.rms_norm_eps,
+                     math::NormScale::direct},
                     k_span,
                     kw,
                     k_span
@@ -1325,11 +1500,21 @@ Qwen3AsrResult Qwen3Asr::transcribe(
                 );
             }
 
-            impl_->project(p + ".self_attn.o_proj.weight", {}, a_span, q_dim, t.hidden_size, n_span, cancel);
+            impl_->project(
+                p + ".self_attn.o_proj.weight",
+                {},
+                a_span,
+                q_dim,
+                t.hidden_size,
+                n_span,
+                cancel
+            );
             add_residual(h_span, n_span);
 
             {
-                const auto w = impl_->read_vec(p + ".post_attention_layernorm.weight", t.hidden_size, cancel);
+                const auto w = impl_->read_vec(
+                    p + ".post_attention_layernorm.weight", t.hidden_size, cancel
+                );
                 math::rms_norm(
                     {rows, t.hidden_size, t.rms_norm_eps, math::NormScale::direct},
                     h_span,
@@ -1337,10 +1522,34 @@ Qwen3AsrResult Qwen3Asr::transcribe(
                     n_span
                 );
             }
-            impl_->project(p + ".mlp.gate_proj.weight", {}, n_span, t.hidden_size, t.intermediate_size, g_span, cancel);
-            impl_->project(p + ".mlp.up_proj.weight", {}, n_span, t.hidden_size, t.intermediate_size, u_span, cancel);
+            impl_->project(
+                p + ".mlp.gate_proj.weight",
+                {},
+                n_span,
+                t.hidden_size,
+                t.intermediate_size,
+                g_span,
+                cancel
+            );
+            impl_->project(
+                p + ".mlp.up_proj.weight",
+                {},
+                n_span,
+                t.hidden_size,
+                t.intermediate_size,
+                u_span,
+                cancel
+            );
             math::gate(math::Gate::silu, g_span, u_span, g_span);
-            impl_->project(p + ".mlp.down_proj.weight", {}, g_span, t.intermediate_size, t.hidden_size, n_span, cancel);
+            impl_->project(
+                p + ".mlp.down_proj.weight",
+                {},
+                g_span,
+                t.intermediate_size,
+                t.hidden_size,
+                n_span,
+                cancel
+            );
             add_residual(h_span, n_span);
         }
 
@@ -1350,7 +1559,8 @@ Qwen3AsrResult Qwen3Asr::transcribe(
         );
         auto last_norm = std::span<float>(n_span.data(), t.hidden_size);
         {
-            const auto w = impl_->read_vec("thinker.model.norm.weight", t.hidden_size, cancel);
+            const auto w =
+                impl_->read_vec("thinker.model.norm.weight", t.hidden_size, cancel);
             math::rms_norm(
                 {1, t.hidden_size, t.rms_norm_eps, math::NormScale::direct},
                 last_in,

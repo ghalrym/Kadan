@@ -302,12 +302,13 @@ public:
 
     // Inkling 2 causal attention over a mirrored KV cache with relative-position
     // bias, learned virtual sink logits, and optional sliding-window ring buffer.
-    // When window == 0 (full attention), past_keys/past_values hold [>= position + rows,
-    // kv_heads * dim] with the current chunk already written at position..position+rows.
-    // When window > 0 (sliding window), past_keys/past_values hold the host ring
-    // [window, kv_heads * dim] indexed by pos % window BEFORE committing new_keys/new_values,
-    // and new_keys/new_values hold the [rows, kv_heads * dim] entries for position..position+rows.
-    // False precedes any output write and leaves the caller's host path responsible.
+    // When window == 0 (full attention), past_keys/past_values hold [>= position +
+    // rows, kv_heads * dim] with the current chunk already written at
+    // position..position+rows. When window > 0 (sliding window), past_keys/past_values
+    // hold the host ring [window, kv_heads * dim] indexed by pos % window BEFORE
+    // committing new_keys/new_values, and new_keys/new_values hold the [rows, kv_heads
+    // * dim] entries for position..position+rows. False precedes any output write and
+    // leaves the caller's host path responsible.
     struct InklingAttention {
         std::uint64_t layer = 0;
         std::uint64_t rel_layer = 0;

@@ -99,8 +99,7 @@ void Generator::validate(const ImageRequest& request) {
         need(
             extra.width >= 32 && extra.height >= 32 && extra.width <= 3072
                 && extra.height <= 3072 && extra.width % 32 == 0
-                && extra.height % 32 == 0
-                && extra.width * extra.height >= 65536
+                && extra.height % 32 == 0 && extra.width * extra.height >= 65536
                 && extra.width * extra.height <= 4608 * 1024
                 && extra.pixels.size() == extra.width * extra.height * 4,
             "image_reference_bounds"

@@ -107,7 +107,8 @@ inline void restore_compact_state(
     std::size_t positions,
     std::size_t context
 ) {
-    if (!context || positions > context || compact.layers.size() != target.layers.size())
+    if (!context || positions > context
+        || compact.layers.size() != target.layers.size())
         throw std::runtime_error("gguf_text_checkpoint_layers");
     const auto restore_leading = [&](const std::vector<float>& src,
                                      std::vector<float>& dst) {
@@ -132,7 +133,8 @@ inline void restore_compact_state(
                         throw std::runtime_error("gguf_text_checkpoint_shape");
                     if (src.sliding_window) {
                         if (src.attention.keys.size() != dst.attention.keys.size()
-                            || src.attention.values.size() != dst.attention.values.size())
+                            || src.attention.values.size()
+                                   != dst.attention.values.size())
                             throw std::runtime_error("gguf_text_checkpoint_shape");
                         std::copy(
                             src.attention.keys.begin(),

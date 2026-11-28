@@ -1000,7 +1000,9 @@ def test_run_draft_streams_ephemerally_and_clears_on_delivery(tmp_path):
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         assert (
-            client.post("/api/agents", json={"key": "alpha", "name": "Alpha"}).status_code
+            client.post(
+                "/api/agents", json={"key": "alpha", "name": "Alpha"}
+            ).status_code
             == 201
         )
         conv = client.post(
@@ -1069,9 +1071,7 @@ def test_run_draft_streams_ephemerally_and_clears_on_delivery(tmp_path):
             ).status_code
             == 409
         )
-        listed = client.get(
-            f"/api/agents/alpha/resources/{conv['id']}/runs"
-        ).json()
+        listed = client.get(f"/api/agents/alpha/resources/{conv['id']}/runs").json()
         assert listed[0]["draft"] == "Hello "
         assert listed[0]["version"] == claimed["version"]
         # Delivering the final message clears the ephemeral draft.
@@ -1087,8 +1087,5 @@ def test_run_draft_streams_ephemerally_and_clears_on_delivery(tmp_path):
             ).status_code
             == 200
         )
-        listed = client.get(
-            f"/api/agents/alpha/resources/{conv['id']}/runs"
-        ).json()
+        listed = client.get(f"/api/agents/alpha/resources/{conv['id']}/runs").json()
         assert listed[0]["draft"] is None
-

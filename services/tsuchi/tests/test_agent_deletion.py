@@ -84,9 +84,7 @@ def _seed_agent(client: TestClient, key: str, name: str, worker_id: str) -> dict
         },
     )
     assert imported_pet.status_code == 201
-    selected = client.put(
-        f"/api/agents/{key}/pet", json={"pet_id": imported_pet_id}
-    )
+    selected = client.put(f"/api/agents/{key}/pet", json={"pet_id": imported_pet_id})
     assert selected.status_code == 200
 
     generated_pet = client.post(
@@ -466,7 +464,9 @@ def test_delete_agent_clears_in_memory_run_draft_on_recreation(client):
         ).status_code
         == 200
     )
-    assert test_client.get(f"/api/agents/kadan/runs/{run2['id']}").json()["draft"] is None
+    assert (
+        test_client.get(f"/api/agents/kadan/runs/{run2['id']}").json()["draft"] is None
+    )
 
 
 def test_file_storage_delete_agent_leaves_disk_untouched_on_repository_error(tmp_path):

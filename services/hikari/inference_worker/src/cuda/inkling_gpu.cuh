@@ -48,6 +48,7 @@ struct alignas(4) Q8Block {
     float d;
     std::int32_t qs[8];  // 32 signed int8 packed as 8 int32 for __dp4a
 };
+
 static_assert(sizeof(Q8Block) == 36);
 
 struct StepParams {
@@ -82,7 +83,8 @@ inline std::size_t soa_qs_row_bytes(std::size_t in, WeightKind kind) {
     return (in / 32u) * (kind == kWKindIQ4_NL ? 16u : 32u);
 }
 
-inline std::size_t soa_scales_offset(std::size_t rows, std::size_t in, WeightKind kind) {
+inline std::size_t
+soa_scales_offset(std::size_t rows, std::size_t in, WeightKind kind) {
     if (kind == kWKindF32)
         return 0;
     return rows * soa_qs_row_bytes(in, kind);
@@ -220,7 +222,8 @@ __global__ void inkling_repack_soa_validate_kernel(
             unsigned(p[6]) | (unsigned(p[7]) << 16)
         );
     } else {
-        // Q8_0: 2B half scale + 32B signed int8 qs -> 32B-aligned qs + contiguous half scales
+        // Q8_0: 2B half scale + 32B signed int8 qs -> 32B-aligned qs + contiguous half
+        // scales
         const unsigned char* blk = src + i * 34;
         const unsigned short bits = *reinterpret_cast<const unsigned short*>(blk);
         const __half h = __ushort_as_half(bits);
@@ -260,8 +263,8 @@ __global__ void inkling_fp16_to_f32_kernel(
         dst[i] = __half2float(src[i]);
 }
 
-// Dequantizes SoA packed weights [out, in] into __half [out, in] for FP16 Tensor Core GEMM.
-// One warp (32 lanes) per 32-element quant block -> 8 blocks per 256-thread CTA.
+// Dequantizes SoA packed weights [out, in] into __half [out, in] for FP16 Tensor Core
+// GEMM. One warp (32 lanes) per 32-element quant block -> 8 blocks per 256-thread CTA.
 template <int Kind>
 __global__ void inkling_dequant_fp16_kernel(
     const unsigned char* __restrict__ qs,
@@ -320,9 +323,8 @@ __global__ void inkling_quantize_q8_kernel(
     if (lane == 0u)
         dst[blk_idx].d = d;
     if ((lane & 3u) == 0u) {
-        const std::int32_t packed = static_cast<std::int32_t>(
-            byte_val | (b1 << 8) | (b2 << 16) | (b3 << 24)
-        );
+        const std::int32_t packed =
+            static_cast<std::int32_t>(byte_val | (b1 << 8) | (b2 << 16) | (b3 << 24));
         dst[blk_idx].qs[lane >> 2] = packed;
     }
 }
@@ -344,12 +346,12 @@ __device__ inline float load_iq4nl_soa_quarter(
     const unsigned b2 = (p >> 16) & 0xffu;
     const unsigned b3 = p >> 24;
     w_lo = static_cast<int32_t>(
-        iq4nl_u8(b0 & 15u) | (iq4nl_u8(b1 & 15u) << 8)
-        | (iq4nl_u8(b2 & 15u) << 16) | (iq4nl_u8(b3 & 15u) << 24)
+        iq4nl_u8(b0 & 15u) | (iq4nl_u8(b1 & 15u) << 8) | (iq4nl_u8(b2 & 15u) << 16)
+        | (iq4nl_u8(b3 & 15u) << 24)
     );
     w_hi = static_cast<int32_t>(
-        iq4nl_u8(b0 >> 4) | (iq4nl_u8(b1 >> 4) << 8)
-        | (iq4nl_u8(b2 >> 4) << 16) | (iq4nl_u8(b3 >> 4) << 24)
+        iq4nl_u8(b0 >> 4) | (iq4nl_u8(b1 >> 4) << 8) | (iq4nl_u8(b2 >> 4) << 16)
+        | (iq4nl_u8(b3 >> 4) << 24)
     );
     return d;
 }
@@ -372,9 +374,8 @@ __device__ inline float load_q8_0_soa_quarter(
 }
 
 // Cooperatively loads `n_blocks` Q8Blocks into shared memory (9 int32/block).
-__device__ inline void load_q8_shared(
-    const Q8Block* __restrict__ src, Q8Block* dst, unsigned n_blocks
-) {
+__device__ inline void
+load_q8_shared(const Q8Block* __restrict__ src, Q8Block* dst, unsigned n_blocks) {
     const auto* s = reinterpret_cast<const std::int32_t*>(src);
     auto* d = reinterpret_cast<std::int32_t*>(dst);
     const unsigned total_words = n_blocks * (sizeof(Q8Block) / sizeof(std::int32_t));
@@ -438,8 +439,9 @@ __global__ void inkling_matvec_kernel(
         const unsigned grp = lane >> 2;  // 0..7
         const unsigned sub = lane & 3u;  // 0..3
         const __half* sc_row = scales + std::size_t(col) * n_blocks;
-        const Q8Block* x_src =
-            (MaxRows == 1 && n_blocks <= 144u) ? static_cast<const Q8Block*>(s_x) : x_q8;
+        const Q8Block* x_src = (MaxRows == 1 && n_blocks <= 144u)
+                                   ? static_cast<const Q8Block*>(s_x)
+                                   : x_q8;
         for (unsigned b = grp; b < n_blocks; b += 8u) {
             int32_t w0, w1;
             const float wd = (Kind == kWKindIQ4_NL)
@@ -534,7 +536,8 @@ __global__ void inkling_fused_decode_proj_kernel(FusedDecodeProjArgs args) {
         const unsigned grp = lane >> 2;
         const unsigned sub = lane & 3u;
         const __half* sc_row = e.scales + std::size_t(col) * n_blocks;
-        const Q8Block* x_src = (n_blocks <= 144u) ? static_cast<const Q8Block*>(s_x) : args.x_q8;
+        const Q8Block* x_src =
+            (n_blocks <= 144u) ? static_cast<const Q8Block*>(s_x) : args.x_q8;
         for (unsigned b = grp; b < n_blocks; b += 8u) {
             int32_t w0, w1;
             const float wd = load_iq4nl_soa_quarter(wrow, sc_row, b, sub, w0, w1);
@@ -547,7 +550,8 @@ __global__ void inkling_fused_decode_proj_kernel(FusedDecodeProjArgs args) {
         const unsigned grp = lane >> 2;
         const unsigned sub = lane & 3u;
         const __half* sc_row = e.scales + std::size_t(col) * n_blocks;
-        const Q8Block* x_src = (n_blocks <= 144u) ? static_cast<const Q8Block*>(s_x) : args.x_q8;
+        const Q8Block* x_src =
+            (n_blocks <= 144u) ? static_cast<const Q8Block*>(s_x) : args.x_q8;
         for (unsigned b = grp; b < n_blocks; b += 8u) {
             int32_t w0, w1;
             const float wd = load_q8_0_soa_quarter(wrow, sc_row, b, sub, w0, w1);
@@ -924,7 +928,8 @@ __global__ void inkling_ctrl_blend_norm_kernel(
         const unsigned idx = t + j * 256u;
         const float gain = tanhf(g[base + idx]);
         const float forget = tanhf(f[base + idx]);
-        const float blended = (1.0f - forget) * src[base + idx] + gain * msg[base + idx];
+        const float blended =
+            (1.0f - forget) * src[base + idx] + gain * msg[base + idx];
         v[j] = blended;
         sq = fmaf(blended, blended, sq);
     }
@@ -936,14 +941,16 @@ __global__ void inkling_ctrl_blend_norm_kernel(
     }
 }
 
-// Single-row causal short convolution (+ optional residual add) + in-place history update.
+// Single-row causal short convolution (+ optional residual add) + in-place history
+// update.
 __global__ void inkling_shortconv_single_kernel(
     const float* __restrict__ cur,
     const float* __restrict__ w0,
     const float* __restrict__ w1,
     const float* __restrict__ w2,
     const float* __restrict__ w3,
-    const float* __restrict__ dynamic_taps,  // null for static; [8, 4] for full-attn K/V
+    const float* __restrict__ dynamic_taps,  // null for static; [8, 4] for full-attn
+                                             // K/V
     const float* __restrict__ residual,      // optional residual add on store
     float* __restrict__ conv_state,          // [channels, 3]
     float* __restrict__ out,
@@ -1028,10 +1035,9 @@ __global__ void inkling_shortconv_commit_kernel(
         return;
     float* hist = conv_state + std::size_t(c) * 3;
     const float h1 = hist[1], h2 = hist[2];
-    const float n0 =
-        rows >= 3u ? cur[std::size_t(rows - 3u) * channels + c] : (rows == 2u ? h2 : h1);
-    const float n1 =
-        rows >= 2u ? cur[std::size_t(rows - 2u) * channels + c] : h2;
+    const float n0 = rows >= 3u ? cur[std::size_t(rows - 3u) * channels + c]
+                                : (rows == 2u ? h2 : h1);
+    const float n1 = rows >= 2u ? cur[std::size_t(rows - 2u) * channels + c] : h2;
     const float n2 = cur[std::size_t(rows - 1u) * channels + c];
     hist[0] = n0;
     hist[1] = n1;
@@ -1066,7 +1072,9 @@ __global__ void inkling_qkvr_prep_kv_store_kernel(
     const unsigned pos = (step_params ? step_params->position : base_position) + row;
     const float tau =
         is_swa ? 1.0f
-               : (1.0f + kLogScaleAlpha * logf(fmaxf(1.0f, float(pos + 1u) * (1.0f / kLogScaleFloor))));
+               : (1.0f
+                  + kLogScaleAlpha
+                        * logf(fmaxf(1.0f, float(pos + 1u) * (1.0f / kLogScaleFloor))));
 
     if (task < 24u) {
         const unsigned h = task;
@@ -1113,7 +1121,8 @@ __global__ void inkling_qkvr_prep_kv_store_kernel(
     }
 }
 
-// FP16 KV Inkling attention stage 1 (supports dynamic device `step_params` for CUDA Graph).
+// FP16 KV Inkling attention stage 1 (supports dynamic device `step_params` for CUDA
+// Graph).
 __global__ void inkling_res_attention_kernel(
     const float* __restrict__ q,
     const float* __restrict__ rel_q,
@@ -1141,7 +1150,8 @@ __global__ void inkling_res_attention_kernel(
     const unsigned visible = pos_q - pos_k_min + 1u;
     const unsigned begin = segment * seg_len;
     float* out =
-        partial + ((std::size_t(row) * G::n_heads + head) * gridDim.z + segment) * (dim + 2u);
+        partial
+        + ((std::size_t(row) * G::n_heads + head) * gridDim.z + segment) * (dim + 2u);
     if (begin >= visible) {
         if (threadIdx.x == 0u) {
             out[0] = -INFINITY;
@@ -1156,7 +1166,8 @@ __global__ void inkling_res_attention_kernel(
     const unsigned kv = head / (G::n_heads / G::n_kv_heads);
     const std::size_t width = G::n_embd_k_gqa;
     if (threadIdx.x < dim)
-        query[threadIdx.x] = q[(std::size_t(row) * G::n_heads + head) * dim + threadIdx.x];
+        query[threadIdx.x] =
+            q[(std::size_t(row) * G::n_heads + head) * dim + threadIdx.x];
     if (threadIdx.x < G::n_rel)
         rel_query[threadIdx.x] =
             rel_q[(std::size_t(row) * G::n_heads + head) * G::n_rel + threadIdx.x];
@@ -1167,8 +1178,8 @@ __global__ void inkling_res_attention_kernel(
         const unsigned t = first + warp;
         if (t < end) {
             const unsigned pos_k = pos_k_min + t;
-            const unsigned slot_k =
-                ring_mask ? (pos_k & ring_mask) : (ring_cap ? (pos_k % ring_cap) : pos_k);
+            const unsigned slot_k = ring_mask ? (pos_k & ring_mask)
+                                              : (ring_cap ? (pos_k % ring_cap) : pos_k);
             const __half* key =
                 keys + std::size_t(slot_k) * width + std::size_t(kv) * dim;
             float dot = 0.0f;
@@ -1206,12 +1217,13 @@ __global__ void inkling_res_attention_kernel(
             for (unsigned w = 0; w < warps && first + w < end; ++w)
                 total += expf(scores[w] - tile);
         }
-        // Both 128-thread halves accumulate even/odd keys in parallel (2x value bandwidth!).
+        // Both 128-thread halves accumulate even/odd keys in parallel (2x value
+        // bandwidth!).
         for (unsigned w = val_half; w < warps && first + w < end; w += 2u) {
             const float p = expf(scores[w] - tile);
             const unsigned pos_k = pos_k_min + first + w;
-            const unsigned slot_k =
-                ring_mask ? (pos_k & ring_mask) : (ring_cap ? (pos_k % ring_cap) : pos_k);
+            const unsigned slot_k = ring_mask ? (pos_k & ring_mask)
+                                              : (ring_cap ? (pos_k % ring_cap) : pos_k);
             const __half* value =
                 values + std::size_t(slot_k) * width + std::size_t(kv) * dim;
             acc = fmaf(p, __half2float(value[val_d]), acc);
@@ -1246,8 +1258,7 @@ __global__ void inkling_res_attention_combine_gated_kernel(
     const unsigned d = threadIdx.x;  // 0..127
     const unsigned position = step_params ? step_params->position : base_position;
     const unsigned pos_q = position + row;
-    const unsigned visible =
-        (window && pos_q + 1u > window) ? window : (pos_q + 1u);
+    const unsigned visible = (window && pos_q + 1u > window) ? window : (pos_q + 1u);
     const unsigned active_segs = min(max_segments, (visible + 255u) / 256u);
 
     const float* in =
@@ -1380,9 +1391,10 @@ __global__ void inkling_moe_decode_gate_up_situ_kernel(
         const __half* sc_up = sc_base + std::size_t(col + G::n_ff_exp) * n_blocks;
         for (unsigned b = grp; b < n_blocks; b += 8u) {
             int32_t wg0, wg1, wu0, wu1;
-            const float dg = (Kind == kWKindIQ4_NL)
-                                 ? load_iq4nl_soa_quarter(w_gate, sc_gate, b, sub, wg0, wg1)
-                                 : load_q8_0_soa_quarter(w_gate, sc_gate, b, sub, wg0, wg1);
+            const float dg =
+                (Kind == kWKindIQ4_NL)
+                    ? load_iq4nl_soa_quarter(w_gate, sc_gate, b, sub, wg0, wg1)
+                    : load_q8_0_soa_quarter(w_gate, sc_gate, b, sub, wg0, wg1);
             const float du = (Kind == kWKindIQ4_NL)
                                  ? load_iq4nl_soa_quarter(w_up, sc_up, b, sub, wu0, wu1)
                                  : load_q8_0_soa_quarter(w_up, sc_up, b, sub, wu0, wu1);
@@ -1410,17 +1422,17 @@ __global__ void inkling_moe_decode_gate_up_situ_kernel(
         act_out[std::size_t(k) * G::n_ff_exp + col] = situ_act(g_sum, u_sum);
 }
 
-// Fused decode (rows == 1) deterministic MoE down + weighted reduce across all 8 experts:
-// Grid: ceil(2304/4)=576 blocks, Block: 128 threads (4 warps = 4 cols),
-// 4 lanes/block coalesced LDG.32/LDG.64 + shared act_q8 (8 * 36 blocks = 10.37 KB).
+// Fused decode (rows == 1) deterministic MoE down + weighted reduce across all 8
+// experts: Grid: ceil(2304/4)=576 blocks, Block: 128 threads (4 warps = 4 cols), 4
+// lanes/block coalesced LDG.32/LDG.64 + shared act_q8 (8 * 36 blocks = 10.37 KB).
 template <int Kind>
 __global__ void inkling_moe_decode_down_reduce_kernel(
-    const unsigned* __restrict__ experts,    // [8]
-    const float* __restrict__ exp_weights,   // [8]
+    const unsigned* __restrict__ experts,   // [8]
+    const float* __restrict__ exp_weights,  // [8]
     const unsigned char* const* __restrict__ down_ptrs,
-    const Q8Block* __restrict__ act_q8,      // [8, 1152/32=36]
-    const float* __restrict__ act_f32,       // [8, 1152]
-    float* __restrict__ moe_out,             // [2304]
+    const Q8Block* __restrict__ act_q8,  // [8, 1152/32=36]
+    const float* __restrict__ act_f32,   // [8, 1152]
+    float* __restrict__ moe_out,         // [2304]
     std::size_t qs_row_bytes,
     std::size_t scales_offset
 ) {
@@ -1455,13 +1467,15 @@ __global__ void inkling_moe_decode_down_reduce_kernel(
             }
         } else {
             const __half* sc_row =
-                reinterpret_cast<const __half*>(w_base + scales_offset) + std::size_t(col) * n_blocks;
+                reinterpret_cast<const __half*>(w_base + scales_offset)
+                + std::size_t(col) * n_blocks;
             const Q8Block* xk = s_act + std::size_t(k) * n_blocks;
             for (unsigned b = grp; b < n_blocks; b += 8u) {
                 int32_t w0, w1;
-                const float wd = (Kind == kWKindIQ4_NL)
-                                     ? load_iq4nl_soa_quarter(wrow, sc_row, b, sub, w0, w1)
-                                     : load_q8_0_soa_quarter(wrow, sc_row, b, sub, w0, w1);
+                const float wd =
+                    (Kind == kWKindIQ4_NL)
+                        ? load_iq4nl_soa_quarter(wrow, sc_row, b, sub, w0, w1)
+                        : load_q8_0_soa_quarter(wrow, sc_row, b, sub, w0, w1);
                 const Q8Block& xb = xk[b];
                 int32_t acc;
                 if constexpr (Kind == kWKindIQ4_NL) {
@@ -1490,9 +1504,9 @@ __global__ void inkling_moe_decode_down_reduce_kernel(
 __global__ void inkling_moe_bucket_gpu_kernel(
     const unsigned* __restrict__ row_experts,  // [rows * 8]
     unsigned total_slots,
-    unsigned* __restrict__ exp_offsets,        // [129]
-    unsigned* __restrict__ exp_token_idx,      // [rows * 8]
-    unsigned* __restrict__ exp_slot_for_rk     // [rows * 8]
+    unsigned* __restrict__ exp_offsets,     // [129]
+    unsigned* __restrict__ exp_token_idx,   // [rows * 8]
+    unsigned* __restrict__ exp_slot_for_rk  // [rows * 8]
 ) {
     static_assert(G::n_experts == 128 && G::n_experts_used == 8);
     __shared__ unsigned s_count[G::n_experts];
@@ -1534,9 +1548,9 @@ __global__ void inkling_moe_prefill_gate_up_situ_kernel(
     const unsigned* __restrict__ exp_offsets,    // [129]
     const unsigned* __restrict__ exp_token_idx,  // [total_slots]
     const unsigned char* const* __restrict__ gate_up_ptrs,
-    const Q8Block* __restrict__ ffn_q8,          // [rows, 72]
-    const float* __restrict__ ffn_f32,           // [rows, 2304]
-    float* __restrict__ act_out,                 // [total_slots, 1152]
+    const Q8Block* __restrict__ ffn_q8,  // [rows, 72]
+    const float* __restrict__ ffn_f32,   // [rows, 2304]
+    float* __restrict__ act_out,         // [total_slots, 1152]
     std::size_t qs_row_bytes,
     std::size_t scales_offset
 ) {
@@ -1562,14 +1576,13 @@ __global__ void inkling_moe_prefill_gate_up_situ_kernel(
     const unsigned char* w_gate = w_base + std::size_t(col) * qs_row_bytes;
     const unsigned char* w_up = w_base + std::size_t(col + G::n_ff_exp) * qs_row_bytes;
     const __half* sc_gate =
-        (Kind == kWKindF32)
-            ? nullptr
-            : (reinterpret_cast<const __half*>(w_base + scales_offset) + std::size_t(col) * n_blocks);
-    const __half* sc_up =
-        (Kind == kWKindF32)
-            ? nullptr
-            : (reinterpret_cast<const __half*>(w_base + scales_offset)
-               + std::size_t(col + G::n_ff_exp) * n_blocks);
+        (Kind == kWKindF32) ? nullptr
+                            : (reinterpret_cast<const __half*>(w_base + scales_offset)
+                               + std::size_t(col) * n_blocks);
+    const __half* sc_up = (Kind == kWKindF32)
+                              ? nullptr
+                              : (reinterpret_cast<const __half*>(w_base + scales_offset)
+                                 + std::size_t(col + G::n_ff_exp) * n_blocks);
 
     for (unsigned r0 = 0u; r0 < m; r0 += kTileM) {
         const unsigned tile_rows = min(kTileM, m - r0);
@@ -1618,12 +1631,14 @@ __global__ void inkling_moe_prefill_gate_up_situ_kernel(
 
                 const unsigned b = b_base + grp;
                 int32_t wg0, wg1, wu0, wu1;
-                const float dg = (Kind == kWKindIQ4_NL)
-                                     ? load_iq4nl_soa_quarter(w_gate, sc_gate, b, sub, wg0, wg1)
-                                     : load_q8_0_soa_quarter(w_gate, sc_gate, b, sub, wg0, wg1);
-                const float du = (Kind == kWKindIQ4_NL)
-                                     ? load_iq4nl_soa_quarter(w_up, sc_up, b, sub, wu0, wu1)
-                                     : load_q8_0_soa_quarter(w_up, sc_up, b, sub, wu0, wu1);
+                const float dg =
+                    (Kind == kWKindIQ4_NL)
+                        ? load_iq4nl_soa_quarter(w_gate, sc_gate, b, sub, wg0, wg1)
+                        : load_q8_0_soa_quarter(w_gate, sc_gate, b, sub, wg0, wg1);
+                const float du =
+                    (Kind == kWKindIQ4_NL)
+                        ? load_iq4nl_soa_quarter(w_up, sc_up, b, sub, wu0, wu1)
+                        : load_q8_0_soa_quarter(w_up, sc_up, b, sub, wu0, wu1);
 
                 if (tile_rows == kTileM) {
 #pragma unroll
@@ -1671,7 +1686,8 @@ __global__ void inkling_moe_prefill_gate_up_situ_kernel(
                 us += __shfl_down_sync(0xffffffffu, us, sh);
             }
             if (lane == 0u)
-                act_out[std::size_t(off + r0 + r) * G::n_ff_exp + col] = situ_act(gs, us);
+                act_out[std::size_t(off + r0 + r) * G::n_ff_exp + col] =
+                    situ_act(gs, us);
         }
         __syncthreads();
     }
@@ -1685,9 +1701,9 @@ template <int Kind>
 __global__ void inkling_moe_prefill_down_kernel(
     const unsigned* __restrict__ exp_offsets,  // [129]
     const unsigned char* const* __restrict__ down_ptrs,
-    const Q8Block* __restrict__ act_q8,        // [total_slots, 36]
-    const float* __restrict__ act_f32,         // [total_slots, 1152]
-    float* __restrict__ down_out,              // [total_slots, 2304]
+    const Q8Block* __restrict__ act_q8,  // [total_slots, 36]
+    const float* __restrict__ act_f32,   // [total_slots, 1152]
+    float* __restrict__ down_out,        // [total_slots, 2304]
     std::size_t qs_row_bytes,
     std::size_t scales_offset
 ) {
@@ -1711,9 +1727,9 @@ __global__ void inkling_moe_prefill_down_kernel(
     const unsigned char* w_base = down_ptrs[e];
     const unsigned char* wrow = w_base + std::size_t(col) * qs_row_bytes;
     const __half* sc_row =
-        (Kind == kWKindF32)
-            ? nullptr
-            : (reinterpret_cast<const __half*>(w_base + scales_offset) + std::size_t(col) * n_blocks);
+        (Kind == kWKindF32) ? nullptr
+                            : (reinterpret_cast<const __half*>(w_base + scales_offset)
+                               + std::size_t(col) * n_blocks);
 
     for (unsigned r0 = 0u; r0 < m; r0 += kTileM) {
         const unsigned tile_rows = min(kTileM, m - r0);
@@ -1744,17 +1760,18 @@ __global__ void inkling_moe_prefill_down_kernel(
                     const unsigned lr = idx >> 3;
                     const unsigned lkb = idx & 7u;
                     if (b_base + lkb < n_blocks)
-                        s_x[idx] =
-                            act_q8[std::size_t(off + r0 + lr) * n_blocks + b_base + lkb];
+                        s_x[idx] = act_q8
+                            [std::size_t(off + r0 + lr) * n_blocks + b_base + lkb];
                 }
                 __syncthreads();
 
                 const unsigned b = b_base + grp;
                 if (b < n_blocks) {
                     int32_t w0, w1;
-                    const float wd = (Kind == kWKindIQ4_NL)
-                                         ? load_iq4nl_soa_quarter(wrow, sc_row, b, sub, w0, w1)
-                                         : load_q8_0_soa_quarter(wrow, sc_row, b, sub, w0, w1);
+                    const float wd =
+                        (Kind == kWKindIQ4_NL)
+                            ? load_iq4nl_soa_quarter(wrow, sc_row, b, sub, w0, w1)
+                            : load_q8_0_soa_quarter(wrow, sc_row, b, sub, w0, w1);
                     if (tile_rows == kTileM) {
 #pragma unroll
                         for (unsigned r = 0u; r < kTileM; ++r) {
@@ -1799,12 +1816,13 @@ __global__ void inkling_moe_prefill_down_kernel(
     }
 }
 
-// Prefill MoE scatter: weighted sum of each token's 8 expert outputs into moe_out[rows, 2304].
+// Prefill MoE scatter: weighted sum of each token's 8 expert outputs into moe_out[rows,
+// 2304].
 __global__ void inkling_moe_scatter_kernel(
-    const float* __restrict__ down_out,       // [rows*8, 2304]
-    const unsigned* __restrict__ slot_for_rk, // [rows, 8]
-    const float* __restrict__ row_weights,    // [rows, 8]
-    float* __restrict__ moe_out               // [rows, 2304]
+    const float* __restrict__ down_out,        // [rows*8, 2304]
+    const unsigned* __restrict__ slot_for_rk,  // [rows, 8]
+    const float* __restrict__ row_weights,     // [rows, 8]
+    float* __restrict__ moe_out                // [rows, 2304]
 ) {
     const unsigned row = blockIdx.x;
     const unsigned t = threadIdx.x;
@@ -1840,23 +1858,18 @@ inline std::optional<WeightKind> to_weight_kind(std::optional<gguf::Encoding> en
     return std::nullopt;
 }
 
-inline void launch_dequant_fp16(
-    const MatrixRef& m, __half* dst, cudaStream_t stream
-) {
+inline void launch_dequant_fp16(const MatrixRef& m, __half* dst, cudaStream_t stream) {
     const std::size_t total_blocks = (std::size_t(m.out) * m.in) / 32u;
     const unsigned grid = unsigned((total_blocks + 7u) / 8u);
     if (m.kind == kWKindF32)
-        inkling_dequant_fp16_kernel<kWKindF32><<<grid, 256, 0, stream>>>(
-            m.qs, m.scales, dst, total_blocks
-        );
+        inkling_dequant_fp16_kernel<kWKindF32>
+            <<<grid, 256, 0, stream>>>(m.qs, m.scales, dst, total_blocks);
     else if (m.kind == kWKindQ8_0)
-        inkling_dequant_fp16_kernel<kWKindQ8_0><<<grid, 256, 0, stream>>>(
-            m.qs, m.scales, dst, total_blocks
-        );
+        inkling_dequant_fp16_kernel<kWKindQ8_0>
+            <<<grid, 256, 0, stream>>>(m.qs, m.scales, dst, total_blocks);
     else
-        inkling_dequant_fp16_kernel<kWKindIQ4_NL><<<grid, 256, 0, stream>>>(
-            m.qs, m.scales, dst, total_blocks
-        );
+        inkling_dequant_fp16_kernel<kWKindIQ4_NL>
+            <<<grid, 256, 0, stream>>>(m.qs, m.scales, dst, total_blocks);
     checked(cudaGetLastError());
 }
 
@@ -1958,7 +1971,7 @@ struct ScratchViews {
     float* ctrl_g = nullptr;
     float* ctrl_f = nullptr;
     float* router_logits = nullptr;
-    float* moe_in = nullptr;       // also reused as down_out
+    float* moe_in = nullptr;  // also reused as down_out
     __half* moe_in_fp16 = nullptr;
     float* gate_up_out = nullptr;
     float* act_out = nullptr;
@@ -1980,7 +1993,8 @@ struct ScratchViews {
     ArgmaxResult* argmax_out = nullptr;   // [1]
     std::size_t total_bytes = 0;
 
-    static ScratchViews plan(std::size_t rows, CudaDeviceOperations& arena, bool bind_ptrs) {
+    static ScratchViews
+    plan(std::size_t rows, CudaDeviceOperations& arena, bool bind_ptrs) {
         ScratchViews v{};
         Layout l;
         const std::size_t expert_rows = rows * G::n_experts_used;
@@ -2087,12 +2101,8 @@ public:
         std::function<void(DeviceWorkspace&, const std::atomic_bool&)>
     )>;
 
-    InklingGpuRunner(
-        StateRunner run_on_state,
-        kadan::InklingGpuModelDesc desc
-    )
-        : run_on_state_(std::move(run_on_state)),
-          desc_(std::move(desc)),
+    InklingGpuRunner(StateRunner run_on_state, kadan::InklingGpuModelDesc desc)
+        : run_on_state_(std::move(run_on_state)), desc_(std::move(desc)),
           active_variant_id_(desc_.initial_variant_id) {
         // Copy small host-side F32 parameter spans so desc_ remains self-contained
         // if re-uploaded after release_scratch(false) / release_devices().
@@ -2106,22 +2116,46 @@ public:
             dst.has_attn_res = src.has_attn_res;
             dst.has_exp_bias = src.has_exp_bias;
             dst.attn_norm.assign(src.attn_norm.begin(), src.attn_norm.end());
-            dst.attn_q_inp_norm.assign(src.attn_q_inp_norm.begin(), src.attn_q_inp_norm.end());
-            dst.attn_k_inp_norm.assign(src.attn_k_inp_norm.begin(), src.attn_k_inp_norm.end());
-            dst.attn_v_inp_norm.assign(src.attn_v_inp_norm.begin(), src.attn_v_inp_norm.end());
+            dst.attn_q_inp_norm.assign(
+                src.attn_q_inp_norm.begin(), src.attn_q_inp_norm.end()
+            );
+            dst.attn_k_inp_norm.assign(
+                src.attn_k_inp_norm.begin(), src.attn_k_inp_norm.end()
+            );
+            dst.attn_v_inp_norm.assign(
+                src.attn_v_inp_norm.begin(), src.attn_v_inp_norm.end()
+            );
             dst.attn_q_clip.assign(src.attn_q_clip.begin(), src.attn_q_clip.end());
-            dst.attn_rel_bias.assign(src.attn_rel_bias.begin(), src.attn_rel_bias.end());
-            dst.attn_rel_clip.assign(src.attn_rel_clip.begin(), src.attn_rel_clip.end());
+            dst.attn_rel_bias.assign(
+                src.attn_rel_bias.begin(), src.attn_rel_bias.end()
+            );
+            dst.attn_rel_clip.assign(
+                src.attn_rel_clip.begin(), src.attn_rel_clip.end()
+            );
             for (std::size_t k = 0; k < G::n_conv; ++k) {
-                dst.attn_k_conv[k].assign(src.attn_k_conv[k].begin(), src.attn_k_conv[k].end());
-                dst.attn_v_conv[k].assign(src.attn_v_conv[k].begin(), src.attn_v_conv[k].end());
-                dst.attn_post_conv[k].assign(src.attn_post_conv[k].begin(), src.attn_post_conv[k].end());
-                dst.ffn_post_conv[k].assign(src.ffn_post_conv[k].begin(), src.ffn_post_conv[k].end());
+                dst.attn_k_conv[k].assign(
+                    src.attn_k_conv[k].begin(), src.attn_k_conv[k].end()
+                );
+                dst.attn_v_conv[k].assign(
+                    src.attn_v_conv[k].begin(), src.attn_v_conv[k].end()
+                );
+                dst.attn_post_conv[k].assign(
+                    src.attn_post_conv[k].begin(), src.attn_post_conv[k].end()
+                );
+                dst.ffn_post_conv[k].assign(
+                    src.ffn_post_conv[k].begin(), src.ffn_post_conv[k].end()
+                );
             }
-            dst.attn_res_query.assign(src.attn_res_query.begin(), src.attn_res_query.end());
-            dst.ffn_res_query.assign(src.ffn_res_query.begin(), src.ffn_res_query.end());
+            dst.attn_res_query.assign(
+                src.attn_res_query.begin(), src.attn_res_query.end()
+            );
+            dst.ffn_res_query.assign(
+                src.ffn_res_query.begin(), src.ffn_res_query.end()
+            );
             dst.ffn_norm.assign(src.ffn_norm.begin(), src.ffn_norm.end());
-            dst.ffn_exp_probs_b.assign(src.ffn_exp_probs_b.begin(), src.ffn_exp_probs_b.end());
+            dst.ffn_exp_probs_b.assign(
+                src.ffn_exp_probs_b.begin(), src.ffn_exp_probs_b.end()
+            );
         }
         host_loops_.resize(G::loop_core_len);
         for (std::size_t i = 0; i < G::loop_core_len; ++i) {
@@ -2135,14 +2169,10 @@ public:
     ~InklingGpuRunner() override {
         try {
             std::atomic_bool no_cancel{false};
-            run_on_state_(
-                no_cancel,
-                [&](DeviceWorkspace& ws, const std::atomic_bool&) {
-                    auto& arena =
-                        static_cast<CudaDeviceOperations&>(ws.operations());
-                    arena.release_variant_slabs();
-                }
-            );
+            run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
+                auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+                arena.release_variant_slabs();
+            });
         } catch (...) {
         }
     }
@@ -2150,14 +2180,22 @@ public:
     // Validates formats and eagerly admits all weights + small params on GPU.
     // Returns false if the GPU cannot hold the full model (clean Strata fallback).
     bool initialize(const std::atomic_bool& cancel) {
-        if (desc_.layers.size() != G::n_phys || desc_.loop_layers.size() != G::loop_core_len)
+        if (desc_.layers.size() != G::n_phys
+            || desc_.loop_layers.size() != G::loop_core_len)
             return false;
         if (!to_weight_kind(desc_.output_weight.encoding))
             return false;
         for (std::size_t i = 0; i < G::n_phys; ++i) {
             const auto& l = desc_.layers[i];
             for (const auto* m :
-                 {&l.wq, &l.wk, &l.wv, &l.wo, &l.wgate, &l.wrel, &l.wsink, &l.wffn_router})
+                 {&l.wq,
+                  &l.wk,
+                  &l.wv,
+                  &l.wo,
+                  &l.wgate,
+                  &l.wrel,
+                  &l.wsink,
+                  &l.wffn_router})
                 if (!to_weight_kind(m->encoding))
                     return false;
             if (!l.is_swa) {
@@ -2185,12 +2223,9 @@ public:
             }
         }
         bool ok = false;
-        run_on_state_(
-            cancel,
-            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
-                ok = ensure_weights_and_params(ws, cancel, failed);
-            }
-        );
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            ok = ensure_weights_and_params(ws, cancel, failed);
+        });
         return ok;
     }
 
@@ -2198,24 +2233,20 @@ public:
         for (auto& b : gpu_boundaries_)
             b = {};
         std::atomic_bool no_cancel{false};
-        run_on_state_(
-            no_cancel,
-            [&](DeviceWorkspace& ws, const std::atomic_bool&) {
-                auto& arena =
-                    static_cast<CudaDeviceOperations&>(ws.operations());
-                arena.invalidate_inkling_graph();
-                if (auto it = arena.recurrent.find(kInklingConvKey);
-                    it != arena.recurrent.end() && it->second.data) {
-                    checked(cudaMemset(
-                        it->second.data, 0, it->second.floats * sizeof(float)
-                    ));
-                }
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    if (auto it = arena.mirrors.find(s); it != arena.mirrors.end())
-                        it->second.valid = 0;
-                }
+        run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            arena.invalidate_inkling_graph();
+            if (auto it = arena.recurrent.find(kInklingConvKey);
+                it != arena.recurrent.end() && it->second.data) {
+                checked(
+                    cudaMemset(it->second.data, 0, it->second.floats * sizeof(float))
+                );
             }
-        );
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                if (auto it = arena.mirrors.find(s); it != arena.mirrors.end())
+                    it->second.valid = 0;
+            }
+        });
     }
 
     void save_boundary(
@@ -2227,99 +2258,97 @@ public:
         if (slot_idx >= G::n_gpu_boundary_slots || !valid_tokens
             || variant_id != active_variant_id_)
             return;
-        const std::size_t conv_floats = G::n_slots * G::n_conv_hist * G::n_conv_channels;
-        const std::size_t boundary_bytes = kadan::inkling_gpu_boundary_bytes(desc_.context);
+        const std::size_t conv_floats =
+            G::n_slots * G::n_conv_hist * G::n_conv_channels;
+        const std::size_t boundary_bytes =
+            kadan::inkling_gpu_boundary_bytes(desc_.context);
         const std::size_t boundary_floats = boundary_bytes / sizeof(float);
         const std::size_t swa_win = std::min(desc_.context, G::n_swa_window);
         const std::size_t ring_cap = 2 * swa_win;
-        const std::size_t win_start = valid_tokens > swa_win ? valid_tokens - swa_win : 0;
+        const std::size_t win_start =
+            valid_tokens > swa_win ? valid_tokens - swa_win : 0;
         const std::size_t count = valid_tokens - win_start;
         const std::size_t src_start = win_start % ring_cap;
         const std::size_t part1 = std::min(count, ring_cap - src_start);
         const std::size_t part2 = count - part1;
 
-        run_on_state_(
-            cancel,
-            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
-                stop(cancel, failed);
-                auto& arena =
-                    static_cast<CudaDeviceOperations&>(ws.operations());
-                const auto conv_it = arena.recurrent.find(kInklingConvKey);
-                if (conv_it == arena.recurrent.end() || !conv_it->second.data) {
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            stop(cancel, failed);
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            const auto conv_it = arena.recurrent.find(kInklingConvKey);
+            if (conv_it == arena.recurrent.end() || !conv_it->second.data) {
+                gpu_boundaries_[slot_idx] = {};
+                return;
+            }
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                if (!G::is_swa_phys(G::slot_phys(s)))
+                    continue;
+                const auto mit = arena.mirrors.find(s);
+                if (mit == arena.mirrors.end() || !mit->second.data) {
                     gpu_boundaries_[slot_idx] = {};
                     return;
                 }
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    if (!G::is_swa_phys(G::slot_phys(s)))
-                        continue;
-                    const auto mit = arena.mirrors.find(s);
-                    if (mit == arena.mirrors.end() || !mit->second.data) {
-                        gpu_boundaries_[slot_idx] = {};
-                        return;
-                    }
-                }
-                auto* rec = arena.recurrent_state(
-                    kInklingBoundaryKeyBase + slot_idx, boundary_floats, false
-                );
-                if (!rec || !rec->data) {
-                    gpu_boundaries_[slot_idx] = {};
-                    return;
-                }
-                cudaStream_t stream = arena.ensure_inkling_stream();
+            }
+            auto* rec = arena.recurrent_state(
+                kInklingBoundaryKeyBase + slot_idx, boundary_floats, false
+            );
+            if (!rec || !rec->data) {
+                gpu_boundaries_[slot_idx] = {};
+                return;
+            }
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            checked(cudaMemcpyAsync(
+                rec->data,
+                conv_it->second.data,
+                conv_floats * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            ));
+            auto* swa_dst = reinterpret_cast<__half*>(rec->data + conv_floats);
+            const std::size_t row_bytes = G::n_embd_k_gqa * sizeof(__half);
+            std::size_t swa_idx = 0;
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                if (!G::is_swa_phys(G::slot_phys(s)))
+                    continue;
+                const auto& m = arena.mirrors.at(s);
+                const auto* m_keys = reinterpret_cast<const __half*>(m.data);
+                const auto* m_vals = m_keys + m.capacity * G::n_embd_k_gqa;
+                __half* dst_k = swa_dst + (swa_idx * 2) * swa_win * G::n_embd_k_gqa;
+                __half* dst_v = dst_k + swa_win * G::n_embd_k_gqa;
                 checked(cudaMemcpyAsync(
-                    rec->data,
-                    conv_it->second.data,
-                    conv_floats * sizeof(float),
+                    dst_k,
+                    m_keys + src_start * G::n_embd_k_gqa,
+                    part1 * row_bytes,
                     cudaMemcpyDeviceToDevice,
                     stream
                 ));
-                auto* swa_dst = reinterpret_cast<__half*>(rec->data + conv_floats);
-                const std::size_t row_bytes = G::n_embd_k_gqa * sizeof(__half);
-                std::size_t swa_idx = 0;
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    if (!G::is_swa_phys(G::slot_phys(s)))
-                        continue;
-                    const auto& m = arena.mirrors.at(s);
-                    const auto* m_keys = reinterpret_cast<const __half*>(m.data);
-                    const auto* m_vals = m_keys + m.capacity * G::n_embd_k_gqa;
-                    __half* dst_k =
-                        swa_dst + (swa_idx * 2) * swa_win * G::n_embd_k_gqa;
-                    __half* dst_v = dst_k + swa_win * G::n_embd_k_gqa;
+                checked(cudaMemcpyAsync(
+                    dst_v,
+                    m_vals + src_start * G::n_embd_k_gqa,
+                    part1 * row_bytes,
+                    cudaMemcpyDeviceToDevice,
+                    stream
+                ));
+                if (part2 > 0) {
                     checked(cudaMemcpyAsync(
-                        dst_k,
-                        m_keys + src_start * G::n_embd_k_gqa,
-                        part1 * row_bytes,
+                        dst_k + part1 * G::n_embd_k_gqa,
+                        m_keys,
+                        part2 * row_bytes,
                         cudaMemcpyDeviceToDevice,
                         stream
                     ));
                     checked(cudaMemcpyAsync(
-                        dst_v,
-                        m_vals + src_start * G::n_embd_k_gqa,
-                        part1 * row_bytes,
+                        dst_v + part1 * G::n_embd_k_gqa,
+                        m_vals,
+                        part2 * row_bytes,
                         cudaMemcpyDeviceToDevice,
                         stream
                     ));
-                    if (part2 > 0) {
-                        checked(cudaMemcpyAsync(
-                            dst_k + part1 * G::n_embd_k_gqa,
-                            m_keys,
-                            part2 * row_bytes,
-                            cudaMemcpyDeviceToDevice,
-                            stream
-                        ));
-                        checked(cudaMemcpyAsync(
-                            dst_v + part1 * G::n_embd_k_gqa,
-                            m_vals,
-                            part2 * row_bytes,
-                            cudaMemcpyDeviceToDevice,
-                            stream
-                        ));
-                    }
-                    ++swa_idx;
                 }
-                gpu_boundaries_[slot_idx] = {true, valid_tokens, variant_id};
+                ++swa_idx;
             }
-        );
+            gpu_boundaries_[slot_idx] = {true, valid_tokens, variant_id};
+        });
     }
 
     bool restore_boundary(
@@ -2336,8 +2365,10 @@ public:
             || active_variant_id_ != variant_id)
             return false;
 
-        const std::size_t conv_floats = G::n_slots * G::n_conv_hist * G::n_conv_channels;
-        const std::size_t boundary_bytes = kadan::inkling_gpu_boundary_bytes(desc_.context);
+        const std::size_t conv_floats =
+            G::n_slots * G::n_conv_hist * G::n_conv_channels;
+        const std::size_t boundary_bytes =
+            kadan::inkling_gpu_boundary_bytes(desc_.context);
         const std::size_t boundary_floats = boundary_bytes / sizeof(float);
         const std::size_t swa_win = std::min(desc_.context, G::n_swa_window);
         const std::size_t ring_cap = 2 * swa_win;
@@ -2349,100 +2380,96 @@ public:
         const std::size_t part2 = count - part1;
 
         bool restored = false;
-        run_on_state_(
-            cancel,
-            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
-                stop(cancel, failed);
-                auto& arena =
-                    static_cast<CudaDeviceOperations&>(ws.operations());
-                const auto bnd_it =
-                    arena.recurrent.find(kInklingBoundaryKeyBase + slot_idx);
-                const auto conv_it = arena.recurrent.find(kInklingConvKey);
-                if (bnd_it == arena.recurrent.end() || !bnd_it->second.data
-                    || bnd_it->second.floats != boundary_floats
-                    || conv_it == arena.recurrent.end() || !conv_it->second.data) {
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            stop(cancel, failed);
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            const auto bnd_it =
+                arena.recurrent.find(kInklingBoundaryKeyBase + slot_idx);
+            const auto conv_it = arena.recurrent.find(kInklingConvKey);
+            if (bnd_it == arena.recurrent.end() || !bnd_it->second.data
+                || bnd_it->second.floats != boundary_floats
+                || conv_it == arena.recurrent.end() || !conv_it->second.data) {
+                gpu_boundaries_[slot_idx] = {};
+                return;
+            }
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                const auto mit = arena.mirrors.find(s);
+                if (mit == arena.mirrors.end() || !mit->second.data) {
                     gpu_boundaries_[slot_idx] = {};
                     return;
                 }
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    const auto mit = arena.mirrors.find(s);
-                    if (mit == arena.mirrors.end() || !mit->second.data) {
+                if (!G::is_swa_phys(G::slot_phys(s))) {
+                    if (mit->second.capacity < boundary_tokens
+                        || mit->second.valid < boundary_tokens) {
                         gpu_boundaries_[slot_idx] = {};
                         return;
                     }
-                    if (!G::is_swa_phys(G::slot_phys(s))) {
-                        if (mit->second.capacity < boundary_tokens
-                            || mit->second.valid < boundary_tokens) {
-                            gpu_boundaries_[slot_idx] = {};
-                            return;
-                        }
-                    }
                 }
-
-                cudaStream_t stream = arena.ensure_inkling_stream();
-                checked(cudaMemcpyAsync(
-                    conv_it->second.data,
-                    bnd_it->second.data,
-                    conv_floats * sizeof(float),
-                    cudaMemcpyDeviceToDevice,
-                    stream
-                ));
-                const auto* swa_src =
-                    reinterpret_cast<const __half*>(bnd_it->second.data + conv_floats);
-                const std::size_t row_bytes = G::n_embd_k_gqa * sizeof(__half);
-                std::size_t swa_idx = 0;
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    auto& m = arena.mirrors.at(s);
-                    if (G::is_swa_phys(G::slot_phys(s))) {
-                        auto* m_keys = reinterpret_cast<__half*>(m.data);
-                        auto* m_vals = m_keys + m.capacity * G::n_embd_k_gqa;
-                        const __half* src_k =
-                            swa_src + (swa_idx * 2) * swa_win * G::n_embd_k_gqa;
-                        const __half* src_v = src_k + swa_win * G::n_embd_k_gqa;
-                        checked(cudaMemcpyAsync(
-                            m_keys + dst_start * G::n_embd_k_gqa,
-                            src_k,
-                            part1 * row_bytes,
-                            cudaMemcpyDeviceToDevice,
-                            stream
-                        ));
-                        checked(cudaMemcpyAsync(
-                            m_vals + dst_start * G::n_embd_k_gqa,
-                            src_v,
-                            part1 * row_bytes,
-                            cudaMemcpyDeviceToDevice,
-                            stream
-                        ));
-                        if (part2 > 0) {
-                            checked(cudaMemcpyAsync(
-                                m_keys,
-                                src_k + part1 * G::n_embd_k_gqa,
-                                part2 * row_bytes,
-                                cudaMemcpyDeviceToDevice,
-                                stream
-                            ));
-                            checked(cudaMemcpyAsync(
-                                m_vals,
-                                src_v + part1 * G::n_embd_k_gqa,
-                                part2 * row_bytes,
-                                cudaMemcpyDeviceToDevice,
-                                stream
-                            ));
-                        }
-                        ++swa_idx;
-                    }
-                    // Full-attention mirrors stay untouched in place (0 bytes copied!).
-                    m.valid = boundary_tokens;
-                }
-                checked(cudaStreamSynchronize(stream));
-                for (unsigned i = 0; i < G::n_gpu_boundary_slots; ++i) {
-                    if (i != slot_idx && gpu_boundaries_[i].valid
-                        && gpu_boundaries_[i].tokens > boundary_tokens)
-                        gpu_boundaries_[i] = {};
-                }
-                restored = true;
             }
-        );
+
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            checked(cudaMemcpyAsync(
+                conv_it->second.data,
+                bnd_it->second.data,
+                conv_floats * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            ));
+            const auto* swa_src =
+                reinterpret_cast<const __half*>(bnd_it->second.data + conv_floats);
+            const std::size_t row_bytes = G::n_embd_k_gqa * sizeof(__half);
+            std::size_t swa_idx = 0;
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                auto& m = arena.mirrors.at(s);
+                if (G::is_swa_phys(G::slot_phys(s))) {
+                    auto* m_keys = reinterpret_cast<__half*>(m.data);
+                    auto* m_vals = m_keys + m.capacity * G::n_embd_k_gqa;
+                    const __half* src_k =
+                        swa_src + (swa_idx * 2) * swa_win * G::n_embd_k_gqa;
+                    const __half* src_v = src_k + swa_win * G::n_embd_k_gqa;
+                    checked(cudaMemcpyAsync(
+                        m_keys + dst_start * G::n_embd_k_gqa,
+                        src_k,
+                        part1 * row_bytes,
+                        cudaMemcpyDeviceToDevice,
+                        stream
+                    ));
+                    checked(cudaMemcpyAsync(
+                        m_vals + dst_start * G::n_embd_k_gqa,
+                        src_v,
+                        part1 * row_bytes,
+                        cudaMemcpyDeviceToDevice,
+                        stream
+                    ));
+                    if (part2 > 0) {
+                        checked(cudaMemcpyAsync(
+                            m_keys,
+                            src_k + part1 * G::n_embd_k_gqa,
+                            part2 * row_bytes,
+                            cudaMemcpyDeviceToDevice,
+                            stream
+                        ));
+                        checked(cudaMemcpyAsync(
+                            m_vals,
+                            src_v + part1 * G::n_embd_k_gqa,
+                            part2 * row_bytes,
+                            cudaMemcpyDeviceToDevice,
+                            stream
+                        ));
+                    }
+                    ++swa_idx;
+                }
+                // Full-attention mirrors stay untouched in place (0 bytes copied!).
+                m.valid = boundary_tokens;
+            }
+            checked(cudaStreamSynchronize(stream));
+            for (unsigned i = 0; i < G::n_gpu_boundary_slots; ++i) {
+                if (i != slot_idx && gpu_boundaries_[i].valid
+                    && gpu_boundaries_[i].tokens > boundary_tokens)
+                    gpu_boundaries_[i] = {};
+            }
+            restored = true;
+        });
         return restored;
     }
 
@@ -2466,543 +2493,144 @@ public:
         };
 
         bool swapped = false;
-        run_on_state_(
-            cancel,
-            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
-                stop(cancel, failed);
-                auto& arena =
-                    static_cast<CudaDeviceOperations&>(ws.operations());
-                if (!ensure_weights_and_params(ws, cancel, failed))
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            stop(cancel, failed);
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            if (!ensure_weights_and_params(ws, cancel, failed))
+                return;
+
+            std::vector<SwapItem> items;
+            items.reserve(target_tensors.size());
+            std::size_t total_delta_bytes = 0;
+            for (const auto& t : target_tensors) {
+                if (t.layer >= G::n_phys)
                     return;
-
-                std::vector<SwapItem> items;
-                items.reserve(target_tensors.size());
-                std::size_t total_delta_bytes = 0;
-                for (const auto& t : target_tensors) {
-                    if (t.layer >= G::n_phys)
+                const auto kind = to_weight_kind(t.desc.encoding);
+                if (!kind)
+                    return;
+                const std::size_t bytes = t.desc.out * t.desc.row_bytes;
+                if (!bytes || bytes > gguf_projection_staging_bytes)
+                    return;
+                const auto& gl = gpu_layers_[t.layer];
+                unsigned char* dst = nullptr;
+                if (t.role == kadan::InklingVariantTensor::Role::attn_output) {
+                    if (gl.wo.kind != *kind || gl.wo.in != t.desc.in
+                        || gl.wo.out != t.desc.out || !gl.wo.qs)
                         return;
-                    const auto kind = to_weight_kind(t.desc.encoding);
-                    if (!kind)
+                    dst = const_cast<unsigned char*>(gl.wo.qs);
+                } else if (
+                    t.role == kadan::InklingVariantTensor::Role::ffn_down_expert
+                ) {
+                    if (t.expert >= G::n_experts || gl.down_kind != *kind
+                        || t.desc.in != G::n_ff_exp || t.desc.out != G::n_embd
+                        || !gl.down_ptrs[t.expert])
                         return;
-                    const std::size_t bytes = t.desc.out * t.desc.row_bytes;
-                    if (!bytes || bytes > gguf_projection_staging_bytes)
-                        return;
-                    const auto& gl = gpu_layers_[t.layer];
-                    unsigned char* dst = nullptr;
-                    if (t.role == kadan::InklingVariantTensor::Role::attn_output) {
-                        if (gl.wo.kind != *kind || gl.wo.in != t.desc.in
-                            || gl.wo.out != t.desc.out || !gl.wo.qs)
-                            return;
-                        dst = const_cast<unsigned char*>(gl.wo.qs);
-                    } else if (
-                        t.role == kadan::InklingVariantTensor::Role::ffn_down_expert
-                    ) {
-                        if (t.expert >= G::n_experts || gl.down_kind != *kind
-                            || t.desc.in != G::n_ff_exp || t.desc.out != G::n_embd
-                            || !gl.down_ptrs[t.expert])
-                            return;
-                        dst = const_cast<unsigned char*>(gl.down_ptrs[t.expert]);
-                    } else {
-                        return;
-                    }
-                    items.push_back({&t, dst, *kind, bytes, total_delta_bytes});
-                    total_delta_bytes += bytes;
+                    dst = const_cast<unsigned char*>(gl.down_ptrs[t.expert]);
+                } else {
+                    return;
                 }
+                items.push_back({&t, dst, *kind, bytes, total_delta_bytes});
+                total_delta_bytes += bytes;
+            }
 
-                cudaStream_t stream = arena.ensure_inkling_stream();
-                arena.sync_inkling_stream();
-                checked(cuda_trace::synchronize(cudaStreamLegacy));
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            arena.sync_inkling_stream();
+            checked(cuda_trace::synchronize(cudaStreamLegacy));
 
-                // Initialize Option A variant cache tier on first swap based on
-                // actual spare VRAM / host RAM headroom.
-                if (!variant_cache_initialized_) {
-                    auto tier = kadan::select_inkling_swap_tier(
-                        total_delta_bytes,
-                        arena.spare_vram_bytes(),
-                        arena.spare_host_bytes()
-                    );
-                    if (tier == kadan::InklingSwapTier::gpu_dual_buffer) {
-                        if (!arena.allocate_variant_slab(0, total_delta_bytes, false)
-                            || !arena.allocate_variant_slab(1, total_delta_bytes, false)) {
-                            arena.release_variant_slabs();
-                            tier = kadan::select_inkling_swap_tier(
-                                total_delta_bytes, 0, arena.spare_host_bytes()
-                            );
-                        }
-                    }
-                    if (tier == kadan::InklingSwapTier::pinned_host_ram) {
-                        if (!arena.allocate_variant_slab(0, total_delta_bytes, true)
-                            || !arena.allocate_variant_slab(1, total_delta_bytes, true)) {
-                            arena.release_variant_slabs();
-                            tier = kadan::InklingSwapTier::stream_repack;
-                        }
-                    }
-                    swap_tier_ = tier;
-                    variant_cache_initialized_ = true;
-
-                    if (swap_tier_ != kadan::InklingSwapTier::stream_repack) {
-                        const auto& cur_slab =
-                            arena.inkling_variant_slabs[active_variant_id_];
-                        const auto dir = cur_slab.is_host ? cudaMemcpyDeviceToHost
-                                                          : cudaMemcpyDeviceToDevice;
-                        for (const auto& item : items) {
-                            stop(cancel, failed);
-                            checked(cudaMemcpyAsync(
-                                cur_slab.data + item.offset,
-                                item.dst,
-                                item.bytes,
-                                dir,
-                                stream
-                            ));
-                        }
-                        checked(cudaStreamSynchronize(stream));
-                        variant_cached_[active_variant_id_] = true;
+            // Initialize Option A variant cache tier on first swap based on
+            // actual spare VRAM / host RAM headroom.
+            if (!variant_cache_initialized_) {
+                auto tier = kadan::select_inkling_swap_tier(
+                    total_delta_bytes,
+                    arena.spare_vram_bytes(),
+                    arena.spare_host_bytes()
+                );
+                if (tier == kadan::InklingSwapTier::gpu_dual_buffer) {
+                    if (!arena.allocate_variant_slab(0, total_delta_bytes, false)
+                        || !arena.allocate_variant_slab(1, total_delta_bytes, false)) {
+                        arena.release_variant_slabs();
+                        tier = kadan::select_inkling_swap_tier(
+                            total_delta_bytes, 0, arena.spare_host_bytes()
+                        );
                     }
                 }
-
-                // Isolate live KV/conv state and GPU boundaries across variants
-                // while keeping all buffer addresses and any captured decode
-                // CUDA Graph completely intact.
-                for (auto& b : gpu_boundaries_)
-                    b = {};
-                if (auto it = arena.recurrent.find(kInklingConvKey);
-                    it != arena.recurrent.end() && it->second.data) {
-                    checked(cudaMemsetAsync(
-                        it->second.data, 0, it->second.floats * sizeof(float), stream
-                    ));
+                if (tier == kadan::InklingSwapTier::pinned_host_ram) {
+                    if (!arena.allocate_variant_slab(0, total_delta_bytes, true)
+                        || !arena.allocate_variant_slab(1, total_delta_bytes, true)) {
+                        arena.release_variant_slabs();
+                        tier = kadan::InklingSwapTier::stream_repack;
+                    }
                 }
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    if (auto it = arena.mirrors.find(s); it != arena.mirrors.end())
-                        it->second.valid = 0;
-                }
+                swap_tier_ = tier;
+                variant_cache_initialized_ = true;
 
-                // Mark active variant dirty while overwriting live buffers so
-                // cancellation or failure forces full engine cleanup.
-                active_variant_id_ = ~std::uint32_t(0);
-
-                if (variant_cached_[target_variant_id]) {
-                    const auto& src_slab = arena.inkling_variant_slabs[target_variant_id];
-                    const auto dir = src_slab.is_host ? cudaMemcpyHostToDevice
+                if (swap_tier_ != kadan::InklingSwapTier::stream_repack) {
+                    const auto& cur_slab =
+                        arena.inkling_variant_slabs[active_variant_id_];
+                    const auto dir = cur_slab.is_host ? cudaMemcpyDeviceToHost
                                                       : cudaMemcpyDeviceToDevice;
                     for (const auto& item : items) {
                         stop(cancel, failed);
                         checked(cudaMemcpyAsync(
+                            cur_slab.data + item.offset,
                             item.dst,
-                            src_slab.data + item.offset,
                             item.bytes,
                             dir,
                             stream
                         ));
                     }
                     checked(cudaStreamSynchronize(stream));
-                } else {
-                    constexpr std::size_t staging_bytes = gguf_projection_staging_bytes;
-                    constexpr std::size_t half_bytes = staging_bytes / 2;
-                    auto pinned = ws.host_staging(staging_bytes);
-                    Layout l;
-                    const auto off_status = l.add(sizeof(unsigned));
-                    const auto off_staged0 = l.add(half_bytes);
-                    const auto off_staged1 = l.add(half_bytes);
-                    ws.ensure(l.bytes);
-                    auto* d_status = arena.at<unsigned>(off_status);
-                    unsigned char* dev_half[2] = {
-                        arena.at<unsigned char>(off_staged0),
-                        arena.at<unsigned char>(off_staged1)
-                    };
-                    std::byte* pinned_half[2] = {
-                        pinned.data(), pinned.data() + half_bytes
-                    };
-                    checked(cudaMemsetAsync(d_status, 0, sizeof(unsigned), stream));
-
-                    struct Events {
-                        cudaEvent_t ev[2]{};
-                        ~Events() {
-                            for (auto e : ev)
-                                if (e)
-                                    cudaEventDestroy(e);
-                        }
-                    } events;
-                    for (auto& e : events.ev)
-                        checked(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-                    bool ev_busy[2] = {false, false};
-                    auto wait_half = [&](unsigned p) {
-                        if (ev_busy[p]) {
-                            checked(cudaEventSynchronize(events.ev[p]));
-                            ev_busy[p] = false;
-                        }
-                    };
-
-                    const bool cache_target =
-                        swap_tier_ != kadan::InklingSwapTier::stream_repack;
-                    const auto& dst_slab = arena.inkling_variant_slabs[target_variant_id];
-                    const auto cache_dir = dst_slab.is_host ? cudaMemcpyDeviceToHost
-                                                            : cudaMemcpyDeviceToDevice;
-                    unsigned step = 0;
-                    for (const auto& item : items) {
-                        stop(cancel, failed);
-                        const auto& m = item.src->desc;
-                        unsigned p = 0;
-                        std::span<std::byte> host_buf;
-                        unsigned char* dev_src = nullptr;
-                        if (item.bytes <= half_bytes) {
-                            p = step++ & 1u;
-                            wait_half(p);
-                            host_buf = {pinned_half[p], item.bytes};
-                            dev_src = dev_half[p];
-                        } else {
-                            wait_half(0);
-                            wait_half(1);
-                            host_buf = {pinned.data(), item.bytes};
-                            dev_src = dev_half[0];
-                        }
-                        if (m.out >= 4 && item.bytes >= PackedReadTeam::parallel_threshold)
-                            ws.packed_read_team().read(m.source, 0, m.row_bytes, host_buf);
-                        else
-                            m.source(0, host_buf);
-                        stop(cancel, failed);
-
-                        checked(cudaMemcpyAsync(
-                            dev_src,
-                            host_buf.data(),
-                            item.bytes,
-                            cudaMemcpyHostToDevice,
-                            stream
-                        ));
-                        const std::size_t elem_count =
-                            (item.kind == kWKindF32)
-                                ? (m.out * m.in)
-                                : ((m.out * m.in) / 32u);
-                        unsigned char* dst_qs =
-                            (item.kind == kWKindF32) ? nullptr : item.dst;
-                        __half* dst_scales =
-                            (item.kind == kWKindF32)
-                                ? nullptr
-                                : reinterpret_cast<__half*>(
-                                      item.dst + soa_scales_offset(m.out, m.in, item.kind)
-                                  );
-                        inkling_repack_soa_validate_kernel<<<
-                            unsigned((elem_count + 255) / 256), 256, 0, stream>>>(
-                            dev_src,
-                            dst_qs,
-                            dst_scales,
-                            elem_count,
-                            int(item.kind),
-                            d_status
-                        );
-                        checked(cudaGetLastError());
-                        if (item.kind == kWKindF32) {
-                            checked(cudaMemcpyAsync(
-                                item.dst,
-                                dev_src,
-                                item.bytes,
-                                cudaMemcpyDeviceToDevice,
-                                stream
-                            ));
-                        }
-                        if (cache_target) {
-                            checked(cudaMemcpyAsync(
-                                dst_slab.data + item.offset,
-                                item.dst,
-                                item.bytes,
-                                cache_dir,
-                                stream
-                            ));
-                        }
-                        if (item.bytes <= half_bytes) {
-                            checked(cudaEventRecord(events.ev[p], stream));
-                            ev_busy[p] = true;
-                        } else {
-                            checked(cudaStreamSynchronize(stream));
-                        }
-                    }
-                    unsigned invalid = 0;
-                    checked(cudaMemcpyAsync(
-                        &invalid, d_status, sizeof(invalid), cudaMemcpyDeviceToHost, stream
-                    ));
-                    checked(cudaStreamSynchronize(stream));
-                    require(!invalid, "h3_cuda_nonfinite_weight");
-                    if (cache_target)
-                        variant_cached_[target_variant_id] = true;
+                    variant_cached_[active_variant_id_] = true;
                 }
-
-                active_variant_id_ = target_variant_id;
-                swapped = true;
             }
-        );
-        return swapped;
-    }
 
-    void sync_to_host(
-        std::span<text::InklingLayerState> slots,
-        std::size_t valid_tokens,
-        const std::atomic_bool& cancel
-    ) override {
-        require(slots.size() == G::n_slots, "inkling_gpu_sync_slots");
-        run_on_state_(
-            cancel,
-            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
-                auto& arena =
-                    static_cast<CudaDeviceOperations&>(ws.operations());
-                cudaStream_t stream = arena.ensure_inkling_stream();
-                const auto conv_it = arena.recurrent.find(kInklingConvKey);
-                if (conv_it == arena.recurrent.end() || !conv_it->second.data)
-                    return;
-
-                // Double-buffered pinned staging (2 x 8 MiB) overlaps FP16->F32
-                // conversion, PCIe DMA, and host unpack across all 48 slots.
-                constexpr std::size_t staging_bytes = gguf_projection_staging_bytes;
-                constexpr std::size_t half_bytes = staging_bytes / 2;
-                constexpr std::size_t half_floats = half_bytes / sizeof(float);
-                static_assert(half_floats >= G::n_swa_window * G::n_embd_k_gqa);
-
-                auto pinned = ws.host_staging(staging_bytes);
-                ws.ensure(staging_bytes);
-                float* pinned_half[2] = {
-                    reinterpret_cast<float*>(pinned.data()),
-                    reinterpret_cast<float*>(pinned.data() + half_bytes)
-                };
-                float* dev_half[2] = {
-                    arena.at<float>(0),
-                    arena.at<float>(half_bytes)
-                };
-
-                // 1. Download all 48 slots' conv state (~3.83 MiB) in one pinned DMA.
-                const std::size_t conv_slot_floats = G::n_conv_hist * G::n_conv_channels;
-                const std::size_t total_conv_bytes =
-                    G::n_slots * conv_slot_floats * sizeof(float);
-                require(total_conv_bytes <= half_bytes, "inkling_gpu_conv_staging");
-                checked(cudaMemcpyAsync(
-                    pinned_half[0],
-                    conv_it->second.data,
-                    total_conv_bytes,
-                    cudaMemcpyDeviceToHost,
-                    stream
+            // Isolate live KV/conv state and GPU boundaries across variants
+            // while keeping all buffer addresses and any captured decode
+            // CUDA Graph completely intact.
+            for (auto& b : gpu_boundaries_)
+                b = {};
+            if (auto it = arena.recurrent.find(kInklingConvKey);
+                it != arena.recurrent.end() && it->second.data) {
+                checked(cudaMemsetAsync(
+                    it->second.data, 0, it->second.floats * sizeof(float), stream
                 ));
-                checked(cudaStreamSynchronize(stream));
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    std::memcpy(
-                        slots[s].conv.data(),
-                        pinned_half[0] + s * conv_slot_floats,
-                        conv_slot_floats * sizeof(float)
-                    );
-                }
-                if (!valid_tokens)
-                    return;
-
-                struct Events {
-                    cudaEvent_t ev[2]{};
-                    ~Events() {
-                        for (auto e : ev)
-                            if (e)
-                                cudaEventDestroy(e);
-                    }
-                } events;
-                for (auto& e : events.ev)
-                    checked(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-
-                struct Pending {
-                    bool active = false;
-                    float* dst = nullptr;
-                    std::size_t rows = 0;
-                    bool is_swa = false;
-                    std::size_t swa_win = 0;
-                    std::size_t start_pos = 0;
-                };
-                Pending pending[2]{};
-
-                auto drain_half = [&](unsigned p) {
-                    if (!pending[p].active)
-                        return;
-                    checked(cudaEventSynchronize(events.ev[p]));
-                    const auto& job = pending[p];
-                    const float* src = pinned_half[p];
-                    if (job.is_swa) {
-                        for (std::size_t i = 0; i < job.rows; ++i) {
-                            const std::size_t dst_slot = (job.start_pos + i) % job.swa_win;
-                            std::memcpy(
-                                job.dst + dst_slot * G::n_embd_k_gqa,
-                                src + i * G::n_embd_k_gqa,
-                                G::n_embd_k_gqa * sizeof(float)
-                            );
-                        }
-                    } else {
-                        std::memcpy(
-                            job.dst,
-                            src,
-                            job.rows * G::n_embd_k_gqa * sizeof(float)
-                        );
-                    }
-                    pending[p].active = false;
-                };
-
-                unsigned step = 0;
-                auto enqueue_download = [&](const __half* d_src,
-                                            float* h_dst,
-                                            std::size_t n_rows,
-                                            bool is_swa,
-                                            std::size_t swa_win,
-                                            std::size_t start_pos) {
-                    constexpr std::size_t max_rows_per_half = half_floats / G::n_embd_k_gqa;
-                    for (std::size_t off = 0; off < n_rows; off += max_rows_per_half) {
-                        stop(cancel, failed);
-                        const std::size_t chunk_rows =
-                            std::min(max_rows_per_half, n_rows - off);
-                        const std::size_t n_floats = chunk_rows * G::n_embd_k_gqa;
-                        const unsigned p = step++ & 1u;
-                        drain_half(p);
-                        inkling_fp16_to_f32_kernel<<<
-                            unsigned((n_floats + 255) / 256), 256, 0, stream>>>(
-                            d_src + off * G::n_embd_k_gqa, dev_half[p], n_floats
-                        );
-                        checked(cudaGetLastError());
-                        checked(cudaMemcpyAsync(
-                            pinned_half[p],
-                            dev_half[p],
-                            n_floats * sizeof(float),
-                            cudaMemcpyDeviceToHost,
-                            stream
-                        ));
-                        checked(cudaEventRecord(events.ev[p], stream));
-                        pending[p] = {
-                            true,
-                            is_swa ? h_dst : (h_dst + off * G::n_embd_k_gqa),
-                            chunk_rows,
-                            is_swa,
-                            swa_win,
-                            start_pos + off
-                        };
-                    }
-                };
-
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    const auto mit = arena.mirrors.find(s);
-                    if (mit == arena.mirrors.end() || !mit->second.data)
-                        continue;
-                    const auto& m = mit->second;
-                    const auto* m_keys = reinterpret_cast<const __half*>(m.data);
-                    const auto* m_vals = m_keys + m.capacity * G::n_embd_k_gqa;
-                    const bool is_swa = G::is_swa_phys(G::slot_phys(s));
-                    if (is_swa) {
-                        const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
-                        const std::size_t ring_cap = 2 * swa_win;
-                        const std::size_t win_start =
-                            valid_tokens > swa_win ? valid_tokens - swa_win : 0;
-                        const std::size_t count = valid_tokens - win_start;
-                        const std::size_t src_start = win_start % ring_cap;
-                        const std::size_t part1 = std::min(count, ring_cap - src_start);
-                        enqueue_download(
-                            m_keys + src_start * G::n_embd_k_gqa,
-                            slots[s].attention.keys.data(),
-                            part1,
-                            true,
-                            swa_win,
-                            win_start
-                        );
-                        enqueue_download(
-                            m_vals + src_start * G::n_embd_k_gqa,
-                            slots[s].attention.values.data(),
-                            part1,
-                            true,
-                            swa_win,
-                            win_start
-                        );
-                        if (part1 < count) {
-                            const std::size_t part2 = count - part1;
-                            enqueue_download(
-                                m_keys,
-                                slots[s].attention.keys.data(),
-                                part2,
-                                true,
-                                swa_win,
-                                win_start + part1
-                            );
-                            enqueue_download(
-                                m_vals,
-                                slots[s].attention.values.data(),
-                                part2,
-                                true,
-                                swa_win,
-                                win_start + part1
-                            );
-                        }
-                    } else {
-                        enqueue_download(
-                            m_keys,
-                            slots[s].attention.keys.data(),
-                            valid_tokens,
-                            false,
-                            0,
-                            0
-                        );
-                        enqueue_download(
-                            m_vals,
-                            slots[s].attention.values.data(),
-                            valid_tokens,
-                            false,
-                            0,
-                            0
-                        );
-                    }
-                }
-                drain_half(0);
-                drain_half(1);
             }
-        );
-    }
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                if (auto it = arena.mirrors.find(s); it != arena.mirrors.end())
+                    it->second.valid = 0;
+            }
 
-    void sync_from_host(
-        std::span<const text::InklingLayerState> slots,
-        std::size_t valid_tokens,
-        const std::atomic_bool& cancel
-    ) override {
-        for (auto& b : gpu_boundaries_)
-            b = {};
-        require(slots.size() == G::n_slots, "inkling_gpu_sync_slots");
-        run_on_state_(
-            cancel,
-            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
-                auto& arena =
-                    static_cast<CudaDeviceOperations&>(ws.operations());
-                arena.sync_inkling_stream();
-                if (!ensure_weights_and_params(ws, cancel, failed))
-                    return;
-                auto* conv_rec = ensure_conv_state(arena);
-                if (!conv_rec)
-                    return;
+            // Mark active variant dirty while overwriting live buffers so
+            // cancellation or failure forces full engine cleanup.
+            active_variant_id_ = ~std::uint32_t(0);
 
-                // Ensure all 48 KV mirrors exist before launching async stream transfers.
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    const bool is_swa = G::is_swa_phys(G::slot_phys(s));
-                    const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
-                    const std::size_t need_pos =
-                        is_swa ? 2 * swa_win : std::max<std::size_t>(valid_tokens, 256);
-                    const std::size_t old_cap =
-                        arena.mirrors.count(s) ? arena.mirrors[s].capacity : 0;
-                    auto* m = arena.mirror(s, need_pos, G::n_embd_k_gqa, true);
-                    if (!m)
-                        return;
-                    if (m->capacity != old_cap)
-                        arena.invalidate_inkling_graph();
-                    m->valid = valid_tokens;
+            if (variant_cached_[target_variant_id]) {
+                const auto& src_slab = arena.inkling_variant_slabs[target_variant_id];
+                const auto dir = src_slab.is_host ? cudaMemcpyHostToDevice
+                                                  : cudaMemcpyDeviceToDevice;
+                for (const auto& item : items) {
+                    stop(cancel, failed);
+                    checked(cudaMemcpyAsync(
+                        item.dst, src_slab.data + item.offset, item.bytes, dir, stream
+                    ));
                 }
-                checked(cuda_trace::synchronize(cudaStreamLegacy));
-
+                checked(cudaStreamSynchronize(stream));
+            } else {
                 constexpr std::size_t staging_bytes = gguf_projection_staging_bytes;
                 constexpr std::size_t half_bytes = staging_bytes / 2;
-                constexpr std::size_t half_floats = half_bytes / sizeof(float);
-                static_assert(half_floats >= G::n_swa_window * G::n_embd_k_gqa);
-
                 auto pinned = ws.host_staging(staging_bytes);
-                ws.ensure(staging_bytes);
-                cudaStream_t stream = arena.ensure_inkling_stream();
-                float* pinned_half[2] = {
-                    reinterpret_cast<float*>(pinned.data()),
-                    reinterpret_cast<float*>(pinned.data() + half_bytes)
+                Layout l;
+                const auto off_status = l.add(sizeof(unsigned));
+                const auto off_staged0 = l.add(half_bytes);
+                const auto off_staged1 = l.add(half_bytes);
+                ws.ensure(l.bytes);
+                auto* d_status = arena.at<unsigned>(off_status);
+                unsigned char* dev_half[2] = {
+                    arena.at<unsigned char>(off_staged0),
+                    arena.at<unsigned char>(off_staged1)
                 };
-                float* dev_half[2] = {
-                    arena.at<float>(0),
-                    arena.at<float>(half_bytes)
-                };
+                std::byte* pinned_half[2] = {pinned.data(), pinned.data() + half_bytes};
+                checked(cudaMemsetAsync(d_status, 0, sizeof(unsigned), stream));
 
                 struct Events {
                     cudaEvent_t ev[2]{};
@@ -3015,140 +2643,521 @@ public:
                 for (auto& e : events.ev)
                     checked(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
                 bool ev_busy[2] = {false, false};
-
-                // 1. Pack all 48 slots' conv state into pinned half 0 and DMA H2D once.
-                const std::size_t conv_slot_floats = G::n_conv_hist * G::n_conv_channels;
-                const std::size_t total_conv_bytes =
-                    G::n_slots * conv_slot_floats * sizeof(float);
-                require(total_conv_bytes <= half_bytes, "inkling_gpu_conv_staging");
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    std::memcpy(
-                        pinned_half[0] + s * conv_slot_floats,
-                        slots[s].conv.data(),
-                        conv_slot_floats * sizeof(float)
-                    );
-                }
-                checked(cudaMemcpyAsync(
-                    conv_rec->data,
-                    pinned_half[0],
-                    total_conv_bytes,
-                    cudaMemcpyHostToDevice,
-                    stream
-                ));
-                checked(cudaEventRecord(events.ev[0], stream));
-                ev_busy[0] = true;
-
-                if (!valid_tokens) {
-                    checked(cudaStreamSynchronize(stream));
-                    return;
-                }
-
-                // 2. Double-buffered pinned H2D + FP16 conversion for all 48 KV mirrors.
-                unsigned step = 1;  // start on half 1 while half 0 DMAs conv_state!
-                constexpr std::size_t max_rows_per_half = half_floats / G::n_embd_k_gqa;
                 auto wait_half = [&](unsigned p) {
                     if (ev_busy[p]) {
                         checked(cudaEventSynchronize(events.ev[p]));
                         ev_busy[p] = false;
                     }
                 };
-                auto launch_upload = [&](unsigned p, __half* d_dst, std::size_t n_floats) {
+
+                const bool cache_target =
+                    swap_tier_ != kadan::InklingSwapTier::stream_repack;
+                const auto& dst_slab = arena.inkling_variant_slabs[target_variant_id];
+                const auto cache_dir = dst_slab.is_host ? cudaMemcpyDeviceToHost
+                                                        : cudaMemcpyDeviceToDevice;
+                unsigned step = 0;
+                for (const auto& item : items) {
+                    stop(cancel, failed);
+                    const auto& m = item.src->desc;
+                    unsigned p = 0;
+                    std::span<std::byte> host_buf;
+                    unsigned char* dev_src = nullptr;
+                    if (item.bytes <= half_bytes) {
+                        p = step++ & 1u;
+                        wait_half(p);
+                        host_buf = {pinned_half[p], item.bytes};
+                        dev_src = dev_half[p];
+                    } else {
+                        wait_half(0);
+                        wait_half(1);
+                        host_buf = {pinned.data(), item.bytes};
+                        dev_src = dev_half[0];
+                    }
+                    if (m.out >= 4 && item.bytes >= PackedReadTeam::parallel_threshold)
+                        ws.packed_read_team().read(m.source, 0, m.row_bytes, host_buf);
+                    else
+                        m.source(0, host_buf);
+                    stop(cancel, failed);
+
                     checked(cudaMemcpyAsync(
-                        dev_half[p],
-                        pinned_half[p],
-                        n_floats * sizeof(float),
+                        dev_src,
+                        host_buf.data(),
+                        item.bytes,
                         cudaMemcpyHostToDevice,
                         stream
                     ));
-                    inkling_f32_to_fp16_kernel<<<
-                        unsigned((n_floats + 255) / 256), 256, 0, stream>>>(
-                        dev_half[p], d_dst, n_floats
+                    const std::size_t elem_count = (item.kind == kWKindF32)
+                                                       ? (m.out * m.in)
+                                                       : ((m.out * m.in) / 32u);
+                    unsigned char* dst_qs =
+                        (item.kind == kWKindF32) ? nullptr : item.dst;
+                    __half* dst_scales =
+                        (item.kind == kWKindF32)
+                            ? nullptr
+                            : reinterpret_cast<__half*>(
+                                  item.dst + soa_scales_offset(m.out, m.in, item.kind)
+                              );
+                    inkling_repack_soa_validate_kernel<<<
+                        unsigned((elem_count + 255) / 256),
+                        256,
+                        0,
+                        stream>>>(
+                        dev_src,
+                        dst_qs,
+                        dst_scales,
+                        elem_count,
+                        int(item.kind),
+                        d_status
                     );
                     checked(cudaGetLastError());
-                    checked(cudaEventRecord(events.ev[p], stream));
-                    ev_busy[p] = true;
-                };
-
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    stop(cancel, failed);
-                    auto& m = arena.mirrors.at(s);
-                    auto* m_keys = reinterpret_cast<__half*>(m.data);
-                    auto* m_vals = m_keys + m.capacity * G::n_embd_k_gqa;
-                    const bool is_swa = G::is_swa_phys(G::slot_phys(s));
-                    if (is_swa) {
-                        const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
-                        const std::size_t ring_cap = 2 * swa_win;
-                        const std::size_t win_start =
-                            valid_tokens > swa_win ? valid_tokens - swa_win : 0;
-                        const std::size_t count = valid_tokens - win_start;
-                        const std::size_t dst_start = win_start % ring_cap;
-                        const std::size_t part1 = std::min(count, ring_cap - dst_start);
-                        const std::size_t part2 = count - part1;
-
-                        auto upload_swa_vec = [&](const float* h_src, __half* d_ring) {
-                            const unsigned p = step++ & 1u;
-                            wait_half(p);
-                            float* dst_p = pinned_half[p];
-                            for (std::size_t i = 0; i < count; ++i) {
-                                const std::size_t src_slot = (win_start + i) % swa_win;
-                                std::memcpy(
-                                    dst_p + i * G::n_embd_k_gqa,
-                                    h_src + src_slot * G::n_embd_k_gqa,
-                                    G::n_embd_k_gqa * sizeof(float)
-                                );
-                            }
-                            const std::size_t n_floats = count * G::n_embd_k_gqa;
-                            checked(cudaMemcpyAsync(
-                                dev_half[p],
-                                dst_p,
-                                n_floats * sizeof(float),
-                                cudaMemcpyHostToDevice,
-                                stream
-                            ));
-                            const std::size_t n1 = part1 * G::n_embd_k_gqa;
-                            inkling_f32_to_fp16_kernel<<<
-                                unsigned((n1 + 255) / 256), 256, 0, stream>>>(
-                                dev_half[p], d_ring + dst_start * G::n_embd_k_gqa, n1
-                            );
-                            checked(cudaGetLastError());
-                            if (part2 > 0) {
-                                const std::size_t n2 = part2 * G::n_embd_k_gqa;
-                                inkling_f32_to_fp16_kernel<<<
-                                    unsigned((n2 + 255) / 256), 256, 0, stream>>>(
-                                    dev_half[p] + n1, d_ring, n2
-                                );
-                                checked(cudaGetLastError());
-                            }
-                            checked(cudaEventRecord(events.ev[p], stream));
-                            ev_busy[p] = true;
-                        };
-                        upload_swa_vec(slots[s].attention.keys.data(), m_keys);
-                        upload_swa_vec(slots[s].attention.values.data(), m_vals);
+                    if (item.kind == kWKindF32) {
+                        checked(cudaMemcpyAsync(
+                            item.dst,
+                            dev_src,
+                            item.bytes,
+                            cudaMemcpyDeviceToDevice,
+                            stream
+                        ));
+                    }
+                    if (cache_target) {
+                        checked(cudaMemcpyAsync(
+                            dst_slab.data + item.offset,
+                            item.dst,
+                            item.bytes,
+                            cache_dir,
+                            stream
+                        ));
+                    }
+                    if (item.bytes <= half_bytes) {
+                        checked(cudaEventRecord(events.ev[p], stream));
+                        ev_busy[p] = true;
                     } else {
-                        auto upload_full_vec = [&](const float* h_src, __half* d_dst) {
-                            for (std::size_t off = 0; off < valid_tokens;
-                                 off += max_rows_per_half) {
-                                stop(cancel, failed);
-                                const std::size_t chunk_rows =
-                                    std::min(max_rows_per_half, valid_tokens - off);
-                                const std::size_t n_floats = chunk_rows * G::n_embd_k_gqa;
-                                const unsigned p = step++ & 1u;
-                                wait_half(p);
-                                std::memcpy(
-                                    pinned_half[p],
-                                    h_src + off * G::n_embd_k_gqa,
-                                    n_floats * sizeof(float)
-                                );
-                                launch_upload(p, d_dst + off * G::n_embd_k_gqa, n_floats);
-                            }
-                        };
-                        upload_full_vec(slots[s].attention.keys.data(), m_keys);
-                        upload_full_vec(slots[s].attention.values.data(), m_vals);
+                        checked(cudaStreamSynchronize(stream));
                     }
                 }
+                unsigned invalid = 0;
+                checked(cudaMemcpyAsync(
+                    &invalid, d_status, sizeof(invalid), cudaMemcpyDeviceToHost, stream
+                ));
                 checked(cudaStreamSynchronize(stream));
+                require(!invalid, "h3_cuda_nonfinite_weight");
+                if (cache_target)
+                    variant_cached_[target_variant_id] = true;
             }
-        );
+
+            active_variant_id_ = target_variant_id;
+            swapped = true;
+        });
+        return swapped;
+    }
+
+    void sync_to_host(
+        std::span<text::InklingLayerState> slots,
+        std::size_t valid_tokens,
+        const std::atomic_bool& cancel
+    ) override {
+        require(slots.size() == G::n_slots, "inkling_gpu_sync_slots");
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            const auto conv_it = arena.recurrent.find(kInklingConvKey);
+            if (conv_it == arena.recurrent.end() || !conv_it->second.data)
+                return;
+
+            // Double-buffered pinned staging (2 x 8 MiB) overlaps FP16->F32
+            // conversion, PCIe DMA, and host unpack across all 48 slots.
+            constexpr std::size_t staging_bytes = gguf_projection_staging_bytes;
+            constexpr std::size_t half_bytes = staging_bytes / 2;
+            constexpr std::size_t half_floats = half_bytes / sizeof(float);
+            static_assert(half_floats >= G::n_swa_window * G::n_embd_k_gqa);
+
+            auto pinned = ws.host_staging(staging_bytes);
+            ws.ensure(staging_bytes);
+            float* pinned_half[2] = {
+                reinterpret_cast<float*>(pinned.data()),
+                reinterpret_cast<float*>(pinned.data() + half_bytes)
+            };
+            float* dev_half[2] = {arena.at<float>(0), arena.at<float>(half_bytes)};
+
+            // 1. Download all 48 slots' conv state (~3.83 MiB) in one pinned DMA.
+            const std::size_t conv_slot_floats = G::n_conv_hist * G::n_conv_channels;
+            const std::size_t total_conv_bytes =
+                G::n_slots * conv_slot_floats * sizeof(float);
+            require(total_conv_bytes <= half_bytes, "inkling_gpu_conv_staging");
+            checked(cudaMemcpyAsync(
+                pinned_half[0],
+                conv_it->second.data,
+                total_conv_bytes,
+                cudaMemcpyDeviceToHost,
+                stream
+            ));
+            checked(cudaStreamSynchronize(stream));
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                std::memcpy(
+                    slots[s].conv.data(),
+                    pinned_half[0] + s * conv_slot_floats,
+                    conv_slot_floats * sizeof(float)
+                );
+            }
+            if (!valid_tokens)
+                return;
+
+            struct Events {
+                cudaEvent_t ev[2]{};
+                ~Events() {
+                    for (auto e : ev)
+                        if (e)
+                            cudaEventDestroy(e);
+                }
+            } events;
+            for (auto& e : events.ev)
+                checked(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+
+            struct Pending {
+                bool active = false;
+                float* dst = nullptr;
+                std::size_t rows = 0;
+                bool is_swa = false;
+                std::size_t swa_win = 0;
+                std::size_t start_pos = 0;
+            };
+            Pending pending[2]{};
+
+            auto drain_half = [&](unsigned p) {
+                if (!pending[p].active)
+                    return;
+                checked(cudaEventSynchronize(events.ev[p]));
+                const auto& job = pending[p];
+                const float* src = pinned_half[p];
+                if (job.is_swa) {
+                    for (std::size_t i = 0; i < job.rows; ++i) {
+                        const std::size_t dst_slot = (job.start_pos + i) % job.swa_win;
+                        std::memcpy(
+                            job.dst + dst_slot * G::n_embd_k_gqa,
+                            src + i * G::n_embd_k_gqa,
+                            G::n_embd_k_gqa * sizeof(float)
+                        );
+                    }
+                } else {
+                    std::memcpy(
+                        job.dst, src, job.rows * G::n_embd_k_gqa * sizeof(float)
+                    );
+                }
+                pending[p].active = false;
+            };
+
+            unsigned step = 0;
+            auto enqueue_download = [&](const __half* d_src,
+                                        float* h_dst,
+                                        std::size_t n_rows,
+                                        bool is_swa,
+                                        std::size_t swa_win,
+                                        std::size_t start_pos) {
+                constexpr std::size_t max_rows_per_half = half_floats / G::n_embd_k_gqa;
+                for (std::size_t off = 0; off < n_rows; off += max_rows_per_half) {
+                    stop(cancel, failed);
+                    const std::size_t chunk_rows =
+                        std::min(max_rows_per_half, n_rows - off);
+                    const std::size_t n_floats = chunk_rows * G::n_embd_k_gqa;
+                    const unsigned p = step++ & 1u;
+                    drain_half(p);
+                    inkling_fp16_to_f32_kernel<<<
+                        unsigned((n_floats + 255) / 256),
+                        256,
+                        0,
+                        stream>>>(d_src + off * G::n_embd_k_gqa, dev_half[p], n_floats);
+                    checked(cudaGetLastError());
+                    checked(cudaMemcpyAsync(
+                        pinned_half[p],
+                        dev_half[p],
+                        n_floats * sizeof(float),
+                        cudaMemcpyDeviceToHost,
+                        stream
+                    ));
+                    checked(cudaEventRecord(events.ev[p], stream));
+                    pending[p] = {
+                        true,
+                        is_swa ? h_dst : (h_dst + off * G::n_embd_k_gqa),
+                        chunk_rows,
+                        is_swa,
+                        swa_win,
+                        start_pos + off
+                    };
+                }
+            };
+
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                const auto mit = arena.mirrors.find(s);
+                if (mit == arena.mirrors.end() || !mit->second.data)
+                    continue;
+                const auto& m = mit->second;
+                const auto* m_keys = reinterpret_cast<const __half*>(m.data);
+                const auto* m_vals = m_keys + m.capacity * G::n_embd_k_gqa;
+                const bool is_swa = G::is_swa_phys(G::slot_phys(s));
+                if (is_swa) {
+                    const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
+                    const std::size_t ring_cap = 2 * swa_win;
+                    const std::size_t win_start =
+                        valid_tokens > swa_win ? valid_tokens - swa_win : 0;
+                    const std::size_t count = valid_tokens - win_start;
+                    const std::size_t src_start = win_start % ring_cap;
+                    const std::size_t part1 = std::min(count, ring_cap - src_start);
+                    enqueue_download(
+                        m_keys + src_start * G::n_embd_k_gqa,
+                        slots[s].attention.keys.data(),
+                        part1,
+                        true,
+                        swa_win,
+                        win_start
+                    );
+                    enqueue_download(
+                        m_vals + src_start * G::n_embd_k_gqa,
+                        slots[s].attention.values.data(),
+                        part1,
+                        true,
+                        swa_win,
+                        win_start
+                    );
+                    if (part1 < count) {
+                        const std::size_t part2 = count - part1;
+                        enqueue_download(
+                            m_keys,
+                            slots[s].attention.keys.data(),
+                            part2,
+                            true,
+                            swa_win,
+                            win_start + part1
+                        );
+                        enqueue_download(
+                            m_vals,
+                            slots[s].attention.values.data(),
+                            part2,
+                            true,
+                            swa_win,
+                            win_start + part1
+                        );
+                    }
+                } else {
+                    enqueue_download(
+                        m_keys,
+                        slots[s].attention.keys.data(),
+                        valid_tokens,
+                        false,
+                        0,
+                        0
+                    );
+                    enqueue_download(
+                        m_vals,
+                        slots[s].attention.values.data(),
+                        valid_tokens,
+                        false,
+                        0,
+                        0
+                    );
+                }
+            }
+            drain_half(0);
+            drain_half(1);
+        });
+    }
+
+    void sync_from_host(
+        std::span<const text::InklingLayerState> slots,
+        std::size_t valid_tokens,
+        const std::atomic_bool& cancel
+    ) override {
+        for (auto& b : gpu_boundaries_)
+            b = {};
+        require(slots.size() == G::n_slots, "inkling_gpu_sync_slots");
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            arena.sync_inkling_stream();
+            if (!ensure_weights_and_params(ws, cancel, failed))
+                return;
+            auto* conv_rec = ensure_conv_state(arena);
+            if (!conv_rec)
+                return;
+
+            // Ensure all 48 KV mirrors exist before launching async stream transfers.
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                const bool is_swa = G::is_swa_phys(G::slot_phys(s));
+                const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
+                const std::size_t need_pos =
+                    is_swa ? 2 * swa_win : std::max<std::size_t>(valid_tokens, 256);
+                const std::size_t old_cap =
+                    arena.mirrors.count(s) ? arena.mirrors[s].capacity : 0;
+                auto* m = arena.mirror(s, need_pos, G::n_embd_k_gqa, true);
+                if (!m)
+                    return;
+                if (m->capacity != old_cap)
+                    arena.invalidate_inkling_graph();
+                m->valid = valid_tokens;
+            }
+            checked(cuda_trace::synchronize(cudaStreamLegacy));
+
+            constexpr std::size_t staging_bytes = gguf_projection_staging_bytes;
+            constexpr std::size_t half_bytes = staging_bytes / 2;
+            constexpr std::size_t half_floats = half_bytes / sizeof(float);
+            static_assert(half_floats >= G::n_swa_window * G::n_embd_k_gqa);
+
+            auto pinned = ws.host_staging(staging_bytes);
+            ws.ensure(staging_bytes);
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            float* pinned_half[2] = {
+                reinterpret_cast<float*>(pinned.data()),
+                reinterpret_cast<float*>(pinned.data() + half_bytes)
+            };
+            float* dev_half[2] = {arena.at<float>(0), arena.at<float>(half_bytes)};
+
+            struct Events {
+                cudaEvent_t ev[2]{};
+                ~Events() {
+                    for (auto e : ev)
+                        if (e)
+                            cudaEventDestroy(e);
+                }
+            } events;
+            for (auto& e : events.ev)
+                checked(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+            bool ev_busy[2] = {false, false};
+
+            // 1. Pack all 48 slots' conv state into pinned half 0 and DMA H2D once.
+            const std::size_t conv_slot_floats = G::n_conv_hist * G::n_conv_channels;
+            const std::size_t total_conv_bytes =
+                G::n_slots * conv_slot_floats * sizeof(float);
+            require(total_conv_bytes <= half_bytes, "inkling_gpu_conv_staging");
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                std::memcpy(
+                    pinned_half[0] + s * conv_slot_floats,
+                    slots[s].conv.data(),
+                    conv_slot_floats * sizeof(float)
+                );
+            }
+            checked(cudaMemcpyAsync(
+                conv_rec->data,
+                pinned_half[0],
+                total_conv_bytes,
+                cudaMemcpyHostToDevice,
+                stream
+            ));
+            checked(cudaEventRecord(events.ev[0], stream));
+            ev_busy[0] = true;
+
+            if (!valid_tokens) {
+                checked(cudaStreamSynchronize(stream));
+                return;
+            }
+
+            // 2. Double-buffered pinned H2D + FP16 conversion for all 48 KV mirrors.
+            unsigned step = 1;  // start on half 1 while half 0 DMAs conv_state!
+            constexpr std::size_t max_rows_per_half = half_floats / G::n_embd_k_gqa;
+            auto wait_half = [&](unsigned p) {
+                if (ev_busy[p]) {
+                    checked(cudaEventSynchronize(events.ev[p]));
+                    ev_busy[p] = false;
+                }
+            };
+            auto launch_upload = [&](unsigned p, __half* d_dst, std::size_t n_floats) {
+                checked(cudaMemcpyAsync(
+                    dev_half[p],
+                    pinned_half[p],
+                    n_floats * sizeof(float),
+                    cudaMemcpyHostToDevice,
+                    stream
+                ));
+                inkling_f32_to_fp16_kernel<<<
+                    unsigned((n_floats + 255) / 256),
+                    256,
+                    0,
+                    stream>>>(dev_half[p], d_dst, n_floats);
+                checked(cudaGetLastError());
+                checked(cudaEventRecord(events.ev[p], stream));
+                ev_busy[p] = true;
+            };
+
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                stop(cancel, failed);
+                auto& m = arena.mirrors.at(s);
+                auto* m_keys = reinterpret_cast<__half*>(m.data);
+                auto* m_vals = m_keys + m.capacity * G::n_embd_k_gqa;
+                const bool is_swa = G::is_swa_phys(G::slot_phys(s));
+                if (is_swa) {
+                    const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
+                    const std::size_t ring_cap = 2 * swa_win;
+                    const std::size_t win_start =
+                        valid_tokens > swa_win ? valid_tokens - swa_win : 0;
+                    const std::size_t count = valid_tokens - win_start;
+                    const std::size_t dst_start = win_start % ring_cap;
+                    const std::size_t part1 = std::min(count, ring_cap - dst_start);
+                    const std::size_t part2 = count - part1;
+
+                    auto upload_swa_vec = [&](const float* h_src, __half* d_ring) {
+                        const unsigned p = step++ & 1u;
+                        wait_half(p);
+                        float* dst_p = pinned_half[p];
+                        for (std::size_t i = 0; i < count; ++i) {
+                            const std::size_t src_slot = (win_start + i) % swa_win;
+                            std::memcpy(
+                                dst_p + i * G::n_embd_k_gqa,
+                                h_src + src_slot * G::n_embd_k_gqa,
+                                G::n_embd_k_gqa * sizeof(float)
+                            );
+                        }
+                        const std::size_t n_floats = count * G::n_embd_k_gqa;
+                        checked(cudaMemcpyAsync(
+                            dev_half[p],
+                            dst_p,
+                            n_floats * sizeof(float),
+                            cudaMemcpyHostToDevice,
+                            stream
+                        ));
+                        const std::size_t n1 = part1 * G::n_embd_k_gqa;
+                        inkling_f32_to_fp16_kernel<<<
+                            unsigned((n1 + 255) / 256),
+                            256,
+                            0,
+                            stream>>>(
+                            dev_half[p], d_ring + dst_start * G::n_embd_k_gqa, n1
+                        );
+                        checked(cudaGetLastError());
+                        if (part2 > 0) {
+                            const std::size_t n2 = part2 * G::n_embd_k_gqa;
+                            inkling_f32_to_fp16_kernel<<<
+                                unsigned((n2 + 255) / 256),
+                                256,
+                                0,
+                                stream>>>(dev_half[p] + n1, d_ring, n2);
+                            checked(cudaGetLastError());
+                        }
+                        checked(cudaEventRecord(events.ev[p], stream));
+                        ev_busy[p] = true;
+                    };
+                    upload_swa_vec(slots[s].attention.keys.data(), m_keys);
+                    upload_swa_vec(slots[s].attention.values.data(), m_vals);
+                } else {
+                    auto upload_full_vec = [&](const float* h_src, __half* d_dst) {
+                        for (std::size_t off = 0; off < valid_tokens;
+                             off += max_rows_per_half) {
+                            stop(cancel, failed);
+                            const std::size_t chunk_rows =
+                                std::min(max_rows_per_half, valid_tokens - off);
+                            const std::size_t n_floats = chunk_rows * G::n_embd_k_gqa;
+                            const unsigned p = step++ & 1u;
+                            wait_half(p);
+                            std::memcpy(
+                                pinned_half[p],
+                                h_src + off * G::n_embd_k_gqa,
+                                n_floats * sizeof(float)
+                            );
+                            launch_upload(p, d_dst + off * G::n_embd_k_gqa, n_floats);
+                        }
+                    };
+                    upload_full_vec(slots[s].attention.keys.data(), m_keys);
+                    upload_full_vec(slots[s].attention.values.data(), m_vals);
+                }
+            }
+            checked(cudaStreamSynchronize(stream));
+        });
     }
 
     bool forward(
@@ -3164,8 +3173,7 @@ public:
         require(!cancel.load(), "h3_cuda_cancelled");
         require(active_variant_id_ < 2u, "inkling_gpu_variant_corrupted");
         require(
-            rows > 0 && rows <= 512
-                && input_embeddings.size() == rows * G::n_embd
+            rows > 0 && rows <= 512 && input_embeddings.size() == rows * G::n_embd
                 && position + rows <= desc_.context,
             "inkling_gpu_forward_shape"
         );
@@ -3182,185 +3190,109 @@ public:
 
         bool completed = false;
         ArgmaxResult host_argmax{0u, 0u};
-        run_on_state_(
-            cancel,
-            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
-                auto& arena =
-                    static_cast<CudaDeviceOperations&>(ws.operations());
-                if (!ensure_weights_and_params(ws, cancel, failed))
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            if (!ensure_weights_and_params(ws, cancel, failed))
+                return;
+            auto* conv_rec = ensure_conv_state(arena);
+            auto* step_rec = ensure_step_params(arena);
+            if (!conv_rec || !step_rec)
+                return;
+
+            // Ensure all 48 FP16 KV mirrors have capacity for position + rows.
+            std::size_t full_cap = 0;
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                const bool is_swa = G::is_swa_phys(G::slot_phys(s));
+                const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
+                const std::size_t need_pos =
+                    is_swa ? 2 * swa_win : std::min(desc_.context, position + rows);
+                const std::size_t old_cap =
+                    arena.mirrors.count(s) ? arena.mirrors[s].capacity : 0;
+                if (old_cap < need_pos)
+                    arena.sync_inkling_stream();
+                auto* m = arena.mirror(s, need_pos, G::n_embd_k_gqa, true);
+                if (!m)
                     return;
-                auto* conv_rec = ensure_conv_state(arena);
-                auto* step_rec = ensure_step_params(arena);
-                if (!conv_rec || !step_rec)
-                    return;
+                if (m->capacity != old_cap)
+                    arena.invalidate_inkling_graph();
+                if (!is_swa)
+                    full_cap = std::max(full_cap, m->capacity);
+            }
 
-                // Ensure all 48 FP16 KV mirrors have capacity for position + rows.
-                std::size_t full_cap = 0;
-                for (std::size_t s = 0; s < G::n_slots; ++s) {
-                    const bool is_swa = G::is_swa_phys(G::slot_phys(s));
-                    const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
-                    const std::size_t need_pos =
-                        is_swa ? 2 * swa_win : std::min(desc_.context, position + rows);
-                    const std::size_t old_cap =
-                        arena.mirrors.count(s) ? arena.mirrors[s].capacity : 0;
-                    if (old_cap < need_pos)
-                        arena.sync_inkling_stream();
-                    auto* m = arena.mirror(s, need_pos, G::n_embd_k_gqa, true);
-                    if (!m)
-                        return;
-                    if (m->capacity != old_cap)
-                        arena.invalidate_inkling_graph();
-                    if (!is_swa)
-                        full_cap = std::max(full_cap, m->capacity);
-                }
+            const auto dry = ScratchViews::plan(rows, arena, false);
+            if (dry.total_bytes > arena.scratch_limit)
+                return;
+            ws.ensure(dry.total_bytes);
+            const auto sv = ScratchViews::plan(rows, arena, true);
 
-                const auto dry = ScratchViews::plan(rows, arena, false);
-                if (dry.total_bytes > arena.scratch_limit)
-                    return;
-                ws.ensure(dry.total_bytes);
-                const auto sv = ScratchViews::plan(rows, arena, true);
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            // Synchronize legacy stream once so any mirror/weight copy is visible.
+            checked(cuda_trace::synchronize(cudaStreamLegacy));
 
-                cudaStream_t stream = arena.ensure_inkling_stream();
-                // Synchronize legacy stream once so any mirror/weight copy is visible.
-                checked(cuda_trace::synchronize(cudaStreamLegacy));
+            // Writing KV positions >= `position` invalidates any saved GPU boundary
+            // whose full-attention KV suffix extends past `position`.
+            for (auto& b : gpu_boundaries_) {
+                if (b.valid && b.tokens > position)
+                    b = {};
+            }
 
-                // Writing KV positions >= `position` invalidates any saved GPU boundary
-                // whose full-attention KV suffix extends past `position`.
-                for (auto& b : gpu_boundaries_) {
-                    if (b.valid && b.tokens > position)
-                        b = {};
-                }
+            if (rows == 1 && need_head) {
+                // Stage 3: CUDA Graph capture & replay for single-token decode!
+                const unsigned full_segs =
+                    unsigned((std::max<std::size_t>(full_cap, 256) + 255) / 256);
+                const std::size_t partial_need = std::size_t(G::n_heads) * full_segs
+                                                 * (G::head_dim + 2) * sizeof(float);
+                require(partial_need <= kAttnPartialBytes, "inkling_gpu_partial_limit");
 
-                if (rows == 1 && need_head) {
-                    // Stage 3: CUDA Graph capture & replay for single-token decode!
-                    const unsigned full_segs =
-                        unsigned((std::max<std::size_t>(full_cap, 256) + 255) / 256);
-                    const std::size_t partial_need =
-                        std::size_t(G::n_heads) * full_segs * (G::head_dim + 2) * sizeof(float);
-                    require(partial_need <= kAttnPartialBytes, "inkling_gpu_partial_limit");
-
-                    const CudaDeviceOperations::InklingGraphKey key{
-                        arena.data, arena.inkling_kv_gen, full_cap, want_argmax
-                    };
-                    if (!arena.inkling_graph || arena.inkling_graph_key != key) {
-                        arena.invalidate_inkling_graph();
-                        cudaGraph_t graph = nullptr;
-                        checked(cudaStreamBeginCapture(
-                            stream, cudaStreamCaptureModeThreadLocal
+                const CudaDeviceOperations::InklingGraphKey key{
+                    arena.data, arena.inkling_kv_gen, full_cap, want_argmax
+                };
+                if (!arena.inkling_graph || arena.inkling_graph_key != key) {
+                    arena.invalidate_inkling_graph();
+                    cudaGraph_t graph = nullptr;
+                    checked(
+                        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal)
+                    );
+                    try {
+                        run_graph_body_decode(
+                            arena,
+                            sv,
+                            conv_rec->data,
+                            reinterpret_cast<const StepParams*>(step_rec->data),
+                            full_segs,
+                            want_argmax,
+                            stream
+                        );
+                        checked(cudaStreamEndCapture(stream, &graph));
+                        checked(cudaGraphInstantiate(
+                            &arena.inkling_graph, graph, nullptr, nullptr, 0
                         ));
-                        try {
-                            run_graph_body_decode(
-                                arena,
-                                sv,
-                                conv_rec->data,
-                                reinterpret_cast<const StepParams*>(step_rec->data),
-                                full_segs,
-                                want_argmax,
-                                stream
-                            );
-                            checked(cudaStreamEndCapture(stream, &graph));
-                            checked(cudaGraphInstantiate(
-                                &arena.inkling_graph, graph, nullptr, nullptr, 0
-                            ));
+                        cudaGraphDestroy(graph);
+                        arena.inkling_graph_key = key;
+                    } catch (...) {
+                        cudaGraph_t discard = nullptr;
+                        cudaStreamEndCapture(stream, &discard);
+                        if (discard)
+                            cudaGraphDestroy(discard);
+                        if (graph)
                             cudaGraphDestroy(graph);
-                            arena.inkling_graph_key = key;
-                        } catch (...) {
-                            cudaGraph_t discard = nullptr;
-                            cudaStreamEndCapture(stream, &discard);
-                            if (discard)
-                                cudaGraphDestroy(discard);
-                            if (graph)
-                                cudaGraphDestroy(graph);
-                            arena.invalidate_inkling_graph();
-                            throw;
-                        }
+                        arena.invalidate_inkling_graph();
+                        throw;
                     }
-                    stop(cancel, failed);
-                    const StepParams hp{unsigned(position), {0, 0, 0}};
-                    checked(cudaMemcpyAsync(
-                        sv.residual[0],
-                        input_embeddings.data(),
-                        G::n_embd * sizeof(float),
-                        cudaMemcpyHostToDevice,
-                        stream
-                    ));
-                    checked(cudaMemcpyAsync(
-                        step_rec->data,
-                        &hp,
-                        sizeof(hp),
-                        cudaMemcpyHostToDevice,
-                        stream
-                    ));
-                    checked(cudaGraphLaunch(arena.inkling_graph, stream));
-                    if (want_argmax) {
-                        checked(cudaMemcpyAsync(
-                            &host_argmax,
-                            sv.argmax_out,
-                            sizeof(host_argmax),
-                            cudaMemcpyDeviceToHost,
-                            stream
-                        ));
-                    }
-                    if (want_logits) {
-                        checked(cudaMemcpyAsync(
-                            logits_out.data(),
-                            sv.logits,
-                            G::n_vocab_unpadded * sizeof(float),
-                            cudaMemcpyDeviceToHost,
-                            stream
-                        ));
-                    }
-                    checked(cudaStreamSynchronize(stream));
-                    for (std::size_t s = 0; s < G::n_slots; ++s)
-                        arena.mirrors[s].valid = position + 1;
-                    if (progress) {
-                        for (std::size_t v = 1; v <= G::n_slots; ++v)
-                            progress("layer", v);
-                    }
-                    completed = true;
-                    return;
                 }
-
-                // Multi-row prefill (or 1-row without head): eager GPU-resident path
-                // using FP16 Tensor Core GEMM (m >= 16) + dp4a (m < 16).
-                struct BlasScope {
-                    cublasHandle_t h;
-                    cublasMath_t prev_mode;
-                    BlasScope(cublasHandle_t handle, cudaStream_t s, void* ws_ptr)
-                        : h(handle), prev_mode(CUBLAS_PEDANTIC_MATH) {
-                        checked(cublasGetMathMode(h, &prev_mode));
-                        checked(cublasSetStream(h, s));
-                        checked(cublasSetWorkspace(h, ws_ptr, kBlasWorkspaceBytes));
-                        checked(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH));
-                    }
-                    ~BlasScope() {
-                        cublasSetMathMode(h, prev_mode);
-                        cublasSetStream(h, cudaStreamLegacy);
-                    }
-                } blas_scope(arena.blas, stream, sv.blas_ws);
-
+                stop(cancel, failed);
+                const StepParams hp{unsigned(position), {0, 0, 0}};
                 checked(cudaMemcpyAsync(
                     sv.residual[0],
                     input_embeddings.data(),
-                    rows * G::n_embd * sizeof(float),
+                    G::n_embd * sizeof(float),
                     cudaMemcpyHostToDevice,
                     stream
                 ));
-
-                run_eager_forward(
-                    arena,
-                    sv,
-                    conv_rec->data,
-                    rows,
-                    position,
-                    need_head,
-                    want_argmax,
-                    progress,
-                    cancel,
-                    failed,
-                    stream
-                );
-
+                checked(cudaMemcpyAsync(
+                    step_rec->data, &hp, sizeof(hp), cudaMemcpyHostToDevice, stream
+                ));
+                checked(cudaGraphLaunch(arena.inkling_graph, stream));
                 if (want_argmax) {
                     checked(cudaMemcpyAsync(
                         &host_argmax,
@@ -3381,10 +3313,78 @@ public:
                 }
                 checked(cudaStreamSynchronize(stream));
                 for (std::size_t s = 0; s < G::n_slots; ++s)
-                    arena.mirrors[s].valid = position + rows;
+                    arena.mirrors[s].valid = position + 1;
+                if (progress) {
+                    for (std::size_t v = 1; v <= G::n_slots; ++v)
+                        progress("layer", v);
+                }
                 completed = true;
+                return;
             }
-        );
+
+            // Multi-row prefill (or 1-row without head): eager GPU-resident path
+            // using FP16 Tensor Core GEMM (m >= 16) + dp4a (m < 16).
+            struct BlasScope {
+                cublasHandle_t h;
+                cublasMath_t prev_mode;
+                BlasScope(cublasHandle_t handle, cudaStream_t s, void* ws_ptr)
+                    : h(handle), prev_mode(CUBLAS_PEDANTIC_MATH) {
+                    checked(cublasGetMathMode(h, &prev_mode));
+                    checked(cublasSetStream(h, s));
+                    checked(cublasSetWorkspace(h, ws_ptr, kBlasWorkspaceBytes));
+                    checked(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH));
+                }
+                ~BlasScope() {
+                    cublasSetMathMode(h, prev_mode);
+                    cublasSetStream(h, cudaStreamLegacy);
+                }
+            } blas_scope(arena.blas, stream, sv.blas_ws);
+
+            checked(cudaMemcpyAsync(
+                sv.residual[0],
+                input_embeddings.data(),
+                rows * G::n_embd * sizeof(float),
+                cudaMemcpyHostToDevice,
+                stream
+            ));
+
+            run_eager_forward(
+                arena,
+                sv,
+                conv_rec->data,
+                rows,
+                position,
+                need_head,
+                want_argmax,
+                progress,
+                cancel,
+                failed,
+                stream
+            );
+
+            if (want_argmax) {
+                checked(cudaMemcpyAsync(
+                    &host_argmax,
+                    sv.argmax_out,
+                    sizeof(host_argmax),
+                    cudaMemcpyDeviceToHost,
+                    stream
+                ));
+            }
+            if (want_logits) {
+                checked(cudaMemcpyAsync(
+                    logits_out.data(),
+                    sv.logits,
+                    G::n_vocab_unpadded * sizeof(float),
+                    cudaMemcpyDeviceToHost,
+                    stream
+                ));
+            }
+            checked(cudaStreamSynchronize(stream));
+            for (std::size_t s = 0; s < G::n_slots; ++s)
+                arena.mirrors[s].valid = position + rows;
+            completed = true;
+        });
 
         if (completed) {
             if (want_argmax) {
@@ -3406,8 +3406,8 @@ private:
         bool has_exp_bias = false;
         std::vector<float> attn_norm, attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm;
         std::vector<float> attn_q_clip, attn_rel_bias, attn_rel_clip;
-        std::array<std::vector<float>, G::n_conv> attn_k_conv, attn_v_conv, attn_post_conv,
-            ffn_post_conv;
+        std::array<std::vector<float>, G::n_conv> attn_k_conv, attn_v_conv,
+            attn_post_conv, ffn_post_conv;
         std::vector<float> attn_res_query, ffn_res_query, ffn_norm, ffn_exp_probs_b;
     };
 
@@ -3432,7 +3432,8 @@ private:
     std::vector<HostLoopParams> host_loops_;
     std::array<GpuBoundaryMeta, G::n_gpu_boundary_slots> gpu_boundaries_{};
 
-    // GPU-resolved handles (valid while kInklingParamsKey is present in arena.rel_biases)
+    // GPU-resolved handles (valid while kInklingParamsKey is present in
+    // arena.rel_biases)
     const float* d_out_norm_ = nullptr;
     const float* d_out_res_query_ = nullptr;
     std::array<PhysLayerGpu, G::n_phys> gpu_layers_{};
@@ -3446,9 +3447,7 @@ private:
     // so retained SoA chunks never collide with AoS Strata keys while preserving
     // key.count * key.width == exact retained byte count.
     static DeviceWeights::Key matrix_key(
-        const kadan::InklingMatrixDesc& m,
-        std::size_t first_row,
-        std::size_t row_count
+        const kadan::InklingMatrixDesc& m, std::size_t first_row, std::size_t row_count
     ) {
         if (!m.encoding) {
             return DeviceWeights::Key{
@@ -3457,7 +3456,8 @@ private:
         }
         const std::size_t values = gguf::block_values(*m.encoding);
         const std::size_t block = gguf::block_bytes(*m.encoding);
-        // block is 18 (IQ4_NL) or 34 (Q8_0), both even -> half width (9 / 17) with 2x count.
+        // block is 18 (IQ4_NL) or 34 (Q8_0), both even -> half width (9 / 17) with 2x
+        // count.
         return DeviceWeights::Key{
             m.identity,
             first_row * (m.in / values) * 2u,
@@ -3467,7 +3467,8 @@ private:
     }
 
     // Admits a single matrix chunk (<= 16 MiB) into arena.weights with GPU finiteness
-    // validation and (for IQ4_NL / Q8_0) on-GPU repacking into 16B/32B-aligned SoA layout.
+    // validation and (for IQ4_NL / Q8_0) on-GPU repacking into 16B/32B-aligned SoA
+    // layout.
     const unsigned char* admit_chunk(
         DeviceWorkspace& ws,
         CudaDeviceOperations& arena,
@@ -3500,19 +3501,23 @@ private:
         checked(cudaMemsetAsync(
             arena.at<void>(off_status), 0, sizeof(unsigned), cudaStreamLegacy
         ));
-        checked(cuda_trace::copy(
-            arena.at<void>(off_staged), host_buf.data(), bytes, cudaMemcpyHostToDevice
-        ));
+        checked(
+            cuda_trace::copy(
+                arena.at<void>(off_staged),
+                host_buf.data(),
+                bytes,
+                cudaMemcpyHostToDevice
+            )
+        );
         const std::size_t elem_count =
             (kind == kWKindF32) ? (row_count * m.in) : ((row_count * m.in) / 32u);
         unsigned char* dst_qs =
             (kind == kWKindF32) ? nullptr : arena.at<unsigned char>(off_repacked);
-        __half* dst_scales =
-            (kind == kWKindF32)
-                ? nullptr
-                : reinterpret_cast<__half*>(
-                      dst_qs + soa_scales_offset(row_count, m.in, kind)
-                  );
+        __half* dst_scales = (kind == kWKindF32)
+                                 ? nullptr
+                                 : reinterpret_cast<__half*>(
+                                       dst_qs + soa_scales_offset(row_count, m.in, kind)
+                                   );
         inkling_repack_soa_validate_kernel<<<unsigned((elem_count + 255) / 256), 256>>>(
             arena.at<unsigned char>(off_staged),
             dst_qs,
@@ -3523,9 +3528,14 @@ private:
         );
         checked(cudaGetLastError());
         unsigned invalid = 0;
-        checked(cuda_trace::copy(
-            &invalid, arena.at<void>(off_status), sizeof(invalid), cudaMemcpyDeviceToHost
-        ));
+        checked(
+            cuda_trace::copy(
+                &invalid,
+                arena.at<void>(off_status),
+                sizeof(invalid),
+                cudaMemcpyDeviceToHost
+            )
+        );
         require(!invalid, "h3_cuda_nonfinite_weight");
         stop(cancel, failed);
 
@@ -3556,12 +3566,7 @@ private:
         const __half* scales =
             (*k == kWKindF32) ? nullptr : reinterpret_cast<const __half*>(ptr + sc_off);
         dst = {
-            ptr,
-            scales,
-            soa_qs_row_bytes(m.in, *k),
-            unsigned(m.in),
-            unsigned(m.out),
-            *k
+            ptr, scales, soa_qs_row_bytes(m.in, *k), unsigned(m.in), unsigned(m.out), *k
         };
         return true;
     }
@@ -3572,9 +3577,12 @@ private:
         const std::atomic_bool& failed
     ) {
         auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
-        // Fast path: if immutable params AND first weight are still resident, pointers are valid!
-        if (arena.rel_biases.count(kInklingParamsKey) && d_out_norm_ && output_chunk_count_) {
-            const auto first_key = matrix_key(desc_.layers[0].wq, 0, desc_.layers[0].wq.out);
+        // Fast path: if immutable params AND first weight are still resident, pointers
+        // are valid!
+        if (arena.rel_biases.count(kInklingParamsKey) && d_out_norm_
+            && output_chunk_count_) {
+            const auto first_key =
+                matrix_key(desc_.layers[0].wq, 0, desc_.layers[0].wq.out);
             if (arena.weights.find(first_key, true) == gpu_layers_[0].wq.qs)
                 return true;
         }
@@ -3586,7 +3594,8 @@ private:
 
         // If the weight bank was emptied (e.g. after release_devices), clear any
         // cached variant slabs before re-admitting fresh weights.
-        const auto probe_key = matrix_key(desc_.layers[0].wq, 0, desc_.layers[0].wq.out);
+        const auto probe_key =
+            matrix_key(desc_.layers[0].wq, 0, desc_.layers[0].wq.out);
         if (!arena.weights.find(probe_key, true)) {
             arena.release_variant_slabs();
             variant_cache_initialized_ = false;
@@ -3607,11 +3616,17 @@ private:
                 || !admit_matrix(ws, arena, src.wgate, dst.wgate, cancel, failed)
                 || !admit_matrix(ws, arena, src.wrel, dst.wrel, cancel, failed)
                 || !admit_matrix(ws, arena, src.wsink, dst.wsink, cancel, failed)
-                || !admit_matrix(ws, arena, src.wffn_router, dst.wffn_router, cancel, failed))
+                || !admit_matrix(
+                    ws, arena, src.wffn_router, dst.wffn_router, cancel, failed
+                ))
                 return false;
             if (!src.is_swa) {
-                if (!admit_matrix(ws, arena, src.wk_conv_proj, dst.wk_conv_proj, cancel, failed)
-                    || !admit_matrix(ws, arena, src.wv_conv_proj, dst.wv_conv_proj, cancel, failed))
+                if (!admit_matrix(
+                        ws, arena, src.wk_conv_proj, dst.wk_conv_proj, cancel, failed
+                    )
+                    || !admit_matrix(
+                        ws, arena, src.wv_conv_proj, dst.wv_conv_proj, cancel, failed
+                    ))
                     return false;
             }
             dst.gate_up_kind = *to_weight_kind(src.wffn_gate_up[0].encoding);
@@ -3624,8 +3639,12 @@ private:
                 soa_scales_offset(G::n_embd, G::n_ff_exp, dst.down_kind);
             for (std::size_t e = 0; e < G::n_experts; ++e) {
                 MatrixRef gu_ref, dn_ref;
-                if (!admit_matrix(ws, arena, src.wffn_gate_up[e], gu_ref, cancel, failed)
-                    || !admit_matrix(ws, arena, src.wffn_down[e], dn_ref, cancel, failed))
+                if (!admit_matrix(
+                        ws, arena, src.wffn_gate_up[e], gu_ref, cancel, failed
+                    )
+                    || !admit_matrix(
+                        ws, arena, src.wffn_down[e], dn_ref, cancel, failed
+                    ))
                     return false;
                 dst.gate_up_ptrs[e] = gu_ref.qs;
                 dst.down_ptrs[e] = dn_ref.qs;
@@ -3635,22 +3654,36 @@ private:
             const auto& src = desc_.loop_layers[i];
             auto& dst = gpu_loops_[i];
             for (std::size_t c = 0; c < G::loop_ctrl_count; ++c) {
-                if (!admit_matrix(ws, arena, src.ctrl_down[c], dst.ctrl_down[c], cancel, failed)
-                    || !admit_matrix(ws, arena, src.ctrl_gain[c], dst.ctrl_gain[c], cancel, failed)
-                    || !admit_matrix(ws, arena, src.ctrl_forget[c], dst.ctrl_forget[c], cancel, failed))
+                if (!admit_matrix(
+                        ws, arena, src.ctrl_down[c], dst.ctrl_down[c], cancel, failed
+                    )
+                    || !admit_matrix(
+                        ws, arena, src.ctrl_gain[c], dst.ctrl_gain[c], cancel, failed
+                    )
+                    || !admit_matrix(
+                        ws,
+                        arena,
+                        src.ctrl_forget[c],
+                        dst.ctrl_forget[c],
+                        cancel,
+                        failed
+                    ))
                     return false;
             }
         }
 
-        // 2. Admit output.weight (only unpadded rows 0..200057!) in <= 16 MiB SoA chunks.
+        // 2. Admit output.weight (only unpadded rows 0..200057!) in <= 16 MiB SoA
+        // chunks.
         const auto& ow = desc_.output_weight;
         output_kind_ = *to_weight_kind(ow.encoding);
         output_qs_row_bytes_ = soa_qs_row_bytes(ow.in, output_kind_);
         const std::size_t max_chunk_rows =
             std::max<std::size_t>(1, gguf_projection_staging_bytes / ow.row_bytes);
         std::vector<OutputChunkDesc> host_chunks;
-        for (std::size_t first = 0; first < G::n_vocab_unpadded; first += max_chunk_rows) {
-            const std::size_t count = std::min(max_chunk_rows, G::n_vocab_unpadded - first);
+        for (std::size_t first = 0; first < G::n_vocab_unpadded;
+             first += max_chunk_rows) {
+            const std::size_t count =
+                std::min(max_chunk_rows, G::n_vocab_unpadded - first);
             const auto* ptr =
                 admit_chunk(ws, arena, ow, first, count, output_kind_, cancel, failed);
             if (!ptr)
@@ -3666,7 +3699,8 @@ private:
         require(host_chunks.size() <= kMaxOutputChunks, "inkling_gpu_output_chunks");
         output_chunk_count_ = unsigned(host_chunks.size());
 
-        // 3. Upload 24 per-layer relative-position bias tables (shared key space 0..23).
+        // 3. Upload 24 per-layer relative-position bias tables (shared key space
+        // 0..23).
         for (std::size_t i = 0; i < G::n_phys; ++i) {
             const float* rb = arena.rel_bias(i, host_layers_[i].attn_rel_bias);
             if (!rb)
@@ -3674,8 +3708,10 @@ private:
             gpu_layers_[i].attn_rel_bias = rb;
         }
 
-        // 4. Pack all small F32 layer params + pointer tables + output chunk descriptors
-        //    into one flat float-aligned blob stored in arena.rel_biases[kInklingParamsKey].
+        // 4. Pack all small F32 layer params + pointer tables + output chunk
+        // descriptors
+        //    into one flat float-aligned blob stored in
+        //    arena.rel_biases[kInklingParamsKey].
         std::vector<float> blob;
         blob.reserve(600000);
         auto append_floats = [&](const std::vector<float>& vec) -> std::size_t {
@@ -3699,12 +3735,15 @@ private:
 
         const auto off_out_norm = append_floats(out_norm_);
         const auto off_out_res_q = append_floats(out_res_query_);
+
         struct LayerOffsets {
             std::size_t attn_norm, q_norm, k_norm, v_norm, q_clip, rel_clip;
-            std::size_t k_conv[G::n_conv], v_conv[G::n_conv], ap_conv[G::n_conv], fp_conv[G::n_conv];
+            std::size_t k_conv[G::n_conv], v_conv[G::n_conv], ap_conv[G::n_conv],
+                fp_conv[G::n_conv];
             std::size_t attn_res_q, ffn_res_q, ffn_norm, exp_bias;
             std::size_t gu_ptrs, dn_ptrs;
         };
+
         std::array<LayerOffsets, G::n_phys> loffs{};
         for (std::size_t i = 0; i < G::n_phys; ++i) {
             const auto& hl = host_layers_[i];
@@ -3797,8 +3836,9 @@ private:
     }
 
     // Projects `x_f32` ([rows, m.in]) -> `out` ([rows, m.out]).
-    // When rows >= 16: uses FP16 Tensor Core cublasGemmEx (expects `x_fp16` already converted).
-    // When rows < 16: uses Q8 + __dp4a matvec (expects `x_q8` already quantized if !F32).
+    // When rows >= 16: uses FP16 Tensor Core cublasGemmEx (expects `x_fp16` already
+    // converted). When rows < 16: uses Q8 + __dp4a matvec (expects `x_q8` already
+    // quantized if !F32).
     void project_matrix(
         cublasHandle_t blas,
         const MatrixRef& m,
@@ -3839,14 +3879,15 @@ private:
         }
     }
 
-    // Applies cross-pass loop controls + fused RMSNorm for `count` targets (3 for attn, 1 for FFN).
+    // Applies cross-pass loop controls + fused RMSNorm for `count` targets (3 for attn,
+    // 1 for FFN).
     void apply_controls_gpu(
         cublasHandle_t blas,
         const ScratchViews& sv,
         const float* const* src_targets,  // [count] read buffers
-        float* const* dst_targets,        // [count] write buffers (may alias src_targets)
-        const float* const* messages,     // [count]
-        const float* const* norm_w,       // [count]
+        float* const* dst_targets,     // [count] write buffers (may alias src_targets)
+        const float* const* messages,  // [count]
+        const float* const* norm_w,    // [count]
         const LoopLayerGpu& loop,
         std::size_t ctrl_base,
         std::size_t count,
@@ -3862,9 +3903,11 @@ private:
             const auto& m_down = loop.ctrl_down[ctrl_base + k];
             if (rows >= 16u) {
                 const std::size_t n = std::size_t(rows) * 2 * G::n_embd;
-                inkling_f32_to_fp16_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(
-                    sv.ctrl_cat, sv.in_fp16, n
-                );
+                inkling_f32_to_fp16_kernel<<<
+                    unsigned((n + 255) / 256),
+                    256,
+                    0,
+                    stream>>>(sv.ctrl_cat, sv.in_fp16, n);
                 checked(cudaGetLastError());
             } else if (m_down.kind != kWKindF32) {
                 launch_quantize_q8(
@@ -3887,9 +3930,11 @@ private:
             const auto& m_forget = loop.ctrl_forget[ctrl_base + k];
             if (rows >= 16u) {
                 const std::size_t n = std::size_t(rows) * G::loop_gate_rank;
-                inkling_f32_to_fp16_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(
-                    sv.ctrl_gate, sv.in_fp16, n
-                );
+                inkling_f32_to_fp16_kernel<<<
+                    unsigned((n + 255) / 256),
+                    256,
+                    0,
+                    stream>>>(sv.ctrl_gate, sv.in_fp16, n);
                 checked(cudaGetLastError());
             } else if (m_gain.kind != kWKindF32 || m_forget.kind != kWKindF32) {
                 launch_quantize_q8(
@@ -3929,7 +3974,12 @@ private:
             }
 
             inkling_ctrl_blend_norm_kernel<<<rows, 256, 0, stream>>>(
-                src_targets[k], messages[k], sv.ctrl_g, sv.ctrl_f, norm_w[k], dst_targets[k]
+                src_targets[k],
+                messages[k],
+                sv.ctrl_g,
+                sv.ctrl_f,
+                norm_w[k],
+                dst_targets[k]
             );
             checked(cudaGetLastError());
         }
@@ -3964,7 +4014,8 @@ private:
         const float* in_k = nullptr;
         const float* in_v = nullptr;
         if (!l.has_attn_res) {
-            // ip == 0: SWA, no attn_res, no messages -> direct rms_norm(cur_in, attn_norm)
+            // ip == 0: SWA, no attn_res, no messages -> direct rms_norm(cur_in,
+            // attn_norm)
             inkling_rms_norm_2304_kernel<<<rows, 256, 0, stream>>>(
                 cur_in, l.attn_norm, sv.inputs[0]
             );
@@ -3997,7 +4048,8 @@ private:
             inkling_mix_states_norm_kernel<<<rows, 256, 0, stream>>>(margs);
             checked(cudaGetLastError());
         } else {
-            // Cross-pass loop controls active: mix without norm, then ctrl_blend + fused norm.
+            // Cross-pass loop controls active: mix without norm, then ctrl_blend +
+            // fused norm.
             MixStatesArgs margs{};
             for (unsigned b = 0; b < n_blocks; ++b)
                 margs.states[b] = blocks[b];
@@ -4009,8 +4061,9 @@ private:
                 margs.outputs[0] = sv.inputs[0];
                 inkling_mix_states_norm_kernel<<<rows, 256, 0, stream>>>(margs);
                 checked(cudaGetLastError());
-                // Broadcast inputs[0] into inputs[1] and inputs[2] by passing inputs[0] as src
-                // for k=2, k=1, k=0 in reverse order so inputs[0] isn't clobbered before k=1,2 read it!
+                // Broadcast inputs[0] into inputs[1] and inputs[2] by passing inputs[0]
+                // as src for k=2, k=1, k=0 in reverse order so inputs[0] isn't
+                // clobbered before k=1,2 read it!
                 const float* srcs[3] = {sv.inputs[0], sv.inputs[0], sv.inputs[0]};
                 float* dsts[3] = {sv.inputs[2], sv.inputs[1], sv.inputs[0]};
                 const float* msgs[3] = {sv.messages[2], sv.messages[1], sv.messages[0]};
@@ -4052,12 +4105,16 @@ private:
         auto prep_input = [&](const float* x_f32) {
             if (rows >= 16u) {
                 const std::size_t n = std::size_t(rows) * G::n_embd;
-                inkling_f32_to_fp16_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(
-                    x_f32, sv.in_fp16, n
-                );
+                inkling_f32_to_fp16_kernel<<<
+                    unsigned((n + 255) / 256),
+                    256,
+                    0,
+                    stream>>>(x_f32, sv.in_fp16, n);
                 checked(cudaGetLastError());
             } else {
-                launch_quantize_q8(x_f32, sv.x_q8, std::size_t(rows) * G::n_embd, stream);
+                launch_quantize_q8(
+                    x_f32, sv.x_q8, std::size_t(rows) * G::n_embd, stream
+                );
             }
         };
 
@@ -4095,7 +4152,15 @@ private:
                     );
                 } else {
                     project_matrix(
-                        arena.blas, l.wk, in_k, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.k_raw, rows, stream
+                        arena.blas,
+                        l.wk,
+                        in_k,
+                        sv.in_fp16,
+                        sv.x_q8,
+                        sv.w_fp16,
+                        sv.k_raw,
+                        rows,
+                        stream
                     );
                 }
                 prep_input(in_v);
@@ -4108,37 +4173,140 @@ private:
                     );
                 } else {
                     project_matrix(
-                        arena.blas, l.wv, in_v, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.v_raw, rows, stream
+                        arena.blas,
+                        l.wv,
+                        in_v,
+                        sv.in_fp16,
+                        sv.x_q8,
+                        sv.w_fp16,
+                        sv.v_raw,
+                        rows,
+                        stream
                     );
                 }
             }
         } else {
-            project_matrix(arena.blas, l.wq, in_q, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.q, rows, stream);
-            project_matrix(arena.blas, l.wrel, in_q, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.r_cur, rows, stream);
-            project_matrix(arena.blas, l.wsink, in_q, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.sinks, rows, stream);
-            project_matrix(arena.blas, l.wgate, in_q, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.gate, rows, stream);
+            project_matrix(
+                arena.blas,
+                l.wq,
+                in_q,
+                sv.in_fp16,
+                sv.x_q8,
+                sv.w_fp16,
+                sv.q,
+                rows,
+                stream
+            );
+            project_matrix(
+                arena.blas,
+                l.wrel,
+                in_q,
+                sv.in_fp16,
+                sv.x_q8,
+                sv.w_fp16,
+                sv.r_cur,
+                rows,
+                stream
+            );
+            project_matrix(
+                arena.blas,
+                l.wsink,
+                in_q,
+                sv.in_fp16,
+                sv.x_q8,
+                sv.w_fp16,
+                sv.sinks,
+                rows,
+                stream
+            );
+            project_matrix(
+                arena.blas,
+                l.wgate,
+                in_q,
+                sv.in_fp16,
+                sv.x_q8,
+                sv.w_fp16,
+                sv.gate,
+                rows,
+                stream
+            );
             if (shared_swa) {
-                project_matrix(arena.blas, l.wk, in_k, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.k_raw, rows, stream);
-                project_matrix(arena.blas, l.wv, in_v, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.v_raw, rows, stream);
+                project_matrix(
+                    arena.blas,
+                    l.wk,
+                    in_k,
+                    sv.in_fp16,
+                    sv.x_q8,
+                    sv.w_fp16,
+                    sv.k_raw,
+                    rows,
+                    stream
+                );
+                project_matrix(
+                    arena.blas,
+                    l.wv,
+                    in_v,
+                    sv.in_fp16,
+                    sv.x_q8,
+                    sv.w_fp16,
+                    sv.v_raw,
+                    rows,
+                    stream
+                );
             } else {
                 prep_input(in_k);
-                project_matrix(arena.blas, l.wk, in_k, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.k_raw, rows, stream);
+                project_matrix(
+                    arena.blas,
+                    l.wk,
+                    in_k,
+                    sv.in_fp16,
+                    sv.x_q8,
+                    sv.w_fp16,
+                    sv.k_raw,
+                    rows,
+                    stream
+                );
                 if (!l.is_swa)
                     project_matrix(
-                        arena.blas, l.wk_conv_proj, in_k, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.k_dyn, rows, stream
+                        arena.blas,
+                        l.wk_conv_proj,
+                        in_k,
+                        sv.in_fp16,
+                        sv.x_q8,
+                        sv.w_fp16,
+                        sv.k_dyn,
+                        rows,
+                        stream
                     );
                 prep_input(in_v);
-                project_matrix(arena.blas, l.wv, in_v, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.v_raw, rows, stream);
+                project_matrix(
+                    arena.blas,
+                    l.wv,
+                    in_v,
+                    sv.in_fp16,
+                    sv.x_q8,
+                    sv.w_fp16,
+                    sv.v_raw,
+                    rows,
+                    stream
+                );
                 if (!l.is_swa)
                     project_matrix(
-                        arena.blas, l.wv_conv_proj, in_v, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.v_dyn, rows, stream
+                        arena.blas,
+                        l.wv_conv_proj,
+                        in_v,
+                        sv.in_fp16,
+                        sv.x_q8,
+                        sv.w_fp16,
+                        sv.v_dyn,
+                        rows,
+                        stream
                     );
             }
         }
 
         // 3. K and V causal short convolutions
-        const float kv_conv_scale =
-            l.is_swa ? (1.0f / std::sqrt(5.0f)) : (1.0f / 3.0f);
+        const float kv_conv_scale = l.is_swa ? (1.0f / std::sqrt(5.0f)) : (1.0f / 3.0f);
         auto run_conv = [&](const float* src,
                             const float* const w[G::n_conv],
                             const float* dyn,
@@ -4152,7 +4320,18 @@ private:
             const unsigned hw = dyn ? (channels / unsigned(G::n_kv_heads)) : 0u;
             if (rows == 1u) {
                 inkling_shortconv_single_kernel<<<grid_x, 256, 0, stream>>>(
-                    src, w[0], w[1], w[2], w[3], dyn, residual, cstate, dst, channels, hw, scale
+                    src,
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
+                    dyn,
+                    residual,
+                    cstate,
+                    dst,
+                    channels,
+                    hw,
+                    scale
                 );
                 checked(cudaGetLastError());
             } else {
@@ -4204,7 +4383,8 @@ private:
         auto& mirror = arena.mirrors.at(slot);
         auto* m_keys = reinterpret_cast<__half*>(mirror.data);
         auto* m_vals = m_keys + mirror.capacity * G::n_embd_k_gqa;
-        const std::size_t swa_win = l.is_swa ? G::slot_kv_capacity(slot, desc_.context) : 0;
+        const std::size_t swa_win =
+            l.is_swa ? G::slot_kv_capacity(slot, desc_.context) : 0;
         const unsigned ring_cap = l.is_swa ? unsigned(2 * swa_win) : 0u;
         const unsigned ring_mask =
             (ring_cap && (ring_cap & (ring_cap - 1u)) == 0u) ? (ring_cap - 1u) : 0u;
@@ -4228,7 +4408,8 @@ private:
         // 5. Fused Inkling FP16 attention + virtual sink + sigmoid output gate
         const float qk_scale = 1.0f / std::sqrt(float(G::head_dim));
         if (d_step_params) {
-            const unsigned segs = l.is_swa ? unsigned((swa_win + 255) / 256) : graph_full_segs;
+            const unsigned segs =
+                l.is_swa ? unsigned((swa_win + 255) / 256) : graph_full_segs;
             inkling_res_attention_kernel<<<dim3(1, G::n_heads, segs), 256, 0, stream>>>(
                 sv.q,
                 sv.r_cur,
@@ -4244,7 +4425,11 @@ private:
                 qk_scale
             );
             checked(cudaGetLastError());
-            inkling_res_attention_combine_gated_kernel<<<dim3(1, G::n_heads), 128, 0, stream>>>(
+            inkling_res_attention_combine_gated_kernel<<<
+                dim3(1, G::n_heads),
+                128,
+                0,
+                stream>>>(
                 sv.attn_partial,
                 sv.sinks,
                 sv.gate,
@@ -4257,7 +4442,8 @@ private:
             checked(cudaGetLastError());
         } else {
             const std::size_t positions = std::size_t(base_position) + rows;
-            const std::size_t longest = l.is_swa ? std::min(positions, swa_win) : positions;
+            const std::size_t longest =
+                l.is_swa ? std::min(positions, swa_win) : positions;
             const unsigned segs = unsigned((longest + 255) / 256);
             const std::size_t bytes_per_row =
                 std::size_t(G::n_heads) * segs * (G::head_dim + 2) * sizeof(float);
@@ -4266,7 +4452,11 @@ private:
             ));
             for (unsigned first = 0; first < rows; first += group) {
                 const unsigned count = std::min(group, rows - first);
-                inkling_res_attention_kernel<<<dim3(count, G::n_heads, segs), 256, 0, stream>>>(
+                inkling_res_attention_kernel<<<
+                    dim3(count, G::n_heads, segs),
+                    256,
+                    0,
+                    stream>>>(
                     sv.q + std::size_t(first) * G::n_embd_q,
                     sv.r_cur + std::size_t(first) * G::n_heads * G::n_rel,
                     l.attn_rel_bias,
@@ -4281,7 +4471,11 @@ private:
                     qk_scale
                 );
                 checked(cudaGetLastError());
-                inkling_res_attention_combine_gated_kernel<<<dim3(count, G::n_heads), 128, 0, stream>>>(
+                inkling_res_attention_combine_gated_kernel<<<
+                    dim3(count, G::n_heads),
+                    128,
+                    0,
+                    stream>>>(
                     sv.attn_partial,
                     sv.sinks + std::size_t(first) * G::n_heads,
                     sv.gate + std::size_t(first) * G::n_embd_q,
@@ -4295,7 +4489,8 @@ private:
             }
         }
 
-        // 6. attn_output projection -> attn_post_conv (+ fused residual add when ip % 6 != 0)
+        // 6. attn_output projection -> attn_post_conv (+ fused residual add when ip % 6
+        // != 0)
         if (rows >= 16u) {
             const std::size_t n = std::size_t(rows) * G::n_embd_q;
             inkling_f32_to_fp16_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(
@@ -4309,7 +4504,15 @@ private:
         }
         // Reuse sv.inputs[0] for wo_out ([rows, 2304])
         project_matrix(
-            arena.blas, l.wo, sv.attn_out, sv.in_fp16, sv.x_q8, sv.w_fp16, sv.inputs[0], rows, stream
+            arena.blas,
+            l.wo,
+            sv.attn_out,
+            sv.in_fp16,
+            sv.x_q8,
+            sv.w_fp16,
+            sv.inputs[0],
+            rows,
+            stream
         );
 
         const float post_conv_scale = 1.0f / std::sqrt(5.0f);
@@ -4348,7 +4551,8 @@ private:
             );
         }
 
-        // 7. FFN input: mix(blocks, ffn_inp, ffn_res_query) -> optional loop ctrl -> ffn_norm
+        // 7. FFN input: mix(blocks, ffn_inp, ffn_res_query) -> optional loop ctrl ->
+        // ffn_norm
         float* ffn_h = sv.inputs[0];
         {
             MixStatesArgs margs{};
@@ -4367,7 +4571,9 @@ private:
                 float* d1[1] = {ffn_h};
                 const float* m1[1] = {sv.messages[3]};
                 const float* n1[1] = {l.ffn_norm};
-                apply_controls_gpu(arena.blas, sv, s1, d1, m1, n1, *loop, 3, 1, rows, stream);
+                apply_controls_gpu(
+                    arena.blas, sv, s1, d1, m1, n1, *loop, 3, 1, rows, stream
+                );
             }
         }
 
@@ -4398,7 +4604,10 @@ private:
             auto launch_gu = [&](auto kind_tag) {
                 constexpr int K = decltype(kind_tag)::value;
                 inkling_moe_decode_gate_up_situ_kernel<K>
-                    <<<dim3((G::n_ff_exp + 3u) / 4u, G::n_experts_used), 128, 0, stream>>>(
+                    <<<dim3((G::n_ff_exp + 3u) / 4u, G::n_experts_used),
+                       128,
+                       0,
+                       stream>>>(
                         sv.row_experts,
                         l.d_gate_up_ptrs,
                         sv.x_q8,
@@ -4442,9 +4651,11 @@ private:
             else
                 launch_dn(std::integral_constant<int, kWKindIQ4_NL>{});
         } else {
-            // Prefill MoE (rows > 1): 100% async GPU-side CSR bucketing (zero host syncs!)
-            // + grouped tiled quantized MMQ kernels reading SoA weights directly with zero
-            // FP16 dequantization HBM traffic (2 launches per layer instead of ~512!).
+            // Prefill MoE (rows > 1): 100% async GPU-side CSR bucketing (zero host
+            // syncs!)
+            // + grouped tiled quantized MMQ kernels reading SoA weights directly with
+            // zero FP16 dequantization HBM traffic (2 launches per layer instead of
+            // ~512!).
             const std::size_t total_slots = std::size_t(rows) * G::n_experts_used;
             inkling_moe_bucket_gpu_kernel<<<1, 256, 0, stream>>>(
                 sv.row_experts,
@@ -4455,9 +4666,12 @@ private:
             );
             checked(cudaGetLastError());
 
-            // Quantize the `rows` unique FFN inputs once (when rows < 16, prep_input already did).
+            // Quantize the `rows` unique FFN inputs once (when rows < 16, prep_input
+            // already did).
             if (rows >= 16u && l.gate_up_kind != kWKindF32) {
-                launch_quantize_q8(ffn_h, sv.x_q8, std::size_t(rows) * G::n_embd, stream);
+                launch_quantize_q8(
+                    ffn_h, sv.x_q8, std::size_t(rows) * G::n_embd, stream
+                );
             }
 
             // Grouped gate_up + fused SiTU across all 128 experts in one launch.
@@ -4489,7 +4703,8 @@ private:
                 );
             }
 
-            // Grouped down projection across all 128 experts in one launch (reuses sv.moe_in).
+            // Grouped down projection across all 128 experts in one launch (reuses
+            // sv.moe_in).
             auto launch_prefill_dn = [&](auto kind_tag) {
                 constexpr int K = decltype(kind_tag)::value;
                 inkling_moe_prefill_down_kernel<K>
@@ -4629,8 +4844,22 @@ private:
         // Prelude: ip 0..5 (slots 0..5)
         for (std::size_t ip = 0; ip < G::loop_start; ++ip) {
             cur = run_layer_gpu(
-                arena, sv, conv_base, ip, ip, cur, cur_alt, blocks, n_blocks,
-                false, nullptr, d_step_params, 0u, 1u, full_segs, stream
+                arena,
+                sv,
+                conv_base,
+                ip,
+                ip,
+                cur,
+                cur_alt,
+                blocks,
+                n_blocks,
+                false,
+                nullptr,
+                d_step_params,
+                0u,
+                1u,
+                full_segs,
+                stream
             );
         }
 
@@ -4643,20 +4872,33 @@ private:
         for (std::size_t pass = 0; pass < G::loop_passes; ++pass) {
             if (pass > 0) {
                 checked(cudaMemcpyAsync(
-                    bank0, blocks[2], G::n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream
+                    bank0,
+                    blocks[2],
+                    G::n_embd * sizeof(float),
+                    cudaMemcpyDeviceToDevice,
+                    stream
                 ));
                 checked(cudaMemcpyAsync(
-                    bank_out, cur, G::n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream
+                    bank_out,
+                    cur,
+                    G::n_embd * sizeof(float),
+                    cudaMemcpyDeviceToDevice,
+                    stream
                 ));
                 checked(cudaMemcpyAsync(
-                    cur, prelude, G::n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream
+                    cur,
+                    prelude,
+                    G::n_embd * sizeof(float),
+                    cudaMemcpyDeviceToDevice,
+                    stream
                 ));
                 n_blocks = 1u;  // restore prelude_blocks = [blocks[0]]
             }
             for (std::size_t ip = G::loop_start; ip < G::loop_end; ++ip) {
-                const std::size_t slot =
-                    pass == 0 ? ip
-                              : G::n_phys + (pass - 1) * G::loop_core_len + (ip - G::loop_start);
+                const std::size_t slot = pass == 0
+                                             ? ip
+                                             : G::n_phys + (pass - 1) * G::loop_core_len
+                                                   + (ip - G::loop_start);
                 const LoopLayerGpu* loop = nullptr;
                 if (pass > 0) {
                     loop = &gpu_loops_[ip - G::loop_start];
@@ -4672,8 +4914,22 @@ private:
                     checked(cudaGetLastError());
                 }
                 cur = run_layer_gpu(
-                    arena, sv, conv_base, slot, ip, cur, cur_alt, blocks, n_blocks,
-                    pass > 0, loop, d_step_params, 0u, 1u, full_segs, stream
+                    arena,
+                    sv,
+                    conv_base,
+                    slot,
+                    ip,
+                    cur,
+                    cur_alt,
+                    blocks,
+                    n_blocks,
+                    pass > 0,
+                    loop,
+                    d_step_params,
+                    0u,
+                    1u,
+                    full_segs,
+                    stream
                 );
             }
         }
@@ -4681,8 +4937,22 @@ private:
         // Coda: ip 18..23 (slots 18..23)
         for (std::size_t ip = G::loop_end; ip < G::n_phys; ++ip) {
             cur = run_layer_gpu(
-                arena, sv, conv_base, ip, ip, cur, cur_alt, blocks, n_blocks,
-                false, nullptr, d_step_params, 0u, 1u, full_segs, stream
+                arena,
+                sv,
+                conv_base,
+                ip,
+                ip,
+                cur,
+                cur_alt,
+                blocks,
+                n_blocks,
+                false,
+                nullptr,
+                d_step_params,
+                0u,
+                1u,
+                full_segs,
+                stream
             );
         }
 
@@ -4719,28 +4989,51 @@ private:
         for (std::size_t ip = 0; ip < G::loop_start; ++ip) {
             stop(cancel, failed);
             cur = run_layer_gpu(
-                arena, sv, conv_base, ip, ip, cur, cur_alt, blocks, n_blocks,
-                false, nullptr, nullptr, unsigned(position), unsigned(rows), 0u, stream
+                arena,
+                sv,
+                conv_base,
+                ip,
+                ip,
+                cur,
+                cur_alt,
+                blocks,
+                n_blocks,
+                false,
+                nullptr,
+                nullptr,
+                unsigned(position),
+                unsigned(rows),
+                0u,
+                stream
             );
             if (progress)
                 progress("layer", ++visit);
         }
 
-        checked(cudaMemcpyAsync(prelude, cur, row_bytes, cudaMemcpyDeviceToDevice, stream));
+        checked(
+            cudaMemcpyAsync(prelude, cur, row_bytes, cudaMemcpyDeviceToDevice, stream)
+        );
 
         // Looped core: passes 0, 1, 2
         for (std::size_t pass = 0; pass < G::loop_passes; ++pass) {
             if (pass > 0) {
-                checked(cudaMemcpyAsync(bank0, blocks[2], row_bytes, cudaMemcpyDeviceToDevice, stream));
-                checked(cudaMemcpyAsync(bank_out, cur, row_bytes, cudaMemcpyDeviceToDevice, stream));
-                checked(cudaMemcpyAsync(cur, prelude, row_bytes, cudaMemcpyDeviceToDevice, stream));
+                checked(cudaMemcpyAsync(
+                    bank0, blocks[2], row_bytes, cudaMemcpyDeviceToDevice, stream
+                ));
+                checked(cudaMemcpyAsync(
+                    bank_out, cur, row_bytes, cudaMemcpyDeviceToDevice, stream
+                ));
+                checked(cudaMemcpyAsync(
+                    cur, prelude, row_bytes, cudaMemcpyDeviceToDevice, stream
+                ));
                 n_blocks = 1u;
             }
             for (std::size_t ip = G::loop_start; ip < G::loop_end; ++ip) {
                 stop(cancel, failed);
-                const std::size_t slot =
-                    pass == 0 ? ip
-                              : G::n_phys + (pass - 1) * G::loop_core_len + (ip - G::loop_start);
+                const std::size_t slot = pass == 0
+                                             ? ip
+                                             : G::n_phys + (pass - 1) * G::loop_core_len
+                                                   + (ip - G::loop_start);
                 const LoopLayerGpu* loop = nullptr;
                 if (pass > 0) {
                     loop = &gpu_loops_[ip - G::loop_start];
@@ -4752,12 +5045,28 @@ private:
                     margs.query = loop->msg_query;
                     for (unsigned q = 0; q < G::loop_ctrl_count; ++q)
                         margs.outputs[q] = sv.messages[q];
-                    inkling_mix_states_norm_kernel<<<unsigned(rows), 256, 0, stream>>>(margs);
+                    inkling_mix_states_norm_kernel<<<unsigned(rows), 256, 0, stream>>>(
+                        margs
+                    );
                     checked(cudaGetLastError());
                 }
                 cur = run_layer_gpu(
-                    arena, sv, conv_base, slot, ip, cur, cur_alt, blocks, n_blocks,
-                    pass > 0, loop, nullptr, unsigned(position), unsigned(rows), 0u, stream
+                    arena,
+                    sv,
+                    conv_base,
+                    slot,
+                    ip,
+                    cur,
+                    cur_alt,
+                    blocks,
+                    n_blocks,
+                    pass > 0,
+                    loop,
+                    nullptr,
+                    unsigned(position),
+                    unsigned(rows),
+                    0u,
+                    stream
                 );
                 if (progress)
                     progress("layer", ++visit);
@@ -4768,15 +5077,31 @@ private:
         for (std::size_t ip = G::loop_end; ip < G::n_phys; ++ip) {
             stop(cancel, failed);
             cur = run_layer_gpu(
-                arena, sv, conv_base, ip, ip, cur, cur_alt, blocks, n_blocks,
-                false, nullptr, nullptr, unsigned(position), unsigned(rows), 0u, stream
+                arena,
+                sv,
+                conv_base,
+                ip,
+                ip,
+                cur,
+                cur_alt,
+                blocks,
+                n_blocks,
+                false,
+                nullptr,
+                nullptr,
+                unsigned(position),
+                unsigned(rows),
+                0u,
+                stream
             );
             if (progress)
                 progress("layer", ++visit);
         }
 
         if (need_head)
-            run_output_head_gpu(sv, blocks, n_blocks, cur, unsigned(rows), run_argmax, stream);
+            run_output_head_gpu(
+                sv, blocks, n_blocks, cur, unsigned(rows), run_argmax, stream
+            );
     }
 };
 

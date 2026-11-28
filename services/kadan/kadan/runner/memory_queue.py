@@ -77,7 +77,7 @@ EXTRACTION_SYSTEM_PROMPT = (
     "the user answered an onboarding TODO or explicitly asked to change how the agent "
     "acts, speaks, or looks. Preserve all existing persona details, fill in answered TODOs, "
     "and remove the '# Onboarding' section once every TODO is filled in.\n"
-    "- If nothing warrants saving, return {\"memories\": [], \"persona_markdown\": null}."
+    '- If nothing warrants saving, return {"memories": [], "persona_markdown": null}.'
 )
 
 
@@ -114,9 +114,7 @@ def unextracted_messages(
                 for message in messages[anchor_index + 1 :]
                 if message.role in {"user", "assistant"}
             ]
-    return [
-        message for message in messages if message.role in {"user", "assistant"}
-    ]
+    return [message for message in messages if message.role in {"user", "assistant"}]
 
 
 def format_turn_slice(
@@ -138,9 +136,7 @@ def format_turn_slice(
     return "…" + joined[-(max_chars - 1) :]
 
 
-def build_decision_questions(
-    *, include_persona_gate: bool
-) -> list[dict[str, Any]]:
+def build_decision_questions(*, include_persona_gate: bool) -> list[dict[str, Any]]:
     questions: list[dict[str, Any]] = [
         {
             "key": "should_save_memory",
@@ -245,9 +241,7 @@ class MemoryQueue:
         self._active_work: asyncio.Task | None = None
         self._next_idle_wait: float | None = None
 
-    def set_agent_keys_provider(
-        self, provider: Callable[[], Sequence[str]]
-    ) -> None:
+    def set_agent_keys_provider(self, provider: Callable[[], Sequence[str]]) -> None:
         self._agent_keys = provider
 
     def preempt(self) -> bool:
@@ -342,7 +336,10 @@ class MemoryQueue:
                 )
                 continue
             for conversation in conversations:
-                if conversation.id in active_conversation_ids or not conversation.messages:
+                if (
+                    conversation.id in active_conversation_ids
+                    or not conversation.messages
+                ):
                     continue
                 new_messages = unextracted_messages(
                     conversation.messages,
@@ -446,9 +443,7 @@ class MemoryQueue:
         decision_state = slice_text
         if persona_has_todos:
             todo_lines = [
-                line.strip()
-                for line in persona.markdown.splitlines()
-                if "TODO" in line
+                line.strip() for line in persona.markdown.splitlines() if "TODO" in line
             ][:8]
             if todo_lines:
                 decision_state = (
@@ -622,7 +617,9 @@ class MemoryQueue:
             markdown = item.markdown.strip()
             if not title or not markdown:
                 continue
-            tags = list(dict.fromkeys(t.strip().lower() for t in item.tags if t.strip()))
+            tags = list(
+                dict.fromkeys(t.strip().lower() for t in item.tags if t.strip())
+            )
             if default_core and "core" not in tags:
                 tags.append("core")
 
@@ -634,7 +631,9 @@ class MemoryQueue:
 
             if target is not None:
                 merged_tags = list(
-                    dict.fromkeys([*(t.strip().lower() for t in target.tags if t.strip()), *tags])
+                    dict.fromkeys(
+                        [*(t.strip().lower() for t in target.tags if t.strip()), *tags]
+                    )
                 )
                 if (
                     target.title.strip() == title
@@ -642,7 +641,9 @@ class MemoryQueue:
                     and [t.strip().lower() for t in target.tags] == merged_tags
                 ):
                     continue
-                content = target.model_dump(mode="json", exclude=CONVERSATION_ONLY_FIELDS)
+                content = target.model_dump(
+                    mode="json", exclude=CONVERSATION_ONLY_FIELDS
+                )
                 content.update(
                     title=title,
                     markdown=markdown,

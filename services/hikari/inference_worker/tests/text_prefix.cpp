@@ -84,7 +84,9 @@ int main() {
     auto dummy_state = [](std::size_t floats) {
         ModelState s;
         s.layers.emplace_back(
-            AttentionState{std::vector<float>(floats, 1.f), std::vector<float>(floats, 2.f)}
+            AttentionState{
+                std::vector<float>(floats, 1.f), std::vector<float>(floats, 2.f)
+            }
         );
         return s;
     };

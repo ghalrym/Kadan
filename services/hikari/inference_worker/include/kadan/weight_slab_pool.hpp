@@ -84,7 +84,9 @@ public:
             try {
                 slab.free_blocks.erase(best_offset);
                 if (best_size > aligned)
-                    slab.free_blocks.emplace(best_offset + aligned, best_size - aligned);
+                    slab.free_blocks.emplace(
+                        best_offset + aligned, best_size - aligned
+                    );
                 ++slab.live_count;
                 if (best_size == slab.largest_free)
                     recompute_largest(slab);

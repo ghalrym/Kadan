@@ -50,7 +50,11 @@ int main() {
     rejects([] { (void)flux2_position_layout(4, 0, 2); });
     rejects([] {
         const std::array<ImageGrid, 5> too_many{
-            ImageGrid{1, 1}, ImageGrid{1, 1}, ImageGrid{1, 1}, ImageGrid{1, 1}, ImageGrid{1, 1}
+            ImageGrid{1, 1},
+            ImageGrid{1, 1},
+            ImageGrid{1, 1},
+            ImageGrid{1, 1},
+            ImageGrid{1, 1}
         };
         (void)flux2_position_layout(4, 2, 2, too_many);
     });

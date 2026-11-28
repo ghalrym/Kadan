@@ -79,9 +79,7 @@ async def delete_mcp_server(request: Request, server_id: UUID) -> None:
 
 
 @router.post("/servers/{server_id}/connect", response_model=McpConnectResponse)
-async def connect_mcp_server(
-    request: Request, server_id: UUID
-) -> McpConnectResponse:
+async def connect_mcp_server(request: Request, server_id: UUID) -> McpConnectResponse:
     return await request.app.state.services.mcp.connect(
         server_id, _callback_url(request)
     )

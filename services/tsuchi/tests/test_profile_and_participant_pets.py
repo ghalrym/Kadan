@@ -109,7 +109,9 @@ def test_participant_pet_is_assigned_kept_and_cleared(repository):
     renamed = repository.update_group_chat_participant(
         participant.room_id,
         participant.id,
-        GroupChatParticipantUpdate(display_name="Dottie", expected_version=assigned.version),
+        GroupChatParticipantUpdate(
+            display_name="Dottie", expected_version=assigned.version
+        ),
     )
     assert renamed.pet == assigned.pet
 

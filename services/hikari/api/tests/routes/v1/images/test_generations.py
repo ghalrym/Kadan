@@ -51,9 +51,7 @@ class ImageModelTests(unittest.TestCase):
         self.assertNotIn("model_id", task.model_dump(mode="json")["input"])
 
     def test_klein_choice_survives_task_serialization(self):
-        request = generations.ImageRequest(
-            prompt="test", model_id="flux.2-klein-4b"
-        )
+        request = generations.ImageRequest(prompt="test", model_id="flux.2-klein-4b")
         task = InferenceTask(input={"feature": "image", **request.model_dump()})
         restored = InferenceTask.model_validate_json(task.model_dump_json())
         self.assertEqual(restored.input.model_id, "flux.2-klein-4b")

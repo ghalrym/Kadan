@@ -31,7 +31,7 @@ ImageCheckpointConfig validate_checkpoint_config(const std::string& root) {
     const auto pipeline = read(root + "/model_index.json");
     need(
         pipeline.at("_class_name") == "Flux2KleinPipeline"
-            && pipeline.value("is_distilled", false) == true,
+            && pipeline.value("is_distilled", false),
         "image_pipeline_contract"
     );
     result.text_files = {
@@ -57,8 +57,8 @@ ImageCheckpointConfig validate_checkpoint_config(const std::string& root) {
             && v.at("out_channels") == 3 && v.at("latent_channels") == 32
             && v.at("block_out_channels") == Json::array({128, 256, 512, 512})
             && v.at("layers_per_block") == 2 && v.at("norm_num_groups") == 32
-            && v.at("mid_block_add_attention") == true
-            && v.at("use_quant_conv") == true && v.at("use_post_quant_conv") == true
+            && v.at("mid_block_add_attention") == true && v.at("use_quant_conv") == true
+            && v.at("use_post_quant_conv") == true
             && v.at("patch_size") == Json::array({2, 2})
             && v.at("batch_norm_eps").is_number(),
         "image_vae_config_contract"

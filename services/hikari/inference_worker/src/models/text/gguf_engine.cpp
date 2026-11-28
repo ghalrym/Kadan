@@ -156,7 +156,7 @@ struct Engine::Impl {
         );
         cache_restore_ms = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - started
-                           )
+        )
                                .count();
     }
 
@@ -415,7 +415,9 @@ std::size_t Engine::begin_request(
             const std::size_t n = entry->tokens.size();
             if (n > 0 && n <= live_stored
                 && std::equal(
-                    entry->tokens.begin(), entry->tokens.end(), m.prefix.committed().begin()
+                    entry->tokens.begin(),
+                    entry->tokens.end(),
+                    m.prefix.committed().begin()
                 )
                 && images_within_prefix(m.live_images, n) == entry->images) {
                 gpu_rewind_len = n;
@@ -430,9 +432,8 @@ std::size_t Engine::begin_request(
     // (such as vision inspections) never clobber cached conversation state.
     // Skip saving the abandoned post-reasoning suffix when the same conversation
     // is rewinding directly to its own earlier checkpoint boundary on GPU.
-    const bool same_conv_rewind =
-        gpu_rewind_len > 0 && !conversation.empty()
-        && conversation == m.prefix.conversation();
+    const bool same_conv_rewind = gpu_rewind_len > 0 && !conversation.empty()
+                                  && conversation == m.prefix.conversation();
     if (!will_live_hit && !same_conv_rewind && !m.poisoned && live_stored > 0
         && !m.prefix.conversation().empty() && live_stored == m.tokens) {
         m.save_pool_entry(
@@ -476,7 +477,7 @@ std::size_t Engine::begin_request(
                 );
                 m.cache_restore_ms = std::chrono::duration<double, std::milli>(
                                          std::chrono::steady_clock::now() - started
-                                     )
+                )
                                          .count();
                 rewound_on_gpu = true;
             }
@@ -768,7 +769,11 @@ serving::Token Engine::prefill(
             }
             if (!last && m.boundary && m.tokens == m.boundary && m.prefix.retaining()) {
                 m.save_pool_entry(
-                    m.prefix.conversation(), false, m.prefix.committed(), m.live_images, true
+                    m.prefix.conversation(),
+                    false,
+                    m.prefix.committed(),
+                    m.live_images,
+                    true
                 );
             }
             if (progress) {
@@ -835,7 +840,11 @@ std::vector<float> Engine::prefill_logits(
             }
             if (!last && m.boundary && m.tokens == m.boundary && m.prefix.retaining()) {
                 m.save_pool_entry(
-                    m.prefix.conversation(), false, m.prefix.committed(), m.live_images, true
+                    m.prefix.conversation(),
+                    false,
+                    m.prefix.committed(),
+                    m.live_images,
+                    true
                 );
             }
             if (progress) {

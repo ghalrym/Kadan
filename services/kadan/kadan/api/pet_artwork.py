@@ -387,7 +387,11 @@ def _despill_edges(image: Image.Image) -> Image.Image:
             # Clamp magenta excess back toward the green channel and soften halo.
             nr = max(0, r - spill)
             nb = max(0, b - spill)
-            na = 0 if spill > 95 and a < 220 else (max(0, a - spill) if spill > 55 else a)
+            na = (
+                0
+                if spill > 95 and a < 220
+                else (max(0, a - spill) if spill > 55 else a)
+            )
             if na == 0:
                 pixels[x, y] = (0, 0, 0, 0)
             else:
@@ -474,9 +478,7 @@ def prepare_still(png: bytes) -> bytes:
 def _find_strip_cuts(alpha: Image.Image, frame_count: int) -> list[int]:
     width, height = alpha.size
     px = alpha.load()
-    col_ink = [
-        sum(1 for y in range(height) if px[x, y] > 16) for x in range(width)
-    ]
+    col_ink = [sum(1 for y in range(height) if px[x, y] > 16) for x in range(width)]
     cuts = [0]
     slot = width / frame_count
     radius = max(4, int(slot * 0.28))
@@ -546,7 +548,8 @@ def slice_strip(strip_image: Image.Image, row: PetRow) -> list[Image.Image]:
         px = max(2, min(CELL[0] - rw - 2, px))
         cell.alpha_composite(scaled, (px, py))
         cell.paste(
-            (0, 0, 0, 0), mask=cell.getchannel("A").point(lambda a: 255 if a == 0 else 0)
+            (0, 0, 0, 0),
+            mask=cell.getchannel("A").point(lambda a: 255 if a == 0 else 0),
         )
         _bounds(cell)
         cells.append(cell)

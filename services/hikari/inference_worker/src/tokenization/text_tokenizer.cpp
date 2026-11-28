@@ -603,7 +603,8 @@ std::size_t Tokenizer::encode(
 std::string Tokenizer::decode(std::uint32_t token, bool skip_special_tokens) const {
     check(bool(impl_) && token < impl_->decoded.size(), "text_tokenizer_decode_id");
     if (!skip_special_tokens) {
-        if (const auto it = impl_->added_text.find(token); it != impl_->added_text.end())
+        if (const auto it = impl_->added_text.find(token);
+            it != impl_->added_text.end())
             return it->second;
     }
     return impl_->decoded[token];

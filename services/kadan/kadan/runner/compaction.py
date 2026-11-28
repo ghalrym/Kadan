@@ -351,9 +351,7 @@ class IdleCompactor:
         self.poll_seconds = poll_seconds
         self.runner: asyncio.Task | None = None
 
-    def set_agent_keys_provider(
-        self, provider: Callable[[], Sequence[str]]
-    ) -> None:
+    def set_agent_keys_provider(self, provider: Callable[[], Sequence[str]]) -> None:
         self._agent_keys = provider
 
     def start(self) -> None:

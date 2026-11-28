@@ -33,16 +33,19 @@ class ImageRequest(BaseModel):
         pattern=r"^data:image/png;base64,",
         description="PNG data URL, at most 20 MiB. Dimensions must be multiples of 32, at most 3072 per side and 4,718,592 pixels. Reference inputs must contain at least 65,536 pixels. Source mode uses the source dimensions; reference mode accepts an independent target width and height.",
     )
-    reference_images: list[
-        Annotated[
-            str,
-            Field(
-                min_length=1,
-                max_length=4 * ((20 * 1024**2 + 2) // 3) + 22,
-                pattern=r"^data:image/png;base64,",
-            ),
+    reference_images: (
+        list[
+            Annotated[
+                str,
+                Field(
+                    min_length=1,
+                    max_length=4 * ((20 * 1024**2 + 2) // 3) + 22,
+                    pattern=r"^data:image/png;base64,",
+                ),
+            ]
         ]
-    ] | None = Field(
+        | None
+    ) = Field(
         default=None,
         min_length=1,
         max_length=3,

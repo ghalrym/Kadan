@@ -161,7 +161,9 @@ class CompactionBoundary:
                 and run.status in {"queued", "running"}
                 for run in self.active_runs
             ):
-                raise ServiceError("Conversation has active work", 409, "version_conflict")
+                raise ServiceError(
+                    "Conversation has active work", 409, "version_conflict"
+                )
             self.conversation = self.conversation.model_copy(
                 update={
                     "compacted_summary": body["compacted_summary"],
@@ -178,7 +180,9 @@ class CompactionBoundary:
         raise AssertionError(f"Unexpected {method} {path}")
 
 
-def make_messages(count: int, *, base: datetime, content_prefix: str = "Turn") -> list[Message]:
+def make_messages(
+    count: int, *, base: datetime, content_prefix: str = "Turn"
+) -> list[Message]:
     return [
         Message(
             id=uuid4(),
@@ -256,7 +260,9 @@ def test_in_run_budget_compaction_triggers_on_char_budget_and_preserves_tail(tmp
     assert req["compacted_through_message_id"] == str(
         messages[-IN_RUN_RECENT_TAIL_MESSAGES - 1].id
     )
-    assert boundary.conversation.compacted_summary == "Rolling summary of messages 0..4."
+    assert (
+        boundary.conversation.compacted_summary == "Rolling summary of messages 0..4."
+    )
     # All 13 visible messages stay completely intact in storage.
     assert len(boundary.conversation.messages) == 13
     # Context includes rolling summary + the 8-message recent tail.
@@ -284,7 +290,9 @@ def test_in_run_compaction_triggers_on_message_count_and_retries_version_conflic
     fake = FakeInference("Rolling summary across 60+ short turns.")
     boundary.controller.inference = fake
 
-    transcript = asyncio.run(boundary.controller.context(boundary.current, limit=100000))
+    transcript = asyncio.run(
+        boundary.controller.context(boundary.current, limit=100000)
+    )
 
     # Retried cleanly after concurrent follow-up user message bumped version.
     assert len(boundary.compaction_requests) == 2
@@ -313,7 +321,9 @@ def test_in_run_compaction_failure_falls_back_to_tail_history(tmp_path):
         ServiceError("Temporary Hikari blip", 503)
     )
 
-    transcript = asyncio.run(boundary.controller.context(boundary.current, limit=100000))
+    transcript = asyncio.run(
+        boundary.controller.context(boundary.current, limit=100000)
+    )
 
     assert boundary.compaction_requests == []
     assert boundary.conversation.compacted_summary is None
@@ -327,9 +337,7 @@ def test_idle_compactor_skips_when_under_30_minutes(tmp_path):
     messages = make_messages(4, base=base)  # latest at 12:03 UTC
     boundary = CompactionBoundary(instructions, messages)
     fake = FakeInference("Should not run")
-    compactor = IdleCompactor(
-        boundary, agent_keys=lambda: ["alpha"], inference=fake
-    )
+    compactor = IdleCompactor(boundary, agent_keys=lambda: ["alpha"], inference=fake)
 
     count = asyncio.run(compactor.poll_once(now=base + timedelta(minutes=32)))
 
@@ -354,9 +362,7 @@ def test_idle_compactor_skips_when_run_is_active(tmp_path):
         )
     ]
     fake = FakeInference("Should not run")
-    compactor = IdleCompactor(
-        boundary, agent_keys=lambda: ["alpha"], inference=fake
-    )
+    compactor = IdleCompactor(boundary, agent_keys=lambda: ["alpha"], inference=fake)
 
     count = asyncio.run(compactor.poll_once(now=base + timedelta(hours=2)))
 
@@ -373,9 +379,7 @@ def test_idle_compactor_skips_when_inference_not_ready(tmp_path):
     boundary = CompactionBoundary(instructions, messages)
     boundary.status = SimpleNamespace(state="model_required", model_id=None)
     fake = FakeInference("Should not run")
-    compactor = IdleCompactor(
-        boundary, agent_keys=lambda: ["alpha"], inference=fake
-    )
+    compactor = IdleCompactor(boundary, agent_keys=lambda: ["alpha"], inference=fake)
 
     count = asyncio.run(compactor.poll_once(now=base + timedelta(hours=2)))
 
@@ -396,9 +400,7 @@ def test_idle_compactor_compacts_after_30_minutes_with_background_priority(tmp_p
         compacted_at=base + timedelta(minutes=1),
     )
     fake = FakeInference("Merged rolling summary through turn 3.")
-    compactor = IdleCompactor(
-        boundary, agent_keys=lambda: ["alpha"], inference=fake
-    )
+    compactor = IdleCompactor(boundary, agent_keys=lambda: ["alpha"], inference=fake)
 
     count = asyncio.run(compactor.poll_once(now=base + timedelta(minutes=34)))
 
@@ -419,7 +421,10 @@ def test_idle_compactor_compacts_after_30_minutes_with_background_priority(tmp_p
     assert boundary.compaction_requests[0]["compacted_through_message_id"] == str(
         messages[-1].id
     )
-    assert boundary.conversation.compacted_summary == "Merged rolling summary through turn 3."
+    assert (
+        boundary.conversation.compacted_summary
+        == "Merged rolling summary through turn 3."
+    )
     assert len(boundary.conversation.messages) == 4
 
     # Polling again immediately does nothing because no uncompacted messages remain.
@@ -436,9 +441,7 @@ def test_idle_compactor_handles_concurrent_message_409_without_clobbering(tmp_pa
     boundary = CompactionBoundary(instructions, messages)
     boundary.conflict_always = True
     fake = FakeInference("Summary raced with new message")
-    compactor = IdleCompactor(
-        boundary, agent_keys=lambda: ["alpha"], inference=fake
-    )
+    compactor = IdleCompactor(boundary, agent_keys=lambda: ["alpha"], inference=fake)
 
     count = asyncio.run(compactor.poll_once(now=base + timedelta(hours=1)))
 

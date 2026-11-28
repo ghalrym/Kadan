@@ -24,7 +24,8 @@ int main() {
     using namespace kadan::image;
     check(
         format_image_prompt("a red fox")
-        == "<|im_start|>user\na red fox<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        == "<|im_start|>user\na red "
+           "fox<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     );
     const std::vector<std::uint32_t> short_ids{151644, 872, 198, 64};
     const auto packed = pack_image_prompt(short_ids);

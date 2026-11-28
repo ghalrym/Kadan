@@ -41,7 +41,7 @@ std::size_t image_token_count(std::span<const std::uint8_t> png_bytes);
 // device_state is the full-context GPU KV/recurrent/parameter state envelope.
 struct Plan {
     std::size_t context, host, packed, tensors, execution_weights, cache = 0,
-        device_state = 0;
+                                                                   device_state = 0;
 };
 
 Plan plan(
@@ -121,7 +121,8 @@ public:
     ImageSpan encode_image(std::span<const std::uint8_t> png_bytes);
     // false commits a token without computing the vocabulary projection.
     serving::Token step(unsigned token, bool logits) override;
-    // Commits a single token and returns the full vocabulary logits for custom sampling.
+    // Commits a single token and returns the full vocabulary logits for custom
+    // sampling.
     std::vector<float> step_logits(unsigned token);
     bool eos(unsigned token) const;
     std::size_t committed_tokens() const;

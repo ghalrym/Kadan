@@ -76,7 +76,8 @@ MemoryInfo probe_memory(bool apply_container_limit) {
             if (current_file >> current) {
                 const std::uint64_t cgroup_avail =
                     maximum > current ? maximum - current : 0;
-                effective_avail = std::min<std::uint64_t>(effective_avail, cgroup_avail);
+                effective_avail =
+                    std::min<std::uint64_t>(effective_avail, cgroup_avail);
             }
         }
     }
@@ -154,8 +155,7 @@ FileLock& FileLock::operator=(FileLock&& other) noexcept {
 
 bool FileLock::acquire(const std::filesystem::path& path, bool non_blocking) {
     release();
-    const int fd =
-        open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    const int fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
         throw std::runtime_error("file_lock_open");
     const int op = LOCK_EX | (non_blocking ? LOCK_NB : 0);

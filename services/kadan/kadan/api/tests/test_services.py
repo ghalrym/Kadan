@@ -265,7 +265,13 @@ def test_active_inkling_requires_its_own_downloaded_worker(
 
 
 @pytest.mark.parametrize(
-    ("image_provider", "models", "expected_state", "expected_download", "expected_text"),
+    (
+        "image_provider",
+        "models",
+        "expected_state",
+        "expected_download",
+        "expected_text",
+    ),
     [
         (
             "codex",
@@ -340,7 +346,9 @@ def test_image_inference_status_reports_readiness_and_setup_guidance(
             if request.url.path == "/v1/subscriptions":
                 return httpx.Response(
                     200,
-                    json={"capabilities": {"language": "local", "image": image_provider}},
+                    json={
+                        "capabilities": {"language": "local", "image": image_provider}
+                    },
                 )
             assert request.url.path == "/v1/models"
             return httpx.Response(200, json={"models": models})
@@ -748,7 +756,10 @@ def test_list_agents_auto_bootstraps_default_agent_conversation_and_starter_pers
     assert persona is not None
     assert persona.markdown == STARTER_PERSONA_MARKDOWN
     assert persona.markdown.count("TODO") >= 5
-    assert "# Onboarding (remove this section once all TODOs above are filled in)" in persona.markdown
+    assert (
+        "# Onboarding (remove this section once all TODOs above are filled in)"
+        in persona.markdown
+    )
     # Second list_agents call must not re-create or re-seed anything.
     assert requests.count(("POST", "/api/agents")) == 1
     assert requests.count(("PUT", f"/api/agents/{DEFAULT_AGENT_KEY}/persona")) == 1
@@ -801,7 +812,9 @@ def test_list_agents_handles_concurrent_bootstrap_race_without_failing():
             )
         if request.method == "POST" and request.url.path.endswith("/messages"):
             writes.append("message")
-            return httpx.Response(409, json={"detail": "This message ID already exists"})
+            return httpx.Response(
+                409, json={"detail": "This message ID already exists"}
+            )
         if (
             request.method == "GET"
             and request.url.path == f"/api/agents/{DEFAULT_AGENT_KEY}/persona"
@@ -812,7 +825,9 @@ def test_list_agents_handles_concurrent_bootstrap_race_without_failing():
             and request.url.path == f"/api/agents/{DEFAULT_AGENT_KEY}/persona"
         ):
             writes.append("persona")
-            return httpx.Response(409, json={"detail": "This agent already has a persona."})
+            return httpx.Response(
+                409, json={"detail": "This agent already has a persona."}
+            )
         raise AssertionError(f"Unexpected call: {request.method} {request.url.path}")
 
     result = run(tsuchi, lambda service: service.list_agents())

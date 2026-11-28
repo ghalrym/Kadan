@@ -147,9 +147,7 @@ class ConnectedStoreSettingsTests(unittest.IsolatedAsyncioTestCase):
         hub._refresh_models()
         self.assertIn("qwen3-asr-1.7b", {model.id for model in hub.models.models})
         await hub._disconnected(speech)
-        self.assertEqual(
-            [model.id for model in hub.models.models], ["flux.2-klein-4b"]
-        )
+        self.assertEqual([model.id for model in hub.models.models], ["flux.2-klein-4b"])
         self.assertNotIn(computer.id, hub.computers)
 
     async def test_llm_selection_targets_all_ready_native_stores_only(self):

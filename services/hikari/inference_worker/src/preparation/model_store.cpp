@@ -683,7 +683,7 @@ fs::path ModelStore::acquire(const std::string& model, const std::atomic_bool& c
         }
         return dir;
     };
-    const auto destination = root_ / (model + "-" + revision);
+    auto destination = root_ / (model + "-" + revision);
     preparation_cancel(cancel);
     if (complete(catalog)) {
         const auto resolved = existing_destination();
@@ -946,7 +946,7 @@ std::size_t ModelStore::default_llm_context() const {
 }
 
 Json ModelStore::context(const std::string& model) const {
-    const auto fallback = Json(default_llm_context());
+    auto fallback = Json(default_llm_context());
     if (!fs::exists(root_ / "context.json"))
         return fallback;
     return read_document(root_ / "context.json").value(model, fallback);
