@@ -3,6 +3,8 @@
 
 #include <iostream>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 
 namespace {
 void check(bool value, std::source_location at = std::source_location::current()) {

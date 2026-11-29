@@ -70,7 +70,8 @@ jobs:
           if (-not $rev) { $rev = 'default' }
           "key=vcpkg-win-x64-release-$rev-v1" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\vcpkg-cache
           key: ${{ steps.vcpkg-key.outputs.key }}
@@ -96,12 +97,17 @@ jobs:
             --triplet x64-windows-release `
             'curl[core,ssl]' openssl 'libarchive[core]' libpng nlohmann-json icu 'pcre2[core]'
           if ($LASTEXITCODE) { throw 'vcpkg dependency installation failed.' }
+      - name: Save vcpkg binary cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg-cache
+          key: ${{ steps.vcpkg-key.outputs.key }}
       - name: Build and run Windows C++ unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
-          $tripletDir = Join-Path $env:RUNNER_TEMP 'vcpkg-triplets'
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vsPath) { throw 'Visual Studio C++ x64 build tools are required.' }
@@ -114,7 +120,6 @@ jobs:
           & $cmake -S services/hikari/inference_worker -B $buildDir -G Ninja `
             "-DCMAKE_MAKE_PROGRAM=$ninja" `
             "-DCMAKE_TOOLCHAIN_FILE=$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
-            "-DVCPKG_OVERLAY_TRIPLETS=$tripletDir" `
             '-DVCPKG_TARGET_TRIPLET=x64-windows-release' `
             '-DCMAKE_BUILD_TYPE=Release' `
             '-DBUILD_TESTING=ON' `

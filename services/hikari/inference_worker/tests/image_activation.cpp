@@ -1,6 +1,7 @@
 // Scalar arithmetic only: no model, forward pass, checkpoint or device.
 #include "../src/models/image/image_activation.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
