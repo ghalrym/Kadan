@@ -563,3 +563,16 @@ option(KADAN_BUILD_TOOLS "Build developer tools exposed by bin/kadan.py" OFF)
 if(KADAN_BUILD_TOOLS)
   add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../bin" "${CMAKE_CURRENT_BINARY_DIR}/tools")
 endif()
+
+# Unit tests rely on assert(); keep assertions active even in Release builds
+# (including scripts/build-kadan-worker.ps1 and Windows CI).
+if(BUILD_TESTING)
+  get_directory_property(kadan_build_targets BUILDSYSTEM_TARGETS)
+  foreach(kadan_target IN LISTS kadan_build_targets)
+    if(kadan_target MATCHES "-tests$")
+      target_compile_options(${kadan_target} PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+    endif()
+  endforeach()
+endif()

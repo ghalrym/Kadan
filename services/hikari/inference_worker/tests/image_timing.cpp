@@ -118,10 +118,15 @@ void cancelled_scope_and_nonfatal_sink() {
         throw std::runtime_error("cancelled");
     } catch (const std::runtime_error& error) {
         check(std::string_view(error.what()) == "cancelled");
-        const auto original = std::current_exception();
         tick = 250;
         timing.publish(DenoisingOutcome::cancelled, {});
-        check(std::current_exception() == original);
+        const auto current = std::current_exception();
+        check(static_cast<bool>(current));
+        try {
+            std::rethrow_exception(current);
+        } catch (const std::runtime_error& active) {
+            check(std::string_view(active.what()) == "cancelled");
+        }
     }
     timing.publish(DenoisingOutcome::failed, {});
     check(records.size() == 1 && records[0].outcome == DenoisingOutcome::cancelled);
