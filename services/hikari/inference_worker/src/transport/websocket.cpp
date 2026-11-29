@@ -15,8 +15,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+// winsock2.h must be included before ws2tcpip.h.
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
+// clang-format on
 #else
 #include <fcntl.h>
 #include <netdb.h>

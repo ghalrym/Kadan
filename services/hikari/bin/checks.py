@@ -14,6 +14,7 @@ from bin.process import REPOSITORY, ROOT, run
 app = typer.Typer(no_args_is_help=True)
 
 INFERENCE_WORKER_UNIT_TARGETS = [
+    "platform-tests",
     "inference-request-tests",
     "text-prefix-tests",
     "text-sampling-tests",

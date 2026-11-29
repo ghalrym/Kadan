@@ -5,13 +5,20 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+// windows.h must be included before psapi.h.
+// clang-format off
+#include <windows.h>
+#include <psapi.h>
+// clang-format on
+
 #include <array>
 #include <cstdlib>
-#include <psapi.h>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
-#include <windows.h>
 
 namespace kadan::platform {
 namespace {

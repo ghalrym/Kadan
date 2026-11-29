@@ -2,8 +2,12 @@
 #include <fstream>
 #include <iostream>
 #include <vector>
+
+// windows.h must be included before winioctl.h.
+// clang-format off
 #include <windows.h>
 #include <winioctl.h>
+// clang-format on
 
 #include "kadan/gguf_checkpoint.hpp"
 #include "kadan/preparation.hpp"

@@ -55,6 +55,78 @@ jobs:
         run: python3 -m pip install -r services/hikari/bin/requirements.txt
       - name: Run inference worker unit checks
         run: python3 services/hikari/bin/hikari.py check inference-worker --build-dir /tmp/kadan-inference-worker --sanitize
+  inference-worker-windows:
+    name: C++ unit tests (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compute vcpkg cache key
+        id: vcpkg-key
+        shell: pwsh
+        run: |
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $rev = (git -C $vcpkgRoot rev-parse --short HEAD 2>$null)
+          if (-not $rev) { $rev = 'default' }
+          "key=vcpkg-win-x64-release-$rev-v1" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg-cache
+          key: ${{ steps.vcpkg-key.outputs.key }}
+          restore-keys: |
+            vcpkg-win-x64-release-
+      - name: Install native worker dependencies (vcpkg)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $tripletDir = Join-Path $env:RUNNER_TEMP 'vcpkg-triplets'
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'vcpkg-cache'
+          New-Item -ItemType Directory -Force -Path $tripletDir, $cacheDir | Out-Null
+          @(
+            'set(VCPKG_TARGET_ARCHITECTURE x64)'
+            'set(VCPKG_CRT_LINKAGE dynamic)'
+            'set(VCPKG_LIBRARY_LINKAGE dynamic)'
+            'set(VCPKG_BUILD_TYPE release)'
+          ) | Set-Content -Path (Join-Path $tripletDir 'x64-windows-release.cmake') -Encoding ascii
+          $env:VCPKG_DEFAULT_BINARY_CACHE = $cacheDir
+          & "$vcpkgRoot\vcpkg.exe" install `
+            "--overlay-triplets=$tripletDir" `
+            --triplet x64-windows-release `
+            'curl[core,ssl]' openssl 'libarchive[core]' libpng nlohmann-json icu 'pcre2[core]'
+          if ($LASTEXITCODE) { throw 'vcpkg dependency installation failed.' }
+      - name: Build and run Windows C++ unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $tripletDir = Join-Path $env:RUNNER_TEMP 'vcpkg-triplets'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio C++ x64 build tools are required.' }
+          Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $cmake = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+          $ninja = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+          $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
+          $buildDir = Join-Path $env:RUNNER_TEMP 'kadan-inference-worker-win'
+          & $cmake -S services/hikari/inference_worker -B $buildDir -G Ninja `
+            "-DCMAKE_MAKE_PROGRAM=$ninja" `
+            "-DCMAKE_TOOLCHAIN_FILE=$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_OVERLAY_TRIPLETS=$tripletDir" `
+            '-DVCPKG_TARGET_TRIPLET=x64-windows-release' `
+            '-DCMAKE_BUILD_TYPE=Release' `
+            '-DBUILD_TESTING=ON' `
+            '-DKADAN_ENABLE_CUDA=OFF' `
+            '-DKADAN_ENABLE_TTS_WORKER=OFF' `
+            '-DKADAN_ENABLE_IMAGE_GENERATION=OFF'
+          if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
+          & $cmake --build $buildDir --parallel
+          if ($LASTEXITCODE) { throw 'Windows native worker build failed.' }
+          $env:PATH = "$vcpkgRoot\installed\x64-windows-release\bin;$env:PATH"
+          & $ctest --test-dir $buildDir --output-on-failure
+          if ($LASTEXITCODE) { throw 'Windows C++ unit tests failed.' }
   cpp-format:
     name: C++ format
     runs-on: ubuntu-latest
