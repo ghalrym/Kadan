@@ -153,7 +153,8 @@ void test_config_parsing() {
         out << cfg.dump(2);
     }
     auto budget = std::make_shared<kadan::checkpoint::MemoryBudget>(4 * 1024 * 1024);
-    const auto parsed = kadan::stt::read_qwen3_asr_config(dir.c_str(), budget);
+    const auto dir_str = dir.string();
+    const auto parsed = kadan::stt::read_qwen3_asr_config(dir_str.c_str(), budget);
     assert(parsed.audio.encoder_layers == 24);
     assert(parsed.text.num_hidden_layers == 28);
     assert(parsed.text.hidden_size == 2048);
