@@ -74,6 +74,10 @@ test("pet state mapping and wake transitions handle sleep phases and stages", ()
   assert.equal(dreaming.sleepPetStateFromSnapshot("sleeping", "memory_consolidation"), "writing");
   assert.equal(dreaming.sleepPetStateFromSnapshot("sleeping", "web_research"), "reading");
   assert.equal(dreaming.sleepPetStateFromSnapshot("sleeping", "dataset_curation"), "dreaming");
+  assert.equal(dreaming.sleepPetStateFromSnapshot("sleeping", "adapter_training"), "dreaming");
+  assert.equal(dreaming.sleepPetStateFromSnapshot("sleeping", "rollout_gate"), "dreaming");
+  assert.equal(dreaming.dreamStageLabel("adapter_training"), "Learning overnight");
+  assert.equal(dreaming.dreamStageLabel("rollout_gate"), "Checking overnight updates");
 
   assert.equal(dreaming.wakeReactionForTransition("sleeping", "awake", false), "stretching");
   assert.equal(dreaming.wakeReactionForTransition("sleeping", "awake", true), "startled");
@@ -99,7 +103,23 @@ test("journal helpers parse highlights and format skip reasons cleanly", () => {
       topicsRead: ["Rust async traits", "SQLite WAL"],
       notices: ["Overnight web reading was skipped."],
       savedExamples: 6,
+      deepDreamingBadge: null,
     }),
+  );
+
+  const promoted = dreaming.parseDreamHighlights({
+    deep_dreaming: { promoted_domain: "cognitive" },
+  });
+  assert.equal(
+    JSON.stringify(promoted.deepDreamingBadge),
+    JSON.stringify({ text: "Deep Dreaming updated Thinking & learning", tone: "ok" }),
+  );
+  const skipped = dreaming.parseDreamHighlights({
+    deep_dreaming: { discarded_domain: "chat" },
+  });
+  assert.equal(
+    JSON.stringify(skipped.deepDreamingBadge),
+    JSON.stringify({ text: "Deep Dreaming skipped an update to protect quality", tone: "muted" }),
   );
   assert.equal(
     dreaming.dreamSkipReasonText("offline"),
@@ -121,6 +141,8 @@ test("Dreaming API client targets Kadan owner-authenticated dreaming routes", as
   await client.wakeAgentEarly("mi");
   await client.listDreamJournal("mi", { limit: 10, cursor: "abc" });
   await client.getDreamJournalEntry("mi", "run-1");
+  await client.rollbackDreamingDomain("mi", "cognitive");
+  await client.resetDreamingHabits("mi", "all");
 
   assert.equal(
     JSON.stringify(calls),
@@ -135,6 +157,8 @@ test("Dreaming API client targets Kadan owner-authenticated dreaming routes", as
       { path: "/agents/mi/dreaming/wake", body: {}, method: "POST" },
       { path: "/agents/mi/dreaming/journal?limit=10&cursor=abc", body: undefined, method: undefined },
       { path: "/agents/mi/dreaming/journal/run-1", body: undefined, method: undefined },
+      { path: "/agents/mi/dreaming/rollback", body: { domain: "cognitive" }, method: "POST" },
+      { path: "/agents/mi/dreaming/reset-habits", body: { scope: "all" }, method: "POST" },
     ]),
   );
 });

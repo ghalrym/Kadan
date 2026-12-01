@@ -140,7 +140,13 @@ export interface PetExpressionState {
 }
 
 export type SleepPhase = "awake" | "drowsy" | "sleeping";
-export type DreamStage = "day_review" | "memory_consolidation" | "web_research" | "dataset_curation";
+export type DreamStage =
+  | "day_review"
+  | "memory_consolidation"
+  | "web_research"
+  | "dataset_curation"
+  | "adapter_training"
+  | "rollout_gate";
 export type DreamRunStatus = "running" | "paused" | "completed" | "interrupted" | "skipped" | "failed";
 
 export interface RunSnapshot {

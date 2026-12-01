@@ -2,6 +2,38 @@ import { agentPath, api } from "./api";
 import type { PetState } from "./pet";
 import type { DreamRunStatus, DreamStage, SleepPhase } from "./types";
 
+export type DreamDomain = "cognitive" | "chat" | "harness";
+export type AdapterResetScope = DreamDomain | "all";
+export type AdapterStagingStatus = "idle" | "training" | "paused" | "ready_for_judge" | "failed";
+
+export interface HardwareSuitability {
+  supported: boolean;
+  tier: "full" | "compact" | "unsupported";
+  recommended_residual_ffn_dim: 128 | 256 | null;
+  recommended_lora_rank: number;
+  estimated_training_vram_bytes: number;
+  estimated_daytime_vram_bytes: number;
+  available_vram_bytes: number | null;
+  total_vram_bytes: number | null;
+  summary: string;
+  recommend_light_dreaming: boolean;
+}
+
+export interface DomainWarmupStatus {
+  domain: DreamDomain;
+  example_count: number;
+  minimum_required: number;
+  ready: boolean;
+  has_active_adapter: boolean;
+  active_adapter_id: string | null;
+  active_promoted_at: string | null;
+  snapshot_count: number;
+  needs_rebuild: boolean;
+  staging_status: AdapterStagingStatus;
+  staging_completed_steps: number;
+  staging_total_steps: number;
+}
+
 export interface DreamingSettings {
   agent_key: string;
   enabled: boolean;
@@ -10,6 +42,8 @@ export interface DreamingSettings {
   timezone: string | null;
   effective_timezone: string;
   web_curiosity_enabled: boolean;
+  deep_dreaming_enabled?: boolean;
+  only_when_idle_and_plugged_in?: boolean;
   deferred_until: string | null;
   woken_early_until: string | null;
   needs_cognitive_adapter_rebuild?: boolean;
@@ -26,6 +60,8 @@ export interface DreamingSettingsUpdate {
   wake_time?: string;
   timezone?: string | null;
   web_curiosity_enabled?: boolean;
+  deep_dreaming_enabled?: boolean;
+  only_when_idle_and_plugged_in?: boolean;
   deferred_until?: string | null;
   clear_deferral?: boolean;
   expected_version?: number;
@@ -50,12 +86,32 @@ export interface DreamingStatus {
   deferred: boolean;
   woken_early: boolean;
   web_curiosity_enabled: boolean;
+  deep_dreaming_enabled?: boolean;
+  only_when_idle_and_plugged_in?: boolean;
+  suitability?: HardwareSuitability | null;
+  domains?: DomainWarmupStatus[];
 }
 
 export interface DreamingWakeResponse {
   woken: boolean;
   interrupted_run_id: string | null;
   status: DreamingStatus;
+}
+
+export interface DreamingRollbackResponse {
+  domain: DreamDomain;
+  previous_active_id: string | null;
+  active_adapter_id: string | null;
+  staging_cleared: boolean;
+  message: string;
+}
+
+export interface DreamingResetHabitsResponse {
+  scope: AdapterResetScope;
+  cleared_domains: DreamDomain[];
+  deactivated_count: number;
+  cleared_staging_count: number;
+  message: string;
 }
 
 export interface DreamJournalEntry {
@@ -81,6 +137,11 @@ export interface DreamJournalPage {
   next_cursor: string | null;
 }
 
+export interface DeepDreamingBadge {
+  text: string;
+  tone: "ok" | "busy" | "muted";
+}
+
 export interface ParsedDreamHighlights {
   chatReflections: number;
   workTakeaways: number;
@@ -88,6 +149,7 @@ export interface ParsedDreamHighlights {
   topicsRead: string[];
   notices: string[];
   savedExamples: number;
+  deepDreamingBadge: DeepDreamingBadge | null;
 }
 
 export function getDreamingSettings(agentKey: string): Promise<DreamingSettings> {
@@ -107,6 +169,28 @@ export function getDreamingStatus(agentKey: string): Promise<DreamingStatus> {
 
 export function wakeAgentEarly(agentKey: string): Promise<DreamingWakeResponse> {
   return api<DreamingWakeResponse>(`${agentPath(agentKey)}/dreaming/wake`, {}, "POST");
+}
+
+export function rollbackDreamingDomain(
+  agentKey: string,
+  domain: DreamDomain,
+): Promise<DreamingRollbackResponse> {
+  return api<DreamingRollbackResponse>(
+    `${agentPath(agentKey)}/dreaming/rollback`,
+    { domain },
+    "POST",
+  );
+}
+
+export function resetDreamingHabits(
+  agentKey: string,
+  scope: AdapterResetScope = "all",
+): Promise<DreamingResetHabitsResponse> {
+  return api<DreamingResetHabitsResponse>(
+    `${agentPath(agentKey)}/dreaming/reset-habits`,
+    { scope },
+    "POST",
+  );
 }
 
 export function listDreamJournal(
@@ -185,6 +269,8 @@ export function sleepPetStateFromSnapshot(
       return "writing";
     case "day_review":
     case "dataset_curation":
+    case "adapter_training":
+    case "rollout_gate":
       return "dreaming";
     default:
       return "sleeping";
@@ -213,9 +299,55 @@ export function dreamStageLabel(stage: DreamStage | null | undefined): string | 
       return "Reading the web";
     case "dataset_curation":
       return "Wrapping up notes";
+    case "adapter_training":
+      return "Learning overnight";
+    case "rollout_gate":
+      return "Checking overnight updates";
     default:
       return null;
   }
+}
+
+export function dreamDomainLabel(domain: DreamDomain): string {
+  switch (domain) {
+    case "cognitive":
+      return "Thinking & learning";
+    case "chat":
+      return "Chat habits & learned topics";
+    case "harness":
+      return "Coding habits & technical topics";
+  }
+}
+
+/** Gentle plain-language warmup or multi-night progress note for Settings. */
+export function summarizeDeepDreamingProgress(status: DreamingStatus | null): string | null {
+  const domains = status?.domains;
+  if (!domains || domains.length === 0) return null;
+
+  const inProgress = domains.find(
+    (item) =>
+      (item.staging_status === "training" || item.staging_status === "paused") &&
+      item.staging_total_steps > 0,
+  );
+  if (inProgress) {
+    const pct = Math.min(
+      99,
+      Math.max(1, Math.round((inProgress.staging_completed_steps / inProgress.staging_total_steps) * 100)),
+    );
+    return `Overnight learning is in progress for ${dreamDomainLabel(inProgress.domain)} (${pct}% complete) and will continue over the next few nights.`;
+  }
+
+  const readyToCheck = domains.find((item) => item.staging_status === "ready_for_judge");
+  if (readyToCheck) {
+    return `An overnight update for ${dreamDomainLabel(readyToCheck.domain)} is ready for its next self-check.`;
+  }
+
+  const anyReadyOrActive = domains.some((item) => item.ready || item.has_active_adapter);
+  if (!anyReadyOrActive) {
+    return "Still getting to know you — deeper overnight learning begins automatically once you've chatted a bit more.";
+  }
+
+  return null;
 }
 
 export function dreamRunStatusLabel(status: DreamRunStatus): string {
@@ -324,6 +456,39 @@ function asStringList(value: unknown): string[] {
     .map((item) => item.trim());
 }
 
+function parseDeepDreamingBadge(raw: unknown): DeepDreamingBadge | null {
+  if (!raw || typeof raw !== "object") return null;
+  const info = raw as Record<string, unknown>;
+  const promoted = info.promoted_domain;
+  if (promoted === "cognitive" || promoted === "chat" || promoted === "harness") {
+    return {
+      text: `Deep Dreaming updated ${dreamDomainLabel(promoted)}`,
+      tone: "ok",
+    };
+  }
+  const discarded = info.discarded_domain;
+  if (discarded === "cognitive" || discarded === "chat" || discarded === "harness") {
+    return {
+      text: "Deep Dreaming skipped an update to protect quality",
+      tone: "muted",
+    };
+  }
+  const trainStatus = info.training_status;
+  if (trainStatus === "paused") {
+    return {
+      text: "Deep Dreaming made overnight progress",
+      tone: "busy",
+    };
+  }
+  if (trainStatus === "warming_up") {
+    return {
+      text: "Deep Dreaming is still getting to know you",
+      tone: "muted",
+    };
+  }
+  return null;
+}
+
 /** Normalizes raw journal_highlights into typed plain-language fields for display. */
 export function parseDreamHighlights(raw: Record<string, unknown> | null | undefined): ParsedDreamHighlights {
   const data = raw && typeof raw === "object" ? raw : {};
@@ -341,5 +506,6 @@ export function parseDreamHighlights(raw: Record<string, unknown> | null | undef
     topicsRead: asStringList(data.topics_read),
     notices: asStringList(data.notices),
     savedExamples,
+    deepDreamingBadge: parseDeepDreamingBadge(data.deep_dreaming),
   };
 }
