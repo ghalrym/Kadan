@@ -417,16 +417,29 @@ public:
     // Optional GPU-resident boundary checkpoint save/rewind (zero full-attention
     // KV re-upload when rewinding a live GPU conversation to an earlier boundary).
     virtual void save_gpu_boundary(
-        unsigned /*slot_idx*/, std::size_t /*tokens*/, std::uint32_t /*variant_id*/
+        unsigned /*slot_idx*/, std::size_t /*tokens*/, std::uint64_t /*cache_tag_id*/
     ) {
     }
 
     virtual bool try_rewind_gpu_boundary(
         unsigned /*slot_idx*/,
         std::size_t /*boundary_tokens*/,
-        std::uint32_t /*variant_id*/
+        std::uint64_t /*cache_tag_id*/
     ) {
         return false;
+    }
+
+    // Configures the active stacked LoRA + Shared Residual FFN slot (nullptr or
+    // zero scales = adapter-off bypass) and updates the active GPU cache tag.
+    virtual bool set_active_adapters(
+        unsigned /*slot_idx*/,
+        const StackedAdapterSlot* /*slot*/,
+        float /*lora_scale*/,
+        float /*ffn_scale*/,
+        std::uint64_t /*cache_tag_id*/,
+        const std::atomic_bool& /*cancel*/
+    ) {
+        return true;
     }
 
     virtual bool has_gpu_executor() const {

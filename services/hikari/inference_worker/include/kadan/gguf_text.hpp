@@ -10,6 +10,7 @@
 #include "kadan/checkpoint.hpp"
 #include "kadan/gguf_checkpoint.hpp"
 #include "kadan/inference_cache.hpp"
+#include "kadan/inkling_adapter.hpp"
 #include "kadan/model_worker.hpp"
 #include "kadan/text_prefix.hpp"
 #include "kadan/text_projection_timing.hpp"
@@ -156,7 +157,20 @@ public:
         const std::atomic_bool& cancel
     );
     std::string_view active_variant() const;
+    std::string_view active_cache_tag() const;
     double last_weight_swap_ms() const;
+    // Mounts/selects a composed stacked adapter slot (or bypasses when slot is
+    // null / scales are 0) and tags Prefix, CheckpointPool, and GPU boundaries
+    // with `(weight_variant, cognitive_adapter_id, domain_adapter_id)`.
+    bool configure_adapters(
+        unsigned slot_idx,
+        const StackedAdapterSlot* slot,
+        float lora_scale,
+        float ffn_scale,
+        std::string_view cognitive_adapter_id,
+        std::string_view domain_adapter_id,
+        const std::atomic_bool& cancel
+    );
     serving::Info info() const override;
     std::size_t begin_request(
         std::span<const unsigned> prompt,

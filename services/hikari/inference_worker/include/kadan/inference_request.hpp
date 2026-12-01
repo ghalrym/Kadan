@@ -62,6 +62,12 @@ struct ChatRequest {
     std::vector<ChatMessage> messages;
     std::vector<ChatTool> tools;
     std::optional<std::string> model, conversation_id, weight_variant;
+    std::optional<std::string> task_class;
+    std::optional<std::string> adapter_slot;
+    std::optional<std::string> cognitive_adapter_id, cognitive_adapter_path;
+    std::optional<std::string> domain_adapter_id, domain_adapter_path,
+        domain_adapter_domain;
+    bool web_search_mode = false;
     bool reuse_prefix = true;
     bool stream = false;
     bool include_reasoning = false;
@@ -86,6 +92,12 @@ struct ChatRequest {
 
 struct DecisionRequest {
     std::optional<std::string> model, weight_variant;
+    std::optional<std::string> task_class;
+    std::optional<std::string> adapter_slot;
+    std::optional<std::string> cognitive_adapter_id, cognitive_adapter_path;
+    std::optional<std::string> domain_adapter_id, domain_adapter_path,
+        domain_adapter_domain;
+    bool web_search_mode = false;
     std::string state;
     std::vector<text::DecisionQuestion> questions;
 };

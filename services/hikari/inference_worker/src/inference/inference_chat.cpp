@@ -9,6 +9,7 @@
 #include "kadan/chat_prompt.hpp"
 #include "kadan/gguf_text.hpp"
 #include "kadan/inference_engines.hpp"
+#include "kadan/inkling_adapter.hpp"
 #include "kadan/inkling_variant.hpp"
 #include "kadan/preparation.hpp"
 #include "kadan/text_decision.hpp"
@@ -375,6 +376,7 @@ public:
         model_->checkpoint_static_at(static_boundary);
         model_->checkpoint_at(leading);
         history_start_ = static_boundary;
+        apply_request_adapters(input, cancel);
         // Admission belongs before execution so fresh pressure can release/replan.
         try {
             model_->set_cancel(cancel);
@@ -800,6 +802,111 @@ private:
             kDecisionTokenLimit,
             cancel
         );
+        apply_request_adapters(input, cancel);
+    }
+
+    template <class Req>
+    void apply_request_adapters(const Req& input, const std::atomic_bool& cancel) {
+        if (!model_)
+            return;
+        const auto active_var = parse_inkling_variant(model_->active_variant())
+                                    .value_or(InklingVariant::base);
+        AdapterRoutingInput routing;
+        routing.active_model_id = model_id_;
+        routing.active_variant = active_var;
+        routing.web_search_mode = input.web_search_mode;
+        if (input.task_class) {
+            if (const auto tc = parse_adapter_task_class(*input.task_class))
+                routing.task_class = *tc;
+        }
+        if (input.adapter_slot) {
+            if (const auto sm = parse_adapter_slot_mode(*input.adapter_slot))
+                routing.slot_mode = *sm;
+        }
+        if (input.domain_adapter_domain)
+            routing.requested_domain =
+                parse_adapter_domain(*input.domain_adapter_domain);
+        if (input.cognitive_adapter_id)
+            routing.cognitive_adapter_id = *input.cognitive_adapter_id;
+        if (input.domain_adapter_id)
+            routing.domain_adapter_id = *input.domain_adapter_id;
+
+        std::shared_ptr<const InklingAdapter> cog_adapter;
+        std::shared_ptr<const InklingAdapter> dom_adapter;
+        const bool wants_bypass = routing.web_search_mode
+                                  || routing.task_class == AdapterTaskClass::web_search
+                                  || routing.slot_mode == AdapterSlotMode::off;
+        if (!wants_bypass) {
+            if (input.cognitive_adapter_path
+                && !input.cognitive_adapter_path->empty()) {
+                cog_adapter = load_cached_adapter(*input.cognitive_adapter_path);
+                if (routing.cognitive_adapter_id.empty())
+                    routing.cognitive_adapter_id = cog_adapter->meta.adapter_id;
+                routing.cognitive_quant = cog_adapter->meta.quant;
+            }
+            if (input.domain_adapter_path && !input.domain_adapter_path->empty()) {
+                dom_adapter = load_cached_adapter(*input.domain_adapter_path);
+                if (routing.domain_adapter_id.empty())
+                    routing.domain_adapter_id = dom_adapter->meta.adapter_id;
+                if (!routing.requested_domain)
+                    routing.requested_domain = dom_adapter->meta.domain;
+                routing.domain_weight_variant = dom_adapter->meta.weight_variant;
+                routing.domain_quant = dom_adapter->meta.quant;
+            }
+        }
+
+        const auto decision = resolve_adapter_routing(routing);
+        preparation_check(decision.allowed, decision.error, 422);
+
+        if (decision.bypassed || (!cog_adapter && !dom_adapter)) {
+            model_->configure_adapters(
+                0u,
+                nullptr,
+                0.0f,
+                0.0f,
+                decision.effective_cognitive_id,
+                decision.effective_domain_id,
+                cancel
+            );
+            return;
+        }
+
+        unsigned slot_idx = 1u;
+        if (routing.slot_mode == AdapterSlotMode::candidate) {
+            slot_idx = 3u;
+        } else if (decision.effective_domain == AdapterDomain::harness) {
+            slot_idx = 2u;
+        }
+        const auto composed = compose_stacked_adapter(
+            decision.use_cognitive ? cog_adapter.get() : nullptr,
+            decision.use_domain ? dom_adapter.get() : nullptr
+        );
+        const float lora_scale = decision.lora_scale * composed.default_lora_scale;
+        const float ffn_scale = decision.ffn_scale * composed.default_ffn_scale;
+        if (!model_->configure_adapters(
+                slot_idx,
+                &composed,
+                lora_scale,
+                ffn_scale,
+                decision.effective_cognitive_id,
+                decision.effective_domain_id,
+                cancel
+            )) {
+            throw AdmissionWait("adapter_vram_headroom");
+        }
+    }
+
+    std::shared_ptr<const InklingAdapter>
+    load_cached_adapter(const std::string& path_str) {
+        auto it = adapter_file_cache_.find(path_str);
+        if (it != adapter_file_cache_.end())
+            return it->second;
+        if (adapter_file_cache_.size() >= 8)
+            adapter_file_cache_.clear();
+        auto loaded =
+            std::make_shared<InklingAdapter>(load_inkling_adapter_file(path_str));
+        adapter_file_cache_[path_str] = loaded;
+        return loaded;
     }
 
     Json
@@ -989,6 +1096,7 @@ private:
     std::optional<std::uint32_t> id_content_invoke_tool_json_;
     std::optional<std::uint32_t> id_end_message_;
     std::optional<std::uint32_t> id_image_placeholder_;
+    std::map<std::string, std::shared_ptr<const InklingAdapter>> adapter_file_cache_;
 };
 }  // namespace
 

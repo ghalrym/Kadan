@@ -418,5 +418,51 @@ int main() {
         );
     }
 
+    // Adapter routing & slot fields on ChatRequest and DecisionRequest
+    {
+        auto req = envelope;
+        req["operation"] = "completion";
+        req["input"] = {
+            {"feature", "llm"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+            {"task_class", "harness"},
+            {"adapter_slot", "candidate"},
+            {"cognitive_adapter_id", "cog-v1"},
+            {"cognitive_adapter_path", "/tmp/cog-v1.kadp"},
+            {"domain_adapter_id", "har-v2"},
+            {"domain_adapter_path", "/tmp/har-v2.kadp"},
+            {"domain_adapter_domain", "harness"},
+            {"web_search_mode", true}
+        };
+        const auto parsed_adp = parse_request(req);
+        const auto& chat_adp = std::get<ChatRequest>(parsed_adp.input);
+        assert(chat_adp.task_class == "harness");
+        assert(chat_adp.adapter_slot == "candidate");
+        assert(chat_adp.cognitive_adapter_id == "cog-v1");
+        assert(chat_adp.domain_adapter_id == "har-v2");
+        assert(chat_adp.domain_adapter_domain == "harness");
+        assert(chat_adp.web_search_mode);
+
+        auto bad_task = req;
+        bad_task["input"]["task_class"] = "unknown_class";
+        bool rejected = false;
+        try {
+            (void)parse_request(bad_task);
+        } catch (const RequestError& e) {
+            rejected = (e.status == 422);
+        }
+        assert(rejected);
+
+        auto bad_slot = req;
+        bad_slot["input"]["adapter_slot"] = "invalid_slot";
+        rejected = false;
+        try {
+            (void)parse_request(bad_slot);
+        } catch (const RequestError& e) {
+            rejected = (e.status == 422);
+        }
+        assert(rejected);
+    }
+
     std::cout << "Inference request parser units passed\n";
 }
