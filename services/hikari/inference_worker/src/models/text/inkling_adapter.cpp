@@ -214,7 +214,6 @@ std::uint16_t f32_to_fp16(float value) {
         if (sticky > round_bit || (sticky == round_bit && (h_mant & 1u) != 0u)) {
             ++h_mant;
             if (h_mant == 0x400u) {
-                h_mant = 0;
                 if (h_exp + 1 >= 31u)
                     return static_cast<std::uint16_t>(sign | 0x7bffu);
                 return static_cast<std::uint16_t>(sign | ((h_exp + 1u) << 10));
