@@ -89,13 +89,13 @@ struct LoraTargetDims {
     std::size_t out = 0;
 };
 
-inline constexpr bool is_loop_lora_target(LoraTargetKind kind) {
+constexpr bool is_loop_lora_target(LoraTargetKind kind) {
     return kind == LoraTargetKind::loop_ctrl_down
            || kind == LoraTargetKind::loop_ctrl_gain
            || kind == LoraTargetKind::loop_ctrl_forget;
 }
 
-inline constexpr bool is_valid_lora_target(LoraTargetKey key) {
+constexpr bool is_valid_lora_target(LoraTargetKey key) {
     if (is_loop_lora_target(key.kind)) {
         return key.phys_layer >= InklingGeometry::loop_start
                && key.phys_layer < InklingGeometry::loop_end
@@ -104,23 +104,20 @@ inline constexpr bool is_valid_lora_target(LoraTargetKey key) {
     return key.phys_layer < InklingGeometry::n_phys && key.ctrl_index == 0;
 }
 
-inline constexpr LoraTargetDims lora_target_dims(LoraTargetKey key) {
+constexpr LoraTargetDims lora_target_dims(LoraTargetKey key) {
     using G = InklingGeometry;
     switch (key.kind) {
     case LoraTargetKind::attn_q:
+    case LoraTargetKind::attn_gate:
         return {G::n_embd, G::n_embd_q};
     case LoraTargetKind::attn_k:
-        return {G::n_embd, G::n_embd_k_gqa};
     case LoraTargetKind::attn_v:
         return {G::n_embd, G::n_embd_k_gqa};
     case LoraTargetKind::attn_o:
         return {G::n_embd_q, G::n_embd};
-    case LoraTargetKind::attn_gate:
-        return {G::n_embd, G::n_embd_q};
     case LoraTargetKind::loop_ctrl_down:
         return {2 * G::n_embd, G::loop_gate_rank};
     case LoraTargetKind::loop_ctrl_gain:
-        return {G::loop_gate_rank, G::n_embd};
     case LoraTargetKind::loop_ctrl_forget:
         return {G::loop_gate_rank, G::n_embd};
     }
@@ -128,7 +125,7 @@ inline constexpr LoraTargetDims lora_target_dims(LoraTargetKey key) {
 }
 
 // Dense index [0..kTotalLoraTargets) for O(1) device and host lookup.
-inline constexpr std::size_t lora_target_index(LoraTargetKey key) {
+constexpr std::size_t lora_target_index(LoraTargetKey key) {
     if (!is_loop_lora_target(key.kind)) {
         return std::size_t(key.phys_layer) * kAttnLoraTargetsPerLayer
                + std::size_t(key.kind);
@@ -143,7 +140,7 @@ inline constexpr std::size_t lora_target_index(LoraTargetKey key) {
            + kind_off;
 }
 
-inline constexpr LoraTargetKey lora_target_from_index(std::size_t idx) {
+constexpr LoraTargetKey lora_target_from_index(std::size_t idx) {
     if (idx < kTotalAttnLoraTargets) {
         return {
             static_cast<std::uint8_t>(idx / kAttnLoraTargetsPerLayer),
