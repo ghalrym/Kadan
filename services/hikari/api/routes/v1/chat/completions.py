@@ -11,10 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from api.pydantic_models.chat import ChatMessage, ChatTool
 from api.pydantic_models.inference_task import (
+    AdapterSlotMode,
+    AdapterTaskClass,
     LlmModel,
+    PersonalAdapterDomain,
     ReasoningEffort,
     WeightVariant,
     inkling_model_variant,
+    validate_and_normalize_adapter_routing,
 )
 from api.services.inference import inference
 from api.services.inference_errors import InferenceFailure
@@ -31,6 +35,23 @@ class CompletionRequest(BaseModel):
     weight_variant: WeightVariant | None = Field(
         default=None,
         description="Optional local Inkling 2 Mini weight variant ('base' or 'abliterated') hot-swapped in place without reloading the language worker; omitted uses the configured default.",
+    )
+    task_class: AdapterTaskClass | None = Field(
+        default=None,
+        description="Optional adapter routing class ('persona_chat', 'harness', 'web_search', 'judge_eval').",
+    )
+    adapter_slot: AdapterSlotMode | None = Field(
+        default=None,
+        description="Optional GPU adapter slot mode ('off', 'active', 'candidate').",
+    )
+    cognitive_adapter_id: str | None = Field(default=None, max_length=128)
+    cognitive_adapter_path: str | None = Field(default=None, max_length=1024)
+    domain_adapter_id: str | None = Field(default=None, max_length=128)
+    domain_adapter_path: str | None = Field(default=None, max_length=1024)
+    domain_adapter_domain: PersonalAdapterDomain | None = Field(default=None)
+    web_search_mode: bool = Field(
+        default=False,
+        description="When true, forces clean 'base' weights with all adapters bypassed.",
     )
     stream: bool = False
     include_reasoning: bool = Field(
@@ -164,6 +185,20 @@ class CompletionRequest(BaseModel):
             and inkling_model_variant(self.model) != self.weight_variant
         ):
             raise ValueError("Requested model does not match requested weight_variant")
+        effective_slot, clear_adapters = validate_and_normalize_adapter_routing(
+            weight_variant=self.weight_variant or inkling_model_variant(self.model),
+            task_class=self.task_class,
+            adapter_slot=self.adapter_slot,
+            domain_adapter_domain=self.domain_adapter_domain,
+            web_search_mode=self.web_search_mode,
+        )
+        if clear_adapters:
+            self.adapter_slot = effective_slot
+            self.cognitive_adapter_id = None
+            self.cognitive_adapter_path = None
+            self.domain_adapter_id = None
+            self.domain_adapter_path = None
+            self.domain_adapter_domain = None
         return self
 
 

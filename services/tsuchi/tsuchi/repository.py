@@ -15,11 +15,19 @@ from kadan_tracing import carrier, traced
 
 from .config import StorageError
 from .models import (
+    DEFAULT_ADAPTER_SNAPSHOT_RETENTION,
     DEFAULT_DREAM_DATASET_RETENTION_CAP,
     DEFAULT_GROUP_CHAT_ROOM_ID,
     PET_FRAME_COUNTS,
     Activity,
     Agent,
+    AgentAdapterPromoteInput,
+    AgentAdapterResetInput,
+    AgentAdapterResetResult,
+    AgentAdapterRollbackInput,
+    AgentAdapterRollbackResult,
+    AgentAdapterStaging,
+    AgentAdapterStagingUpsert,
     AgentDreamDatasetItem,
     AgentDreamDatasetItemCreate,
     AgentDreamDatasetPage,
@@ -36,6 +44,9 @@ from .models import (
     AgentHeartbeatState,
     AgentHeartbeatStateUpdate,
     AgentInput,
+    AgentLoraAdapter,
+    AgentLoraAdapterCreate,
+    AgentLoraAdapterList,
     AgentRename,
     AgentRoutine,
     AgentRoutineInput,
@@ -530,6 +541,25 @@ class Repository:
                     ON agent_dream_dataset_refs(agent_key, ref_kind, ref_id);
                 CREATE INDEX IF NOT EXISTS agent_dream_dataset_refs_work_thread
                     ON agent_dream_dataset_refs(ref_kind, ref_id);
+                CREATE TABLE IF NOT EXISTS agent_lora_adapters (
+                    id TEXT PRIMARY KEY,
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    domain TEXT NOT NULL CHECK(domain IN ('cognitive', 'chat', 'harness')),
+                    active INTEGER NOT NULL DEFAULT 0,
+                    promoted_at TEXT,
+                    created_at TEXT NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS agent_lora_adapters_agent_domain
+                    ON agent_lora_adapters(agent_key, domain, active DESC, promoted_at DESC, created_at DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS agent_adapter_staging (
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    domain TEXT NOT NULL CHECK(domain IN ('cognitive', 'chat', 'harness')),
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    PRIMARY KEY (agent_key, domain)
+                );
             """)
             # Serialize migrations for existing storage volumes.
             db.execute("BEGIN IMMEDIATE")
@@ -1567,6 +1597,8 @@ class Repository:
             )
             db.execute("DELETE FROM agent_dream_dataset WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agent_dream_runs WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM agent_lora_adapters WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM agent_adapter_staging WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agent_dream_settings WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM pet_jobs WHERE agent_key = ?", (key,))
             db.execute(
@@ -2412,6 +2444,8 @@ class Repository:
                     ref_kind="message",
                     ref_ids=removed_ids,
                 )
+        elif current.kind == ResourceKind.PERSONA:
+            self._flag_dream_domain_rebuild(db, key, {"chat"})
         self._activity(db, key, action, "resource", str(current.id), updated.title)
         return updated
 
@@ -3052,6 +3086,22 @@ class Repository:
                 for row in db.execute(
                     "SELECT data FROM agent_dream_dataset WHERE agent_key = ? "
                     "ORDER BY domain, created_at DESC, id DESC",
+                    (key,),
+                )
+            ],
+            agent_lora_adapters=[
+                AgentLoraAdapter.model_validate_json(row[0])
+                for row in db.execute(
+                    "SELECT data FROM agent_lora_adapters WHERE agent_key = ? "
+                    "ORDER BY domain, active DESC, created_at DESC, id DESC",
+                    (key,),
+                )
+            ],
+            agent_adapter_staging=[
+                AgentAdapterStaging.model_validate_json(row[0])
+                for row in db.execute(
+                    "SELECT data FROM agent_adapter_staging WHERE agent_key = ? "
+                    "ORDER BY domain",
                     (key,),
                 )
             ],
@@ -7562,6 +7612,8 @@ class Repository:
                 "wake_time",
                 "timezone",
                 "web_curiosity_enabled",
+                "deep_dreaming_enabled",
+                "only_when_idle_and_plugged_in",
                 "deferred_until",
                 "woken_early_until",
                 "needs_cognitive_adapter_rebuild",
@@ -8293,3 +8345,469 @@ class Repository:
                 purged_count=purged,
                 rebuilt_domains=sorted(rebuilt),  # type: ignore[arg-type]
             )
+
+    # ── Deep Dreaming v2 Adapters & Staged Training ─────────────────────────
+
+    @staticmethod
+    def _save_lora_adapter(db: sqlite3.Connection, adapter: AgentLoraAdapter) -> None:
+        db.execute(
+            """INSERT INTO agent_lora_adapters (
+                id, agent_key, domain, active, promoted_at, created_at, data
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                active = excluded.active,
+                promoted_at = excluded.promoted_at,
+                data = excluded.data""",
+            (
+                str(adapter.id),
+                adapter.agent_key,
+                adapter.domain,
+                1 if adapter.active else 0,
+                iso_utc(adapter.promoted_at)
+                if adapter.promoted_at is not None
+                else None,
+                iso_utc(adapter.created_at),
+                adapter.model_dump_json(),
+            ),
+        )
+
+    @staticmethod
+    def _lora_adapter_row(
+        db: sqlite3.Connection, key: str, adapter_id: UUID
+    ) -> AgentLoraAdapter:
+        row = db.execute(
+            "SELECT data FROM agent_lora_adapters WHERE agent_key = ? AND id = ?",
+            (key, str(adapter_id)),
+        ).fetchone()
+        if not row:
+            raise StorageError("Adapter snapshot not found", 404)
+        return AgentLoraAdapter.model_validate_json(row[0])
+
+    @staticmethod
+    def _adapter_staging_row(
+        db: sqlite3.Connection, key: str, domain: DreamDomain
+    ) -> AgentAdapterStaging | None:
+        row = db.execute(
+            "SELECT data FROM agent_adapter_staging WHERE agent_key = ? AND domain = ?",
+            (key, domain),
+        ).fetchone()
+        return AgentAdapterStaging.model_validate_json(row[0]) if row else None
+
+    def _update_dream_rebuild_flags(
+        self,
+        db: sqlite3.Connection,
+        key: str,
+        *,
+        cognitive: bool | None = None,
+        chat: bool | None = None,
+        harness: bool | None = None,
+    ) -> None:
+        current = self._dream_settings_row(db, key) or self._default_dream_settings(
+            db, key
+        )
+        updates: dict[str, object] = {}
+        if (
+            cognitive is not None
+            and current.needs_cognitive_adapter_rebuild != cognitive
+        ):
+            updates["needs_cognitive_adapter_rebuild"] = cognitive
+        if chat is not None and current.needs_chat_adapter_rebuild != chat:
+            updates["needs_chat_adapter_rebuild"] = chat
+        if harness is not None and current.needs_harness_adapter_rebuild != harness:
+            updates["needs_harness_adapter_rebuild"] = harness
+        if updates:
+            updates["version"] = current.version + 1
+            updates["updated_at"] = utc_now()
+            self._save_dream_settings(db, current.model_copy(update=updates))
+
+    def _enforce_adapter_retention(
+        self,
+        db: sqlite3.Connection,
+        key: str,
+        domain: DreamDomain,
+        *,
+        limit: int = DEFAULT_ADAPTER_SNAPSHOT_RETENTION,
+    ) -> list[str]:
+        rows = db.execute(
+            """SELECT id, data FROM agent_lora_adapters
+            WHERE agent_key = ? AND domain = ? AND promoted_at IS NOT NULL
+            ORDER BY active DESC, promoted_at DESC, created_at DESC, id DESC""",
+            (key, domain),
+        ).fetchall()
+        if len(rows) <= limit:
+            return []
+        pruned_paths: list[str] = []
+        for row_id, raw in rows[limit:]:
+            adapter = AgentLoraAdapter.model_validate_json(raw)
+            if adapter.active:
+                continue
+            db.execute(
+                "DELETE FROM agent_lora_adapters WHERE agent_key = ? AND id = ?",
+                (key, row_id),
+            )
+            pruned_paths.append(adapter.asset_path)
+        return pruned_paths
+
+    def _activate_adapter_in_tx(
+        self,
+        db: sqlite3.Connection,
+        key: str,
+        target: AgentLoraAdapter,
+        *,
+        judge_gate_passed: bool | None = None,
+        judge_metrics_json: dict | None = None,
+        now: datetime,
+    ) -> tuple[AgentLoraAdapter, list[DreamDomain]]:
+        # Deactivate any currently active adapter in this domain atomically.
+        active_rows = db.execute(
+            "SELECT data FROM agent_lora_adapters "
+            "WHERE agent_key = ? AND domain = ? AND active = 1",
+            (key, target.domain),
+        ).fetchall()
+        for (raw,) in active_rows:
+            existing = AgentLoraAdapter.model_validate_json(raw)
+            if existing.id != target.id:
+                self._save_lora_adapter(
+                    db, existing.model_copy(update={"active": False})
+                )
+
+        updates: dict[str, object] = {
+            "active": True,
+            "promoted_at": now,
+        }
+        if judge_gate_passed is not None:
+            updates["judge_gate_passed"] = judge_gate_passed
+        if judge_metrics_json is not None:
+            updates["judge_metrics_json"] = judge_metrics_json
+        promoted = target.model_copy(update=updates)
+        self._save_lora_adapter(db, promoted)
+
+        # Clear staging for this domain once promoted so stale progress never lingers.
+        db.execute(
+            "DELETE FROM agent_adapter_staging WHERE agent_key = ? AND domain = ?",
+            (key, promoted.domain),
+        )
+
+        # Clear this domain's rebuild flag; when `cognitive` promotes, cascade clean
+        # rebuild flags to both `chat` and `harness` so personal adapters restack cleanly.
+        cascaded: list[DreamDomain] = []
+        if promoted.domain == "cognitive":
+            self._update_dream_rebuild_flags(
+                db, key, cognitive=False, chat=True, harness=True
+            )
+            cascaded = ["chat", "harness"]
+        elif promoted.domain == "chat":
+            self._update_dream_rebuild_flags(db, key, chat=False)
+        else:
+            self._update_dream_rebuild_flags(db, key, harness=False)
+
+        self._enforce_adapter_retention(db, key, promoted.domain)
+        return promoted, cascaded
+
+    def list_lora_adapters(
+        self, key: str, *, domain: DreamDomain | None = None
+    ) -> AgentLoraAdapterList:
+        with self.connect() as db:
+            self._agent(db, key)
+            if domain is not None:
+                rows = db.execute(
+                    """SELECT data FROM agent_lora_adapters
+                    WHERE agent_key = ? AND domain = ?
+                    ORDER BY active DESC, promoted_at DESC, created_at DESC, id DESC""",
+                    (key, domain),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT data FROM agent_lora_adapters
+                    WHERE agent_key = ?
+                    ORDER BY domain, active DESC, promoted_at DESC, created_at DESC, id DESC""",
+                    (key,),
+                ).fetchall()
+            items = [AgentLoraAdapter.model_validate_json(r[0]) for r in rows]
+            active_by_domain: dict[DreamDomain, AgentLoraAdapter | None] = {
+                "cognitive": None,
+                "chat": None,
+                "harness": None,
+            }
+            for item in items:
+                if item.active and active_by_domain[item.domain] is None:
+                    active_by_domain[item.domain] = item
+            if domain is not None:
+                # Still populate all domains in active_by_domain for caller convenience.
+                for d in ("cognitive", "chat", "harness"):
+                    if d != domain:
+                        row = db.execute(
+                            "SELECT data FROM agent_lora_adapters "
+                            "WHERE agent_key = ? AND domain = ? AND active = 1 LIMIT 1",
+                            (key, d),
+                        ).fetchone()
+                        if row:
+                            active_by_domain[d] = AgentLoraAdapter.model_validate_json(
+                                row[0]
+                            )
+            staging_by_domain: dict[DreamDomain, AgentAdapterStaging | None] = {
+                "cognitive": self._adapter_staging_row(db, key, "cognitive"),
+                "chat": self._adapter_staging_row(db, key, "chat"),
+                "harness": self._adapter_staging_row(db, key, "harness"),
+            }
+            return AgentLoraAdapterList(
+                items=items,
+                active_by_domain=active_by_domain,
+                staging_by_domain=staging_by_domain,
+            )
+
+    @traced("kadan.storage.create_lora_adapter")
+    def create_lora_adapter(
+        self, key: str, value: AgentLoraAdapterCreate
+    ) -> AgentLoraAdapter:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            now = utc_now()
+            adapter = AgentLoraAdapter(
+                id=value.id or uuid4(),
+                agent_key=key,
+                domain=value.domain,
+                adapter_kind=value.adapter_kind,
+                dream_run_id=value.dream_run_id,
+                base_model_id=value.base_model_id,
+                weight_variant=value.weight_variant,
+                quant=value.quant,
+                rank=value.rank,
+                hidden_dim=value.hidden_dim,
+                parent_cognitive_adapter_id=value.parent_cognitive_adapter_id,
+                dataset_fingerprint=value.dataset_fingerprint,
+                judge_gate_passed=value.judge_gate_passed,
+                judge_metrics_json=value.judge_metrics_json,
+                active=False,
+                asset_path=value.asset_path,
+                promoted_at=None,
+                created_at=now,
+            )
+            self._save_lora_adapter(db, adapter)
+            if value.promote:
+                adapter, _ = self._activate_adapter_in_tx(
+                    db,
+                    key,
+                    adapter,
+                    judge_gate_passed=value.judge_gate_passed,
+                    judge_metrics_json=value.judge_metrics_json,
+                    now=now,
+                )
+            return adapter
+
+    @traced("kadan.storage.promote_lora_adapter")
+    def promote_lora_adapter(
+        self,
+        key: str,
+        adapter_id: UUID,
+        value: AgentAdapterPromoteInput | None = None,
+    ) -> AgentLoraAdapter:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            target = self._lora_adapter_row(db, key, adapter_id)
+            now = utc_now()
+            promoted, _ = self._activate_adapter_in_tx(
+                db,
+                key,
+                target,
+                judge_gate_passed=(
+                    value.judge_gate_passed if value is not None else True
+                ),
+                judge_metrics_json=(
+                    value.judge_metrics_json if value is not None else None
+                ),
+                now=now,
+            )
+            return promoted
+
+    @traced("kadan.storage.rollback_lora_adapter")
+    def rollback_lora_adapter(
+        self, key: str, value: AgentAdapterRollbackInput
+    ) -> AgentAdapterRollbackResult:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            domain = value.domain
+            current_row = db.execute(
+                "SELECT data FROM agent_lora_adapters "
+                "WHERE agent_key = ? AND domain = ? AND active = 1 LIMIT 1",
+                (key, domain),
+            ).fetchone()
+            current_active = (
+                AgentLoraAdapter.model_validate_json(current_row[0])
+                if current_row
+                else None
+            )
+            previous_active_id = current_active.id if current_active else None
+
+            target: AgentLoraAdapter | None = None
+            if value.target_adapter_id is not None:
+                candidate = self._lora_adapter_row(db, key, value.target_adapter_id)
+                if candidate.domain != domain:
+                    raise StorageError(
+                        "Target adapter belongs to a different domain", 422
+                    )
+                target = candidate
+            else:
+                # Pick most recent previously promoted inactive snapshot for this domain.
+                prev_row = db.execute(
+                    """SELECT data FROM agent_lora_adapters
+                    WHERE agent_key = ? AND domain = ? AND active = 0
+                      AND promoted_at IS NOT NULL
+                    ORDER BY promoted_at DESC, created_at DESC, id DESC
+                    LIMIT 1""",
+                    (key, domain),
+                ).fetchone()
+                if prev_row:
+                    target = AgentLoraAdapter.model_validate_json(prev_row[0])
+
+            # Clear any in-progress staging for this domain on explicit rollback.
+            db.execute(
+                "DELETE FROM agent_adapter_staging WHERE agent_key = ? AND domain = ?",
+                (key, domain),
+            )
+
+            cascaded: list[DreamDomain] = []
+            if target is None:
+                # No earlier promoted snapshot -> cleanly deactivate active adapter.
+                if current_active is not None:
+                    self._save_lora_adapter(
+                        db, current_active.model_copy(update={"active": False})
+                    )
+                if domain == "cognitive":
+                    self._update_dream_rebuild_flags(db, key, chat=True, harness=True)
+                    cascaded = ["chat", "harness"]
+                return AgentAdapterRollbackResult(
+                    domain=domain,
+                    previous_active_id=previous_active_id,
+                    active_adapter=None,
+                    cascaded_rebuild_domains=cascaded,
+                )
+
+            if current_active is not None and current_active.id != target.id:
+                self._save_lora_adapter(
+                    db, current_active.model_copy(update={"active": False})
+                )
+            restored = target.model_copy(update={"active": True})
+            self._save_lora_adapter(db, restored)
+            if domain == "cognitive":
+                self._update_dream_rebuild_flags(db, key, chat=True, harness=True)
+                cascaded = ["chat", "harness"]
+            return AgentAdapterRollbackResult(
+                domain=domain,
+                previous_active_id=previous_active_id,
+                active_adapter=restored,
+                cascaded_rebuild_domains=cascaded,
+            )
+
+    @traced("kadan.storage.reset_lora_adapters")
+    def reset_lora_adapters(
+        self, key: str, value: AgentAdapterResetInput
+    ) -> AgentAdapterResetResult:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            domains: list[DreamDomain] = (
+                ["cognitive", "chat", "harness"]
+                if value.scope == "all"
+                else [value.scope]
+            )
+            deleted_adapters = 0
+            cleared_staging = 0
+            for domain in domains:
+                cur_a = db.execute(
+                    "DELETE FROM agent_lora_adapters WHERE agent_key = ? AND domain = ?",
+                    (key, domain),
+                )
+                deleted_adapters += cur_a.rowcount
+                cur_s = db.execute(
+                    "DELETE FROM agent_adapter_staging WHERE agent_key = ? AND domain = ?",
+                    (key, domain),
+                )
+                cleared_staging += cur_s.rowcount
+
+            if value.scope == "all":
+                self._update_dream_rebuild_flags(
+                    db, key, cognitive=False, chat=False, harness=False
+                )
+            elif value.scope == "cognitive":
+                # Resetting cognitive clears its flag and marks remaining personal
+                # adapters for clean rebuild on top of base weights.
+                self._update_dream_rebuild_flags(
+                    db, key, cognitive=False, chat=True, harness=True
+                )
+            elif value.scope == "chat":
+                self._update_dream_rebuild_flags(db, key, chat=False)
+            elif value.scope == "harness":
+                self._update_dream_rebuild_flags(db, key, harness=False)
+
+            return AgentAdapterResetResult(
+                scope=value.scope,
+                cleared_domains=domains,
+                deleted_adapter_count=deleted_adapters,
+                cleared_staging_count=cleared_staging,
+            )
+
+    def get_adapter_staging(
+        self, key: str, domain: DreamDomain
+    ) -> AgentAdapterStaging | None:
+        with self.connect() as db:
+            self._agent(db, key)
+            return self._adapter_staging_row(db, key, domain)
+
+    @traced("kadan.storage.upsert_adapter_staging")
+    def upsert_adapter_staging(
+        self, key: str, domain: DreamDomain, value: AgentAdapterStagingUpsert
+    ) -> AgentAdapterStaging:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            now = utc_now()
+            try:
+                staging = AgentAdapterStaging(
+                    agent_key=key,
+                    domain=domain,
+                    adapter_id=value.adapter_id,
+                    adapter_kind=value.adapter_kind,
+                    base_model_id=value.base_model_id,
+                    weight_variant=value.weight_variant,
+                    quant=value.quant,
+                    rank=value.rank,
+                    hidden_dim=value.hidden_dim,
+                    parent_cognitive_adapter_id=value.parent_cognitive_adapter_id,
+                    staging_checkpoint_path=value.staging_checkpoint_path,
+                    staging_adapter_path=value.staging_adapter_path,
+                    completed_steps=value.completed_steps,
+                    total_steps=value.total_steps,
+                    dataset_fingerprint=value.dataset_fingerprint,
+                    status=value.status,
+                    mean_loss=value.mean_loss,
+                    last_error=value.last_error,
+                    updated_at=now,
+                )
+            except Exception as error:
+                raise StorageError(str(error), 422) from error
+            db.execute(
+                """INSERT INTO agent_adapter_staging (
+                    agent_key, domain, status, updated_at, data
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(agent_key, domain) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    data = excluded.data""",
+                (
+                    key,
+                    domain,
+                    staging.status,
+                    iso_utc(staging.updated_at),
+                    staging.model_dump_json(),
+                ),
+            )
+            return staging
+
+    @traced("kadan.storage.clear_adapter_staging")
+    def clear_adapter_staging(self, key: str, domain: DreamDomain) -> bool:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            cur = db.execute(
+                "DELETE FROM agent_adapter_staging WHERE agent_key = ? AND domain = ?",
+                (key, domain),
+            )
+            return cur.rowcount > 0

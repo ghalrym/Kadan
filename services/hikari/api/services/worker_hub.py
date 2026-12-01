@@ -59,6 +59,7 @@ PROTOCOL = 5
 FEATURE_WORKERS = {
     "llm": "llm",
     "decisions": "llm",
+    "train_adapter": "llm",
     "tts": "tts",
     "stt": "speech",
     "image": "image",
@@ -141,7 +142,7 @@ def requested_model(
         if isinstance(value, str):
             return value
     variant = getattr(request.input, "weight_variant", None)
-    if variant is not None and request.feature in ("llm", "decisions"):
+    if variant is not None and request.feature in ("llm", "decisions", "train_adapter"):
         return resolve_inkling_variant_model(
             selected_llm_id or "inkling-2-mini-iq4-nl", variant
         )

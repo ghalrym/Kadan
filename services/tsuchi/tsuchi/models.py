@@ -2089,6 +2089,8 @@ DreamStage = Literal[
     "memory_consolidation",
     "web_research",
     "dataset_curation",
+    "adapter_training",
+    "rollout_gate",
 ]
 
 DREAM_DOMAIN_CATEGORIES: dict[str, frozenset[str]] = {
@@ -2204,6 +2206,8 @@ class AgentDreamSettings(Model):
     wake_time: str = "07:00"
     timezone: str | None = None
     web_curiosity_enabled: bool = True
+    deep_dreaming_enabled: bool = False
+    only_when_idle_and_plugged_in: bool = False
     deferred_until: datetime | None = None
     woken_early_until: datetime | None = None
     needs_cognitive_adapter_rebuild: bool = False
@@ -2249,6 +2253,8 @@ class AgentDreamSettingsUpdate(Model):
     wake_time: str | None = None
     timezone: str | None = None
     web_curiosity_enabled: bool | None = None
+    deep_dreaming_enabled: bool | None = None
+    only_when_idle_and_plugged_in: bool | None = None
     deferred_until: datetime | None = None
     woken_early_until: datetime | None = None
     needs_cognitive_adapter_rebuild: bool | None = None
@@ -2564,6 +2570,213 @@ class AgentDreamDatasetPurgeResult(Model):
     rebuilt_domains: list[Literal["chat", "harness"]] = Field(default_factory=list)
 
 
+# ── Deep Dreaming v2 Adapters & Staged Training ─────────────────────────────
+
+AdapterKind = Literal["lora", "residual_ffn", "bundle"]
+AdapterQuant = Literal["iq4-nl", "q8-0"]
+AdapterHiddenDim = Literal[128, 256]
+AdapterStagingStatus = Literal[
+    "idle", "running", "paused", "preempted", "ready_for_judge", "failed"
+]
+AdapterResetScope = Literal["cognitive", "chat", "harness", "all"]
+DEFAULT_ADAPTER_SNAPSHOT_RETENTION = 7
+
+
+def _validate_adapter_domain_rules(
+    *,
+    domain: DreamDomain,
+    adapter_kind: AdapterKind,
+    weight_variant: DreamWeightVariant,
+    rank: int,
+    hidden_dim: int | None,
+    parent_cognitive_adapter_id: UUID | None,
+) -> None:
+    if domain == "cognitive":
+        if adapter_kind != "lora" or hidden_dim is not None:
+            raise ValueError(
+                "domain='cognitive' uses dense LoRA only (hidden_dim must be omitted)"
+            )
+        if weight_variant != "base":
+            raise ValueError("domain='cognitive' requires weight_variant='base'")
+        if parent_cognitive_adapter_id is not None:
+            raise ValueError(
+                "domain='cognitive' cannot reference parent_cognitive_adapter_id"
+            )
+    elif domain == "harness" and weight_variant != "base":
+        raise ValueError("domain='harness' requires weight_variant='base'")
+
+    if adapter_kind in ("lora", "bundle") and rank <= 0:
+        raise ValueError(f"adapter_kind='{adapter_kind}' requires rank >= 1")
+    if adapter_kind == "lora" and hidden_dim is not None:
+        raise ValueError("adapter_kind='lora' cannot specify hidden_dim")
+    if adapter_kind in ("residual_ffn", "bundle") and hidden_dim is None:
+        raise ValueError(
+            f"adapter_kind='{adapter_kind}' requires hidden_dim (128 or 256)"
+        )
+
+
+class AgentLoraAdapterCreate(Model):
+    id: UUID | None = None
+    domain: DreamDomain
+    adapter_kind: AdapterKind
+    dream_run_id: UUID | None = None
+    base_model_id: str = Field(min_length=1, max_length=160)
+    weight_variant: DreamWeightVariant
+    quant: AdapterQuant = "iq4-nl"
+    rank: int = Field(default=16, ge=0, le=64)
+    hidden_dim: AdapterHiddenDim | None = None
+    parent_cognitive_adapter_id: UUID | None = None
+    dataset_fingerprint: str = Field(min_length=1, max_length=256)
+    judge_gate_passed: bool = False
+    judge_metrics_json: dict[str, JsonValue] = Field(default_factory=dict)
+    asset_path: str = Field(min_length=1, max_length=1024)
+    promote: bool = False
+
+    @model_validator(mode="after")
+    def validate_domain_rules(self) -> Self:
+        _validate_adapter_domain_rules(
+            domain=self.domain,
+            adapter_kind=self.adapter_kind,
+            weight_variant=self.weight_variant,
+            rank=self.rank,
+            hidden_dim=self.hidden_dim,
+            parent_cognitive_adapter_id=self.parent_cognitive_adapter_id,
+        )
+        return self
+
+
+class AgentLoraAdapter(Model):
+    id: UUID
+    agent_key: AgentKey
+    domain: DreamDomain
+    adapter_kind: AdapterKind
+    dream_run_id: UUID | None = None
+    base_model_id: str = Field(min_length=1, max_length=160)
+    weight_variant: DreamWeightVariant
+    quant: AdapterQuant = "iq4-nl"
+    rank: int = Field(default=16, ge=0, le=64)
+    hidden_dim: AdapterHiddenDim | None = None
+    parent_cognitive_adapter_id: UUID | None = None
+    dataset_fingerprint: str = Field(min_length=1, max_length=256)
+    judge_gate_passed: bool = False
+    judge_metrics_json: dict[str, JsonValue] = Field(default_factory=dict)
+    active: bool = False
+    asset_path: str = Field(min_length=1, max_length=1024)
+    promoted_at: datetime | None = None
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def aware_created_at(cls, value: datetime) -> datetime:
+        result = _require_aware(value, "Adapter timestamp")
+        assert result is not None
+        return result.astimezone(UTC)
+
+    @field_validator("promoted_at")
+    @classmethod
+    def aware_promoted_at(cls, value: datetime | None) -> datetime | None:
+        result = _require_aware(value, "Adapter timestamp")
+        return result.astimezone(UTC) if result is not None else None
+
+
+class AgentAdapterStagingUpsert(Model):
+    adapter_id: UUID | None = None
+    adapter_kind: AdapterKind
+    base_model_id: str = Field(min_length=1, max_length=160)
+    weight_variant: DreamWeightVariant
+    quant: AdapterQuant = "iq4-nl"
+    rank: int = Field(default=16, ge=0, le=64)
+    hidden_dim: AdapterHiddenDim | None = None
+    parent_cognitive_adapter_id: UUID | None = None
+    staging_checkpoint_path: str = Field(min_length=1, max_length=1024)
+    staging_adapter_path: str = Field(min_length=1, max_length=1024)
+    completed_steps: int = Field(default=0, ge=0)
+    total_steps: int = Field(default=100, ge=1)
+    dataset_fingerprint: str = Field(min_length=1, max_length=256)
+    status: AdapterStagingStatus = "idle"
+    mean_loss: float | None = None
+    last_error: str | None = Field(default=None, max_length=2000)
+
+
+class AgentAdapterStaging(Model):
+    agent_key: AgentKey
+    domain: DreamDomain
+    adapter_id: UUID | None = None
+    adapter_kind: AdapterKind
+    base_model_id: str = Field(min_length=1, max_length=160)
+    weight_variant: DreamWeightVariant
+    quant: AdapterQuant = "iq4-nl"
+    rank: int = Field(default=16, ge=0, le=64)
+    hidden_dim: AdapterHiddenDim | None = None
+    parent_cognitive_adapter_id: UUID | None = None
+    staging_checkpoint_path: str = Field(min_length=1, max_length=1024)
+    staging_adapter_path: str = Field(min_length=1, max_length=1024)
+    completed_steps: int = Field(default=0, ge=0)
+    total_steps: int = Field(default=100, ge=1)
+    dataset_fingerprint: str = Field(min_length=1, max_length=256)
+    status: AdapterStagingStatus = "idle"
+    mean_loss: float | None = None
+    last_error: str | None = Field(default=None, max_length=2000)
+    updated_at: datetime
+
+    @field_validator("updated_at")
+    @classmethod
+    def aware_updated_at(cls, value: datetime) -> datetime:
+        result = _require_aware(value, "Adapter staging timestamp")
+        assert result is not None
+        return result.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def validate_domain_rules(self) -> Self:
+        _validate_adapter_domain_rules(
+            domain=self.domain,
+            adapter_kind=self.adapter_kind,
+            weight_variant=self.weight_variant,
+            rank=self.rank,
+            hidden_dim=self.hidden_dim,
+            parent_cognitive_adapter_id=self.parent_cognitive_adapter_id,
+        )
+        return self
+
+
+class AgentLoraAdapterList(Model):
+    items: list[AgentLoraAdapter] = Field(default_factory=list)
+    active_by_domain: dict[DreamDomain, AgentLoraAdapter | None] = Field(
+        default_factory=lambda: {"cognitive": None, "chat": None, "harness": None}
+    )
+    staging_by_domain: dict[DreamDomain, AgentAdapterStaging | None] = Field(
+        default_factory=lambda: {"cognitive": None, "chat": None, "harness": None}
+    )
+
+
+class AgentAdapterPromoteInput(Model):
+    judge_gate_passed: bool = True
+    judge_metrics_json: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class AgentAdapterRollbackInput(Model):
+    domain: DreamDomain
+    target_adapter_id: UUID | None = None
+
+
+class AgentAdapterRollbackResult(Model):
+    domain: DreamDomain
+    previous_active_id: UUID | None = None
+    active_adapter: AgentLoraAdapter | None = None
+    cascaded_rebuild_domains: list[DreamDomain] = Field(default_factory=list)
+
+
+class AgentAdapterResetInput(Model):
+    scope: AdapterResetScope
+
+
+class AgentAdapterResetResult(Model):
+    scope: AdapterResetScope
+    cleared_domains: list[DreamDomain] = Field(default_factory=list)
+    deleted_adapter_count: int = Field(default=0, ge=0)
+    cleared_staging_count: int = Field(default=0, ge=0)
+
+
 class ExportManifest(Model):
     schema_version: Literal[1] = 1
     exported_at: datetime
@@ -2581,6 +2794,8 @@ class ExportManifest(Model):
     dream_settings: AgentDreamSettings | None = None
     agent_dream_runs: list[AgentDreamRun] = Field(default_factory=list)
     agent_dream_dataset: list[AgentDreamDatasetItem] = Field(default_factory=list)
+    agent_lora_adapters: list[AgentLoraAdapter] = Field(default_factory=list)
+    agent_adapter_staging: list[AgentAdapterStaging] = Field(default_factory=list)
 
 
 DEFAULT_GROUP_CHAT_ROOM_ID = UUID("00000000-0000-0000-0000-000000000001")
