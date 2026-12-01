@@ -8,7 +8,13 @@ from api.pydantic_models.decisions import (
     DecisionQuestion,
     ScoreQuestion,
 )
-from api.pydantic_models.inference_task import WeightVariant
+from api.pydantic_models.inference_task import (
+    AdapterSlotMode,
+    AdapterTaskClass,
+    PersonalAdapterDomain,
+    WeightVariant,
+    validate_and_normalize_adapter_routing,
+)
 from api.services.inference import inference
 from api.services.inference_http import infer
 
@@ -23,6 +29,14 @@ class DecisionRequest(BaseModel):
         default=None,
         description="Optional local Inkling 2 Mini weight variant ('base' or 'abliterated') hot-swapped in place without reloading the language worker.",
     )
+    task_class: AdapterTaskClass | None = Field(default=None)
+    adapter_slot: AdapterSlotMode | None = Field(default=None)
+    cognitive_adapter_id: str | None = Field(default=None, max_length=128)
+    cognitive_adapter_path: str | None = Field(default=None, max_length=1024)
+    domain_adapter_id: str | None = Field(default=None, max_length=128)
+    domain_adapter_path: str | None = Field(default=None, max_length=1024)
+    domain_adapter_domain: PersonalAdapterDomain | None = Field(default=None)
+    web_search_mode: bool = Field(default=False)
 
     @model_validator(mode="after")
     def validate_questions(self):
@@ -74,10 +88,40 @@ class DecisionRequest(BaseModel):
                 )
         if not self.state.strip():
             raise PydanticCustomError("blank_state", "State must not be blank")
-        if len(self.model_dump_json()) > 16000:
+        if (
+            len(
+                self.model_dump_json(
+                    exclude={
+                        "task_class",
+                        "adapter_slot",
+                        "cognitive_adapter_id",
+                        "cognitive_adapter_path",
+                        "domain_adapter_id",
+                        "domain_adapter_path",
+                        "domain_adapter_domain",
+                        "web_search_mode",
+                    }
+                )
+            )
+            > 16000
+        ):
             raise PydanticCustomError(
                 "request_too_large", "The total request must fit 16000 characters"
             )
+        effective_slot, clear_adapters = validate_and_normalize_adapter_routing(
+            weight_variant=self.weight_variant,
+            task_class=self.task_class,
+            adapter_slot=self.adapter_slot,
+            domain_adapter_domain=self.domain_adapter_domain,
+            web_search_mode=self.web_search_mode,
+        )
+        if clear_adapters:
+            self.adapter_slot = effective_slot
+            self.cognitive_adapter_id = None
+            self.cognitive_adapter_path = None
+            self.domain_adapter_id = None
+            self.domain_adapter_path = None
+            self.domain_adapter_domain = None
         return self
 
 

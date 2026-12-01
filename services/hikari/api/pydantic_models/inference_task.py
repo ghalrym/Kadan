@@ -23,7 +23,51 @@ LlmModel = Literal[
     "inkling-2-mini-abliterated-q8-0",
 ]
 WeightVariant = Literal["base", "abliterated"]
+AdapterTaskClass = Literal["persona_chat", "harness", "web_search", "judge_eval"]
+AdapterSlotMode = Literal["off", "active", "candidate"]
+AdapterDomain = Literal["cognitive", "chat", "harness"]
+PersonalAdapterDomain = Literal["chat", "harness"]
+AdapterKind = Literal["lora", "residual_ffn", "bundle"]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+
+def validate_and_normalize_adapter_routing(
+    *,
+    weight_variant: WeightVariant | None,
+    task_class: AdapterTaskClass | None,
+    adapter_slot: AdapterSlotMode | None,
+    domain_adapter_domain: PersonalAdapterDomain | None,
+    web_search_mode: bool,
+) -> tuple[AdapterSlotMode | None, bool]:
+    """Validate variant/domain/web-search isolation rules matching kadan-worker.
+
+    Returns `(effective_adapter_slot, clear_adapters)`.
+    """
+    is_web_search = web_search_mode or task_class == "web_search"
+    if is_web_search:
+        if weight_variant == "abliterated":
+            raise ValueError(
+                "Web search requires clean 'base' weights with all adapters bypassed"
+            )
+        return "off", True
+    if adapter_slot == "off":
+        return "off", True
+    if domain_adapter_domain == "harness":
+        if weight_variant == "abliterated":
+            raise ValueError(
+                "Harness adapters cannot run on 'abliterated' weights; use 'base'"
+            )
+        if task_class == "persona_chat":
+            raise ValueError(
+                "Harness adapters are allowed only on 'harness' or 'judge_eval' tasks"
+            )
+    if domain_adapter_domain == "chat" and task_class == "harness":
+        raise ValueError(
+            "Chat adapters are allowed only on 'persona_chat' or 'judge_eval' tasks"
+        )
+    return adapter_slot, False
+
+
 # Image inference uses FLUX.2 Klein 4B Distilled.
 ImageModel = Literal["flux.2-klein-4b"]
 
@@ -76,6 +120,14 @@ class ChatTask(TaskInput):
     model: LlmModel | None = None
     model_id: LlmModel | None = None
     weight_variant: WeightVariant | None = None
+    task_class: AdapterTaskClass | None = None
+    adapter_slot: AdapterSlotMode | None = None
+    cognitive_adapter_id: str | None = None
+    cognitive_adapter_path: str | None = None
+    domain_adapter_id: str | None = None
+    domain_adapter_path: str | None = None
+    domain_adapter_domain: PersonalAdapterDomain | None = None
+    web_search_mode: bool = False
     context_limit: int | None = None
     stream: bool = False
     include_reasoning: bool = False
@@ -128,6 +180,20 @@ class ChatTask(TaskInput):
             and inkling_model_variant(explicit_model) != self.weight_variant
         ):
             raise ValueError("Requested model does not match requested weight_variant")
+        effective_slot, clear_adapters = validate_and_normalize_adapter_routing(
+            weight_variant=self.weight_variant or inkling_model_variant(explicit_model),
+            task_class=self.task_class,
+            adapter_slot=self.adapter_slot,
+            domain_adapter_domain=self.domain_adapter_domain,
+            web_search_mode=self.web_search_mode,
+        )
+        if clear_adapters:
+            self.adapter_slot = effective_slot
+            self.cognitive_adapter_id = None
+            self.cognitive_adapter_path = None
+            self.domain_adapter_id = None
+            self.domain_adapter_path = None
+            self.domain_adapter_domain = None
         return self
 
 
@@ -186,6 +252,95 @@ class DecisionTask(TaskInput):
     state: str
     questions: list[DecisionQuestion]
     weight_variant: WeightVariant | None = None
+    task_class: AdapterTaskClass | None = None
+    adapter_slot: AdapterSlotMode | None = None
+    cognitive_adapter_id: str | None = None
+    cognitive_adapter_path: str | None = None
+    domain_adapter_id: str | None = None
+    domain_adapter_path: str | None = None
+    domain_adapter_domain: PersonalAdapterDomain | None = None
+    web_search_mode: bool = False
+
+    @model_validator(mode="after")
+    def validate_adapter_routing(self):
+        effective_slot, clear_adapters = validate_and_normalize_adapter_routing(
+            weight_variant=self.weight_variant,
+            task_class=self.task_class,
+            adapter_slot=self.adapter_slot,
+            domain_adapter_domain=self.domain_adapter_domain,
+            web_search_mode=self.web_search_mode,
+        )
+        if clear_adapters:
+            self.adapter_slot = effective_slot
+            self.cognitive_adapter_id = None
+            self.cognitive_adapter_path = None
+            self.domain_adapter_id = None
+            self.domain_adapter_path = None
+            self.domain_adapter_domain = None
+        return self
+
+
+class TrainAdapterExampleTask(TaskInput):
+    messages: list[ChatMessage] | None = None
+    tokens: list[int] | None = None
+    assistant_mask: list[int] | None = None
+    advantage_weight: float = Field(default=1.0, ge=0.0, le=10.0)
+
+
+class TrainAdapterTask(TaskInput):
+    feature: Literal["train_adapter"] = "train_adapter"
+    model: LlmModel | None = None
+    model_id: LlmModel | None = None
+    weight_variant: WeightVariant | None = None
+    domain: AdapterDomain = "cognitive"
+    adapter_kind: AdapterKind = "lora"
+    adapter_id: str = ""
+    lora_rank: int = Field(default=16, ge=0, le=64)
+    lora_alpha: float = Field(default=32.0, gt=0.0, le=1024.0)
+    residual_ffn_dim: Literal[0, 128, 256] = 0
+    ffn_scale: float = Field(default=1.0, gt=0.0, le=4.0)
+    learning_rate: float = Field(default=2e-4, gt=0.0, le=0.1)
+    min_learning_rate: float = Field(default=2e-5, ge=0.0, le=0.1)
+    weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
+    max_grad_norm: float = Field(default=1.0, gt=0.0, le=100.0)
+    loop_grad_clip_norm: float = Field(default=0.5, gt=0.0, le=100.0)
+    loop_residual_scale: float = Field(default=0.5, gt=0.0, le=1.0)
+    kl_beta: float = Field(default=0.0, ge=0.0, le=10.0)
+    grad_accum_steps: int = Field(default=4, ge=1, le=256)
+    max_steps: int = Field(default=100, ge=1, le=100000)
+    max_steps_this_slice: int = Field(default=25, ge=1, le=100000)
+    warmup_steps: int = Field(default=10, ge=0, le=10000)
+    max_seq_len: int = Field(default=2048, ge=32, le=32768)
+    seed: int = Field(default=42, ge=0)
+    resume: bool = False
+    staging_checkpoint_path: str = ""
+    staging_adapter_path: str = ""
+    frozen_cognitive_adapter_path: str | None = None
+    examples: list[TrainAdapterExampleTask] = Field(min_length=1)
+    priority: Literal["interactive", "background"] = "background"
+
+    @model_validator(mode="after")
+    def validate_training_rules(self):
+        if self.domain == "cognitive":
+            if self.adapter_kind != "lora" or self.residual_ffn_dim != 0:
+                raise ValueError("Cognitive training uses dense LoRA only")
+            if self.weight_variant == "abliterated":
+                raise ValueError("Cognitive training requires clean 'base' weights")
+            if self.weight_variant is None:
+                self.weight_variant = "base"
+        elif self.domain == "harness":
+            if self.weight_variant == "abliterated":
+                raise ValueError("Harness training requires clean 'base' weights")
+            if self.weight_variant is None:
+                self.weight_variant = "base"
+        if self.adapter_kind == "lora":
+            self.residual_ffn_dim = 0
+        elif self.residual_ffn_dim not in (128, 256):
+            raise ValueError(
+                f"adapter_kind='{self.adapter_kind}' requires residual_ffn_dim 128 or 256"
+            )
+        self.min_learning_rate = min(self.min_learning_rate, self.learning_rate)
+        return self
 
 
 class SpeechVoice(TaskInput):
@@ -230,6 +385,7 @@ InferenceInput = Annotated[
     ChatTask
     | ImageTask
     | DecisionTask
+    | TrainAdapterTask
     | SpeechTask
     | TranscriptionTask
     | DownloadTask

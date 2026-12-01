@@ -13,6 +13,13 @@ from .config import StorageError
 from .models import (
     Activity,
     Agent,
+    AgentAdapterPromoteInput,
+    AgentAdapterResetInput,
+    AgentAdapterResetResult,
+    AgentAdapterRollbackInput,
+    AgentAdapterRollbackResult,
+    AgentAdapterStaging,
+    AgentAdapterStagingUpsert,
     AgentDreamDatasetItem,
     AgentDreamDatasetItemCreate,
     AgentDreamDatasetPage,
@@ -31,6 +38,9 @@ from .models import (
     AgentHeartbeatStateUpdate,
     AgentInput,
     AgentKey,
+    AgentLoraAdapter,
+    AgentLoraAdapterCreate,
+    AgentLoraAdapterList,
     AgentRename,
     AgentRoutine,
     AgentRoutineInput,
@@ -1682,5 +1692,65 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
     )
     def purge_dream_dataset_refs(key: AgentKey, value: AgentDreamDatasetPurgeInput):
         return repository.purge_dream_dataset_refs(key, value)
+
+    @router.get("/agents/{key}/dream-adapters", response_model=AgentLoraAdapterList)
+    def list_lora_adapters(key: AgentKey, domain: DreamDomain | None = None):
+        return repository.list_lora_adapters(key, domain=domain)
+
+    @router.post(
+        "/agents/{key}/dream-adapters",
+        response_model=AgentLoraAdapter,
+        status_code=201,
+    )
+    def create_lora_adapter(key: AgentKey, value: AgentLoraAdapterCreate):
+        return repository.create_lora_adapter(key, value)
+
+    @router.post(
+        "/agents/{key}/dream-adapters/{adapter_id}/promote",
+        response_model=AgentLoraAdapter,
+    )
+    def promote_lora_adapter(
+        key: AgentKey,
+        adapter_id: UUID,
+        value: AgentAdapterPromoteInput | None = None,
+    ):
+        return repository.promote_lora_adapter(key, adapter_id, value)
+
+    @router.post(
+        "/agents/{key}/dream-adapters/rollback",
+        response_model=AgentAdapterRollbackResult,
+    )
+    def rollback_lora_adapter(key: AgentKey, value: AgentAdapterRollbackInput):
+        return repository.rollback_lora_adapter(key, value)
+
+    @router.post(
+        "/agents/{key}/dream-adapters/reset",
+        response_model=AgentAdapterResetResult,
+    )
+    def reset_lora_adapters(key: AgentKey, value: AgentAdapterResetInput):
+        return repository.reset_lora_adapters(key, value)
+
+    @router.get(
+        "/agents/{key}/dream-adapters/staging/{domain}",
+        response_model=AgentAdapterStaging | None,
+    )
+    def get_adapter_staging(key: AgentKey, domain: DreamDomain):
+        return repository.get_adapter_staging(key, domain)
+
+    @router.put(
+        "/agents/{key}/dream-adapters/staging/{domain}",
+        response_model=AgentAdapterStaging,
+    )
+    def upsert_adapter_staging(
+        key: AgentKey, domain: DreamDomain, value: AgentAdapterStagingUpsert
+    ):
+        return repository.upsert_adapter_staging(key, domain, value)
+
+    @router.delete(
+        "/agents/{key}/dream-adapters/staging/{domain}",
+        status_code=204,
+    )
+    def clear_adapter_staging(key: AgentKey, domain: DreamDomain):
+        repository.clear_adapter_staging(key, domain)
 
     return router
