@@ -12,7 +12,8 @@ Sleep & Dreaming is **off by default**. To turn it on:
 2. Under **Sleep & Dreaming**, switch on **Let your agent sleep and dream**.
 3. Pick a **Bedtime** and **Wake time** in your computer's local time. Bedtime and wake time must be different.
 4. Optionally switch **Overnight web reading** on or off.
-5. Select **Save schedule**.
+5. Optionally switch on **Deep Dreaming — adapt overnight to how you chat and work** (and, if desired, **Only run while computer is idle and plugged in**).
+6. Select **Save schedule**.
 
 If you edit the schedule from two windows at once, Kadan prevents silent overwrites and asks you to reload before saving again.
 
@@ -42,7 +43,25 @@ The Dream Journal is a calm, read-only history of recent nights. Each entry show
 - The night's date, sleep window, and outcome (**Finished**, **Dreaming**, **Paused**, **Woke up early**, **Skipped**, or **Couldn't finish**).
 - A plain-language morning summary covering chat reflections, coding habit takeaways from Work tasks, memories tidied, and any public topics read overnight.
 - Notices when a night was skipped (for example, because the computer was offline) or when overnight web reading could not run.
+- Quiet status notes when Deep Dreaming made overnight progress, completed a verified refresh, or safely kept the previous version.
 - A **Show older nights** button to browse earlier entries.
+
+## Deep Dreaming (optional overnight learning)
+
+By default, Sleep & Dreaming runs as **Light Dreaming**—tidying memories, reflecting on the day, and reading public topics on the web. When you turn on **Deep Dreaming** in **Settings › Your agent › Sleep & Dreaming**, your agent also uses your graphics card overnight to gradually adapt to how you chat and work across three separate areas:
+
+- **Thinking & learning:** Clearer, more focused reasoning built strictly from public reading and general practice—never tied to personal memories or private chats.
+- **Chat habits & learned topics:** Your preferred tone, style, and everyday topics in chat.
+- **Coding habits & technical topics:** Your coding style and technical habits in local Inkling Work tasks.
+
+### Guarantees and safety
+
+- **Hardware guidance:** On computers with tighter graphics memory, Settings displays a plain-language note recommending **Light Dreaming**. Turning Deep Dreaming off—or running on a computer where it is unavailable—never affects Light Dreaming, saved memories, or morning summaries.
+- **Power guard:** Switching on **Only run while computer is idle and plugged in** skips deeper overnight learning while your computer is on battery or in active use.
+- **Warmup before first learning:** Each area waits until enough everyday chats or tasks have accumulated before running its first learning pass, showing a gentle *"Still getting to know you"* note in Settings until ready.
+- **Gradual multi-night progress:** Deeper updates train into a separate background slot across nights and pause immediately if a scheduled routine runs, you wake your agent early, or wake time arrives. A half-finished update is never used during the day.
+- **Automatic self-check before going live:** Before any finished overnight update goes live, your agent tests it against the current trusted version. If quality regresses, the update is discarded silently and yesterday's trusted version stays active.
+- **Tucked-away Recovery controls:** Everyday users never see extra clutter, but if something feels off after an overnight update, expand **Recovery** inside **Settings › Your agent › Sleep & Dreaming** to **Undo last update** or **Reset learned habits** independently for **Thinking & learning**, **Chat habits & learned topics**, **Coding habits & technical topics**, or **Reset all**. Every recovery action asks for confirmation and always keeps your saved memories and conversations.
 
 ## Web search and overnight web reading
 
@@ -54,17 +73,18 @@ While reading web pages, your agent's pet shows a reading animation.
 
 - **Private information stays off the web:** Before any web search or page fetch leaves your computer, Kadan checks the query and blocks personal details, names, passwords, tokens, local file paths, and private notes. If the privacy check is unavailable, Kadan refuses the search rather than guessing.
 - **Public pages only:** Web reading only opens public websites and blocks addresses on your computer or local network, even across redirects.
-- **Standard local model required:** Public web browsing and overnight web reading always run on the standard local AI model, never the unrestricted variant. If your agent is currently using the unrestricted model and the standard model is also installed, Hikari switches automatically for the web step and switches back afterward. If only the unrestricted model is installed, web search refuses with a plain-language explanation instead of running on the unrestricted model.
+- **Standard local model required:** Public web browsing and overnight web reading always run on the standard local AI model with personal learned habits bypassed, never on the unrestricted variant. If your agent is currently using the unrestricted model and the standard model is also installed, Hikari switches automatically for the web step and switches back afterward. If only the unrestricted model is installed, web search refuses with a plain-language explanation instead of running on the unrestricted model.
 
 ## Forgetting and deleting data
 
 Sleep & Dreaming respects your privacy controls:
 
-- **Forgetting memories, chats, or coding tasks:** When you ask your agent to [forget a memory](forgetting-memories.md), remove or clear a conversation, or delete a Work task, folder, or computer, Tsuchi automatically purges any personal overnight practice notes tied to that source. General public knowledge notes are unaffected.
-- **Deleting an agent:** Deleting your agent from **Settings › Your agent** permanently removes its sleep schedule, Dream Journal entries, and overnight practice notes along with everything else it saved.
+- **Forgetting memories, chats, or coding tasks:** When you ask your agent to [forget a memory](forgetting-memories.md), remove or clear a conversation, edit your agent's personality, or delete a Work task, folder, or computer, Tsuchi automatically purges any personal overnight practice notes tied to that source and flags the affected personal learning area (**Chat habits & learned topics** or **Coding habits & technical topics**) for a clean overnight rebuild. **Thinking & learning** contains no personal data and stays untouched.
+- **Turning Deep Dreaming off or resetting habits:** Turning Deep Dreaming off or using **Recovery** resets learned habits back to the clean baseline without deleting any saved memories or conversations.
+- **Deleting an agent:** Deleting your agent from **Settings › Your agent** permanently removes its sleep schedule, Dream Journal entries, overnight practice notes, and saved learning snapshots along with everything else it saved.
 
 ## Validation status
 
-Automated unit tests cover durable sleep/journal/dataset storage and Forget cascades, local-time and daylight-saving schedule math, DuckDuckGo search/fetch parsing, private-address and privacy-gate checks, sleep lifecycle and overnight chat queuing, the four-stage Light Dreaming runner and disposable simulation safeguards, owner-authenticated API routes, and the Settings form, sleeping chat banner, early wake trigger, Dream Journal, and pet animations with mocked boundaries. Live end-to-end overnight cycles with local inference and real clocks are verified manually by the project owner.
+Automated unit tests cover durable sleep/journal/dataset/snapshot storage and Forget cascades, local-time and daylight-saving schedule math, DuckDuckGo search/fetch parsing, private-address and privacy-gate checks, sleep lifecycle and overnight chat queuing, the six-stage Light & Deep Dreaming runner (warmup gating, piecemeal multi-night staging, routine/wake preemption, and the automatic self-check gate), native overnight learning and serving checks, owner-authenticated API routes, and the Settings form (including hardware suitability guidance and Recovery rollback/reset), sleeping chat banner, early wake trigger, Dream Journal, and pet animations with mocked boundaries. Live end-to-end overnight cycles with local inference and real clocks are verified manually by the project owner.
 
 See [Sleep & Dreaming architecture](../../architecture/kadan/dreaming.md) for service boundaries, storage contracts, web guardrails, and runner design.

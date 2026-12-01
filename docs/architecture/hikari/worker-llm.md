@@ -17,7 +17,9 @@ Serves public chat, agent tool-calling turns, and multimodal screenshot vision u
 
 ## Serves
 
-- `POST /v1/chat/completions` (text, structured tools, and multimodal `image_url` screenshots).
+- `POST /v1/chat/completions` (text, structured tools, multimodal `image_url` screenshots, and optional stacked FP16 LoRA + Shared Residual FFN adapter routing).
+- `POST /v1/decisions` (single-forward-pass logit-softmax Noul checks with optional adapter slot selection or adapter-off `web_search_mode`).
+- `GET /v1/adapters/suitability`, `GET/POST /v1/adapters/train`, `GET /v1/adapters/train/{job_id}`, and `POST /v1/adapters/train/{job_id}/cancel` (hardware suitability tiers and single-adapter-at-a-time preemptible native training routed through `WorkerHub` feature `"train_adapter"`).
 - Public lifecycle reads and explicit unload via `/model-lifecycle`.
 
 ## Engine
@@ -39,11 +41,24 @@ Serves public chat, agent tool-calling turns, and multimodal screenshot vision u
   - The 670 shared tensors, `mmproj` vision encoder, tokenizer, KV/recurrent arenas, and captured single-GPU decode CUDA Graph stay permanently resident.
   - On the single-GPU resident path, `InklingGpuRunner::swap_variant` writes the 34 differing SoA matrices directly into the existing GPU buffer addresses (`wo.qs`/`wo.d` and `down_ptrs[e]`), preserving CUDA Graph validity without recapture. It automatically selects one of three memory tiers (`select_inkling_swap_tier`) based on remaining granted VRAM and host RAM: (1) `gpu_dual_buffer` (both variants' repacked deltas resident in VRAM for D2D fast-swap when `spare_vram >= 2 * delta + 512 MiB`), (2) `pinned_host_ram` (both variants' repacked deltas cached in pinned host RAM for async H2D swap when `spare_host >= 2 * delta + 2 GiB`, protected by `plan_chat_host_memory` leaving `2 * variant_delta` unreserved ahead of optional weight-cache expansion), or (3) `stream_repack` (zero persistent cache; streams and repacks directly from the target GGUF into the existing GPU buffers).
   - On the Strata tiered fallback (multi-GPU or host-RAM/disk expert spill), `GgufWeights::commit_variant_checkpoint` retains all 670 shared tensors in device and host caches, retires only the 34 differing tensors via `Placement::evict_tensor`, and routes subsequent lookups for those tensors to the target variant GGUF.
-  - Prefix cache state (`Prefix`, `CheckpointPool`, `PrefixSnapshot`, and GPU boundary slots) is tagged with the active variant (`"base"` vs `"abliterated"`). Switching variants snapshots the outgoing live conversation into `CheckpointPool` under its variant tag and resets the live prefix, guaranteeing activations never mix across variants while allowing warm restores when switching back.
+  - Prefix cache state (`Prefix`, `CheckpointPool`, `PrefixSnapshot`, and GPU boundary slots) is tagged with `(weight_variant, cognitive_adapter_id, domain_adapter_id)`. Switching variants or adapter slots snapshots the outgoing live conversation into `CheckpointPool` under its tag and resets the live prefix, guaranteeing activations never mix across variants, domains (`chat` vs `harness`), Stage 6 Judge candidates, or adapter-off `base` web-search turns while allowing warm restores when switching back.
+- **Stacked FP16 LoRA + Shared Residual FFN ("129th Expert") serving (`inkling_adapter.hpp`/`.cpp`, `inkling_adapter_kernels.cu`):**
+  - Implements two-tier additive composition directly on the single-GPU resident and hybrid paths:
+    - Dense LoRA deltas (`W_eff x = W_0 x + ΔW_cognitive x + ΔW_domain x`) attached to GPU-resident dense non-expert projections (`attn_q/k/v/o`, `attn_gate`, and `loop_*_ctrl_down/gain/forget` across looped layers `blk.6..17`), concatenated along the rank dimension (`[B_cog, B_dom]`, `[A_cog; A_dom]`) into fixed device buffers.
+    - Per-domain GPU-resident Shared Residual FFN (`FFN_eff(x) = MoE_128(x) + s_ffn · W_down(SiLU(W_gate x) ⊙ (W_up x))`, `n_embd = 2304`, `d_ff = 128` ~42 MiB or `d_ff = 256` ~85 MiB FP16 across all 24 physical layers, zero-initialized on `W_down`) running in parallel with the 128 frozen routed MoE experts.
+  - Controlled by enable/scale flags inside the existing 64-byte decode parameter struct so switching between `chat`, `harness`, Stage 6 `candidate`, and `adapter_slot="off"` (`web_search_mode=True`) requires **zero** CUDA Graph recapture and adds ~100–200 MiB active daytime VRAM.
+  - Persisted in compact binary `"KADN_ADP"` v1 files cached in `ChatEngine::load_cached_adapter`, validated on load against dimension, domain, and rank limits.
+- **Native C++20/CUDA activation-checkpointed training mode (`inkling_trainer.hpp`/`.cpp`, `inkling_trainer_kernels.cu`):**
+  - Executes pure C++/CUDA forward + activation-checkpointed backward passes across Inkling's 24 physical layers / 48 logical slots with frozen packed `IQ4_NL`/`Q8_0` base weights (zero persistent F32 base copies, zero PyTorch/LibTorch dependencies).
+  - Trains **one adapter at a time** (enforced by Hikari's `AdapterTrainingManager` via `409` on concurrent starts), allocating FP32 AdamW state only for the active target (~350–700 MiB peak). For `chat`/`harness` builds, keeps the promoted `cognitive` LoRA frozen and active in the forward pass.
+  - Accumulates (`+=`) gradients across all 3 loop passes (`blk.6..17`) into physical layer weights with zero-init on LoRA `B` and FFN `W_down`, conservative loop-layer scaling, and per-layer gradient clipping for 3× loop stability.
+  - Supports assistant-only masked cross-entropy weighted by per-example scalar advantage `w_i`, plus a zero-extra-VRAM `scale=0` reference-pass hook for KL regularization or contrastive preference pairs (`short_verified` vs `bloated`).
+  - Writes atomic `"KADN_TRN"` v1 staging checkpoints (weights + AdamW moments + exact step) and polls cancellation at every step boundary so `WorkerHub` preemption, scheduled Routines, or **Wake up early** reclaim the GPU cleanly within a second.
 - Reports separate timing telemetry for weight hot-swap (`weight_swap_ms`), cache restore, image encoding, prompt prefill, reasoning, first visible token, and decode throughput.
 ## Memory
 
 - **Minimum:** model weights + vision projector + FP16 KV mirror, F32 short-conv/parameter and GPU boundary snapshot device state + VRAM headroom, plus host RAM for staging and prefix checkpoint state.
+- **Adapters & training:** Active stacked daytime adapters add ~100–200 MiB VRAM (`cognitive` LoRA + active domain LoRA and `d_ff = 128` or `256` Shared Residual FFN). Overnight `train_adapter` runs admit through Hikari's `WorkerHub` + `memory_scheduler` ledger (~350–700 MiB peak for single-adapter FP32 AdamW state + activation checkpoints) and auto-size `d_ff = 128` vs `256` via `/v1/adapters/suitability`.
 - **Context:** sized from the configured `HIKARI_LLM_CONTEXT_LIMIT` (default `65536`) or an explicit request context limit within the checkpoint's supported maximum.
 - **Several GPUs:** the budget may span GPUs where supported, with per-GPU headroom enforced. At the default `IQ4_NL` quant and `65536` context, FP16 KV + GPU boundary device state (~2.67 GiB) allows the entire model to pack cleanly onto a single 24 GiB GPU, leaving other GPUs free for image and audio workloads.
 
