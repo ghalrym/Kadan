@@ -29,5 +29,5 @@ dev = ["pytest>=9,<10"]
 include = ["kadan*"]
 
 [tool.pytest.ini_options]
-testpaths = ["kadan/api/tests"]
+testpaths = ["kadan/api/tests", "kadan/work/tests"]
 addopts = "-q"
