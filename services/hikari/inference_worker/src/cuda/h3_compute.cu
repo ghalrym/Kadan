@@ -2056,6 +2056,7 @@ __global__ void narrow_bias(
 }
 
 #include "inkling_gpu.cuh"
+#include "inkling_train.cuh"
 
 class Compute final : public DenseCompute {
     std::shared_ptr<Resources> resources_;

@@ -128,13 +128,17 @@ add_library(kadan_inkling_adapter src/models/text/inkling_adapter.cpp)
 target_link_libraries(kadan_inkling_adapter PUBLIC kadan_resources)
 target_compile_options(kadan_inkling_adapter PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 
+add_library(kadan_inkling_trainer src/models/text/inkling_trainer.cpp)
+target_link_libraries(kadan_inkling_trainer PUBLIC kadan_inkling_adapter)
+target_compile_options(kadan_inkling_trainer PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+
 # Retained native GGUF text + vision model (Inkling 2 Mini) and single-pass decisions.
 add_library(kadan_gguf_text src/models/text/gguf_engine.cpp src/models/text/gguf_weights.cpp
   src/models/text/gguf_placement.cpp src/models/text/cpu_matvec.cpp
   src/models/text/inkling2_loop.cpp src/models/text/inkling2_vision.cpp
   src/models/text/text_decision.cpp)
 target_link_libraries(kadan_gguf_text PUBLIC kadan_gguf_checkpoint kadan_metadata kadan_resources
-  kadan_inkling_adapter kadan_text_tokenizer
+  kadan_inkling_adapter kadan_inkling_trainer kadan_text_tokenizer
   PRIVATE ggml-base ggml-cpu PNG::PNG)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(kadan_gguf_text PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
@@ -402,6 +406,10 @@ if(BUILD_TESTING)
   target_link_libraries(inkling-adapter-tests PRIVATE kadan_inkling_adapter)
   target_compile_options(inkling-adapter-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
   add_test(NAME inkling-adapter COMMAND inkling-adapter-tests)
+  add_executable(inkling-trainer-tests tests/inkling_trainer.cpp)
+  target_link_libraries(inkling-trainer-tests PRIVATE kadan_inkling_trainer)
+  target_compile_options(inkling-trainer-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  add_test(NAME inkling-trainer COMMAND inkling-trainer-tests)
   add_executable(text-sampling-tests tests/text_sampling.cpp)
   target_link_libraries(text-sampling-tests PRIVATE kadan_resources)
   target_compile_options(text-sampling-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})

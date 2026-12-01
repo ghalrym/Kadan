@@ -18,6 +18,7 @@ INFERENCE_WORKER_UNIT_TARGETS = [
     "inference-request-tests",
     "text-prefix-tests",
     "inkling-adapter-tests",
+    "inkling-trainer-tests",
     "text-sampling-tests",
     "text-state-tests",
     "bf16-projection-tests",

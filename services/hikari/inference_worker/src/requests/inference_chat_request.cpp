@@ -132,6 +132,22 @@ void prepare_input(
     );
 }
 
+void prepare_input(
+    TrainAdapterRequest& input,
+    InferenceRequest& request,
+    ModelStore& store,
+    const std::atomic_bool& cancel
+) {
+    // Reuse the active Inkling 2 Mini checkpoint without evicting the resident model;
+    // cognitive & harness strictly require `base` weights.
+    auto variant = input.weight_variant;
+    if (!variant && (input.domain == "cognitive" || input.domain == "harness"))
+        variant = "base";
+    prepare_llm_configuration(
+        input.model, variant, false, std::nullopt, request, store, cancel
+    );
+}
+
 Json present_chat(const InferenceRequest& request, Json result) {
     result["model"] = request.model;
     return result;

@@ -464,5 +464,66 @@ int main() {
         assert(rejected);
     }
 
+    // Adapter training request parsing (`feature = "train_adapter"`)
+    {
+        auto req = envelope;
+        req["operation"] = "completion";
+        req["input"] = {
+            {"feature", "train_adapter"},
+            {"domain", "chat"},
+            {"adapter_kind", "bundle"},
+            {"adapter_id", "chat-stage-1"},
+            {"lora_rank", 8},
+            {"lora_alpha", 16.0},
+            {"residual_ffn_dim", 128},
+            {"max_steps", 40},
+            {"max_steps_this_slice", 10},
+            {"grad_accum_steps", 2},
+            {"kl_beta", 0.05},
+            {"staging_checkpoint_path", "/tmp/chat.ktrn"},
+            {"staging_adapter_path", "/tmp/chat.kadp"},
+            {"frozen_cognitive_adapter_path", "/tmp/cog.kadp"},
+            {"examples",
+             Json::array(
+                 {{{"tokens", Json::array({1, 2, 3, 4})},
+                   {"assistant_mask", Json::array({0, 0, 1, 1})},
+                   {"advantage_weight", 1.5}}}
+             )}
+        };
+        const auto parsed_tr = parse_request(req);
+        assert(parsed_tr.priority == Priority::background);
+        const auto& tr = std::get<TrainAdapterRequest>(parsed_tr.input);
+        assert(tr.domain == "chat");
+        assert(tr.adapter_kind == "bundle");
+        assert(tr.lora_rank == 8);
+        assert(tr.residual_ffn_dim == 128);
+        assert(tr.examples.size() == 1);
+        assert(tr.examples[0].advantage_weight == 1.5f);
+
+        // Cognitive domain must reject residual FFN / bundle
+        auto bad_cog = req;
+        bad_cog["input"]["domain"] = "cognitive";
+        bad_cog["input"]["adapter_kind"] = "bundle";
+        bool rejected = false;
+        try {
+            (void)parse_request(bad_cog);
+        } catch (const RequestError& e) {
+            rejected = (e.status == 422);
+        }
+        assert(rejected);
+
+        // Harness domain must reject abliterated variant
+        auto bad_har = req;
+        bad_har["input"]["domain"] = "harness";
+        bad_har["input"]["weight_variant"] = "abliterated";
+        rejected = false;
+        try {
+            (void)parse_request(bad_har);
+        } catch (const RequestError& e) {
+            rejected = (e.status == 422);
+        }
+        assert(rejected);
+    }
+
     std::cout << "Inference request parser units passed\n";
 }

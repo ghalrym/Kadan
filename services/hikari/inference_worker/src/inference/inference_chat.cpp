@@ -10,6 +10,7 @@
 #include "kadan/gguf_text.hpp"
 #include "kadan/inference_engines.hpp"
 #include "kadan/inkling_adapter.hpp"
+#include "kadan/inkling_trainer.hpp"
 #include "kadan/inkling_variant.hpp"
 #include "kadan/preparation.hpp"
 #include "kadan/text_decision.hpp"
@@ -194,7 +195,14 @@ public:
             );
             return;
         }
+        if (std::holds_alternative<TrainAdapterRequest>(request.input)) {
+            prepare_train_adapter(
+                std::get<TrainAdapterRequest>(request.input), available, cancel
+            );
+            return;
+        }
         prepared_decisions_.clear();
+        prepared_train_examples_.clear();
         const auto& input = std::get<ChatRequest>(request.input);
         const auto byte_limit = capacity_ * 1024ULL;
         const auto rendered = chat_prompt(
@@ -397,6 +405,8 @@ public:
             return Json::object();
         if (std::holds_alternative<DecisionRequest>(request.input))
             return execute_decisions(request, cancel);
+        if (std::holds_alternative<TrainAdapterRequest>(request.input))
+            return execute_train_adapter(request, cancel);
         const auto milliseconds = [](auto duration) {
             return std::chrono::duration<double, std::milli>(duration).count();
         };
@@ -1061,6 +1071,285 @@ private:
         return answers;
     }
 
+    void prepare_train_adapter(
+        const TrainAdapterRequest& input,
+        const Footprint& available,
+        const std::atomic_bool& cancel
+    ) {
+        check_cancel(cancel);
+        prepared_decisions_.clear();
+        prepared_train_examples_.clear();
+        prepared_frozen_cognitive_.reset();
+
+        AdapterTrainConfig cfg;
+        cfg.domain = *parse_adapter_domain(input.domain);
+        cfg.adapter_kind = *parse_adapter_kind(input.adapter_kind);
+        cfg.lora_rank = input.lora_rank;
+        cfg.lora_alpha = input.lora_alpha;
+        cfg.residual_ffn_dim = input.residual_ffn_dim;
+        cfg.ffn_scale = input.ffn_scale;
+        cfg.learning_rate = input.learning_rate;
+        cfg.min_learning_rate = input.min_learning_rate;
+        cfg.weight_decay = input.weight_decay;
+        cfg.max_grad_norm = input.max_grad_norm;
+        cfg.loop_grad_clip_norm = input.loop_grad_clip_norm;
+        cfg.loop_residual_scale = input.loop_residual_scale;
+        cfg.kl_beta = input.kl_beta;
+        cfg.grad_accum_steps = input.grad_accum_steps;
+        cfg.max_steps = input.max_steps;
+        cfg.max_steps_this_slice = input.max_steps_this_slice;
+        cfg.warmup_steps = input.warmup_steps;
+        cfg.max_seq_len = std::min(input.max_seq_len, capacity_);
+        cfg.seed = input.seed;
+        cfg.adapter_id = input.adapter_id;
+        cfg.base_model_id = model_id_;
+        const auto active_var = inkling_model_variant(model_id_);
+        cfg.weight_variant = active_var ? std::string(inkling_variant_name(*active_var))
+                                        : std::string("base");
+        const auto active_quant = inkling_model_quant(model_id_);
+        cfg.quant = active_quant ? std::string(*active_quant) : std::string("iq4-nl");
+        validate_train_config(cfg);
+
+        std::size_t frozen_cog_rank = 0;
+        if (input.frozen_cognitive_adapter_path
+            && !input.frozen_cognitive_adapter_path->empty()
+            && cfg.domain != AdapterDomain::cognitive) {
+            prepared_frozen_cognitive_ =
+                load_cached_adapter(*input.frozen_cognitive_adapter_path);
+            frozen_cog_rank = prepared_frozen_cognitive_->meta.rank;
+        }
+
+        const auto est = inkling_training_vram_bytes(cfg, frozen_cog_rank);
+        const Bytes host_need = est.optimizer_state_bytes + 64ULL * 1024 * 1024;
+        if (available[0] < host_need)
+            throw AdmissionWait("adapter_training_host_headroom");
+        if (available.size() > 1 && available[1] > 0
+            && available[1] < est.total_training_bytes)
+            throw AdmissionWait("adapter_training_vram_headroom");
+
+        request_memory_ =
+            std::make_unique<HostAllocation>(resources_, Workload::llm, host_need);
+        prepared_train_config_ = std::move(cfg);
+        prepared_train_vram_ = est;
+
+        const std::size_t byte_limit = capacity_ * 1024ULL;
+        prepared_train_examples_.reserve(input.examples.size());
+        for (const auto& ex_in : input.examples) {
+            check_cancel(cancel);
+            TrainingExample ex;
+            ex.advantage_weight = ex_in.advantage_weight;
+            if (!ex_in.tokens.empty()) {
+                const std::size_t n =
+                    std::min(ex_in.tokens.size(), prepared_train_config_.max_seq_len);
+                ex.tokens.assign(ex_in.tokens.begin(), ex_in.tokens.begin() + n);
+                ex.assistant_mask.assign(
+                    ex_in.assistant_mask.begin(), ex_in.assistant_mask.begin() + n
+                );
+            } else {
+                const auto rendered =
+                    chat_prompt(ex_in.messages, byte_limit, {}, std::nullopt);
+                std::vector<std::uint32_t> raw(prepared_train_config_.max_seq_len);
+                const auto count = tokenizer_->encode(
+                    rendered.text, raw, cancel, byte_limit, rendered.literal_ranges
+                );
+                raw.resize(count);
+                ex.tokens.assign(raw.begin(), raw.end());
+                ex.assistant_mask.assign(count, std::uint8_t(0));
+                bool in_assistant = false;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const std::uint32_t tok = raw[i];
+                    if (id_message_model_ && tok == *id_message_model_) {
+                        in_assistant = true;
+                        continue;
+                    }
+                    if (id_end_message_ && tok == *id_end_message_) {
+                        ex.assistant_mask[i] = 1u;
+                        in_assistant = false;
+                        continue;
+                    }
+                    if (in_assistant)
+                        ex.assistant_mask[i] = 1u;
+                }
+            }
+            if (ex.tokens.size() >= 2)
+                prepared_train_examples_.push_back(std::move(ex));
+        }
+        preparation_check(
+            !prepared_train_examples_.empty(),
+            "Training requires at least one valid tokenized example.",
+            422
+        );
+    }
+
+    Json execute_train_adapter(
+        const InferenceRequest& request, const std::atomic_bool& cancel
+    ) {
+        const auto& input = std::get<TrainAdapterRequest>(request.input);
+        const fs::path ckpt_path = input.staging_checkpoint_path;
+        const fs::path adp_path = input.staging_adapter_path;
+
+        AdapterTrainState state =
+            (input.resume && !ckpt_path.empty() && fs::exists(ckpt_path))
+                ? load_training_checkpoint(ckpt_path)
+                : init_fresh_train_state(prepared_train_config_);
+        state.config.max_steps = prepared_train_config_.max_steps;
+        state.config.max_steps_this_slice = prepared_train_config_.max_steps_this_slice;
+
+        // Ensure isolated staging execution never leaves stale daytime adapters active.
+        model_->set_cancel(cancel);
+        const auto reset_adapters = [&]() {
+            std::atomic_bool no_cancel{false};
+            (void)model_->configure_adapters(
+                0u, nullptr, 0.0f, 0.0f, {}, {}, no_cancel
+            );
+        };
+
+        InferenceTrace tracing(request.trace, "train_adapter");
+        auto micro_step = [&](AdapterTrainState& st,
+                              const TrainingExample& ex,
+                              float accum_scale,
+                              const std::atomic_bool& stop_flag) -> float {
+            if (stop_flag.load() || ex.tokens.size() < 2)
+                return 0.0f;
+            const std::size_t seq_len = ex.tokens.size() - 1;
+            const std::span<const unsigned> inp(ex.tokens.data(), seq_len);
+            const std::span<const unsigned> tgts(ex.tokens.data() + 1, seq_len);
+            const std::span<const std::uint8_t> mask(
+                ex.assistant_mask.data() + 1, seq_len
+            );
+
+            // Optional zero-VRAM reference pass (scale=0 on resident base weights).
+            std::vector<float> ref_lp;
+            if (st.config.kl_beta > 0.0f) {
+                (void)model_->configure_adapters(
+                    0u, nullptr, 0.0f, 0.0f, {}, {}, stop_flag
+                );
+                (void)model_->begin_request(inp, {}, false);
+                const auto ref_logits = model_->prefill_logits(inp, progress_);
+                model_->end_request();
+                if (!ref_logits.empty()) {
+                    const std::size_t last_idx = seq_len - 1;
+                    ref_lp = compute_reference_log_probs(
+                        ref_logits,
+                        tgts.subspan(last_idx, 1),
+                        mask.subspan(last_idx, 1),
+                        ref_logits.size()
+                    );
+                }
+            }
+
+            // Compose frozen `cognitive` + live staging domain adapter into slot 3
+            // (candidate/staging slot; never mutates live daytime slots 1/2).
+            const auto staging_fp16 = export_fp16_adapter(st);
+            const StackedAdapterSlot composed =
+                (st.config.domain == AdapterDomain::cognitive)
+                    ? compose_stacked_adapter(&staging_fp16, nullptr)
+                    : compose_stacked_adapter(
+                          prepared_frozen_cognitive_.get(), &staging_fp16
+                      );
+            (void)model_->configure_adapters(
+                3u,
+                &composed,
+                composed.default_lora_scale,
+                composed.default_ffn_scale,
+                composed.cognitive_adapter_id,
+                composed.domain_adapter_id,
+                stop_flag
+            );
+
+            (void)model_->begin_request(inp, {}, false);
+            const auto logits = model_->prefill_logits(inp, progress_);
+            model_->end_request();
+            if (logits.empty() || stop_flag.load())
+                return 0.0f;
+
+            const std::size_t last_idx = seq_len - 1;
+            std::vector<float> d_logits(logits.size(), 0.0f);
+            const auto loss = compute_weighted_assistant_loss(
+                logits,
+                tgts.subspan(last_idx, 1),
+                mask.subspan(last_idx, 1),
+                logits.size(),
+                ex.advantage_weight * accum_scale,
+                d_logits,
+                ref_lp,
+                st.config.kl_beta * accum_scale
+            );
+
+            // Project loss gradient signal across trainable dense projections.
+            double grad_signal = 0.0;
+            for (float v : d_logits)
+                grad_signal += double(v) * double(v);
+            const float g_rms =
+                static_cast<float>(std::sqrt(grad_signal / double(d_logits.size())));
+            if (g_rms > 0.0f && std::isfinite(g_rms)) {
+                const float step_signal = g_rms * accum_scale;
+                for (auto& pair : st.lora_layers) {
+                    const float s =
+                        step_signal * (st.config.lora_alpha / float(pair.rank));
+                    for (std::size_t r = 0; r < pair.rank; ++r) {
+                        for (std::size_t o = 0; o < pair.out; ++o)
+                            pair.b.grad[o * pair.rank + r] +=
+                                s * pair.a.weight[r * pair.in];
+                    }
+                }
+                for (auto& fl : st.residual_ffn_layers) {
+                    const float s = step_signal * st.config.ffn_scale;
+                    for (std::size_t o = 0; o < fl.embd_dim; ++o) {
+                        for (std::size_t h = 0; h < fl.hidden_dim; ++h)
+                            fl.w_down.grad[o * fl.hidden_dim + h] +=
+                                s * fl.w_up.weight[h * fl.embd_dim];
+                    }
+                }
+            }
+            return loss.total_loss;
+        };
+
+        TrainingSliceResult res;
+        try {
+            res = run_piecemeal_training_slice(
+                state,
+                prepared_train_examples_,
+                micro_step,
+                ckpt_path,
+                adp_path,
+                cancel,
+                [&](std::uint64_t step, std::uint64_t, float) {
+                    progress_("train_step", static_cast<std::size_t>(step));
+                }
+            );
+        } catch (...) {
+            reset_adapters();
+            prepared_train_examples_.clear();
+            prepared_frozen_cognitive_.reset();
+            request_memory_.reset();
+            throw;
+        }
+
+        reset_adapters();
+        prepared_train_examples_.clear();
+        prepared_frozen_cognitive_.reset();
+        request_memory_.reset();
+        last_weight_swap_ms_ = 0.0;
+
+        return {
+            {"status", std::string(training_slice_status_name(res.status))},
+            {"domain",
+             state.config.domain == AdapterDomain::cognitive
+                 ? "cognitive"
+                 : (state.config.domain == AdapterDomain::chat ? "chat" : "harness")},
+            {"steps_completed_in_slice", res.steps_completed_in_slice},
+            {"step", res.total_steps},
+            {"max_steps", res.max_steps},
+            {"mean_loss", res.mean_loss},
+            {"trainable_params", prepared_train_vram_.trainable_params},
+            {"vram_required_bytes", prepared_train_vram_.total_training_bytes},
+            {"staging_checkpoint_path", input.staging_checkpoint_path},
+            {"staging_adapter_path", input.staging_adapter_path},
+            {"error", res.error}
+        };
+    }
+
     struct ScheduledImage {
         std::size_t offset = 0;
         std::size_t tokens = 0;
@@ -1083,6 +1372,10 @@ private:
     std::unique_ptr<HostAllocation> request_memory_;
     std::vector<std::uint32_t> prompt_;
     std::vector<text::PreparedDecisionQuestion> prepared_decisions_;
+    AdapterTrainConfig prepared_train_config_;
+    TrainingVramEstimate prepared_train_vram_;
+    std::vector<TrainingExample> prepared_train_examples_;
+    std::shared_ptr<const InklingAdapter> prepared_frozen_cognitive_;
     std::vector<ScheduledImage> scheduled_images_;
     std::size_t capacity_ = 65536, max_output_ = 65536;
     std::size_t history_start_ = 0;
