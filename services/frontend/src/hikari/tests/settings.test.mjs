@@ -177,6 +177,33 @@ test('language model variant helpers and updateLlmModel switch between Q4/Q8 and
   const signal = new AbortController().signal
   const next = await api.updateLlmModel('inkling-2-mini-abliterated-q8-0', signal)
   assert.equal(calls[0].name, 'updateSettings')
+  assert.equal(calls[0].args.baseUrl, '/hikari')
   assert.deepEqual(calls[0].args.body, { llm_model: 'inkling-2-mini-abliterated-q8-0' })
   assert.equal(next[0].model.id, 'inkling-2-mini-abliterated-q8-0')
+})
+
+test('every Hikari settings request targets /hikari and rejects non-JSON fallback bodies cleanly', async () => {
+  const { api, calls, rows } = await settingsApi({ ok: true, status: 200 }, {
+    defaults: { llm: 'inkling-2-mini-iq4-nl' },
+    models: [checkpoint('inkling-2-mini-iq4-nl')],
+  })
+  const signal = new AbortController().signal
+  await api.fetchModels(signal)
+  await api.updateLlmModel('inkling-2-mini-iq4-nl', signal)
+  await api.downloadModels(rows({ 'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl') }), true, signal)
+  assert.deepEqual(calls.map(call => call.args.baseUrl), ['/hikari', '/hikari', '/hikari'])
+
+  const htmlFallback = await settingsApi({ ok: true, status: 200 }, '<!doctype html><html></html>')
+  await assert.rejects(
+    htmlFallback.api.fetchModels(signal),
+    error => error.name === 'ApiError' && error.status === 200 && /Unexpected response/.test(error.message),
+  )
+  await assert.rejects(
+    htmlFallback.api.updateLlmModel('inkling-2-mini-iq4-nl', signal),
+    error => error.name === 'ApiError' && error.status === 200 && /Unexpected response/.test(error.message),
+  )
+  await assert.rejects(
+    htmlFallback.api.downloadModels(htmlFallback.rows({ 'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl') }), true, signal),
+    error => error.name === 'ApiError' && error.status === 200 && /Unexpected response/.test(error.message),
+  )
 })

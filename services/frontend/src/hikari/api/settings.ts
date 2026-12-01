@@ -43,6 +43,9 @@ export interface CapabilityModel {
   model: CheckpointStatus | null
 }
 
+/** Hikari's API is served under /hikari; generated paths start at /v1. */
+const HIKARI_BASE_URL = '/hikari'
+
 /**
  * Turn a missing or rejected response into an actionable Settings error,
  * preferring the API's own detail.
@@ -50,6 +53,7 @@ export interface CapabilityModel {
 function settingsError(response: Response | undefined, error: unknown): Error {
   const detail = (error as { detail?: unknown } | undefined)?.detail
   if (!response) return new ApiError(typeof detail === 'string' ? detail : 'Cannot reach the settings API', 0, 'network')
+  if (response.ok) return new ApiError('Unexpected response from the AI models service', response.status)
   return new ApiError(typeof detail === 'string' ? detail : `Settings request failed (HTTP ${response.status})`, response.status)
 }
 
@@ -71,8 +75,8 @@ export function capabilityModels(
 
 /** Read each capability's checkpoint and download state. */
 export async function fetchModels(signal: AbortSignal): Promise<CapabilityModel[]> {
-  const result = await listModelsV1ModelsGet({ signal })
-  if (!result.response?.ok || !result.data) throw settingsError(result.response, result.error)
+  const result = await listModelsV1ModelsGet({ baseUrl: HIKARI_BASE_URL, signal })
+  if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
   return capabilityModels(result.data.models, result.data.selected_model_id)
 }
 
@@ -81,9 +85,9 @@ export async function updateLlmModel(
   modelId: LlmModelId,
   signal: AbortSignal,
 ): Promise<CapabilityModel[]> {
-  const result = await updateSettings({ body: { llm_model: modelId }, signal })
-  if (!result.response?.ok || !result.data) throw settingsError(result.response, result.error)
-  return capabilityModels(result.data.models, result.data.defaults.llm)
+  const result = await updateSettings({ baseUrl: HIKARI_BASE_URL, body: { llm_model: modelId }, signal })
+  if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
+  return capabilityModels(result.data.models, result.data.defaults?.llm)
 }
 
 /**
@@ -100,9 +104,9 @@ export async function downloadModels(
   for (const { model } of rows) {
     if (!model || !canDownload(model)) continue
     const result = await downloadModelV1ModelsModelIdDownloadPost({
-      path: { model_id: model.id }, body: { license_acknowledged: true }, signal,
+      baseUrl: HIKARI_BASE_URL, path: { model_id: model.id }, body: { license_acknowledged: true }, signal,
     })
-    if (!result.response?.ok || !result.data) throw settingsError(result.response, result.error)
+    if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
     current = capabilityModels(result.data.models, result.data.selected_model_id)
   }
   return current
