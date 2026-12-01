@@ -33,6 +33,7 @@ from ..api.pydantic_models.work import WorkThread
 from ..api.sleep_schedule import evaluate_sleep_state
 from ..work.inkling_adapter import STATIC_SYSTEM_PROMPT
 from .agent_inference import AgentInference, WeightVariant
+from .deep_dreaming import DeepDreamingCoordinator
 from .dreaming_sandbox import (
     EFFORT_FLOAT_TO_INKLING,
     EFFORT_SWEEP,
@@ -64,6 +65,8 @@ DREAM_STAGE_ORDER: tuple[DreamStage, ...] = (
     "memory_consolidation",
     "web_research",
     "dataset_curation",
+    "adapter_training",
+    "rollout_gate",
 )
 
 _CHAT_CLEAN_SYSTEM_PROMPT = (
@@ -185,6 +188,7 @@ class DreamingRunner:
         poll_seconds: float = DREAMING_POLL_SECONDS,
         web_service: WebSearchService | None = None,
         inference: AgentInference | None = None,
+        deep_dreaming: DeepDreamingCoordinator | None = None,
     ):
         self.services = services
         self.owner = owner or uuid4()
@@ -195,6 +199,9 @@ class DreamingRunner:
         )
         self.web_service = web_service or WebSearchService(
             inference=self.inference, services=services
+        )
+        self.deep_dreaming = deep_dreaming or DeepDreamingCoordinator(
+            services, self.inference
         )
         self._agent_keys_provider: Callable[[], Sequence[str]] = lambda: ()
         self._task: asyncio.Task[None] | None = None
@@ -542,7 +549,73 @@ class DreamingRunner:
                 run = await self._checkpoint(
                     run,
                     status="running",
-                    stage="dataset_curation",
+                    stage=(
+                        "adapter_training"
+                        if settings.deep_dreaming_enabled
+                        else "dataset_curation"
+                    ),
+                    checkpoint=checkpoint,
+                )
+
+            # ── Stage 5: Warmup-Gated Piecemeal Adapter Training (Deep Dreaming) ──
+            if (
+                settings.deep_dreaming_enabled
+                and "adapter_training" not in completed_stages
+            ):
+                if is_past_cutoff():
+                    return await self._finish_run(run, checkpoint, notices)
+                await self._publish_pet_state(agent_key, "dreaming")
+                (
+                    train_result,
+                    train_notices,
+                ) = await self.deep_dreaming.run_stage_5_adapter_training(
+                    agent_key,
+                    settings=settings,
+                    now=clock(),
+                    is_past_cutoff=is_past_cutoff,
+                    has_higher_priority_work=lambda: self._has_higher_priority_work(
+                        agent_key
+                    ),
+                )
+                notices.extend(train_notices)
+                checkpoint["adapter_training"] = train_result
+                checkpoint["notices"] = notices
+                completed_stages.append("adapter_training")
+                checkpoint["completed_stages"] = completed_stages
+                run = await self._checkpoint(
+                    run,
+                    status="running",
+                    stage="rollout_gate",
+                    checkpoint=checkpoint,
+                )
+
+            # ── Stage 6: Old-Model-as-Judge Rollout Gate (Deep Dreaming) ─────
+            if (
+                settings.deep_dreaming_enabled
+                and "rollout_gate" not in completed_stages
+            ):
+                if is_past_cutoff():
+                    return await self._finish_run(run, checkpoint, notices)
+                await self._publish_pet_state(agent_key, "dreaming")
+                (
+                    gate_result,
+                    gate_notices,
+                ) = await self.deep_dreaming.run_stage_6_rollout_gate(
+                    agent_key,
+                    settings=settings,
+                    day_review=checkpoint.get("day_review") or {},
+                    web_research=checkpoint.get("web_research") or {},
+                    is_past_cutoff=is_past_cutoff,
+                )
+                notices.extend(gate_notices)
+                checkpoint["rollout_gate"] = gate_result
+                checkpoint["notices"] = notices
+                completed_stages.append("rollout_gate")
+                checkpoint["completed_stages"] = completed_stages
+                run = await self._checkpoint(
+                    run,
+                    status="running",
+                    stage="rollout_gate",
                     checkpoint=checkpoint,
                 )
 
@@ -621,7 +694,7 @@ class DreamingRunner:
             dataset_counts=dataset_counts,
             notices=notices,
         )
-        highlights = {
+        highlights: dict[str, Any] = {
             "chat_reflections": chat_corrections,
             "work_takeaways": work_takeaways,
             "memories_tidied": memories_tidied,
@@ -629,6 +702,32 @@ class DreamingRunner:
             "dataset_counts": dataset_counts,
             "notices": list(notices),
         }
+        train_stage = checkpoint.get("adapter_training")
+        gate_stage = checkpoint.get("rollout_gate")
+        if isinstance(train_stage, dict) or isinstance(gate_stage, dict):
+            deep_summary: dict[str, Any] = {}
+            if isinstance(train_stage, dict):
+                deep_summary["training_status"] = train_stage.get("status")
+                if train_stage.get("domain"):
+                    deep_summary["trained_domain"] = train_stage.get("domain")
+                if train_stage.get("completed_steps") is not None:
+                    deep_summary["completed_steps"] = train_stage.get("completed_steps")
+                if train_stage.get("total_steps") is not None:
+                    deep_summary["total_steps"] = train_stage.get("total_steps")
+                if train_stage.get("warming_up_domains"):
+                    deep_summary["warming_up_domains"] = train_stage.get(
+                        "warming_up_domains"
+                    )
+            if isinstance(gate_stage, dict):
+                deep_summary["gate_status"] = gate_stage.get("status")
+                if gate_stage.get("status") == "promoted" and gate_stage.get("domain"):
+                    deep_summary["promoted_domain"] = gate_stage.get("domain")
+                    deep_summary["promoted_adapter_id"] = gate_stage.get("adapter_id")
+                elif gate_stage.get("status") == "discarded" and gate_stage.get(
+                    "domain"
+                ):
+                    deep_summary["discarded_domain"] = gate_stage.get("domain")
+            highlights["deep_dreaming"] = deep_summary
         await self._publish_pet_state(run.agent_key, "sleeping")
         return await self._checkpoint(
             run,

@@ -734,6 +734,8 @@ async def check_web_privacy_gate(
             build_privacy_decision_questions(),
             weight_variant=WEB_WEIGHT_VARIANT,
             task_class=WEB_TASK_CLASS,
+            web_search_mode=True,
+            adapter_slot="off",
         )
     except (
         ServiceError,
