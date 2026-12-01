@@ -185,7 +185,8 @@ export function useMood(resting: PetState, expression: ChatPetExpression = {}, s
 
   useEffect(() => {
     if (!reaction) return;
-    const interrupted = state !== "idle" && reaction.state !== "failed";
+    const priority = reaction.state === "failed" || reaction.state === "startled" || reaction.state === "stretching";
+    const interrupted = state !== "idle" && !priority;
     const delay = interrupted ? 0 : Math.max(0, reaction.until - Date.now());
     const timer = setTimeout(() => setReaction(null), delay);
     return () => clearTimeout(timer);
@@ -200,6 +201,11 @@ export function useMood(resting: PetState, expression: ChatPetExpression = {}, s
   }, [patCycle, setReaction]);
 
   const activeReaction = reaction?.state;
-  const mood = resolvePetReaction(state, activeReaction, activeReaction !== "failed" || Boolean(expression.expression));
+  const isWakeReaction = activeReaction === "startled" || activeReaction === "stretching";
+  const mood = resolvePetReaction(
+    state,
+    activeReaction,
+    !isWakeReaction && (activeReaction !== "failed" || Boolean(expression.expression)),
+  );
   return [mood, react, state] as const;
 }

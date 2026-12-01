@@ -151,6 +151,11 @@ test("Chat passes saved history to export while its draft and optimistic outgoin
     "./presence": {}, "./PetContext": { useAgentPet: () => null },
     "./api": {}, "./uuid": {},
     "./agentRuns": agentRuns,
+    "./dreaming": {
+      sleepPresenceLabel: () => null,
+      wakeAgentEarly: async () => ({ woken: true, interrupted_run_id: null, status: { phase: "awake" } }),
+      wakeReactionForTransition: () => null,
+    },
     "./routines": { resolveChatPetRestingMood: () => "idle" },
     "./outbox": outbox,
   };

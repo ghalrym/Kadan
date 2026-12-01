@@ -6,6 +6,7 @@ import { AgentBackup } from "../../server/AgentPage";
 import AgentTrash from "../../server/AgentTrash";
 import { AgentSettingsContext, saveProfileRetrying, type AgentSettings, type AgentSettingsView } from "../agentSettings";
 import DeleteAgent from "../DeleteAgent";
+import DreamJournalView from "../DreamJournalView";
 import PersonaEditor from "../PersonaEditor";
 import PetAvatar from "../PetAvatar";
 import { useAgentPet, usePetRefSheet } from "../PetContext";
@@ -14,12 +15,14 @@ import { retryable } from "../problem";
 import { USER_SEED } from "../profile";
 import RenameAgent from "../RenameAgent";
 import { Button, Loading } from "../ui";
+import SleepDreamingCard from "./SleepDreamingCard";
 import type { SettingsSectionProps } from "./types";
 
 const VIEW_TITLES: Record<AgentSettingsView, string> = {
   memories: "Memories",
   history: "Chat history",
   trash: "Trash",
+  "dream-journal": "Dream journal",
 };
 
 /** Settings › Your agent: the agent's name, pet, personality and saved things, and the person's own name and pet. */
@@ -52,7 +55,8 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
         <h3 className="agent-settings-view-title">{VIEW_TITLES[view]}</h3>
         {view === "memories" ? <AgentMemories agent={agent} />
           : view === "history" ? <AgentHistory agent={agent} />
-            : <AgentTrash agent={agent} />}
+            : view === "dream-journal" ? <DreamJournalView agentKey={agent.key} agentName={agent.name} />
+              : <AgentTrash agent={agent} />}
       </div>
     );
   }
@@ -63,9 +67,17 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
       <section className="page-card settings-card">
         <PersonaEditor key={agent.key} agentKey={agent.key} agentName={agent.name} />
       </section>
+      <SleepDreamingCard
+        key={`sleep:${agent.key}`}
+        agentKey={agent.key}
+        agentName={agent.name}
+        disabled={!ready}
+        onOpenJournal={() => setView("dream-journal")}
+      />
       <section className="page-card settings-card" aria-label={`What ${agent.name} has saved`}>
         <ul className="settings-list">
           <SavedRow title="Memories" hint={`What ${agent.name} remembers about you.`} onOpen={() => setView("memories")} />
+          <SavedRow title="Dream journal" hint={`Morning summaries from ${agent.name}’s overnight sleep.`} onOpen={() => setView("dream-journal")} />
           <SavedRow title="Chat history" hint={`Your chat with ${agent.name}.`} onOpen={() => setView("history")} />
           <SavedRow title="Trash" hint="Things you can restore." onOpen={() => setView("trash")} />
           <li className="settings-list-item">

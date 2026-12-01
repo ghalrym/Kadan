@@ -13,8 +13,9 @@ import { useAgentPet } from "./PetContext";
 import { agentPath, api } from "./api";
 import { isRetryable, retryable } from "./problem";
 import type { PetState } from "./pet";
-import type { AgentRun, Asset, ImageJob, Message, PetExpressionState, Resource, RunSnapshot, Status } from "./types";
-import { activeRun, cancellableImage, currentResponseOutcome, imageStatus, isImageAsset, latestConversation, messageReceipt, readinessStatus, REPLY_STOPPED, replyStatus, visibleImageJobs } from "./agentRuns";
+import type { AgentRun, Asset, DreamStage, ImageJob, Message, PetExpressionState, Resource, RunSnapshot, SleepPhase, Status } from "./types";
+import { activeRun, cancellableImage, currentResponseOutcome, imageStatus, isImageAsset, latestConversation, messageReceipt, readinessStatus, REPLY_STOPPED, replyStatus, sleepStatus, visibleImageJobs } from "./agentRuns";
+import { sleepPresenceLabel, wakeAgentEarly, wakeReactionForTransition } from "./dreaming";
 import ChatStatusLine from "./ChatStatusLine";
 import { randomUuid } from "./uuid";
 import { ChatAttachments } from "./attachments";
@@ -182,9 +183,16 @@ export default function Chat({
   const ready = readiness(status);
   const [dictating, setDictating] = useState(false);
   const [snapshotHeartbeatPulsing, setSnapshotHeartbeatPulsing] = useState<boolean | null>(null);
+  const [sleepPhase, setSleepPhase] = useState<SleepPhase>("awake");
+  const [wakeAtLocal, setWakeAtLocal] = useState<string | null>(null);
+  const [dreamingStage, setDreamingStage] = useState<DreamStage | null>(null);
+  const [wakingEarly, setWakingEarly] = useState(false);
+  const previousSleepPhase = useRef<SleepPhase>("awake");
+  const earlyWakeRequested = useRef(false);
   // Hikari loads the model on demand; the first reply waits for it without a deadline.
   const modelLoading = generating && status?.hikari.state === "ready" && status.hikari.model_state === "loading";
-  const progress = replyStatus(agentName, runs, status?.hikari);
+  const progress = replyStatus(agentName, runs, status?.hikari, sleepPhase);
+  const sleepingStatus = sleepStatus(agentName, sleepPhase, wakeAtLocal);
   const typing = runs.some((run) => run.status === "running") && !modelLoading;
   const conversationRuns = runs.filter((run) => run.conversation_id === chain.id);
   const streamingRun = [...conversationRuns]
@@ -201,15 +209,24 @@ export default function Chat({
       statusLoaded: Boolean(status),
       modelLoading,
       typing,
-      generating,
+      generating: sleepPhase === "sleeping" ? typing : generating,
       imagePending,
       chatReady: ready.chat,
       hasDraft: Boolean(draft.trim()),
       heartbeatPulsing: false,
     }),
-    { expression, conversationId: chain.id, heartbeatPulsing: effectiveHeartbeatPulsing, activeRun: generating },
+    {
+      expression,
+      conversationId: chain.id,
+      heartbeatPulsing: effectiveHeartbeatPulsing,
+      activeRun: generating,
+      sleepPhase,
+      dreamingStage,
+    },
     petSheet,
   );
+  const reactRef = useRef(react);
+  reactRef.current = react;
   const items = outgoing ? [...saved, outgoing] : saved;
   const previousItems = useRef({ scope, count: items.length });
   const discardedMessage = useUndoDiscard<{ earlier: boolean; message: PendingMessage }>(({ earlier, message }) => {
@@ -322,6 +339,20 @@ export default function Chat({
           if (typeof snapshot.unread_failed_routine_runs === "number") {
             callbacks.current.onUnreadFailedRoutineRuns?.(snapshot.unread_failed_routine_runs);
           }
+          const nextPhase: SleepPhase = snapshot.sleep_phase ?? "awake";
+          const wakeReaction = wakeReactionForTransition(
+            previousSleepPhase.current,
+            nextPhase,
+            earlyWakeRequested.current,
+          );
+          if (wakeReaction) {
+            reactRef.current(wakeReaction, 1);
+            earlyWakeRequested.current = false;
+          }
+          previousSleepPhase.current = nextPhase;
+          setSleepPhase(nextPhase);
+          setWakeAtLocal(snapshot.wake_at_local ?? null);
+          setDreamingStage(snapshot.dreaming_stage ?? null);
           setPollError("");
           active = sendLock.current || snapshot.runs.some(activeRun) || snapshot.images.some(
             (job) => cancellableImage(job) || job.status === "cancelling" || (job.status === "completed" && !job.delivered_message_id),
@@ -538,6 +569,29 @@ export default function Chat({
     } catch (e) { setError(retryable(e, () => void cancelImage(job))); }
     finally { setStopping(false); mutation.current++; }
   }
+  async function handleWakeEarly() {
+    if (wakingEarly) return;
+    setWakingEarly(true);
+    earlyWakeRequested.current = true;
+    try {
+      const result = await wakeAgentEarly(agentKey);
+      const nextPhase = result.status.phase;
+      previousSleepPhase.current = nextPhase;
+      setSleepPhase(nextPhase);
+      setWakeAtLocal(result.status.next_wake_local ?? null);
+      setDreamingStage(result.status.active_stage ?? null);
+      if (nextPhase === "awake") {
+        react("startled", 1);
+        earlyWakeRequested.current = false;
+      }
+      setError("");
+    } catch (e) {
+      earlyWakeRequested.current = false;
+      setError(retryable(e, () => void handleWakeEarly()));
+    } finally {
+      setWakingEarly(false);
+    }
+  }
   const outcome = !sending && currentResponseOutcome(chain, conversationRuns);
   const imageJob = visibleImageJobs(chain, images).at(-1);
   const pictureStatus = imageJob && imageStatus(imageJob);
@@ -546,15 +600,16 @@ export default function Chat({
     setDraft(text);
     composerField.current?.focus();
   }
-  const statusLine = readinessStatus(agentName, status) ?? progress ?? pictureStatus ?? (outcome ? REPLY_STOPPED : null);
+  const statusLine = readinessStatus(agentName, status) ?? progress ?? sleepingStatus ?? pictureStatus ?? (outcome ? REPLY_STOPPED : null);
   const empty = items.length === 0 && !streamingDraft;
-  const working = modelLoading || typing || generating || imagePending;
+  const working = modelLoading || typing || (sleepPhase !== "sleeping" && generating) || imagePending;
+  const sleepPresence = sleepPresenceLabel(sleepPhase, wakeAtLocal, dreamingStage);
   const agentCard = card && (
     <AgentCard
       agentName={agentName}
       sheet={petSheet}
       mood={mood}
-      presence={working && statusLine ? statusLine.text : activeLabel(saved)}
+      presence={sleepPresence ?? (working && statusLine ? statusLine.text : activeLabel(saved))}
       onClose={closeCard}
       onOpenSettings={() => {
         setCard(false);
@@ -563,6 +618,10 @@ export default function Chat({
       onSeeMemories={() => {
         setCard(false);
         onOpenSettings("your-agent", "memories");
+      }}
+      onSeeDreamJournal={() => {
+        setCard(false);
+        onOpenSettings("your-agent", "dream-journal");
       }}
       onEditPet={() => {
         setCard(false);
@@ -748,8 +807,13 @@ export default function Chat({
         blocked={blocked}
         status={status}
         statusLine={<ChatStatusLine status={statusLine} onFix={onOpenSettings}
-          action={statusLine === pictureStatus && imageJob && cancellableImage(imageJob) &&
-            <button type="button" disabled={stopping} onClick={() => void cancelImage(imageJob)}>Stop picture</button>} />}
+          action={statusLine === sleepingStatus ? (
+            <button type="button" disabled={wakingEarly} onClick={() => void handleWakeEarly()}>
+              {wakingEarly ? "Waking up…" : "Wake up early"}
+            </button>
+          ) : statusLine === pictureStatus && imageJob && cancellableImage(imageJob) ? (
+            <button type="button" disabled={stopping} onClick={() => void cancelImage(imageJob)}>Stop picture</button>
+          ) : undefined} />}
         pet={null}
         autoFocus
         inputRef={composerField}

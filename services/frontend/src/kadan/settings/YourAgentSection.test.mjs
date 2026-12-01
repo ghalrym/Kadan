@@ -61,6 +61,7 @@ function open(overrides = {}) {
       async saveProfileRetrying(profile, change) { saves.push([profile.version, change]); return { ...profile, ...change }; },
     },
     "../DeleteAgent": { default: "DeleteAgent" },
+    "../DreamJournalView": { default: "DreamJournalView" },
     "../PersonaEditor": { default: "PersonaEditor" },
     "../PetAvatar": { default: "PetAvatar" },
     "../PetContext": { useAgentPet: () => null, usePetRefSheet: () => null },
@@ -69,6 +70,7 @@ function open(overrides = {}) {
     "../profile": { USER_SEED: "user" },
     "../RenameAgent": { default: "RenameAgent" },
     "../ui": { Button: "Button", Loading: "Loading" },
+    "./SleepDreamingCard": { default: "SleepDreamingCard" },
   };
   const exports = {};
   runInNewContext(source, { exports, require: name => { assert.ok(name in modules, name); return modules[name]; } });
@@ -92,12 +94,13 @@ function open(overrides = {}) {
   };
 }
 
-test("Your agent shows the name, pet, personality, saved things, You and Delete", () => {
+test("Your agent shows the name, pet, personality, sleep schedule, saved things, You and Delete", () => {
   const view = open();
   assert.equal(view.find(node => node.type === "RenameAgent").props.agent.name, "Mi");
   assert.equal(view.find(node => node.type === "PersonaEditor").props.agentName, "Mi");
+  assert.equal(view.find(node => node.type === "SleepDreamingCard").props.agentName, "Mi");
   const rows = view.elements().filter(node => node.type === "strong").map(view.text);
-  assert.deepEqual(rows, ["Memories", "Chat history", "Trash", "Backup", "Delete Mi"]);
+  assert.deepEqual(rows, ["Memories", "Dream journal", "Chat history", "Trash", "Backup", "Delete Mi"]);
   assert.equal(view.find(node => node.type === "AgentBackup").props.agent.key, "mi");
   assert.equal(view.find(node => node.type === "h2").props.children, "You");
   assert.equal(view.find(node => node.type === "DeleteAgent"), undefined);
@@ -111,12 +114,18 @@ test("Change pet opens the agent's or the person's pet editor", () => {
   assert.deepEqual(view.log, ["agent pet", "user pet"]);
 });
 
-test("Memories, Chat history and Trash open in the section with a way back", () => {
+test("Memories, Dream journal, Chat history and Trash open in the section with a way back", () => {
   const view = open();
-  for (const [label, type] of [["Memories", "AgentMemories"], ["Chat history", "AgentHistory"], ["Trash", "AgentTrash"]]) {
+  for (const [label, type] of [
+    ["Memories", "AgentMemories"],
+    ["Dream journal", "DreamJournalView"],
+    ["Chat history", "AgentHistory"],
+    ["Trash", "AgentTrash"],
+  ]) {
     view.button(label).props.onClick();
     view.render();
-    assert.equal(view.find(node => node.type === type).props.agent.key, "mi");
+    const target = view.find(node => node.type === type);
+    assert.equal(target.props.agent?.key ?? target.props.agentKey, "mi");
     assert.equal(view.find(node => node.type === "h3").props.children, label);
     view.button("Your agent").props.onClick();
     view.render();

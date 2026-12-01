@@ -1,4 +1,4 @@
-import type { AgentRun, Asset, ImageJob, Message, Resource, Status } from "./types.ts";
+import type { AgentRun, Asset, ImageJob, Message, Resource, SleepPhase, Status } from "./types.ts";
 import type { SettingsSectionId } from "./settings/sections.ts";
 
 export type MessageReceipt = "Sending…" | "Delivered" | "Read";
@@ -48,7 +48,7 @@ export function messageReceipt(
 /** The one status line above the chat's message box. */
 export interface ChatStatus {
   text: string;
-  tone: "busy" | "warn" | "muted";
+  tone: "busy" | "warn" | "muted" | "sleep";
   /** Service text, shown only under Details. */
   detail?: string;
   /** The way forward, opened in Settings. */
@@ -89,12 +89,33 @@ export function readinessStatus(name: string, status: Status | null): ChatStatus
   return { text: needsHelp(name), tone: "warn", detail: hikari.message, fix: "ai-models" };
 }
 
+/** Warm banner while the agent is sleeping and holding chat messages until wake-up. */
+export function sleepStatus(
+  name: string,
+  sleepPhase: SleepPhase | undefined,
+  wakeAtLocal?: string | null,
+): ChatStatus | null {
+  if (sleepPhase !== "sleeping") return null;
+  const until = wakeAtLocal?.trim() ? ` until ${wakeAtLocal.trim()}` : "";
+  return {
+    text: `${name} is sleeping${until} — messages will be read when they wake up. Scheduled routines still run.`,
+    tone: "sleep",
+  };
+}
+
 /** Progress of the agent's reply, once per chat; null when nothing is on its way. */
-export function replyStatus(name: string, runs: AgentRun[], hikari: Status["hikari"] | undefined): ChatStatus | null {
+export function replyStatus(
+  name: string,
+  runs: AgentRun[],
+  hikari: Status["hikari"] | undefined,
+  sleepPhase?: SleepPhase,
+): ChatStatus | null {
   if (!runs.some(activeRun)) return null;
+  const hasRunning = runs.some((run) => run.status === "running");
+  if (sleepPhase === "sleeping" && !hasRunning) return null;
   if (hikari?.state === "model_required" && hikari.download_state === "downloading")
     return { text: gettingReady(name), tone: "busy" };
-  if (!runs.some((run) => run.status === "running")) return { text: gettingReady(name), tone: "busy" };
+  if (!hasRunning) return { text: gettingReady(name), tone: "busy" };
   if (hikari?.state === "ready" && hikari.model_state === "loading") return { text: gettingReady(name), tone: "busy" };
   return { text: replying(name), tone: "busy" };
 }

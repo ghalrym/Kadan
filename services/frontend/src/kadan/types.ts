@@ -139,6 +139,10 @@ export interface PetExpressionState {
   conversation_id?: string | null;
 }
 
+export type SleepPhase = "awake" | "drowsy" | "sleeping";
+export type DreamStage = "day_review" | "memory_consolidation" | "web_research" | "dataset_curation";
+export type DreamRunStatus = "running" | "paused" | "completed" | "interrupted" | "skipped" | "failed";
+
 export interface RunSnapshot {
   pet_expression?: PetExpressionState | null;
   runs: AgentRun[];
@@ -148,6 +152,10 @@ export interface RunSnapshot {
   heartbeat_pulsing?: boolean;
   last_heartbeat_at?: string | null;
   unread_failed_routine_runs?: number;
+  sleep_phase?: SleepPhase;
+  wake_at?: string | null;
+  wake_at_local?: string | null;
+  dreaming_stage?: DreamStage | null;
 }
 
 export interface PetManifest {
