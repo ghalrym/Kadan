@@ -930,7 +930,8 @@ InferenceRequest parse_request(const Json& envelope) {
     preparation_check(
         request.operation == Operation::generate
             || request.operation == Operation::download
-            || request.operation == Operation::configure || feature == "llm",
+            || request.operation == Operation::configure || feature == "llm"
+            || feature == "train_adapter",
         "Invalid modality operation",
         422
     );

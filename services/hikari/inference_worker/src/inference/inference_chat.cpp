@@ -1115,7 +1115,7 @@ private:
             && !input.frozen_cognitive_adapter_path->empty()
             && cfg.domain != AdapterDomain::cognitive) {
             prepared_frozen_cognitive_ =
-                load_adapter_cached(*input.frozen_cognitive_adapter_path);
+                load_cached_adapter(*input.frozen_cognitive_adapter_path);
             frozen_cog_rank = prepared_frozen_cognitive_->meta.rank;
         }
 
@@ -1197,12 +1197,10 @@ private:
 
         // Ensure isolated staging execution never leaves stale daytime adapters active.
         model_->set_cancel(cancel);
-        const std::string clean_tag =
-            format_adapter_cache_tag(state.config.weight_variant);
         const auto reset_adapters = [&]() {
             std::atomic_bool no_cancel{false};
             (void)model_->configure_adapters(
-                0u, nullptr, 0.0f, 0.0f, clean_tag, no_cancel
+                0u, nullptr, 0.0f, 0.0f, {}, {}, no_cancel
             );
         };
 
@@ -1224,7 +1222,7 @@ private:
             std::vector<float> ref_lp;
             if (st.config.kl_beta > 0.0f) {
                 (void)model_->configure_adapters(
-                    0u, nullptr, 0.0f, 0.0f, clean_tag, stop_flag
+                    0u, nullptr, 0.0f, 0.0f, {}, {}, stop_flag
                 );
                 (void)model_->begin_request(inp, {}, false);
                 const auto ref_logits = model_->prefill_logits(inp, progress_);
@@ -1249,17 +1247,13 @@ private:
                     : compose_stacked_adapter(
                           prepared_frozen_cognitive_.get(), &staging_fp16
                       );
-            const std::string stage_tag = format_adapter_cache_tag(
-                st.config.weight_variant,
-                composed.cognitive_adapter_id,
-                composed.domain_adapter_id
-            );
             (void)model_->configure_adapters(
                 3u,
                 &composed,
                 composed.default_lora_scale,
                 composed.default_ffn_scale,
-                stage_tag,
+                composed.cognitive_adapter_id,
+                composed.domain_adapter_id,
                 stop_flag
             );
 
