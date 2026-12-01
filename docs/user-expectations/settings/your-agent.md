@@ -6,7 +6,8 @@ From top to bottom, the page includes:
 
 - **Name and pet:** Your agent's pet with **Change pet**, plus a **Name** field and **Save**. See [Renaming agents](../kadan/renaming-agents.md) and [Pets](../kadan/pets.md).
 - **Personality:** Described as "How {name} acts and talks." Includes a text box with **Save**, plus **Undo changes** whenever you have unsaved edits. See [Personality](../kadan/personas.md).
-- **Memories**, **Chat history**, and **Trash:** Each opens inside this section with a **Your agent** button to return.
+- **Sleep & Dreaming:** Optional overnight schedule with bedtime and wake-time pickers, an **Overnight web reading** toggle, a **Wake up early** button when asleep, and a link to **Dream journal**. See [Sleep, Dreaming, and Web Reading](../kadan/dreaming.md).
+- **Memories**, **Dream journal**, **Chat history**, and **Trash:** Each opens inside this section with a **Your agent** button to return.
 - **Backup:** Includes **Download backup** to save a copy of your agent's data.
 - **You:** Your own pet with **Change pet**, and **Your name** with **Save**. These appear on your messages in Group Chat. See [Your profile](../kadan/profile.md).
 - **Delete {name}:** Permanently deletes the agent and everything it has saved.
