@@ -693,6 +693,7 @@ class WorkRunner:
                 model_options=dict(thread.model_options),
                 harness_session_id=thread.harness_session_id,
                 permission_mode=permission_mode,
+                agent_key=thread.origin_agent_key,
                 priority=priority,
             )
             session = await adapter.open_session(config, self.services)

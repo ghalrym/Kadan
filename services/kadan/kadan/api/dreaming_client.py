@@ -7,6 +7,14 @@ from uuid import UUID
 
 from .config import ServiceError
 from .pydantic_models.dreaming import (
+    AdapterResetScope,
+    AgentAdapterPromoteInput,
+    AgentAdapterResetInput,
+    AgentAdapterResetResult,
+    AgentAdapterRollbackInput,
+    AgentAdapterRollbackResult,
+    AgentAdapterStaging,
+    AgentAdapterStagingUpsert,
     AgentDreamDatasetItem,
     AgentDreamDatasetItemCreate,
     AgentDreamDatasetPage,
@@ -18,6 +26,9 @@ from .pydantic_models.dreaming import (
     AgentDreamRunUpdate,
     AgentDreamSettings,
     AgentDreamSettingsUpdate,
+    AgentLoraAdapter,
+    AgentLoraAdapterCreate,
+    AgentLoraAdapterList,
     DreamDatasetCategory,
     DreamDomain,
     DreamRunStatus,
@@ -194,4 +205,108 @@ class DreamingClient:
     async def delete_dataset_item(self, key: str, item_id: UUID) -> None:
         await self.services.json_request(
             "Tsuchi", "DELETE", self.dataset_path(key, item_id)
+        )
+
+    @staticmethod
+    def adapters_path(key: str, adapter_id: UUID | None = None) -> str:
+        base = f"/api/agents/{key}/dream-adapters"
+        return base if adapter_id is None else f"{base}/{adapter_id}"
+
+    @staticmethod
+    def staging_path(key: str, domain: DreamDomain) -> str:
+        return f"/api/agents/{key}/dream-adapters/staging/{domain}"
+
+    async def list_adapters(
+        self,
+        key: str,
+        *,
+        domain: DreamDomain | None = None,
+        active_only: bool = False,
+    ) -> AgentLoraAdapterList:
+        params: dict[str, Any] = {}
+        if domain is not None:
+            params["domain"] = domain
+        if active_only:
+            params["active_only"] = True
+        raw = await self.services.json_request(
+            "Tsuchi", "GET", self.adapters_path(key), params=params or None
+        )
+        return AgentLoraAdapterList.model_validate(raw)
+
+    async def create_adapter(
+        self, key: str, value: AgentLoraAdapterCreate
+    ) -> AgentLoraAdapter:
+        raw = await self.services.json_request(
+            "Tsuchi",
+            "POST",
+            self.adapters_path(key),
+            json=value.model_dump(mode="json", exclude_none=True),
+        )
+        return AgentLoraAdapter.model_validate(raw)
+
+    async def promote_adapter(
+        self,
+        key: str,
+        adapter_id: UUID,
+        value: AgentAdapterPromoteInput | None = None,
+    ) -> AgentLoraAdapter:
+        payload = (
+            value.model_dump(mode="json", exclude_none=True)
+            if value is not None
+            else {}
+        )
+        raw = await self.services.json_request(
+            "Tsuchi",
+            "POST",
+            self.adapters_path(key, adapter_id) + "/promote",
+            json=payload,
+        )
+        return AgentLoraAdapter.model_validate(raw)
+
+    async def rollback_adapter(
+        self, key: str, domain: DreamDomain
+    ) -> AgentAdapterRollbackResult:
+        raw = await self.services.json_request(
+            "Tsuchi",
+            "POST",
+            self.adapters_path(key) + "/rollback",
+            json=AgentAdapterRollbackInput(domain=domain).model_dump(mode="json"),
+        )
+        return AgentAdapterRollbackResult.model_validate(raw)
+
+    async def reset_adapters(
+        self, key: str, scope: AdapterResetScope = "all"
+    ) -> AgentAdapterResetResult:
+        raw = await self.services.json_request(
+            "Tsuchi",
+            "POST",
+            self.adapters_path(key) + "/reset",
+            json=AgentAdapterResetInput(scope=scope).model_dump(mode="json"),
+        )
+        return AgentAdapterResetResult.model_validate(raw)
+
+    async def get_staging(
+        self, key: str, domain: DreamDomain
+    ) -> AgentAdapterStaging | None:
+        raw = await self.services.json_request(
+            "Tsuchi", "GET", self.staging_path(key, domain)
+        )
+        if raw is None:
+            return None
+        return AgentAdapterStaging.model_validate(raw)
+
+    async def upsert_staging(
+        self, key: str, domain: DreamDomain, value: AgentAdapterStagingUpsert
+    ) -> AgentAdapterStaging:
+        raw = await self.services.json_request(
+            "Tsuchi",
+            "PUT",
+            self.staging_path(key, domain),
+            json=value.model_dump(mode="json", exclude_none=True),
+        )
+        return AgentAdapterStaging.model_validate(raw)
+
+    async def clear_staging(self, key: str, domain: DreamDomain) -> None:
+        await self.services.json_request(
+            "Tsuchi", "DELETE", self.staging_path(key, domain)
         )

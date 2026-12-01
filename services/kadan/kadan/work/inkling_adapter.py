@@ -776,6 +776,13 @@ class InklingHarnessSession(HarnessSession):
         """
         weight_variant = self._weight_variant
         raw_effort = self._reasoning_effort()
+        adapter_routing: dict[str, Any] = {}
+        if self.config.agent_key:
+            from ..runner.deep_dreaming import resolve_active_adapter_routing
+
+            adapter_routing = await resolve_active_adapter_routing(
+                self.services, self.config.agent_key, domain="harness"
+            )
 
         def _build_payload() -> dict[str, Any]:
             eff = (
@@ -802,6 +809,9 @@ class InklingHarnessSession(HarnessSession):
                 "top_k": INKLING_TOP_K,
                 "min_p": INKLING_MIN_P,
             }
+            if adapter_routing:
+                body["task_class"] = "harness"
+                body.update(adapter_routing)
             if self._state.server_supports_include_reasoning:
                 body["include_reasoning"] = True
             return body

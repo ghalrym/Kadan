@@ -54,7 +54,27 @@ DreamStage = Literal[
     "memory_consolidation",
     "web_research",
     "dataset_curation",
+    "adapter_training",
+    "rollout_gate",
 ]
+AdapterKind = Literal["lora", "lora_plus_residual_ffn"]
+AdapterQuant = Literal["iq4_nl", "q8_0"]
+AdapterHiddenDim = Literal[128, 256]
+AdapterStagingStatus = Literal[
+    "idle",
+    "training",
+    "paused",
+    "ready_for_judge",
+    "failed",
+]
+AdapterResetScope = Literal["cognitive", "chat", "harness", "all"]
+AdapterSlotMode = Literal["off", "active", "candidate"]
+
+MIN_WARMUP_EXAMPLES: dict[DreamDomain, int] = {
+    "cognitive": 25,
+    "chat": 25,
+    "harness": 25,
+}
 
 
 def _require_aware(value: datetime | None, label: str) -> datetime | None:
@@ -76,6 +96,8 @@ class AgentDreamSettings(_DreamModel):
     wake_time: str = "07:00"
     timezone: str | None = None
     web_curiosity_enabled: bool = True
+    deep_dreaming_enabled: bool = False
+    only_when_idle_and_plugged_in: bool = False
     deferred_until: datetime | None = None
     woken_early_until: datetime | None = None
     needs_cognitive_adapter_rebuild: bool = False
@@ -122,6 +144,8 @@ class AgentDreamSettingsUpdate(BaseModel):
     wake_time: str | None = None
     timezone: str | None = None
     web_curiosity_enabled: bool | None = None
+    deep_dreaming_enabled: bool | None = None
+    only_when_idle_and_plugged_in: bool | None = None
     deferred_until: datetime | None = None
     woken_early_until: datetime | None = None
     needs_cognitive_adapter_rebuild: bool | None = None
@@ -289,3 +313,149 @@ class SleepLifecycleState(_DreamModel):
     minutes_until_bedtime: int | None = None
     deferred: bool = False
     woken_early: bool = False
+
+
+class AgentLoraAdapterCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID | None = None
+    domain: DreamDomain
+    adapter_kind: AdapterKind = "lora"
+    base_model_id: str = Field(min_length=1, max_length=128)
+    weight_variant: DreamWeightVariant
+    quant: AdapterQuant = "iq4_nl"
+    rank: int = Field(default=16, ge=1, le=128, strict=True)
+    hidden_dim: AdapterHiddenDim | None = None
+    dataset_fingerprint: str = Field(min_length=1, max_length=128)
+    asset_path: str = Field(min_length=1, max_length=1024)
+    parent_adapter_id: UUID | None = None
+    cognitive_parent_id: UUID | None = None
+    eval_scores: dict[str, JsonValue] = Field(default_factory=dict)
+    promote: bool = False
+
+
+class AgentLoraAdapter(_DreamModel):
+    id: UUID
+    agent_key: AgentKey
+    domain: DreamDomain
+    adapter_kind: AdapterKind = "lora"
+    base_model_id: str
+    weight_variant: DreamWeightVariant
+    quant: AdapterQuant = "iq4_nl"
+    rank: int = Field(ge=1, le=128)
+    hidden_dim: AdapterHiddenDim | None = None
+    dataset_fingerprint: str
+    asset_path: str
+    parent_adapter_id: UUID | None = None
+    cognitive_parent_id: UUID | None = None
+    eval_scores: dict[str, JsonValue] = Field(default_factory=dict)
+    active: bool = False
+    promoted_at: datetime | None = None
+    created_at: datetime
+
+
+class AgentAdapterStagingUpsert(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    adapter_kind: AdapterKind = "lora"
+    base_model_id: str = Field(min_length=1, max_length=128)
+    weight_variant: DreamWeightVariant
+    quant: AdapterQuant = "iq4_nl"
+    rank: int = Field(default=16, ge=1, le=128, strict=True)
+    hidden_dim: AdapterHiddenDim | None = None
+    dataset_fingerprint: str = Field(min_length=1, max_length=128)
+    completed_steps: int = Field(default=0, ge=0, strict=True)
+    total_steps: int = Field(ge=1, strict=True)
+    checkpoint_path: str = Field(min_length=1, max_length=1024)
+    staged_adapter_path: str | None = Field(default=None, max_length=1024)
+    status: AdapterStagingStatus = "training"
+    last_loss: float | None = None
+    last_error: str | None = Field(default=None, max_length=4000)
+
+
+class AgentAdapterStaging(_DreamModel):
+    agent_key: AgentKey
+    domain: DreamDomain
+    adapter_kind: AdapterKind = "lora"
+    base_model_id: str
+    weight_variant: DreamWeightVariant
+    quant: AdapterQuant = "iq4_nl"
+    rank: int = Field(ge=1, le=128)
+    hidden_dim: AdapterHiddenDim | None = None
+    dataset_fingerprint: str
+    completed_steps: int = Field(ge=0)
+    total_steps: int = Field(ge=1)
+    checkpoint_path: str
+    staged_adapter_path: str | None = None
+    status: AdapterStagingStatus = "idle"
+    last_loss: float | None = None
+    last_error: str | None = None
+    updated_at: datetime
+
+
+class AgentLoraAdapterList(_DreamModel):
+    items: list[AgentLoraAdapter] = Field(default_factory=list)
+    active_by_domain: dict[DreamDomain, AgentLoraAdapter] = Field(default_factory=dict)
+    staging_by_domain: dict[DreamDomain, AgentAdapterStaging] = Field(
+        default_factory=dict
+    )
+
+
+class AgentAdapterPromoteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    eval_scores: dict[str, JsonValue] | None = None
+
+
+class AgentAdapterRollbackInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    domain: DreamDomain
+
+
+class AgentAdapterRollbackResult(_DreamModel):
+    domain: DreamDomain
+    previous_active_id: UUID | None = None
+    active_adapter: AgentLoraAdapter | None = None
+    staging_cleared: bool = False
+
+
+class AgentAdapterResetInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: AdapterResetScope = "all"
+
+
+class AgentAdapterResetResult(_DreamModel):
+    scope: AdapterResetScope
+    cleared_domains: list[DreamDomain] = Field(default_factory=list)
+    deactivated_count: int = Field(default=0, ge=0)
+    cleared_staging_count: int = Field(default=0, ge=0)
+
+
+class HardwareSuitability(_DreamModel):
+    supported: bool = False
+    tier: Literal["full", "compact", "unsupported"] = "unsupported"
+    recommended_residual_ffn_dim: AdapterHiddenDim | None = None
+    recommended_lora_rank: int = Field(default=16, ge=1, le=128)
+    estimated_training_vram_bytes: int = Field(default=0, ge=0)
+    estimated_daytime_vram_bytes: int = Field(default=0, ge=0)
+    available_vram_bytes: int | None = None
+    total_vram_bytes: int | None = None
+    summary: str = ""
+    recommend_light_dreaming: bool = True
+
+
+class DomainWarmupStatus(_DreamModel):
+    domain: DreamDomain
+    example_count: int = Field(default=0, ge=0)
+    minimum_required: int = Field(default=25, ge=1)
+    ready: bool = False
+    has_active_adapter: bool = False
+    active_adapter_id: UUID | None = None
+    active_promoted_at: datetime | None = None
+    snapshot_count: int = Field(default=0, ge=0)
+    needs_rebuild: bool = False
+    staging_status: AdapterStagingStatus = "idle"
+    staging_completed_steps: int = Field(default=0, ge=0)
+    staging_total_steps: int = Field(default=0, ge=0)

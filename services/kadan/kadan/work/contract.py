@@ -169,6 +169,7 @@ class SessionConfig:
     permission_mode: Literal["ask", "auto_edit", "full_auto"] = "full_auto"
     priority: Literal["interactive", "background"] = "interactive"
     env_overrides: dict[str, str] = field(default_factory=dict)
+    agent_key: str | None = None
 
 
 @dataclass(frozen=True)

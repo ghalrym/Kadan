@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Self
 from uuid import UUID
@@ -22,15 +23,19 @@ from ...config import ServiceError
 from ...owner_auth import require_owner_auth
 from ...pydantic_models.agent_runs import AgentRun
 from ...pydantic_models.dreaming import (
+    MIN_WARMUP_EXAMPLES,
+    AdapterResetScope,
     AgentDreamDatasetItem,
     AgentDreamRun,
     AgentDreamRunInterrupt,
     AgentDreamSettings,
     AgentDreamSettingsUpdate,
+    DomainWarmupStatus,
     DreamDatasetCategory,
     DreamDomain,
     DreamRunStatus,
     DreamStage,
+    HardwareSuitability,
     SleepPhase,
 )
 from ...pydantic_models.pet_expression import PetExpressionState
@@ -43,6 +48,7 @@ from ...routine_schedules import (
 from ...sleep_schedule import evaluate_sleep_state, format_local_clock
 
 router = APIRouter(dependencies=[Depends(require_owner_auth)])
+logger = logging.getLogger(__name__)
 
 
 class DreamingSettingsResponse(BaseModel):
@@ -53,6 +59,8 @@ class DreamingSettingsResponse(BaseModel):
     timezone: str | None = None
     effective_timezone: str
     web_curiosity_enabled: bool
+    deep_dreaming_enabled: bool = False
+    only_when_idle_and_plugged_in: bool = False
     deferred_until: datetime | None = None
     woken_early_until: datetime | None = None
     needs_cognitive_adapter_rebuild: bool = False
@@ -72,6 +80,8 @@ class DreamingSettingsResponse(BaseModel):
             timezone=record.timezone,
             effective_timezone=record.timezone or local_timezone_name(),
             web_curiosity_enabled=record.web_curiosity_enabled,
+            deep_dreaming_enabled=record.deep_dreaming_enabled,
+            only_when_idle_and_plugged_in=record.only_when_idle_and_plugged_in,
             deferred_until=record.deferred_until,
             woken_early_until=record.woken_early_until,
             needs_cognitive_adapter_rebuild=record.needs_cognitive_adapter_rebuild,
@@ -91,6 +101,8 @@ class DreamingSettingsUpdateRequest(BaseModel):
     wake_time: str | None = None
     timezone: str | None = None
     web_curiosity_enabled: bool | None = None
+    deep_dreaming_enabled: bool | None = None
+    only_when_idle_and_plugged_in: bool | None = None
     deferred_until: datetime | None = None
     clear_deferral: bool = False
     expected_version: int | None = Field(default=None, ge=1, strict=True)
@@ -158,12 +170,44 @@ class DreamingStatusResponse(BaseModel):
     deferred: bool = False
     woken_early: bool = False
     web_curiosity_enabled: bool = True
+    deep_dreaming_enabled: bool = False
+    only_when_idle_and_plugged_in: bool = False
+    suitability: HardwareSuitability | None = None
+    domains: list[DomainWarmupStatus] = Field(default_factory=list)
 
 
 class DreamingWakeResponse(BaseModel):
     woken: bool
     interrupted_run_id: UUID | None = None
     status: DreamingStatusResponse
+
+
+class DreamingRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    domain: DreamDomain
+
+
+class DreamingRollbackResponse(BaseModel):
+    domain: DreamDomain
+    previous_active_id: UUID | None = None
+    active_adapter_id: UUID | None = None
+    staging_cleared: bool = False
+    message: str
+
+
+class DreamingResetHabitsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: AdapterResetScope = "all"
+
+
+class DreamingResetHabitsResponse(BaseModel):
+    scope: AdapterResetScope
+    cleared_domains: list[DreamDomain] = Field(default_factory=list)
+    deactivated_count: int = Field(default=0, ge=0)
+    cleared_staging_count: int = Field(default=0, ge=0)
+    message: str
 
 
 class DreamJournalEntry(BaseModel):
@@ -241,6 +285,100 @@ async def _count_queued_primary_messages(services, key: str) -> int:
     return count
 
 
+_DOMAIN_LABELS: dict[DreamDomain, str] = {
+    "cognitive": "Thinking & learning",
+    "chat": "Chat habits & learned topics",
+    "harness": "Coding habits & technical topics",
+}
+
+
+async def _fetch_suitability_best_effort(services) -> HardwareSuitability | None:
+    try:
+        raw = await services.json_request("Hikari", "GET", "/v1/adapters/suitability")
+        return HardwareSuitability.model_validate(raw)
+    except (
+        ServiceError,
+        ValidationError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+
+
+async def _build_domain_warmup_statuses(
+    services, key: str, settings: AgentDreamSettings
+) -> list[DomainWarmupStatus]:
+    counts: dict[DreamDomain, int] = {"cognitive": 0, "chat": 0, "harness": 0}
+    try:
+        page = await services.dreaming.list_dataset(key, active_only=True, limit=1)
+        for dom in ("cognitive", "chat", "harness"):
+            counts[dom] = int(page.counts_by_domain.get(dom, 0))
+    except (
+        ServiceError,
+        ValidationError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        logger.debug("Dream dataset counts unavailable for %s", key)
+
+    active_by_domain = {}
+    staging_by_domain = {}
+    snapshot_counts: dict[DreamDomain, int] = {"cognitive": 0, "chat": 0, "harness": 0}
+    if hasattr(services.dreaming, "list_adapters"):
+        try:
+            listing = await services.dreaming.list_adapters(key)
+            active_by_domain = dict(listing.active_by_domain)
+            staging_by_domain = dict(listing.staging_by_domain)
+            for item in listing.items:
+                if item.promoted_at is not None:
+                    snapshot_counts[item.domain] = (
+                        snapshot_counts.get(item.domain, 0) + 1
+                    )
+        except (
+            ServiceError,
+            ValidationError,
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            logger.debug("Dream adapter listing unavailable for %s", key)
+
+    rebuild_map: dict[DreamDomain, bool] = {
+        "cognitive": settings.needs_cognitive_adapter_rebuild,
+        "chat": settings.needs_chat_adapter_rebuild,
+        "harness": settings.needs_harness_adapter_rebuild,
+    }
+    statuses: list[DomainWarmupStatus] = []
+    for dom in ("cognitive", "chat", "harness"):
+        active = active_by_domain.get(dom)
+        staging = staging_by_domain.get(dom)
+        min_req = MIN_WARMUP_EXAMPLES[dom]
+        statuses.append(
+            DomainWarmupStatus(
+                domain=dom,
+                example_count=counts[dom],
+                minimum_required=min_req,
+                ready=counts[dom] >= min_req,
+                has_active_adapter=active is not None,
+                active_adapter_id=active.id if active is not None else None,
+                active_promoted_at=active.promoted_at if active is not None else None,
+                snapshot_count=snapshot_counts[dom],
+                needs_rebuild=rebuild_map[dom],
+                staging_status=staging.status if staging is not None else "idle",
+                staging_completed_steps=(
+                    staging.completed_steps if staging is not None else 0
+                ),
+                staging_total_steps=staging.total_steps if staging is not None else 0,
+            )
+        )
+    return statuses
+
+
 async def build_dreaming_status(
     services,
     key: str,
@@ -248,11 +386,13 @@ async def build_dreaming_status(
     now: datetime | None = None,
 ) -> DreamingStatusResponse:
     current = (now or datetime.now(UTC)).astimezone(UTC)
-    settings, runs_page, queued_count = await asyncio.gather(
+    settings, runs_page, queued_count, suitability = await asyncio.gather(
         services.dreaming.get_settings(key),
         services.dreaming.list_runs(key, limit=5),
         _count_queued_primary_messages(services, key),
+        _fetch_suitability_best_effort(services),
     )
+    domains = await _build_domain_warmup_statuses(services, key, settings)
     sleep_state = evaluate_sleep_state(settings, now=current)
     active_run = next(
         (run for run in runs_page.items if run.status in {"running", "paused"}),
@@ -298,6 +438,10 @@ async def build_dreaming_status(
         deferred=sleep_state.deferred,
         woken_early=sleep_state.woken_early,
         web_curiosity_enabled=settings.web_curiosity_enabled,
+        deep_dreaming_enabled=settings.deep_dreaming_enabled,
+        only_when_idle_and_plugged_in=settings.only_when_idle_and_plugged_in,
+        suitability=suitability,
+        domains=domains,
     )
 
 
@@ -321,6 +465,8 @@ async def update_dreaming_settings(
         "wake_time",
         "timezone",
         "web_curiosity_enabled",
+        "deep_dreaming_enabled",
+        "only_when_idle_and_plugged_in",
         "expected_version",
     ):
         if field_name in value.model_fields_set:
@@ -379,6 +525,23 @@ async def wake_agent_early(key: AgentKey, request: Request) -> DreamingWakeRespo
             )
             if interrupted_run_id is None:
                 interrupted_run_id = dream_run.id
+
+    # Best-effort cancel any active Deep Dreaming training job for this agent so GPU frees at once.
+    try:
+        active_job = await services.json_request("Hikari", "GET", "/v1/adapters/train")
+        if (
+            isinstance(active_job, dict)
+            and active_job.get("agent_key") == key
+            and active_job.get("status") in {"queued", "running"}
+            and active_job.get("job_id")
+        ):
+            await services.json_request(
+                "Hikari",
+                "POST",
+                f"/v1/adapters/train/{active_job['job_id']}/cancel",
+            )
+    except (ServiceError, AttributeError, KeyError, TypeError, ValueError):
+        logger.debug("Active adapter training cancel skipped during wake for %s", key)
 
     woken = False
     if sleep_state.phase == "sleeping" and sleep_state.sleep_window_end is not None:
@@ -473,3 +636,61 @@ async def delete_dream_dataset_item(
     key: AgentKey, item_id: UUID, request: Request
 ) -> None:
     await request.app.state.services.dreaming.delete_dataset_item(key, item_id)
+
+
+@router.post("/api/agents/{key}/dreaming/rollback")
+async def rollback_dreaming_domain(
+    key: AgentKey, value: DreamingRollbackRequest, request: Request
+) -> DreamingRollbackResponse:
+    services = request.app.state.services
+    try:
+        result = await services.dreaming.rollback_adapter(key, value.domain)
+    except ServiceError as error:
+        if error.status in {404, 409}:
+            label = _DOMAIN_LABELS[value.domain]
+            raise ServiceError(
+                f"There isn't an earlier saved version of {label} to restore yet.",
+                error.status,
+                "rollback_unavailable",
+            ) from error
+        raise
+    label = _DOMAIN_LABELS[value.domain]
+    if result.active_adapter is not None:
+        message = f"Restored the previous saved version of {label}."
+    else:
+        message = f"Returned {label} to the clean baseline."
+    return DreamingRollbackResponse(
+        domain=result.domain,
+        previous_active_id=result.previous_active_id,
+        active_adapter_id=(
+            result.active_adapter.id if result.active_adapter is not None else None
+        ),
+        staging_cleared=result.staging_cleared,
+        message=message,
+    )
+
+
+@router.post("/api/agents/{key}/dreaming/reset-habits")
+async def reset_dreaming_habits(
+    key: AgentKey, value: DreamingResetHabitsRequest, request: Request
+) -> DreamingResetHabitsResponse:
+    services = request.app.state.services
+    result = await services.dreaming.reset_adapters(key, value.scope)
+    if value.scope == "all":
+        message = (
+            "Reset all learned overnight habits back to the clean baseline. "
+            "Your memories and conversations were kept."
+        )
+    else:
+        label = _DOMAIN_LABELS[value.scope]
+        message = (
+            f"Reset {label} back to the clean baseline. "
+            "Your memories and conversations were kept."
+        )
+    return DreamingResetHabitsResponse(
+        scope=result.scope,
+        cleared_domains=result.cleared_domains,
+        deactivated_count=result.deactivated_count,
+        cleared_staging_count=result.cleared_staging_count,
+        message=message,
+    )

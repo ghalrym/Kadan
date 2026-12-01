@@ -1656,6 +1656,7 @@ class AgentRuns(RunClient):
         tools: list[StructuredTool],
         *,
         task_class: Literal["persona_chat", "harness"] | None = None,
+        web_search_mode: bool = False,
         on_stream_open: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[RunCall, ToolCommand, ArgumentRejection | None]:
         started = monotonic()
@@ -1711,6 +1712,16 @@ class AgentRuns(RunClient):
                 call_kwargs["task_class"] = task_class
             if on_stream_open is not None:
                 call_kwargs["on_stream_open"] = on_stream_open
+            from .deep_dreaming import resolve_active_adapter_routing
+
+            adapter_routing = await resolve_active_adapter_routing(
+                self.services,
+                run.agent_key,
+                domain="chat",
+                web_search_mode=web_search_mode,
+            )
+            if adapter_routing:
+                call_kwargs.update(adapter_routing)
             call = await self.inference.call(
                 messages,
                 model_id,
@@ -1825,6 +1836,7 @@ class AgentRuns(RunClient):
                         infer_model_id,
                         tools,
                         task_class=infer_task_class,
+                        web_search_mode=use_base_for_web,
                         on_stream_open=(
                             mark_read
                             if run.trigger_message_id is not None and not marked_read
