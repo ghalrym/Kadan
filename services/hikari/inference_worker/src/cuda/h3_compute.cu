@@ -27,6 +27,7 @@
 #include "kadan/gguf_batch_partition.hpp"
 #include "kadan/gguf_quantization.hpp"
 #include "kadan/image_vae.hpp"
+#include "kadan/inkling_adapter.hpp"
 #include "kadan/quantization.hpp"
 #include "kadan/weight_slab_pool.hpp"
 

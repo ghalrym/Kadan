@@ -20,7 +20,9 @@ using G = kadan::InklingGeometry;
 constexpr std::uint64_t kInklingConvKey = 0x494E4B0000000001ULL;
 constexpr std::uint64_t kInklingParamsKey = 0x494E4B0000000002ULL;
 constexpr std::uint64_t kInklingStepKey = 0x494E4B0000000003ULL;
+constexpr std::uint64_t kInklingAdapterTableKey = 0x494E4B0000000004ULL;
 constexpr std::uint64_t kInklingBoundaryKeyBase = 0x494E4B0000000010ULL;
+constexpr std::uint64_t kInklingAdapterSlotKeyBase = 0x494E4B0000000020ULL;
 
 constexpr float kRmsEps = 1e-6f;
 constexpr float kQkClip = 22.627416997969522f;  // 16 * sqrt(2)
@@ -102,11 +104,233 @@ struct StepParams {
     unsigned
         sample_mode;  // 0 = greedy argmax, 1 = Gumbel-Max softmax(logits * inv_temp)
     float inv_temp;
-    unsigned pad;
+    unsigned active_slot;  // 0 = bypass/off, 1..kMaxAdapterSlots-1 = mounted slot
     std::uint64_t rng_seed;
+    float lora_scale;  // 0.0f = exact zero-delta LoRA bypass
+    float ffn_scale;   // 0.0f = exact zero-delta Shared Residual FFN bypass
 };
 
 static_assert(sizeof(StepParams) <= 64);
+
+struct DeviceLoraTarget {
+    const __half* a = nullptr;  // [rank, in_dim]
+    const __half* b = nullptr;  // [out_dim, rank] (already alpha/r pre-scaled)
+    unsigned in_dim = 0;
+    unsigned out_dim = 0;
+    unsigned rank = 0;
+    unsigned pad = 0;
+};
+
+struct DeviceResidualFfnLayer {
+    const __half* w_gate = nullptr;  // [d_ff, n_embd]
+    const __half* w_up = nullptr;    // [d_ff, n_embd]
+    const __half* w_down = nullptr;  // [n_embd, d_ff]
+    unsigned d_ff = 0;
+    unsigned pad = 0;
+};
+
+struct DeviceAdapterSlotTable {
+    DeviceLoraTarget lora[kadan::kTotalLoraTargets];
+    DeviceResidualFfnLayer ffn[G::n_phys];
+    unsigned has_lora = 0;
+    unsigned has_ffn = 0;
+};
+
+struct DeviceAdapterTable {
+    DeviceAdapterSlotTable slots[kadan::kMaxAdapterSlots];
+};
+
+// Stage 1 of fused stacked FP16 LoRA: mid[row, r] = scale * dot(A[r], x[row]).
+// Fixed grid dim3(kMaxStackedLoraRank / 4, rows), block 128 (4 warps) so CUDA Graph
+// capture never needs recapture when switching between mounted slots or ranks.
+__global__ void inkling_lora_a_kernel(
+    const DeviceAdapterTable* __restrict__ table,
+    const StepParams* __restrict__ step_params,
+    unsigned slot_override,
+    float scale_override,
+    unsigned target_idx,
+    const float* __restrict__ x,
+    float* __restrict__ mid
+) {
+    const unsigned slot = step_params ? step_params->active_slot : slot_override;
+    const float scale = step_params ? step_params->lora_scale : scale_override;
+    if (slot == 0u || slot >= kadan::kMaxAdapterSlots || scale == 0.0f || !table)
+        return;
+    const auto& st = table->slots[slot];
+    if (!st.has_lora)
+        return;
+    const auto& tgt = st.lora[target_idx];
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned r = blockIdx.x * 4u + warp;
+    if (r >= tgt.rank || !tgt.a || !tgt.b)
+        return;
+
+    const unsigned row = blockIdx.y;
+    const float* xrow = x + std::size_t(row) * tgt.in_dim;
+    const __half* arow = tgt.a + std::size_t(r) * tgt.in_dim;
+    float sum = 0.0f;
+    for (unsigned i = lane; i < tgt.in_dim; i += 32u)
+        sum = fmaf(__half2float(arow[i]), xrow[i], sum);
+#pragma unroll
+    for (unsigned off = 16; off; off >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0u)
+        mid[std::size_t(row) * tgt.rank + r] = sum * scale;
+}
+
+// Stage 2 of fused stacked FP16 LoRA:
+//   overwrite == false: out[row, o] += dot(B[o], mid[row])
+//   overwrite == true:  out[row, o]  = dot(B[o], mid[row]) (or 0 when target absent)
+// Grid dim3((out_dim + 3) / 4, rows), block 128 (4 warps = 4 output dims).
+__global__ void inkling_lora_b_kernel(
+    const DeviceAdapterTable* __restrict__ table,
+    const StepParams* __restrict__ step_params,
+    unsigned slot_override,
+    float scale_override,
+    unsigned target_idx,
+    unsigned out_dim,
+    const float* __restrict__ mid,
+    float* __restrict__ out,
+    bool overwrite
+) {
+    const unsigned slot = step_params ? step_params->active_slot : slot_override;
+    const float scale = step_params ? step_params->lora_scale : scale_override;
+    if (slot == 0u || slot >= kadan::kMaxAdapterSlots || scale == 0.0f || !table)
+        return;
+
+    const unsigned row = blockIdx.y;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned o = blockIdx.x * 4u + warp;
+    const auto& st = table->slots[slot];
+    const auto& tgt = st.lora[target_idx];
+    if (!st.has_lora || tgt.rank == 0u || !tgt.a || !tgt.b) {
+        if (overwrite && o < out_dim && lane == 0u)
+            out[std::size_t(row) * out_dim + o] = 0.0f;
+        return;
+    }
+
+    __shared__ float s_mid[kadan::kMaxStackedLoraRank];
+    const float* mrow = mid + std::size_t(row) * tgt.rank;
+    for (unsigned r = threadIdx.x; r < tgt.rank; r += blockDim.x)
+        s_mid[r] = mrow[r];
+    __syncthreads();
+
+    if (o >= out_dim)
+        return;
+    const __half* brow = tgt.b + std::size_t(o) * tgt.rank;
+    float sum = 0.0f;
+    for (unsigned r = lane; r < tgt.rank; r += 32u)
+        sum = fmaf(__half2float(brow[r]), s_mid[r], sum);
+#pragma unroll
+    for (unsigned off = 16; off; off >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0u) {
+        float& dst = out[std::size_t(row) * out_dim + o];
+        dst = overwrite ? sum : (dst + sum);
+    }
+}
+
+// Stage 1 of GPU-resident Shared Residual FFN ("129th Expert"):
+//   mid[row, h] = ffn_scale * SiLU(dot(W_gate[h], x[row])) * dot(W_up[h], x[row])
+// Fixed grid dim3(kMaxResidualFfnDim / 4, rows), block 128 (4 warps = 4 hidden units).
+__global__ void inkling_residual_ffn_gate_up_kernel(
+    const DeviceAdapterTable* __restrict__ table,
+    const StepParams* __restrict__ step_params,
+    unsigned slot_override,
+    float scale_override,
+    unsigned phys_layer,
+    const float* __restrict__ x,
+    float* __restrict__ mid
+) {
+    const unsigned slot = step_params ? step_params->active_slot : slot_override;
+    const float scale = step_params ? step_params->ffn_scale : scale_override;
+    if (slot == 0u || slot >= kadan::kMaxAdapterSlots || scale == 0.0f || !table)
+        return;
+    const auto& st = table->slots[slot];
+    if (!st.has_ffn)
+        return;
+    const auto& fl = st.ffn[phys_layer];
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned h = blockIdx.x * 4u + warp;
+    if (h >= fl.d_ff || !fl.w_gate || !fl.w_up || !fl.w_down)
+        return;
+
+    const unsigned row = blockIdx.y;
+    const float* xrow = x + std::size_t(row) * G::n_embd;
+    const __half* grow = fl.w_gate + std::size_t(h) * G::n_embd;
+    const __half* urow = fl.w_up + std::size_t(h) * G::n_embd;
+    float gsum = 0.0f;
+    float usum = 0.0f;
+    for (unsigned i = lane; i < G::n_embd; i += 32u) {
+        const float xv = xrow[i];
+        gsum = fmaf(__half2float(grow[i]), xv, gsum);
+        usum = fmaf(__half2float(urow[i]), xv, usum);
+    }
+#pragma unroll
+    for (unsigned off = 16; off; off >>= 1) {
+        gsum += __shfl_down_sync(0xffffffffu, gsum, off);
+        usum += __shfl_down_sync(0xffffffffu, usum, off);
+    }
+    if (lane == 0u) {
+        const float silu_g = gsum / (1.0f + expf(-gsum));
+        mid[std::size_t(row) * fl.d_ff + h] = scale * silu_g * usum;
+    }
+}
+
+// Stage 2 of GPU-resident Shared Residual FFN ("129th Expert"):
+//   overwrite == false: out[row, o] += dot(W_down[o], mid[row])
+//   overwrite == true:  out[row, o]  = dot(W_down[o], mid[row]) (or 0 when absent)
+// Grid dim3((G::n_embd + 3) / 4, rows), block 128 (4 warps = 4 output dims).
+__global__ void inkling_residual_ffn_down_kernel(
+    const DeviceAdapterTable* __restrict__ table,
+    const StepParams* __restrict__ step_params,
+    unsigned slot_override,
+    float scale_override,
+    unsigned phys_layer,
+    const float* __restrict__ mid,
+    float* __restrict__ out,
+    bool overwrite
+) {
+    const unsigned slot = step_params ? step_params->active_slot : slot_override;
+    const float scale = step_params ? step_params->ffn_scale : scale_override;
+    if (slot == 0u || slot >= kadan::kMaxAdapterSlots || scale == 0.0f || !table)
+        return;
+
+    const unsigned row = blockIdx.y;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned o = blockIdx.x * 4u + warp;
+    const auto& st = table->slots[slot];
+    const auto& fl = st.ffn[phys_layer];
+    if (!st.has_ffn || fl.d_ff == 0u || !fl.w_down) {
+        if (overwrite && o < G::n_embd && lane == 0u)
+            out[std::size_t(row) * G::n_embd + o] = 0.0f;
+        return;
+    }
+
+    __shared__ float s_mid[kadan::kMaxResidualFfnDim];
+    const float* mrow = mid + std::size_t(row) * fl.d_ff;
+    for (unsigned h = threadIdx.x; h < fl.d_ff; h += blockDim.x)
+        s_mid[h] = mrow[h];
+    __syncthreads();
+
+    if (o >= G::n_embd)
+        return;
+    const __half* drow = fl.w_down + std::size_t(o) * fl.d_ff;
+    float sum = 0.0f;
+    for (unsigned h = lane; h < fl.d_ff; h += 32u)
+        sum = fmaf(__half2float(drow[h]), s_mid[h], sum);
+#pragma unroll
+    for (unsigned off = 16; off; off >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0u) {
+        float& dst = out[std::size_t(row) * G::n_embd + o];
+        dst = overwrite ? sum : (dst + sum);
+    }
+}
 
 struct ArgmaxResult {
     unsigned token;
@@ -849,7 +1073,10 @@ __global__ void inkling_wo_postconv_decode_kernel(
     const float* __restrict__ cur_in,
     float* __restrict__ block_push_dst,  // non-null when ip % 6 == 0
     float* __restrict__ ffn_inp,
-    float post_conv_scale
+    float post_conv_scale,
+    const float* __restrict__ extra_out = nullptr,
+    const StepParams* __restrict__ step_params = nullptr,
+    bool extra_active_override = false
 ) {
     constexpr unsigned n_blocks = G::n_embd_q >> 5;
     __shared__ Q8Block s_x[Kind != kWKindF32 ? n_blocks : 1];
@@ -897,6 +1124,14 @@ __global__ void inkling_wo_postconv_decode_kernel(
         sum1 += __shfl_down_sync(0xffffffffu, sum1, off);
     }
     if (lane == 0u) {
+        const bool add_extra = extra_out
+                               && (step_params ? (step_params->active_slot != 0u
+                                                  && step_params->lora_scale != 0.0f)
+                                               : extra_active_override);
+        if (add_extra) {
+            sum0 += extra_out[col0];
+            sum1 += extra_out[col0 + 1u];
+        }
         auto commit = [&](unsigned col, float s) {
             float* hist = conv_state + std::size_t(col) * 3u;
             const float h0 = hist[0], h1 = hist[1], h2 = hist[2];
@@ -1297,7 +1532,12 @@ struct CtrlDecodeArgs {
     std::size_t forget_rb[3];
     int forget_kind[3];
     float* gate_buf;  // [count, 64]
+    float* cat_out;   // optional [count, 4608] for loop_ctrl_down LoRA
+    const float* delta_gain[3];
+    const float* delta_forget[3];
+    const StepParams* step_params;
     unsigned count;
+    bool lora_active_override;
 };
 
 // Fused decode loop-control stage 1: RMSNorm(src)||RMSNorm(msg) -> SMEM Q8 -> m_down!
@@ -1328,6 +1568,22 @@ __global__ void inkling_ctrl_down_decode_kernel(CtrlDecodeArgs args) {
     }
     const float inv_a = rsqrtf(block_sum_256(sqa, s_red) * (1.0f / 2304.0f) + kRmsEps);
     const float inv_b = rsqrtf(block_sum_256(sqb, s_red) * (1.0f / 2304.0f) + kRmsEps);
+
+    if (args.cat_out && blockIdx.x == 0u) {
+        const bool lora_on = args.step_params
+                                 ? (args.step_params->active_slot != 0u
+                                    && args.step_params->lora_scale != 0.0f)
+                                 : args.lora_active_override;
+        if (lora_on) {
+            float* dst_cat = args.cat_out + std::size_t(k) * (2 * G::n_embd);
+#pragma unroll
+            for (unsigned j = 0; j < 9; ++j) {
+                const unsigned idx = t + j * 256u;
+                dst_cat[idx] = ra[j] * inv_a;
+                dst_cat[G::n_embd + idx] = rb[j] * inv_b;
+            }
+        }
+    }
 
     if constexpr (IsF32) {
 #pragma unroll
@@ -1449,12 +1705,22 @@ __global__ void inkling_ctrl_up_blend_decode_kernel(CtrlDecodeArgs args) {
         return sum;
     };
 
-    const float g_val =
+    float g_val =
         dot_gate(args.gain_qs[k], args.gain_sc[k], args.gain_rb[k], args.gain_kind[k]);
-    const float f_val = dot_gate(
+    float f_val = dot_gate(
         args.forget_qs[k], args.forget_sc[k], args.forget_rb[k], args.forget_kind[k]
     );
     if (lane == 0u) {
+        const bool lora_on = args.step_params
+                                 ? (args.step_params->active_slot != 0u
+                                    && args.step_params->lora_scale != 0.0f)
+                                 : args.lora_active_override;
+        if (lora_on) {
+            if (args.delta_gain[k])
+                g_val += args.delta_gain[k][col];
+            if (args.delta_forget[k])
+                f_val += args.delta_forget[k][col];
+        }
         args.blended[k][col] =
             (1.0f - tanhf(f_val)) * args.src[k][col] + tanhf(g_val) * args.msg[k][col];
     }
@@ -2730,7 +2996,10 @@ __global__ void inkling_moe_decode_down_reduce_kernel(
     const float* __restrict__ cw3 = nullptr,
     float* __restrict__ conv_state = nullptr,
     const float* __restrict__ residual = nullptr,
-    float post_conv_scale = 0.0f
+    float post_conv_scale = 0.0f,
+    const float* __restrict__ extra_out = nullptr,
+    const StepParams* __restrict__ step_params = nullptr,
+    bool extra_active_override = false
 ) {
     constexpr unsigned n_blocks = G::n_ff_exp >> 5;  // 36
     __shared__ Q8Block s_act[Kind != kWKindF32 ? G::n_experts_used * n_blocks : 1];
@@ -2821,6 +3090,12 @@ __global__ void inkling_moe_decode_down_reduce_kernel(
         total += __shfl_down_sync(0xffffffffu, total, off);
 
     if (lane == 0u) {
+        const bool add_extra = extra_out
+                               && (step_params ? (step_params->active_slot != 0u
+                                                  && step_params->ffn_scale != 0.0f)
+                                               : extra_active_override);
+        if (add_extra)
+            total += extra_out[col];
         if (conv_state) {
             float* hist = conv_state + std::size_t(col) * 3u;
             const float h0 = hist[0], h1 = hist[1], h2 = hist[2];
@@ -4164,6 +4439,11 @@ struct ScratchViews {
     unsigned* argmax_p_idx = nullptr;     // [256]
     unsigned* argmax_p_bad = nullptr;     // [256]
     ArgmaxResult* argmax_out = nullptr;   // [1]
+    float* adapter_mid =
+        nullptr;  // [rows, max(kMaxStackedLoraRank, kMaxResidualFfnDim)]
+    float* adapter_delta = nullptr;  // [6, n_embd] (rows == 1 fused wo/moe/ctrl deltas)
+    float* adapter_ctrl_cat =
+        nullptr;  // [3, 2 * n_embd] (rows == 1 ctrl_down LoRA input)
     static constexpr std::size_t kHybridHalfBytes = gguf_projection_staging_bytes / 2;
     static constexpr unsigned kMaxHybridBatch = 8u;
     static constexpr unsigned kHostMoePrefillMaxRows = 48u;
@@ -4260,6 +4540,11 @@ struct ScratchViews {
         const auto off_logits = l.add(G::n_vocab_unpadded * sizeof(float));
         const auto off_blas = l.add(kBlasWorkspaceBytes);
         const auto off_meta = l.add(kRoutingMetaBytes);
+        const std::size_t adapter_mid_dim =
+            std::max(kadan::kMaxStackedLoraRank, kadan::kMaxResidualFfnDim);
+        const auto off_adapter_mid = l.add(rows * adapter_mid_dim * sizeof(float));
+        const auto off_adapter_delta = l.add(6u * G::n_embd * sizeof(float));
+        const auto off_adapter_ctrl_cat = l.add(3u * 2u * G::n_embd * sizeof(float));
         std::size_t off_hraw[2]{}, off_hsoa[2]{}, off_hstatus = 0, off_hbe[2]{},
                                                   off_hbp[2]{}, off_hmoe = 0;
         if (hybrid_mode) {
@@ -4329,6 +4614,9 @@ struct ScratchViews {
         v.argmax_p_idx = arena.at<unsigned>(off_meta + off_api);
         v.argmax_p_bad = arena.at<unsigned>(off_meta + off_apb);
         v.argmax_out = arena.at<ArgmaxResult>(off_meta + off_ao);
+        v.adapter_mid = arena.at<float>(off_adapter_mid);
+        v.adapter_delta = arena.at<float>(off_adapter_delta);
+        v.adapter_ctrl_cat = arena.at<float>(off_adapter_ctrl_cat);
         if (hybrid_mode) {
             for (int p = 0; p < 2; ++p) {
                 v.hybrid_raw[p] = arena.at<unsigned char>(off_hraw[p]);
@@ -4352,7 +4640,14 @@ public:
 
     InklingGpuRunner(StateRunner run_on_state, kadan::InklingGpuModelDesc desc)
         : run_on_state_(std::move(run_on_state)), desc_(std::move(desc)),
-          active_variant_id_(desc_.initial_variant_id) {
+          active_variant_id_(desc_.initial_variant_id),
+          active_cache_tag_id_(
+              desc_.initial_cache_tag_id
+                  ? desc_.initial_cache_tag_id
+                  : kadan::hash_adapter_cache_tag(
+                        desc_.initial_variant_id == 1u ? "abliterated" : "base"
+                    )
+          ) {
         // Copy small host-side F32 parameter spans so desc_ remains self-contained
         // if re-uploaded after release_scratch(false) / release_devices().
         out_norm_.assign(desc_.out_norm.begin(), desc_.out_norm.end());
@@ -4505,6 +4800,11 @@ public:
         variant_cached_ = {false, false};
         d_out_norm_ = nullptr;
         output_chunk_count_ = 0;
+        host_adapter_table_ = {};
+        d_adapter_table_ = nullptr;
+        active_adapter_slot_idx_ = 0u;
+        active_lora_scale_ = 0.0f;
+        active_ffn_scale_ = 0.0f;
         std::atomic_bool no_cancel{false};
         run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
             auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
@@ -4515,11 +4815,11 @@ public:
     void save_boundary(
         unsigned slot_idx,
         std::size_t valid_tokens,
-        std::uint32_t variant_id,
+        std::uint64_t cache_tag_id,
         const std::atomic_bool& cancel
     ) override {
         if (hybrid_mode_ || slot_idx >= G::n_gpu_boundary_slots || !valid_tokens
-            || variant_id != active_variant_id_)
+            || cache_tag_id != active_cache_tag_id_)
             return;
         const std::size_t conv_floats =
             G::n_slots * G::n_conv_hist * G::n_conv_channels;
@@ -4616,22 +4916,22 @@ public:
                 }
                 ++swa_idx;
             }
-            gpu_boundaries_[slot_idx] = {true, valid_tokens, variant_id};
+            gpu_boundaries_[slot_idx] = {true, valid_tokens, cache_tag_id};
         });
     }
 
     bool restore_boundary(
         unsigned slot_idx,
         std::size_t boundary_tokens,
-        std::uint32_t variant_id,
+        std::uint64_t cache_tag_id,
         const std::atomic_bool& cancel
     ) override {
         if (hybrid_mode_ || slot_idx >= G::n_gpu_boundary_slots || !boundary_tokens)
             return false;
         if (!gpu_boundaries_[slot_idx].valid
             || gpu_boundaries_[slot_idx].tokens != boundary_tokens
-            || gpu_boundaries_[slot_idx].variant_id != variant_id
-            || active_variant_id_ != variant_id)
+            || gpu_boundaries_[slot_idx].cache_tag_id != cache_tag_id
+            || active_cache_tag_id_ != cache_tag_id)
             return false;
 
         const std::size_t conv_floats =
@@ -4740,6 +5040,225 @@ public:
             restored = true;
         });
         return restored;
+    }
+
+    bool mount_adapter_slot(
+        unsigned slot_idx,
+        const kadan::StackedAdapterSlot& slot,
+        const std::atomic_bool& cancel
+    ) override {
+        if (slot_idx == 0u || slot_idx >= kadan::kMaxAdapterSlots)
+            return false;
+        require(!cancel.load(), "h3_cuda_cancelled");
+
+        // Pack all FP16 adapter weights into one 16-byte-aligned contiguous slab.
+        auto align_halfs = [](std::size_t n) {
+            return (n + 7u) & ~std::size_t(7u);
+        };
+        std::size_t total_halfs = 0;
+        for (const auto& entry : slot.lora) {
+            if (entry.rank == 0)
+                continue;
+            total_halfs = align_halfs(total_halfs) + entry.a_fp16.size();
+            total_halfs = align_halfs(total_halfs) + entry.b_fp16.size();
+        }
+        for (const auto& fl : slot.residual_ffn) {
+            if (fl.hidden_dim == 0)
+                continue;
+            total_halfs = align_halfs(total_halfs) + fl.w_gate_fp16.size();
+            total_halfs = align_halfs(total_halfs) + fl.w_up_fp16.size();
+            total_halfs = align_halfs(total_halfs) + fl.w_down_fp16.size();
+        }
+        total_halfs = align_halfs(total_halfs);
+
+        std::vector<std::uint16_t> packed(total_halfs, std::uint16_t(0));
+
+        struct Offsets {
+            std::size_t a_off = 0, b_off = 0;
+            unsigned in_dim = 0, out_dim = 0, rank = 0;
+        };
+
+        struct FfnOffsets {
+            std::size_t g_off = 0, u_off = 0, d_off = 0;
+            unsigned d_ff = 0;
+        };
+
+        std::array<Offsets, kadan::kTotalLoraTargets> lora_offs{};
+        std::array<FfnOffsets, G::n_phys> ffn_offs{};
+        std::size_t cursor = 0;
+        bool has_lora = false;
+        for (std::size_t i = 0; i < kadan::kTotalLoraTargets; ++i) {
+            const auto& entry = slot.lora[i];
+            if (entry.rank == 0)
+                continue;
+            has_lora = true;
+            cursor = align_halfs(cursor);
+            lora_offs[i].a_off = cursor;
+            std::memcpy(
+                packed.data() + cursor,
+                entry.a_fp16.data(),
+                entry.a_fp16.size() * sizeof(std::uint16_t)
+            );
+            cursor += entry.a_fp16.size();
+
+            cursor = align_halfs(cursor);
+            lora_offs[i].b_off = cursor;
+            std::memcpy(
+                packed.data() + cursor,
+                entry.b_fp16.data(),
+                entry.b_fp16.size() * sizeof(std::uint16_t)
+            );
+            cursor += entry.b_fp16.size();
+            lora_offs[i].in_dim = unsigned(entry.in);
+            lora_offs[i].out_dim = unsigned(entry.out);
+            lora_offs[i].rank = unsigned(entry.rank);
+        }
+        bool has_ffn = false;
+        for (std::size_t ip = 0; ip < G::n_phys; ++ip) {
+            const auto& fl = slot.residual_ffn[ip];
+            if (fl.hidden_dim == 0)
+                continue;
+            has_ffn = true;
+            cursor = align_halfs(cursor);
+            ffn_offs[ip].g_off = cursor;
+            std::memcpy(
+                packed.data() + cursor,
+                fl.w_gate_fp16.data(),
+                fl.w_gate_fp16.size() * sizeof(std::uint16_t)
+            );
+            cursor += fl.w_gate_fp16.size();
+
+            cursor = align_halfs(cursor);
+            ffn_offs[ip].u_off = cursor;
+            std::memcpy(
+                packed.data() + cursor,
+                fl.w_up_fp16.data(),
+                fl.w_up_fp16.size() * sizeof(std::uint16_t)
+            );
+            cursor += fl.w_up_fp16.size();
+
+            cursor = align_halfs(cursor);
+            ffn_offs[ip].d_off = cursor;
+            std::memcpy(
+                packed.data() + cursor,
+                fl.w_down_fp16.data(),
+                fl.w_down_fp16.size() * sizeof(std::uint16_t)
+            );
+            cursor += fl.w_down_fp16.size();
+            ffn_offs[ip].d_ff = unsigned(fl.hidden_dim);
+        }
+
+        bool mounted = false;
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            stop(cancel, failed);
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            auto* tbl_rec = ensure_adapter_table(arena);
+            if (!tbl_rec || !tbl_rec->data)
+                return;
+
+            const std::uint64_t skey = kInklingAdapterSlotKeyBase + slot_idx;
+            const std::size_t need_floats = std::max<std::size_t>(
+                (total_halfs * sizeof(std::uint16_t) + 3u) / 4u, 1u
+            );
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            arena.sync_inkling_stream();
+
+            auto* slab = arena.recurrent_state(skey, need_floats, false);
+            if (!slab)
+                slab = arena.recurrent_state(skey, need_floats, true);
+            if (!slab || !slab->data)
+                return;
+
+            if (total_halfs > 0) {
+                checked(cudaMemcpyAsync(
+                    slab->data,
+                    packed.data(),
+                    total_halfs * sizeof(std::uint16_t),
+                    cudaMemcpyHostToDevice,
+                    stream
+                ));
+            }
+
+            const auto* base_half = reinterpret_cast<const __half*>(slab->data);
+            DeviceAdapterSlotTable st{};
+            st.has_lora = has_lora ? 1u : 0u;
+            st.has_ffn = has_ffn ? 1u : 0u;
+            for (std::size_t i = 0; i < kadan::kTotalLoraTargets; ++i) {
+                if (lora_offs[i].rank == 0u)
+                    continue;
+                st.lora[i] = DeviceLoraTarget{
+                    base_half + lora_offs[i].a_off,
+                    base_half + lora_offs[i].b_off,
+                    lora_offs[i].in_dim,
+                    lora_offs[i].out_dim,
+                    lora_offs[i].rank,
+                    0u
+                };
+            }
+            for (std::size_t ip = 0; ip < G::n_phys; ++ip) {
+                if (ffn_offs[ip].d_ff == 0u)
+                    continue;
+                st.ffn[ip] = DeviceResidualFfnLayer{
+                    base_half + ffn_offs[ip].g_off,
+                    base_half + ffn_offs[ip].u_off,
+                    base_half + ffn_offs[ip].d_off,
+                    ffn_offs[ip].d_ff,
+                    0u
+                };
+            }
+            host_adapter_table_.slots[slot_idx] = st;
+            checked(cudaMemcpyAsync(
+                tbl_rec->data,
+                &host_adapter_table_,
+                sizeof(DeviceAdapterTable),
+                cudaMemcpyHostToDevice,
+                stream
+            ));
+            checked(cudaStreamSynchronize(stream));
+            d_adapter_table_ =
+                reinterpret_cast<const DeviceAdapterTable*>(tbl_rec->data);
+            mounted = true;
+        });
+        return mounted;
+    }
+
+    void select_adapter_slot(
+        unsigned slot_idx, float lora_scale, float ffn_scale, std::uint64_t cache_tag_id
+    ) override {
+        if (slot_idx == 0u || slot_idx >= kadan::kMaxAdapterSlots) {
+            active_adapter_slot_idx_ = 0u;
+            active_lora_scale_ = 0.0f;
+            active_ffn_scale_ = 0.0f;
+        } else {
+            const auto& st = host_adapter_table_.slots[slot_idx];
+            active_adapter_slot_idx_ = slot_idx;
+            active_lora_scale_ = st.has_lora ? lora_scale : 0.0f;
+            active_ffn_scale_ = st.has_ffn ? ffn_scale : 0.0f;
+        }
+        active_cache_tag_id_ = cache_tag_id;
+    }
+
+    void clear_adapter_slots() override {
+        active_adapter_slot_idx_ = 0u;
+        active_lora_scale_ = 0.0f;
+        active_ffn_scale_ = 0.0f;
+        host_adapter_table_ = {};
+        std::atomic_bool no_cancel{false};
+        run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            arena.sync_inkling_stream();
+            for (unsigned s = 1u; s < kadan::kMaxAdapterSlots; ++s) {
+                const std::uint64_t skey = kInklingAdapterSlotKeyBase + s;
+                if (auto it = arena.recurrent.find(skey); it != arena.recurrent.end()) {
+                    arena.release_recurrent(it->second);
+                    arena.recurrent.erase(it);
+                }
+            }
+            if (auto it = arena.recurrent.find(kInklingAdapterTableKey);
+                it != arena.recurrent.end() && it->second.data) {
+                checked(cudaMemset(it->second.data, 0, sizeof(DeviceAdapterTable)));
+            }
+        });
     }
 
     bool swap_variant(
@@ -5016,6 +5535,12 @@ public:
             }
 
             active_variant_id_ = target_variant_id;
+            active_cache_tag_id_ = kadan::hash_adapter_cache_tag(
+                target_variant_id == 1u ? "abliterated" : "base"
+            );
+            active_adapter_slot_idx_ = 0u;
+            active_lora_scale_ = 0.0f;
+            active_ffn_scale_ = 0.0f;
             swapped = true;
         });
         return swapped;
@@ -5507,6 +6032,9 @@ public:
 
         StepParams hp{};
         hp.position = unsigned(position);
+        hp.active_slot = active_adapter_slot_idx_;
+        hp.lora_scale = active_lora_scale_;
+        hp.ffn_scale = active_ffn_scale_;
         if (sample_params && sample_params->stochastic) {
             hp.sample_mode = 1u;
             hp.inv_temp = sample_params->inv_temp;
@@ -5526,11 +6054,13 @@ public:
                 return;
             const bool had_conv = arena.recurrent.count(kInklingConvKey) != 0;
             const bool had_step = arena.recurrent.count(kInklingStepKey) != 0;
+            const bool had_adp = arena.recurrent.count(kInklingAdapterTableKey) != 0;
             auto* conv_rec = ensure_conv_state(arena);
             auto* step_rec = ensure_step_params(arena);
-            if (!conv_rec || !step_rec)
+            auto* adp_rec = ensure_adapter_table(arena);
+            if (!conv_rec || !step_rec || !adp_rec)
                 return;
-            if (!had_conv || !had_step)
+            if (!had_conv || !had_step || !had_adp)
                 legacy_dirty = true;
 
             // Ensure all 48 Q8_0 KV mirrors have capacity for position + rows.
@@ -5956,6 +6486,8 @@ public:
             bool legacy_dirty = false;
             if (!ensure_weights_and_params(ws, cancel, failed, &legacy_dirty))
                 return;
+            if (!ensure_adapter_table(arena))
+                return;
             const auto dry = ScratchViews::plan(
                 std::max<std::size_t>(max_chunk, 1),
                 arena,
@@ -6197,12 +6729,18 @@ private:
     struct GpuBoundaryMeta {
         bool valid = false;
         std::size_t tokens = 0;
-        std::uint32_t variant_id = 0;
+        std::uint64_t cache_tag_id = 0;
     };
 
     StateRunner run_on_state_;
     kadan::InklingGpuModelDesc desc_;
     std::uint32_t active_variant_id_ = 0;
+    std::uint64_t active_cache_tag_id_ = 0;
+    DeviceAdapterTable host_adapter_table_{};
+    const DeviceAdapterTable* d_adapter_table_ = nullptr;
+    unsigned active_adapter_slot_idx_ = 0;
+    float active_lora_scale_ = 0.0f;
+    float active_ffn_scale_ = 0.0f;
     bool hybrid_mode_ = false;
     bool alias_moe_act_ = false;
     kadan::InklingSwapTier swap_tier_ = kadan::InklingSwapTier::stream_repack;
@@ -6734,6 +7272,121 @@ private:
         return arena.recurrent_state(kInklingStepKey, floats, true);
     }
 
+    CudaDeviceOperations::Recurrent* ensure_adapter_table(CudaDeviceOperations& arena) {
+        constexpr std::size_t floats =
+            (sizeof(DeviceAdapterTable) + sizeof(float) - 1u) / sizeof(float);
+        if (auto* existing =
+                arena.recurrent_state(kInklingAdapterTableKey, floats, false)) {
+            d_adapter_table_ =
+                reinterpret_cast<const DeviceAdapterTable*>(existing->data);
+            return existing;
+        }
+        arena.invalidate_inkling_graph();
+        host_adapter_table_ = {};
+        active_adapter_slot_idx_ = 0u;
+        active_lora_scale_ = 0.0f;
+        active_ffn_scale_ = 0.0f;
+        auto* rec = arena.recurrent_state(kInklingAdapterTableKey, floats, true);
+        d_adapter_table_ =
+            rec ? reinterpret_cast<const DeviceAdapterTable*>(rec->data) : nullptr;
+        return rec;
+    }
+
+    void apply_lora_gpu(
+        const ScratchViews& sv,
+        kadan::LoraTargetKey key,
+        const float* x,
+        float* out,
+        unsigned rows,
+        const StepParams* d_step_params,
+        bool overwrite,
+        cudaStream_t stream
+    ) const {
+        if (!d_adapter_table_)
+            return;
+        if (!d_step_params
+            && (active_adapter_slot_idx_ == 0u || active_lora_scale_ == 0.0f))
+            return;
+        const unsigned tid = unsigned(kadan::lora_target_index(key));
+        const auto dims = kadan::lora_target_dims(key);
+        inkling_lora_a_kernel<<<
+            dim3(unsigned(kadan::kMaxStackedLoraRank / 4u), rows),
+            128,
+            0,
+            stream>>>(
+            d_adapter_table_,
+            d_step_params,
+            active_adapter_slot_idx_,
+            active_lora_scale_,
+            tid,
+            x,
+            sv.adapter_mid
+        );
+        checked(cudaGetLastError());
+        inkling_lora_b_kernel<<<
+            dim3((unsigned(dims.out) + 3u) / 4u, rows),
+            128,
+            0,
+            stream>>>(
+            d_adapter_table_,
+            d_step_params,
+            active_adapter_slot_idx_,
+            active_lora_scale_,
+            tid,
+            unsigned(dims.out),
+            sv.adapter_mid,
+            out,
+            overwrite
+        );
+        checked(cudaGetLastError());
+    }
+
+    void apply_residual_ffn_gpu(
+        const ScratchViews& sv,
+        std::size_t ip,
+        const float* x,
+        float* out,
+        unsigned rows,
+        const StepParams* d_step_params,
+        bool overwrite,
+        cudaStream_t stream
+    ) const {
+        if (!d_adapter_table_)
+            return;
+        if (!d_step_params
+            && (active_adapter_slot_idx_ == 0u || active_ffn_scale_ == 0.0f))
+            return;
+        inkling_residual_ffn_gate_up_kernel<<<
+            dim3(unsigned(kadan::kMaxResidualFfnDim / 4u), rows),
+            128,
+            0,
+            stream>>>(
+            d_adapter_table_,
+            d_step_params,
+            active_adapter_slot_idx_,
+            active_ffn_scale_,
+            unsigned(ip),
+            x,
+            sv.adapter_mid
+        );
+        checked(cudaGetLastError());
+        inkling_residual_ffn_down_kernel<<<
+            dim3((unsigned(G::n_embd) + 3u) / 4u, rows),
+            128,
+            0,
+            stream>>>(
+            d_adapter_table_,
+            d_step_params,
+            active_adapter_slot_idx_,
+            active_ffn_scale_,
+            unsigned(ip),
+            sv.adapter_mid,
+            out,
+            overwrite
+        );
+        checked(cudaGetLastError());
+    }
+
     // Projects `x_f32` ([rows, m.in]) -> `out` ([rows, m.out]).
     // When rows >= 16:
     //   - IQ4_NL / Q8_0: INT8 Tensor Core mma.sync directly from packed SoA weights
@@ -6793,16 +7446,22 @@ private:
         const float* const* messages,  // [count]
         const float* const* norm_w,    // [count]
         const LoopLayerGpu& loop,
+        std::size_t ip,
         std::size_t ctrl_base,
         std::size_t count,
         unsigned rows,
+        const StepParams* d_step_params,
         cudaStream_t stream,
         Q8Block* const* dst_q8 = nullptr
     ) const {
         if (rows == 1u) {
             CtrlDecodeArgs args{};
             args.gate_buf = sv.ctrl_gate;
+            args.cat_out = sv.adapter_ctrl_cat;
+            args.step_params = d_step_params;
             args.count = unsigned(count);
+            args.lora_active_override =
+                (active_adapter_slot_idx_ != 0u && active_lora_scale_ != 0.0f);
             float* blended_ptrs[3] = {sv.ctrl_cat, sv.ctrl_cat + G::n_embd, sv.ctrl_g};
             for (std::size_t k = 0; k < count; ++k) {
                 const auto& m_down = loop.ctrl_down[ctrl_base + k];
@@ -6826,6 +7485,8 @@ private:
                 args.forget_sc[k] = m_forget.scales;
                 args.forget_rb[k] = m_forget.qs_row_bytes;
                 args.forget_kind[k] = int(m_forget.kind);
+                args.delta_gain[k] = sv.adapter_delta + k * G::n_embd;
+                args.delta_forget[k] = sv.adapter_delta + (3u + k) * G::n_embd;
             }
             if (args.down_kind[0] == kWKindF32) {
                 inkling_ctrl_down_decode_kernel<true>
@@ -6841,6 +7502,51 @@ private:
                        stream>>>(args);
             }
             checked(cudaGetLastError());
+            for (std::size_t k = 0; k < count; ++k) {
+                const auto ctrl_idx = static_cast<std::uint8_t>(ctrl_base + k);
+                apply_lora_gpu(
+                    sv,
+                    kadan::LoraTargetKey{
+                        static_cast<std::uint8_t>(ip),
+                        ctrl_idx,
+                        kadan::LoraTargetKind::loop_ctrl_down
+                    },
+                    sv.adapter_ctrl_cat + k * (2 * G::n_embd),
+                    sv.ctrl_gate + k * G::loop_gate_rank,
+                    1u,
+                    d_step_params,
+                    false,
+                    stream
+                );
+                apply_lora_gpu(
+                    sv,
+                    kadan::LoraTargetKey{
+                        static_cast<std::uint8_t>(ip),
+                        ctrl_idx,
+                        kadan::LoraTargetKind::loop_ctrl_gain
+                    },
+                    sv.ctrl_gate + k * G::loop_gate_rank,
+                    sv.adapter_delta + k * G::n_embd,
+                    1u,
+                    d_step_params,
+                    true,
+                    stream
+                );
+                apply_lora_gpu(
+                    sv,
+                    kadan::LoraTargetKey{
+                        static_cast<std::uint8_t>(ip),
+                        ctrl_idx,
+                        kadan::LoraTargetKind::loop_ctrl_forget
+                    },
+                    sv.ctrl_gate + k * G::loop_gate_rank,
+                    sv.adapter_delta + (3u + k) * G::n_embd,
+                    1u,
+                    d_step_params,
+                    true,
+                    stream
+                );
+            }
             inkling_ctrl_up_blend_decode_kernel<<<
                 dim3(unsigned(G::n_embd) / 4u, unsigned(count)),
                 128,
@@ -6852,6 +7558,7 @@ private:
             return;
         }
         for (std::size_t k = 0; k < count; ++k) {
+            const auto ctrl_idx = static_cast<std::uint8_t>(ctrl_base + k);
             inkling_ctrl_pack_kernel<<<rows, 256, 0, stream>>>(
                 src_targets[k], messages[k], sv.ctrl_cat
             );
@@ -6866,6 +7573,20 @@ private:
             project_matrix(
                 blas, m_down, sv.ctrl_cat, sv.x_q8, sv.ctrl_gate, rows, stream
             );
+            apply_lora_gpu(
+                sv,
+                kadan::LoraTargetKey{
+                    static_cast<std::uint8_t>(ip),
+                    ctrl_idx,
+                    kadan::LoraTargetKind::loop_ctrl_down
+                },
+                sv.ctrl_cat,
+                sv.ctrl_gate,
+                rows,
+                nullptr,
+                false,
+                stream
+            );
 
             const auto& m_gain = loop.ctrl_gain[ctrl_base + k];
             const auto& m_forget = loop.ctrl_forget[ctrl_base + k];
@@ -6877,8 +7598,36 @@ private:
             project_matrix(
                 blas, m_gain, sv.ctrl_gate, sv.x_q8, sv.ctrl_g, rows, stream
             );
+            apply_lora_gpu(
+                sv,
+                kadan::LoraTargetKey{
+                    static_cast<std::uint8_t>(ip),
+                    ctrl_idx,
+                    kadan::LoraTargetKind::loop_ctrl_gain
+                },
+                sv.ctrl_gate,
+                sv.ctrl_g,
+                rows,
+                nullptr,
+                false,
+                stream
+            );
             project_matrix(
                 blas, m_forget, sv.ctrl_gate, sv.x_q8, sv.ctrl_f, rows, stream
+            );
+            apply_lora_gpu(
+                sv,
+                kadan::LoraTargetKey{
+                    static_cast<std::uint8_t>(ip),
+                    ctrl_idx,
+                    kadan::LoraTargetKind::loop_ctrl_forget
+                },
+                sv.ctrl_gate,
+                sv.ctrl_f,
+                rows,
+                nullptr,
+                false,
+                stream
             );
 
             inkling_ctrl_blend_norm_kernel<<<rows, 256, 0, stream>>>(
@@ -7584,6 +8333,9 @@ private:
         const auto& l = gpu_layers_[ip];
         float* slot_conv = conv_base + slot * (G::n_conv_hist * G::n_conv_channels);
         if (phase == LayerPhase::PostMoe) {
+            apply_residual_ffn_gpu(
+                sv, ip, sv.inputs[0], sv.inputs[1], 1u, d_step_params, false, stream
+            );
             const float post_conv_scale = 1.0f / std::sqrt(5.0f);
             float* cstate =
                 slot_conv + (2 * G::n_embd_k_gqa + G::n_embd) * G::n_conv_hist;
@@ -7685,9 +8437,11 @@ private:
                         msgs,
                         nws,
                         *loop,
+                        ip,
                         0,
                         3,
                         rows,
+                        d_step_params,
                         stream,
                         q8_dsts
                     );
@@ -7714,9 +8468,11 @@ private:
                             m1,
                             n1,
                             *loop,
+                            ip,
                             ctrl_idx,
                             1,
                             rows,
+                            d_step_params,
                             stream
                         );
                     }
@@ -7742,9 +8498,11 @@ private:
                     msgs,
                     nws,
                     *loop,
+                    ip,
                     0,
                     3,
                     rows,
+                    d_step_params,
                     stream,
                     rows == 1u ? q8_dsts : nullptr
                 );
@@ -7847,6 +8605,57 @@ private:
                     );
             }
         }
+
+        // Stacked FP16 LoRA deltas on dense non-expert attention projections
+        // (Q, K, V, gate). Zero-recapture CUDA Graph safe (early exit when scale == 0).
+        apply_lora_gpu(
+            sv,
+            kadan::LoraTargetKey{
+                static_cast<std::uint8_t>(ip), 0u, kadan::LoraTargetKind::attn_q
+            },
+            in_q,
+            sv.q,
+            rows,
+            d_step_params,
+            false,
+            stream
+        );
+        apply_lora_gpu(
+            sv,
+            kadan::LoraTargetKey{
+                static_cast<std::uint8_t>(ip), 0u, kadan::LoraTargetKind::attn_k
+            },
+            in_k,
+            sv.k_raw,
+            rows,
+            d_step_params,
+            false,
+            stream
+        );
+        apply_lora_gpu(
+            sv,
+            kadan::LoraTargetKey{
+                static_cast<std::uint8_t>(ip), 0u, kadan::LoraTargetKind::attn_v
+            },
+            in_v,
+            sv.v_raw,
+            rows,
+            d_step_params,
+            false,
+            stream
+        );
+        apply_lora_gpu(
+            sv,
+            kadan::LoraTargetKey{
+                static_cast<std::uint8_t>(ip), 0u, kadan::LoraTargetKind::attn_gate
+            },
+            in_q,
+            sv.gate,
+            rows,
+            d_step_params,
+            false,
+            stream
+        );
 
         // 3 & 4. K/V causal short convolutions + Q/K/R clip + V head RMSNorm + tau +
         // Q8_0 KV mirror store (fused into ONE launch for rows == 1!).
@@ -8095,7 +8904,21 @@ private:
                 block_push_dst = blocks[n_blocks];
                 ++n_blocks;
             }
+            apply_lora_gpu(
+                sv,
+                kadan::LoraTargetKey{
+                    static_cast<std::uint8_t>(ip), 0u, kadan::LoraTargetKind::attn_o
+                },
+                sv.attn_out,
+                sv.adapter_delta,
+                1u,
+                d_step_params,
+                true,
+                stream
+            );
             float* attn_cstate = slot_conv + (2 * G::n_embd_k_gqa) * G::n_conv_hist;
+            const bool lora_on =
+                (active_adapter_slot_idx_ != 0u && active_lora_scale_ != 0.0f);
             auto launch_wo_fused = [&](auto kind_tag) {
                 constexpr int K = decltype(kind_tag)::value;
                 inkling_wo_postconv_decode_kernel<K>
@@ -8113,7 +8936,10 @@ private:
                         cur_in,
                         block_push_dst,
                         ffn_inp,
-                        post_conv_scale
+                        post_conv_scale,
+                        sv.adapter_delta,
+                        d_step_params,
+                        lora_on
                     );
                 checked(cudaGetLastError());
             };
@@ -8131,6 +8957,18 @@ private:
             }
             project_matrix(
                 arena.blas, l.wo, sv.attn_out, sv.x_q8, sv.inputs[0], rows, stream
+            );
+            apply_lora_gpu(
+                sv,
+                kadan::LoraTargetKey{
+                    static_cast<std::uint8_t>(ip), 0u, kadan::LoraTargetKind::attn_o
+                },
+                sv.attn_out,
+                sv.inputs[0],
+                rows,
+                nullptr,
+                false,
+                stream
             );
             if (ip % G::n_block_size == 0) {
                 checked(cudaMemcpyAsync(
@@ -8195,9 +9033,11 @@ private:
                     m1,
                     n1,
                     *loop,
+                    ip,
                     3,
                     1,
                     rows,
+                    d_step_params,
                     stream,
                     rows == 1u ? q1 : nullptr
                 );
@@ -8274,8 +9114,13 @@ private:
             else
                 launch_gu(std::integral_constant<int, kWKindIQ4_NL>{});
 
+            apply_residual_ffn_gpu(
+                sv, ip, ffn_h, sv.adapter_delta, 1u, d_step_params, true, stream
+            );
             float* ffn_cstate =
                 slot_conv + (2 * G::n_embd_k_gqa + G::n_embd) * G::n_conv_hist;
+            const bool ffn_on =
+                (active_adapter_slot_idx_ != 0u && active_ffn_scale_ != 0.0f);
             auto launch_dn = [&](auto kind_tag) {
                 constexpr int K = decltype(kind_tag)::value;
                 inkling_moe_decode_down_reduce_kernel<K, false>
@@ -8294,7 +9139,10 @@ private:
                         l.ffn_post_conv[3],
                         ffn_cstate,
                         ffn_inp,
-                        post_conv_scale
+                        post_conv_scale,
+                        sv.adapter_delta,
+                        d_step_params,
+                        ffn_on
                     );
                 checked(cudaGetLastError());
             };
@@ -8367,7 +9215,11 @@ private:
             checked(cudaGetLastError());
         }
 
-        // 9. ffn_post_conv + fused residual add with ffn_inp -> cur_in
+        // 9. Optional GPU-resident Shared Residual FFN ("129th Expert") +
+        // ffn_post_conv + fused residual add with ffn_inp -> cur_in
+        apply_residual_ffn_gpu(
+            sv, ip, ffn_h, moe_out, rows, d_step_params, false, stream
+        );
         run_conv(
             moe_out,
             l.ffn_post_conv,

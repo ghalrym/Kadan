@@ -9,6 +9,7 @@
 #include "gguf_model.hpp"
 #include "inkling2_vision.hpp"
 #include "kadan/gguf_text.hpp"
+#include "kadan/inkling_adapter.hpp"
 #include "kadan/inkling_variant.hpp"
 #include "kadan/text_prefix.hpp"
 
@@ -113,6 +114,9 @@ Plan plan(const char* root, std::size_t context, const std::atomic_bool* cancel)
 struct Engine::Impl {
     std::string root_dir;
     std::string active_variant;
+    std::string active_cognitive_adapter_id;
+    std::string active_domain_adapter_id;
+    std::string active_cache_tag;
     Plan p;
     WorkerCompute execution;
     Handle memory = 0;
@@ -136,15 +140,16 @@ struct Engine::Impl {
         std::span<const unsigned> entry_tokens,
         std::span<const ImageTag> entry_images,
         bool save_gpu_boundary = false,
-        std::string_view entry_variant = {}
+        std::string_view entry_cache_tag = {}
     ) {
         if (!tokens || entry_tokens.size() != tokens || !pool.budget_bytes())
             return;
-        const std::string_view variant =
-            entry_variant.empty() ? std::string_view(active_variant) : entry_variant;
+        const std::string_view cache_tag = entry_cache_tag.empty()
+                                               ? std::string_view(active_cache_tag)
+                                               : entry_cache_tag;
         if (save_gpu_boundary)
             model->save_gpu_boundary(
-                is_static ? 0u : 1u, tokens, inkling_variant_numeric_id(variant)
+                is_static ? 0u : 1u, tokens, hash_adapter_cache_tag(cache_tag)
             );
         auto compacted = model->snapshot_state(tokens, p.context);
         pool.save(
@@ -153,7 +158,7 @@ struct Engine::Impl {
             entry_tokens,
             entry_images,
             std::move(compacted),
-            variant
+            cache_tag
         );
     }
 
@@ -191,7 +196,8 @@ struct Engine::Impl {
         std::string initial_variant
     )
         : root_dir(root ? root : ""), active_variant(std::move(initial_variant)),
-          p(selected), execution(compute_plan, Workload::llm, std::move(owner)),
+          active_cache_tag(format_adapter_cache_tag(active_variant)), p(selected),
+          execution(compute_plan, Workload::llm, std::move(owner)),
           cancel(cancel_flag) {
         need(bool(execution.compute), "gguf_text_cuda_required");
         memory = execution.resources->reserve(
@@ -222,6 +228,17 @@ struct Engine::Impl {
                 p.context,
                 inkling_variant_numeric_id(active_variant)
             );
+            {
+                std::atomic_bool no_cancel{false};
+                model->set_active_adapters(
+                    0u,
+                    nullptr,
+                    0.0f,
+                    0.0f,
+                    hash_adapter_cache_tag(active_cache_tag),
+                    cancel ? *cancel : no_cancel
+                );
+            }
             // KV mirrors stay out of the weight bank's reservation; hybrid mode
             // skips GPU boundary snapshots so constrained GPUs keep that VRAM
             // available for routed experts.
@@ -354,6 +371,9 @@ bool Engine::switch_variant(
     m.poisoned = false;
     m.save_static = false;
     m.active_variant = std::string(target_variant);
+    m.active_cognitive_adapter_id.clear();
+    m.active_domain_adapter_id.clear();
+    m.active_cache_tag = format_adapter_cache_tag(m.active_variant);
     m.root_dir = target_root;
     m.last_weight_swap_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - started
@@ -364,6 +384,60 @@ bool Engine::switch_variant(
 
 std::string_view Engine::active_variant() const {
     return impl_->active_variant;
+}
+
+std::string_view Engine::active_cache_tag() const {
+    return impl_->active_cache_tag;
+}
+
+bool Engine::configure_adapters(
+    unsigned slot_idx,
+    const StackedAdapterSlot* slot,
+    float lora_scale,
+    float ffn_scale,
+    std::string_view cognitive_adapter_id,
+    std::string_view domain_adapter_id,
+    const std::atomic_bool& cancel
+) {
+    auto& m = *impl_;
+    need(!m.active, "gguf_text_request_state");
+    const std::string next_tag = format_adapter_cache_tag(
+        m.active_variant, cognitive_adapter_id, domain_adapter_id
+    );
+    const std::uint64_t next_tag_hash = hash_adapter_cache_tag(next_tag);
+
+    if (next_tag != m.active_cache_tag && !m.poisoned && m.prefix.stored() > 0
+        && !m.prefix.conversation().empty() && m.prefix.stored() == m.tokens) {
+        m.save_pool_entry(
+            m.prefix.conversation(),
+            false,
+            m.prefix.committed(),
+            m.live_images,
+            false,
+            m.prefix.variant()
+        );
+    }
+    const bool ok = m.model->set_active_adapters(
+        slot_idx, slot, lora_scale, ffn_scale, next_tag_hash, cancel
+    );
+    if (!ok)
+        return false;
+    if (next_tag != m.active_cache_tag) {
+        m.prefix.clear();
+        m.live_images.clear();
+        m.pending_images.clear();
+        m.static_tokens.clear();
+        m.retained_state.clear();
+        m.tokens = 0;
+        m.boundary = 0;
+        m.static_boundary = 0;
+        m.poisoned = false;
+        m.save_static = false;
+    }
+    m.active_cognitive_adapter_id = std::string(cognitive_adapter_id);
+    m.active_domain_adapter_id = std::string(domain_adapter_id);
+    m.active_cache_tag = next_tag;
+    return true;
 }
 
 double Engine::last_weight_swap_ms() const {
@@ -424,7 +498,7 @@ std::size_t Engine::begin_request(
     }
 
     const auto live_stored = m.prefix.stored();
-    const bool live_variant_ok = m.prefix.variant() == m.active_variant;
+    const bool live_variant_ok = m.prefix.variant() == m.active_cache_tag;
     const bool live_images_ok =
         !live_stored || images_match_prefix(m.live_images, prompt_images, live_stored);
     const bool will_live_hit =
@@ -443,7 +517,7 @@ std::size_t Engine::begin_request(
     if (!will_live_hit && !m.poisoned && reuse_prefix && live_stored > 0
         && live_stored == m.tokens && live_variant_ok) {
         if (const auto* entry = m.pool.find_best(
-                prompt, conversation, prompt_images, m.active_variant
+                prompt, conversation, prompt_images, m.active_cache_tag
             )) {
             const std::size_t n = entry->tokens.size();
             if (n > 0 && n <= live_stored
@@ -484,7 +558,7 @@ std::size_t Engine::begin_request(
     }
 
     const auto reused =
-        m.prefix.begin(prompt, conversation, reuse_prefix, m.active_variant);
+        m.prefix.begin(prompt, conversation, reuse_prefix, m.active_cache_tag);
     need(!reused || reused == m.tokens, "gguf_text_prefix_position");
     m.pending_images.assign(prompt_images.begin(), prompt_images.end());
     m.save_static = reuse_prefix;
@@ -499,7 +573,7 @@ std::size_t Engine::begin_request(
             if (m.model->try_rewind_gpu_boundary(
                     gpu_rewind_static ? 0u : 1u,
                     gpu_rewind_len,
-                    inkling_variant_numeric_id(m.active_variant)
+                    hash_adapter_cache_tag(m.active_cache_tag)
                 )) {
                 m.tokens = gpu_rewind_len;
                 m.poisoned = false;
@@ -525,7 +599,7 @@ std::size_t Engine::begin_request(
             // Released mirrors re-upload the restored keys on first attention.
             if (reuse_prefix) {
                 if (const auto* entry = m.pool.find_best(
-                        prompt, conversation, prompt_images, m.active_variant
+                        prompt, conversation, prompt_images, m.active_cache_tag
                     )) {
                     try {
                         m.restore_pool_entry(*entry);
@@ -605,7 +679,7 @@ std::unique_ptr<PrefixSnapshot> Engine::take_prefix() {
     saved->weights.reserve(gguf.tensor_count());
     for (std::size_t i = 0; i < gguf.tensor_count(); ++i)
         saved->weights.push_back(m.weights->tensor_identity(gguf.tensor_at(i).name));
-    saved->variant = m.active_variant;
+    saved->variant = m.active_cache_tag;
     saved->context = m.p.context;
     saved->state = m.model->take_state();
     saved->prefix = std::move(m.prefix);
@@ -619,8 +693,8 @@ std::unique_ptr<PrefixSnapshot> Engine::take_prefix() {
 bool Engine::restore_prefix(std::unique_ptr<PrefixSnapshot> saved) {
     auto& m = *impl_;
     const auto& gguf = m.weights->gguf();
-    if (!saved || saved->context != m.p.context || saved->variant != m.active_variant
-        || saved->prefix.variant() != m.active_variant
+    if (!saved || saved->context != m.p.context || saved->variant != m.active_cache_tag
+        || saved->prefix.variant() != m.active_cache_tag
         || saved->weights.size() != gguf.tensor_count())
         return false;
     m.weights->check_unchanged();

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 
+#include "kadan/inkling_adapter.hpp"
 #include "kadan/inkling_variant.hpp"
 #include "kadan/preparation.hpp"
 
@@ -105,6 +106,40 @@ InferenceRequest parse_request(const Json& envelope) {
                 422
             );
         }
+        input.task_class = optional<std::string>(body, "task_class");
+        if (input.task_class) {
+            preparation_check(
+                parse_adapter_task_class(*input.task_class).has_value(),
+                "task_class must be 'persona_chat', 'harness', 'web_search', or "
+                "'judge_eval'.",
+                422
+            );
+        }
+        input.adapter_slot = optional<std::string>(body, "adapter_slot");
+        if (input.adapter_slot) {
+            preparation_check(
+                parse_adapter_slot_mode(*input.adapter_slot).has_value(),
+                "adapter_slot must be 'off', 'active', or 'candidate'.",
+                422
+            );
+        }
+        input.cognitive_adapter_id =
+            optional<std::string>(body, "cognitive_adapter_id");
+        input.cognitive_adapter_path =
+            optional<std::string>(body, "cognitive_adapter_path");
+        input.domain_adapter_id = optional<std::string>(body, "domain_adapter_id");
+        input.domain_adapter_path = optional<std::string>(body, "domain_adapter_path");
+        input.domain_adapter_domain =
+            optional<std::string>(body, "domain_adapter_domain");
+        if (input.domain_adapter_domain) {
+            const auto dom = parse_adapter_domain(*input.domain_adapter_domain);
+            preparation_check(
+                dom.has_value() && *dom != AdapterDomain::cognitive,
+                "domain_adapter_domain must be 'chat' or 'harness'.",
+                422
+            );
+        }
+        input.web_search_mode = body.value("web_search_mode", false);
         input.conversation_id = optional<std::string>(body, "conversation_id");
         input.reuse_prefix = body.value("reuse_prefix", true);
         input.stream = body.value("stream", false);
@@ -362,6 +397,40 @@ InferenceRequest parse_request(const Json& envelope) {
                 422
             );
         }
+        input.task_class = optional<std::string>(body, "task_class");
+        if (input.task_class) {
+            preparation_check(
+                parse_adapter_task_class(*input.task_class).has_value(),
+                "task_class must be 'persona_chat', 'harness', 'web_search', or "
+                "'judge_eval'.",
+                422
+            );
+        }
+        input.adapter_slot = optional<std::string>(body, "adapter_slot");
+        if (input.adapter_slot) {
+            preparation_check(
+                parse_adapter_slot_mode(*input.adapter_slot).has_value(),
+                "adapter_slot must be 'off', 'active', or 'candidate'.",
+                422
+            );
+        }
+        input.cognitive_adapter_id =
+            optional<std::string>(body, "cognitive_adapter_id");
+        input.cognitive_adapter_path =
+            optional<std::string>(body, "cognitive_adapter_path");
+        input.domain_adapter_id = optional<std::string>(body, "domain_adapter_id");
+        input.domain_adapter_path = optional<std::string>(body, "domain_adapter_path");
+        input.domain_adapter_domain =
+            optional<std::string>(body, "domain_adapter_domain");
+        if (input.domain_adapter_domain) {
+            const auto dom = parse_adapter_domain(*input.domain_adapter_domain);
+            preparation_check(
+                dom.has_value() && *dom != AdapterDomain::cognitive,
+                "domain_adapter_domain must be 'chat' or 'harness'.",
+                422
+            );
+        }
+        input.web_search_mode = body.value("web_search_mode", false);
         preparation_check(
             body.contains("state") && body.at("state").is_string(),
             "Decisions require state to be a valid string.",

@@ -14,6 +14,8 @@
 #include "kadan/weight_identity.hpp"
 
 namespace kadan {
+struct StackedAdapterSlot;
+
 // Compile-time geometry of Inkling 2 Mini (inkling2_loop), shared between the
 // host reference model, the GPU-resident CUDA executor, and unit tests.
 struct InklingGeometry {
@@ -127,6 +129,7 @@ struct InklingGpuModelDesc {
     std::size_t total_matrix_bytes = 0;
     std::size_t non_expert_bytes = 0;
     std::uint32_t initial_variant_id = 0;
+    std::uint64_t initial_cache_tag_id = 0;
     std::span<const float> out_norm;
     std::span<const float> out_res_query;
     InklingMatrixDesc output_weight;
@@ -418,11 +421,12 @@ public:
 
     // Copies the 40 active FP16 SWA windows and 48 F32 short-conv states on GPU
     // (D2D) into boundary slot `slot_idx` (< n_gpu_boundary_slots) at `valid_tokens`,
-    // tagged with `variant_id` so boundaries never leak across weight variants.
+    // tagged with `cache_tag_id` (combining weight_variant + cognitive_adapter_id +
+    // domain_adapter_id) so boundaries never leak across variants or adapters.
     virtual void save_boundary(
         unsigned /*slot_idx*/,
         std::size_t /*valid_tokens*/,
-        std::uint32_t /*variant_id*/,
+        std::uint64_t /*cache_tag_id*/,
         const std::atomic_bool& /*cancel*/
     ) {
     }
@@ -430,14 +434,39 @@ public:
     // Restores GPU state to `boundary_tokens` from boundary slot `slot_idx` D2D,
     // rewinding the 8 full-attention KV mirrors in place (0 bytes copied).
     // Returns false if the GPU snapshot or live full-attention mirrors are absent
-    // or belong to a different weight variant.
+    // or belong to a different variant/adapter combination.
     virtual bool restore_boundary(
         unsigned /*slot_idx*/,
         std::size_t /*boundary_tokens*/,
-        std::uint32_t /*variant_id*/,
+        std::uint64_t /*cache_tag_id*/,
         const std::atomic_bool& /*cancel*/
     ) {
         return false;
+    }
+
+    // Mounts a composed stacked FP16 LoRA + Shared Residual FFN slot on GPU into
+    // fixed slot `slot_idx` (1..kMaxAdapterSlots-1). Switching between mounted
+    // slots or bypassing (scale=0) requires zero CUDA Graph recapture.
+    virtual bool mount_adapter_slot(
+        unsigned /*slot_idx*/,
+        const StackedAdapterSlot& /*slot*/,
+        const std::atomic_bool& /*cancel*/
+    ) {
+        return false;
+    }
+
+    // Instant (<1 ms) zero-recapture switch to a mounted adapter slot or bypass
+    // (slot_idx=0 / lora_scale=0 / ffn_scale=0) and updates the active cache tag.
+    virtual void select_adapter_slot(
+        unsigned /*slot_idx*/,
+        float /*lora_scale*/,
+        float /*ffn_scale*/,
+        std::uint64_t /*cache_tag_id*/
+    ) {
+    }
+
+    // Releases all mounted GPU adapter buffers and resets active adapter state.
+    virtual void clear_adapter_slots() {
     }
 
     // Hot-swaps the differing variant tensors in place into the existing GPU
