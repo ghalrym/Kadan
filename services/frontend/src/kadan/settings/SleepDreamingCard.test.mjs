@@ -56,8 +56,14 @@ function mountCard({
   const slots = [];
   const effects = [];
   const updates = [];
+  const rollbacks = [];
+  const resets = [];
   let wakes = 0;
-  let currentSettings = { ...initialSettings };
+  let currentSettings = {
+    deep_dreaming_enabled: false,
+    only_when_idle_and_plugged_in: false,
+    ...initialSettings,
+  };
   let currentStatus = { ...initialStatus };
   let cursor = 0;
   let tree;
@@ -104,7 +110,13 @@ function mountCard({
   const modules = {
     react,
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
-    "lucide-react": { BookOpen: "BookOpen", Moon: "Moon", Sun: "Sun" },
+    "lucide-react": {
+      BookOpen: "BookOpen",
+      ChevronRight: "ChevronRight",
+      Moon: "Moon",
+      RotateCcw: "RotateCcw",
+      Sun: "Sun",
+    },
     "../dreaming": {
       ...dreamingExports,
       async getDreamingSettings() {
@@ -126,6 +138,26 @@ function mountCard({
         wakes += 1;
         currentStatus = { ...currentStatus, phase: "awake", woken_early: true };
         return { woken: true, interrupted_run_id: null, status: currentStatus };
+      },
+      async rollbackDreamingDomain(_key, domain) {
+        rollbacks.push(domain);
+        return {
+          domain,
+          previous_active_id: "old-2",
+          active_adapter_id: "old-1",
+          staging_cleared: false,
+          message: `Restored the previous saved version of ${dreamingExports.dreamDomainLabel(domain)}.`,
+        };
+      },
+      async resetDreamingHabits(_key, scope) {
+        resets.push(scope);
+        return {
+          scope,
+          cleared_domains: scope === "all" ? ["cognitive", "chat", "harness"] : [scope],
+          deactivated_count: 1,
+          cleared_staging_count: 0,
+          message: `Reset ${scope} back to the clean baseline. Your memories and conversations were kept.`,
+        };
       },
     },
     "../ProblemMessage": { default: "ProblemMessage" },
@@ -169,10 +201,13 @@ function mountCard({
     elements,
     textOf,
     updates,
+    rollbacks,
+    resets,
     get wakes() {
       return wakes;
     },
     find: (predicate) => elements().find(predicate),
+    findAll: (predicate) => elements().filter(predicate),
     switches: () => elements().filter((node) => node.type === "input" && node.props?.role === "switch"),
     timeInputs: () => elements().filter((node) => node.type === "input" && node.props?.type === "time"),
     button: (label) =>
@@ -181,10 +216,16 @@ function mountCard({
           (node.type === "button" || node.type === "Button") &&
           textOf(node).includes(label),
       ),
+    buttons: (label) =>
+      elements().filter(
+        (node) =>
+          (node.type === "button" || node.type === "Button") &&
+          textOf(node).includes(label),
+      ),
   };
 }
 
-test("opt-in switch reveals bedtime/wake-time pickers and overnight web reading toggle, then saves cleanly", async () => {
+test("opt-in switch reveals bedtime/wake-time pickers, web reading, and Deep Dreaming toggles, then saves cleanly", async () => {
   let journalOpened = false;
   const view = mountCard({ onOpenJournal: () => { journalOpened = true; } });
   await view.init();
@@ -198,10 +239,18 @@ test("opt-in switch reveals bedtime/wake-time pickers and overnight web reading 
   view.switches()[0].props.onChange({ target: { checked: true } });
   view.render();
 
-  assert.equal(view.switches().length, 2);
+  assert.equal(view.switches().length, 3);
   assert.equal(view.timeInputs().length, 2);
   assert.ok(view.textOf(view.elements()[0]).includes("Overnight web reading"));
+  assert.ok(view.textOf(view.elements()[0]).includes("Deep Dreaming — adapt overnight to how you chat and work"));
   assert.ok(view.textOf(view.elements()[0]).includes("America/New_York"));
+
+  // Enable Deep Dreaming to reveal the idle/plugged-in switch, then turn it on.
+  view.switches()[2].props.onChange({ target: { checked: true } });
+  view.render();
+  assert.equal(view.switches().length, 4);
+  assert.ok(view.textOf(view.elements()[0]).includes("Only run while computer is idle and plugged in"));
+  view.switches()[3].props.onChange({ target: { checked: true } });
 
   // Update bedtime to 22:30, wake time to 06:30, and disable web reading.
   view.timeInputs()[0].props.onChange({ target: { value: "22:30" } });
@@ -221,6 +270,8 @@ test("opt-in switch reveals bedtime/wake-time pickers and overnight web reading 
         sleep_time: "22:30",
         wake_time: "06:30",
         web_curiosity_enabled: false,
+        deep_dreaming_enabled: true,
+        only_when_idle_and_plugged_in: true,
         expected_version: 1,
       },
     ]),
@@ -309,4 +360,217 @@ test("sleeping status shows Wake up early button and calls wakeAgentEarly", asyn
 
   assert.equal(view.wakes, 1);
   assert.equal(view.button("Wake up early"), undefined);
+});
+
+test("shows plain-language Light Dreaming suitability guidance and warmup/staged progress notes", async () => {
+  const view = mountCard({
+    initialSettings: {
+      agent_key: "mi",
+      enabled: true,
+      sleep_time: "23:00",
+      wake_time: "07:00",
+      timezone: null,
+      effective_timezone: "UTC",
+      web_curiosity_enabled: true,
+      deep_dreaming_enabled: true,
+      only_when_idle_and_plugged_in: false,
+      deferred_until: null,
+      woken_early_until: null,
+      version: 2,
+      created_at: "2026-11-30T00:00:00Z",
+      updated_at: "2026-11-30T00:00:00Z",
+    },
+    initialStatus: {
+      agent_key: "mi",
+      enabled: true,
+      phase: "awake",
+      active_stage: null,
+      active_run_id: null,
+      active_run_status: null,
+      timezone: "UTC",
+      next_bedtime_at: null,
+      next_bedtime_local: null,
+      next_wake_at: null,
+      next_wake_local: null,
+      sleep_window_start: null,
+      sleep_window_end: null,
+      minutes_until_bedtime: null,
+      queued_message_count: 0,
+      deferred: false,
+      woken_early: false,
+      web_curiosity_enabled: true,
+      deep_dreaming_enabled: true,
+      suitability: {
+        supported: false,
+        tier: "unsupported",
+        recommended_residual_ffn_dim: null,
+        recommended_lora_rank: 16,
+        estimated_training_vram_bytes: 0,
+        estimated_daytime_vram_bytes: 0,
+        available_vram_bytes: null,
+        total_vram_bytes: null,
+        summary: "Light Dreaming is recommended on this computer.",
+        recommend_light_dreaming: true,
+      },
+      domains: [
+        {
+          domain: "cognitive",
+          example_count: 4,
+          minimum_required: 25,
+          ready: false,
+          has_active_adapter: false,
+          active_adapter_id: null,
+          active_promoted_at: null,
+          snapshot_count: 0,
+          needs_rebuild: false,
+          staging_status: "idle",
+          staging_completed_steps: 0,
+          staging_total_steps: 0,
+        },
+      ],
+    },
+  });
+  await view.init();
+
+  const text = view.textOf(view.elements()[0]);
+  assert.ok(text.includes("Light Dreaming is recommended on this computer."));
+  assert.ok(text.includes("Still getting to know you"));
+  assert.ok(!/lora|vram|ffn|cuda/i.test(text));
+});
+
+test("tucked-away Recovery section stays collapsed by default and supports rollback/reset across all 4 scopes with confirmation", async () => {
+  const view = mountCard({
+    initialSettings: {
+      agent_key: "mi",
+      enabled: true,
+      sleep_time: "23:00",
+      wake_time: "07:00",
+      timezone: null,
+      effective_timezone: "UTC",
+      web_curiosity_enabled: true,
+      deep_dreaming_enabled: true,
+      only_when_idle_and_plugged_in: false,
+      deferred_until: null,
+      woken_early_until: null,
+      version: 2,
+      created_at: "2026-11-30T00:00:00Z",
+      updated_at: "2026-11-30T00:00:00Z",
+    },
+    initialStatus: {
+      agent_key: "mi",
+      enabled: true,
+      phase: "awake",
+      active_stage: null,
+      active_run_id: null,
+      active_run_status: null,
+      timezone: "UTC",
+      next_bedtime_at: null,
+      next_bedtime_local: null,
+      next_wake_at: null,
+      next_wake_local: null,
+      sleep_window_start: null,
+      sleep_window_end: null,
+      minutes_until_bedtime: null,
+      queued_message_count: 0,
+      deferred: false,
+      woken_early: false,
+      web_curiosity_enabled: true,
+      deep_dreaming_enabled: true,
+      domains: [
+        {
+          domain: "cognitive",
+          example_count: 30,
+          minimum_required: 25,
+          ready: true,
+          has_active_adapter: true,
+          active_adapter_id: "c1",
+          active_promoted_at: "2026-12-01T00:00:00Z",
+          snapshot_count: 2,
+          needs_rebuild: false,
+          staging_status: "paused",
+          staging_completed_steps: 24,
+          staging_total_steps: 96,
+        },
+        {
+          domain: "chat",
+          example_count: 30,
+          minimum_required: 25,
+          ready: true,
+          has_active_adapter: true,
+          active_adapter_id: "ch1",
+          active_promoted_at: "2026-12-01T00:00:00Z",
+          snapshot_count: 2,
+          needs_rebuild: false,
+          staging_status: "idle",
+          staging_completed_steps: 0,
+          staging_total_steps: 0,
+        },
+        {
+          domain: "harness",
+          example_count: 30,
+          minimum_required: 25,
+          ready: true,
+          has_active_adapter: true,
+          active_adapter_id: "h1",
+          active_promoted_at: "2026-12-01T00:00:00Z",
+          snapshot_count: 1,
+          needs_rebuild: false,
+          staging_status: "idle",
+          staging_completed_steps: 0,
+          staging_total_steps: 0,
+        },
+      ],
+    },
+  });
+  await view.init();
+
+  // Staged multi-night progress note displays cleanly, and Recovery starts collapsed.
+  const initialText = view.textOf(view.elements()[0]);
+  assert.ok(initialText.includes("Overnight learning is in progress for Thinking & learning (25% complete)"));
+  assert.equal(view.button("Undo last update"), undefined);
+
+  // Open Recovery disclosure.
+  view.button("Recovery").props.onClick();
+  view.render();
+
+  const openText = view.textOf(view.elements()[0]);
+  assert.ok(openText.includes("Thinking & learning"));
+  assert.ok(openText.includes("Chat habits & learned topics"));
+  assert.ok(openText.includes("Coding habits & technical topics"));
+  assert.ok(openText.includes("Reset all"));
+
+  // Click Undo last update for cognitive (first rollback button) -> requires confirmation.
+  view.buttons("Undo last update")[0].props.onClick();
+  view.render();
+  assert.equal(view.rollbacks.length, 0);
+  assert.ok(view.textOf(view.elements()[0]).includes("Your saved memories and chats stay untouched."));
+
+  await view.button("Confirm").props.onClick();
+  await settle();
+  view.render();
+  assert.deepEqual(view.rollbacks, ["cognitive"]);
+
+  // Reset chat habits (second "Reset learned habits" button) -> confirm.
+  view.buttons("Reset learned habits")[1].props.onClick();
+  view.render();
+  await view.button("Confirm").props.onClick();
+  await settle();
+  view.render();
+  assert.deepEqual(view.resets, ["chat"]);
+
+  // Reset harness habits (third "Reset learned habits" button) -> confirm.
+  view.buttons("Reset learned habits")[2].props.onClick();
+  view.render();
+  await view.button("Confirm").props.onClick();
+  await settle();
+  view.render();
+  assert.deepEqual(view.resets, ["chat", "harness"]);
+
+  // Reset all -> confirm.
+  view.button("Reset all learned habits").props.onClick();
+  view.render();
+  await view.button("Confirm").props.onClick();
+  await settle();
+  view.render();
+  assert.deepEqual(view.resets, ["chat", "harness", "all"]);
 });

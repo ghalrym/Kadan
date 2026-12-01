@@ -193,8 +193,13 @@ export default function DreamJournalView({ agentKey, agentName, hostTimezone }: 
                       <Markdown>{summaryText}</Markdown>
                     </div>
 
-                    {stats.length > 0 && (
+                    {(stats.length > 0 || highlights.deepDreamingBadge) && (
                       <div className="dream-journal-stats" aria-label="Overnight highlights">
+                        {highlights.deepDreamingBadge && (
+                          <StatusPill tone={highlights.deepDreamingBadge.tone}>
+                            {highlights.deepDreamingBadge.text}
+                          </StatusPill>
+                        )}
                         {stats.map((stat) => (
                           <span key={stat} className="dream-stat-chip">
                             <Sparkles size={12} aria-hidden="true" />

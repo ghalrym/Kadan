@@ -232,3 +232,34 @@ test("DreamJournalView renders chat reflections, Work takeaways, topics read, sk
   const secondText = view.textOf(view.elements()[0]);
   assert.ok(secondText.includes("Skipped because this computer was offline or asleep during bedtime."));
 });
+
+test("DreamJournalView shows subtle Deep Dreaming badge without cluttering with recovery buttons", async () => {
+  const deepNight = {
+    id: "night-deep",
+    agent_key: "mi",
+    sleep_window_start: "2026-12-01T23:00:00Z",
+    sleep_window_end: "2026-12-02T07:00:00Z",
+    status: "completed",
+    current_stage: "rollout_gate",
+    journal_summary: "Reflected on 1 chat correction. Completed and verified an overnight learning refresh.",
+    journal_highlights: {
+      chat_reflections: 1,
+      deep_dreaming: { promoted_domain: "chat" },
+    },
+    skip_reason: null,
+    started_at: "2026-12-01T23:05:00Z",
+    finished_at: "2026-12-02T01:30:00Z",
+    created_at: "2026-12-01T23:05:00Z",
+    updated_at: "2026-12-02T01:30:00Z",
+  };
+
+  const view = mountJournal({
+    pages: [{ items: [deepNight], total: 1, has_more: false, next_cursor: null }],
+  });
+  await view.init();
+
+  const text = view.textOf(view.elements()[0]);
+  assert.ok(text.includes("Deep Dreaming updated Chat habits & learned topics"));
+  assert.ok(!text.includes("Undo last update"));
+  assert.ok(!text.includes("Reset learned habits"));
+});
