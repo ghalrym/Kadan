@@ -102,6 +102,42 @@ struct DecisionRequest {
     std::vector<text::DecisionQuestion> questions;
 };
 
+struct TrainAdapterExampleInput {
+    std::vector<ChatMessage> messages;
+    std::vector<unsigned> tokens;
+    std::vector<std::uint8_t> assistant_mask;
+    float advantage_weight = 1.0f;
+};
+
+struct TrainAdapterRequest {
+    std::optional<std::string> model, weight_variant;
+    std::string domain = "cognitive";   // "cognitive", "chat", "harness"
+    std::string adapter_kind = "lora";  // "lora", "residual_ffn", "bundle"
+    std::string adapter_id;
+    std::uint16_t lora_rank = 16;
+    float lora_alpha = 32.0f;
+    std::uint16_t residual_ffn_dim = 0;
+    float ffn_scale = 1.0f;
+    float learning_rate = 2e-4f;
+    float min_learning_rate = 2e-5f;
+    float weight_decay = 0.01f;
+    float max_grad_norm = 1.0f;
+    float loop_grad_clip_norm = 0.5f;
+    float loop_residual_scale = 0.5f;
+    float kl_beta = 0.0f;
+    std::size_t grad_accum_steps = 4;
+    std::size_t max_steps = 100;
+    std::size_t max_steps_this_slice = 25;
+    std::size_t warmup_steps = 10;
+    std::size_t max_seq_len = 2048;
+    std::uint64_t seed = 42;
+    bool resume = false;
+    std::string staging_checkpoint_path;
+    std::string staging_adapter_path;
+    std::optional<std::string> frozen_cognitive_adapter_path;
+    std::vector<TrainAdapterExampleInput> examples;
+};
+
 struct ImageRequest {
     std::string prompt, aspect = "1:1";
     std::optional<std::string> model;
@@ -147,6 +183,7 @@ struct LlmSelectionRequest {
 using TaskInput = std::variant<
     ChatRequest,
     DecisionRequest,
+    TrainAdapterRequest,
     ImageRequest,
     SpeechRequest,
     TranscriptionRequest,
