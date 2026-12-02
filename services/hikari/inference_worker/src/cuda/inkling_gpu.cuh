@@ -5305,6 +5305,7 @@ public:
     }
 
     ~InklingGpuRunner() override {
+        abort_decode_async();
         try {
             std::atomic_bool no_cancel{false};
             run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
@@ -5368,6 +5369,8 @@ public:
     }
 
     void reset() override {
+        if (async_pending_)
+            abort_decode_async();
         for (auto& b : gpu_boundaries_)
             b = {};
         std::atomic_bool no_cancel{false};
@@ -5388,6 +5391,8 @@ public:
     }
 
     void release_weights() override {
+        if (async_pending_)
+            abort_decode_async();
         for (auto& b : gpu_boundaries_)
             b = {};
         variant_cache_initialized_ = false;
@@ -6606,6 +6611,8 @@ public:
         unsigned* argmax_out = nullptr,
         const InklingGpuSampleParams* sample_params = nullptr
     ) override {
+        if (async_pending_)
+            abort_decode_async();
         require(!cancel.load(), "h3_cuda_cancelled");
         require(active_variant_id_ < 2u, "inkling_gpu_variant_corrupted");
         require(
@@ -7036,6 +7043,174 @@ public:
         return completed;
     }
 
+    bool begin_decode_async(
+        std::span<const float> input_embedding,
+        std::size_t position,
+        const std::atomic_bool& cancel,
+        const InklingGpuSampleParams* sample_params = nullptr
+    ) override {
+        if (async_pending_)
+            abort_decode_async();
+        if (hybrid_mode_ || cancel.load() || active_variant_id_ >= 2u
+            || input_embedding.size() != G::n_embd || position + 1 > desc_.context)
+            return false;
+        for (float v : input_embedding)
+            if (!std::isfinite(v))
+                return false;
+
+        StepParams hp{};
+        hp.position = unsigned(position);
+        hp.active_slot = active_adapter_slot_idx_;
+        hp.lora_scale = active_lora_scale_;
+        hp.ffn_scale = active_ffn_scale_;
+        if (sample_params && sample_params->stochastic) {
+            hp.sample_mode = 1u;
+            hp.inv_temp = sample_params->inv_temp;
+            hp.rng_seed = sample_params->rng_seed;
+        } else {
+            hp.sample_mode = 0u;
+            hp.inv_temp = 1.0f;
+            hp.rng_seed = 0ULL;
+        }
+
+        bool launched = false;
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            if (cancel.load() || failed.load())
+                return;
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            if (!d_out_norm_ || !arena.inkling_graph)
+                return;
+            auto step_it = arena.recurrent.find(kInklingStepKey);
+            if (step_it == arena.recurrent.end()
+                || arena.recurrent.find(kInklingConvKey) == arena.recurrent.end())
+                return;
+
+            std::size_t full_cap = 0;
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                auto mit = arena.mirrors.find(s);
+                if (mit == arena.mirrors.end())
+                    return;
+                const bool is_swa = G::is_swa_phys(G::slot_phys(s));
+                const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
+                const std::size_t need_pos =
+                    is_swa ? 2 * swa_win : std::min(desc_.context, position + 1);
+                if (mit->second.capacity < need_pos)
+                    return;
+                if (!is_swa)
+                    full_cap = std::max(full_cap, mit->second.capacity);
+            }
+
+            const bool lora_active =
+                (active_adapter_slot_idx_ != 0u && active_lora_scale_ != 0.0f);
+            const bool ffn_active =
+                (active_adapter_slot_idx_ != 0u && active_ffn_scale_ != 0.0f);
+            const CudaDeviceOperations::InklingGraphKey key{
+                arena.data,
+                arena.inkling_kv_gen,
+                full_cap,
+                true,
+                true,
+                false,
+                lora_active,
+                ffn_active
+            };
+            if (arena.inkling_graph_key != key)
+                return;
+
+            const auto dry =
+                ScratchViews::plan(1u, arena, false, false, alias_moe_act_);
+            if (dry.total_bytes > arena.scratch_limit)
+                return;
+            ws.ensure(dry.total_bytes);
+            if (arena.data != key.scratch)
+                return;
+            const auto sv = ScratchViews::plan(1u, arena, true, false, alias_moe_act_);
+            cudaStream_t stream = arena.ensure_inkling_stream();
+
+            for (auto& b : gpu_boundaries_) {
+                if (b.valid && b.tokens > position)
+                    b = {};
+            }
+
+            auto pinned = ws.host_staging(gguf_projection_staging_bytes);
+            auto* pinned_emb = reinterpret_cast<float*>(pinned.data());
+            auto* pinned_sp = reinterpret_cast<StepParams*>(pinned.data() + 16384);
+            auto* pinned_arg = reinterpret_cast<ArgmaxResult*>(pinned.data() + 16640);
+            std::memcpy(pinned_emb, input_embedding.data(), G::n_embd * sizeof(float));
+            *pinned_sp = hp;
+            checked(cudaMemcpyAsync(
+                sv.residual[0],
+                pinned_emb,
+                G::n_embd * sizeof(float),
+                cudaMemcpyHostToDevice,
+                stream
+            ));
+            checked(cudaMemcpyAsync(
+                step_it->second.data,
+                pinned_sp,
+                sizeof(hp),
+                cudaMemcpyHostToDevice,
+                stream
+            ));
+            checked(cudaGraphLaunch(arena.inkling_graph, stream));
+            checked(cudaMemcpyAsync(
+                pinned_arg,
+                sv.argmax_out,
+                sizeof(ArgmaxResult),
+                cudaMemcpyDeviceToHost,
+                stream
+            ));
+            async_pending_ = true;
+            async_position_ = position;
+            async_pinned_arg_ = pinned_arg;
+            launched = true;
+        });
+        return launched;
+    }
+
+    unsigned finish_decode_async(
+        const std::function<void(const char*, std::size_t)>& progress
+    ) override {
+        require(async_pending_, "inkling_gpu_no_async_decode");
+        ArgmaxResult host_argmax{0u, 0u};
+        const std::size_t pos = async_position_;
+        const ArgmaxResult* pinned_arg = async_pinned_arg_;
+        async_pending_ = false;
+        async_pinned_arg_ = nullptr;
+        std::atomic_bool no_cancel{false};
+        run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            arena.sync_inkling_stream();
+            host_argmax = *pinned_arg;
+            for (std::size_t s = 0; s < G::n_slots; ++s)
+                arena.mirrors[s].valid = pos + 1;
+        });
+        require(
+            !host_argmax.nonfinite && host_argmax.token < G::n_vocab_unpadded,
+            "h3_cuda_nonfinite_output"
+        );
+        if (progress) {
+            for (std::size_t v = 1; v <= G::n_slots; ++v)
+                progress("layer", v);
+        }
+        return host_argmax.token;
+    }
+
+    void abort_decode_async() noexcept override {
+        if (!async_pending_)
+            return;
+        async_pending_ = false;
+        async_pinned_arg_ = nullptr;
+        try {
+            std::atomic_bool no_cancel{false};
+            run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
+                auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+                arena.sync_inkling_stream();
+            });
+        } catch (...) {
+        }
+    }
+
     bool evaluate_decisions(
         std::span<const float> prefix_embeddings,
         std::size_t prefix_rows,
@@ -7345,6 +7520,9 @@ private:
     std::vector<HostPhysParams> host_layers_;
     std::vector<HostLoopParams> host_loops_;
     std::array<GpuBoundaryMeta, G::n_gpu_boundary_slots> gpu_boundaries_{};
+    bool async_pending_ = false;
+    std::size_t async_position_ = 0;
+    const ArgmaxResult* async_pinned_arg_ = nullptr;
 
     // GPU-resolved handles (valid while kInklingParamsKey is present in
     // arena.rel_biases)

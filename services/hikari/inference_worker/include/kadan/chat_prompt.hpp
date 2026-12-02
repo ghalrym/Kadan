@@ -54,6 +54,10 @@ inline std::string inkling_role_token(std::string_view role) {
 struct RenderedChat {
     std::string text;
     std::vector<std::pair<std::size_t, std::size_t>> literal_ranges;
+    // Byte offset right after leading system messages + thinking-effort system
+    // message when at least one leading system message precedes a non-system
+    // message (0 otherwise). Always lands immediately after `<|end_message|>`.
+    std::size_t static_prefix_bytes = 0;
 
     void literal(std::string_view value) {
         if (value.empty())
@@ -109,6 +113,8 @@ inline RenderedChat chat_messages(
         if (!effort_emitted && message.role != "system") {
             result.text += effort_msg;
             effort_emitted = true;
+            if (index > 0)
+                result.static_prefix_bytes = result.text.size();
         }
 
         std::string name;

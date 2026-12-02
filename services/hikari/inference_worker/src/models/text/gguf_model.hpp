@@ -479,6 +479,25 @@ public:
         return std::nullopt;
     }
 
+    // Optional non-blocking single-token decode launch overlapped with host
+    // detokenization/streaming. Returns false if synchronous execution is required.
+    virtual bool begin_forward_async(
+        unsigned /*token*/,
+        std::size_t /*position*/,
+        bool /*stochastic*/,
+        float /*temperature*/,
+        std::uint64_t /*rng_seed*/
+    ) {
+        return false;
+    }
+
+    virtual unsigned finish_forward_async(const Progress& /*progress*/) {
+        throw std::logic_error("gguf_model_no_async_forward");
+    }
+
+    virtual void abort_forward_async() noexcept {
+    }
+
     // Optional isolated GPU decision batch evaluation (leaves live chat KV,
     // GPU boundaries, and decode CUDA Graph untouched, projecting only the
     // sparse readout token rows). Returns std::nullopt if unsupported.

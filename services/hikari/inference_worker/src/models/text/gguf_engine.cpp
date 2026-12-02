@@ -128,6 +128,8 @@ struct Engine::Impl {
     CheckpointPool pool;
     std::vector<ImageTag> live_images, pending_images;
     std::vector<unsigned> static_tokens;
+    bool async_pending = false;
+    unsigned async_token = 0;
     Footprint retained_state;
     std::size_t tokens = 0, boundary = 0, static_boundary = 0;
     double cache_restore_ms = 0.0;
@@ -459,6 +461,7 @@ serving::Info Engine::info() const {
 
 // Every recurrent row is cleared and KV positions are rewritten before use.
 void Engine::reset() {
+    abort_step_async();
     impl_->execution.idle();
     impl_->model->reset();
     impl_->pool.clear();
@@ -742,6 +745,7 @@ std::string_view Engine::prefix_reason() const {
 }
 
 void Engine::park() {
+    abort_step_async();
     need(!impl_->active, "gguf_text_active_park");
     impl_->vision.reset();
     impl_->execution.park();
@@ -831,6 +835,58 @@ Engine::step_sample(unsigned token, float temperature, std::uint64_t rng_seed) {
         m.live_images.clear();
         throw;
     }
+}
+
+bool Engine::begin_step_async(
+    unsigned token, bool stochastic, float temperature, std::uint64_t rng_seed
+) {
+    auto& m = *impl_;
+    if (m.async_pending)
+        abort_step_async();
+    if (!m.active || m.poisoned || m.tokens >= m.p.context)
+        return false;
+    try {
+        if (!m.model->begin_forward_async(
+                token, m.tokens, stochastic, temperature, rng_seed
+            ))
+            return false;
+        m.async_pending = true;
+        m.async_token = token;
+        return true;
+    } catch (...) {
+        m.async_pending = false;
+        m.poisoned = true;
+        m.prefix.clear();
+        m.live_images.clear();
+        throw;
+    }
+}
+
+serving::Token Engine::finish_step_async() {
+    auto& m = *impl_;
+    need(m.async_pending && m.active && !m.poisoned, "gguf_text_async_step_state");
+    m.async_pending = false;
+    try {
+        const unsigned chosen = m.model->finish_forward_async({});
+        const std::array<unsigned, 1> row{m.async_token};
+        m.weights->advance(1);
+        ++m.tokens;
+        m.prefix.commit(row);
+        return {chosen, m.model->eos(chosen), m.tokens};
+    } catch (...) {
+        m.poisoned = true;
+        m.prefix.clear();
+        m.live_images.clear();
+        throw;
+    }
+}
+
+void Engine::abort_step_async() noexcept {
+    if (!impl_ || !impl_->async_pending)
+        return;
+    impl_->async_pending = false;
+    if (impl_->model)
+        impl_->model->abort_forward_async();
 }
 
 std::optional<std::vector<std::vector<float>>> Engine::evaluate_decisions(

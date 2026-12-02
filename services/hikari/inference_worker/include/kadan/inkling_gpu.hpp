@@ -514,6 +514,33 @@ public:
         const InklingGpuSampleParams* sample_params = nullptr
     ) = 0;
 
+    // Optional non-blocking single-token CUDA Graph decode pipeline.
+    // `begin_decode_async` launches the already-captured decode CUDA Graph and
+    // enqueues the 8-byte ArgmaxResult D2H copy without synchronizing so the host
+    // can overlap detokenization and WebSocket streaming with GPU execution.
+    // Returns false when a synchronous `forward()` is needed (first token before
+    // capture, KV mirror growth, or hybrid CPU-offload mode).
+    virtual bool begin_decode_async(
+        std::span<const float> /*input_embedding*/,
+        std::size_t /*position*/,
+        const std::atomic_bool& /*cancel*/,
+        const InklingGpuSampleParams* /*sample_params*/ = nullptr
+    ) {
+        return false;
+    }
+
+    // Completes a launch started by `begin_decode_async`, synchronizing the stream
+    // and returning the winning token ID (throwing on NaN/Inf or CUDA error).
+    virtual unsigned finish_decode_async(
+        const std::function<void(const char*, std::size_t)>& /*progress*/
+    ) {
+        throw std::logic_error("inkling_gpu_no_async_decode");
+    }
+
+    // Safely drains any in-flight async decode launch on cancellation/error.
+    virtual void abort_decode_async() noexcept {
+    }
+
     // Evaluates 1..8 decision questions in an isolated transient GPU KV overlay
     // without disturbing live chat KV mirrors, GPU boundary snapshots, or the
     // captured decode CUDA Graph, projecting only each question's readout rows.

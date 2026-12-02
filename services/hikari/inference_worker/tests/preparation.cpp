@@ -639,6 +639,16 @@ void typed_request_units() {
     );
     assert(whole.text.find("Thinking effort level: 0.9") != std::string::npos);
     assert(whole.text.ends_with("<|end_message|>"));
+    // static_prefix_bytes matches chat_messages(leading system, ..., true)
+    // byte-for-byte and never splits a literal range.
+    const auto sys_prefix =
+        chat_messages(std::span(turns).first(1), 4096, {}, std::nullopt, true);
+    assert(whole.static_prefix_bytes == sys_prefix.text.size());
+    assert(whole.text.substr(0, whole.static_prefix_bytes) == sys_prefix.text);
+    for (const auto& [s, e] : whole.literal_ranges)
+        assert(e <= whole.static_prefix_bytes || s >= whole.static_prefix_bytes);
+    const auto no_sys = chat_prompt(input.messages, 4096);
+    assert(no_sys.static_prefix_bytes == 0);
     {
         using S = InklingStreamParser::Special;
         InklingStreamParser parser;

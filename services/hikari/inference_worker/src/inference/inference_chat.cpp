@@ -221,10 +221,44 @@ public:
         request_memory_ =
             std::make_unique<HostAllocation>(resources_, Workload::llm, scratch);
 
+        const bool reuse = input.reuse_prefix;
+        // Single-pass segmented tokenization: splitting at `static_prefix_bytes`
+        // (immediately after the leading system + thinking-effort `<|end_message|>`)
+        // produces the exact same BPE token stream as full-prompt tokenization
+        // while eliminating 2x-3x redundant full-prompt re-tokenization.
         std::vector<std::uint32_t> raw_tokens(capacity_);
-        const auto raw_count = tokenizer_->encode(
-            rendered.text, raw_tokens, cancel, byte_limit, rendered.literal_ranges
-        );
+        std::size_t raw_count = 0;
+        std::size_t static_raw_count = 0;
+        if (reuse && rendered.static_prefix_bytes > 0
+            && rendered.static_prefix_bytes < rendered.text.size()) {
+            std::vector<std::pair<std::size_t, std::size_t>> prefix_lits;
+            std::vector<std::pair<std::size_t, std::size_t>> suffix_lits;
+            const std::size_t split = rendered.static_prefix_bytes;
+            for (const auto& [s, e] : rendered.literal_ranges) {
+                if (e <= split)
+                    prefix_lits.emplace_back(s, e);
+                else
+                    suffix_lits.emplace_back(s - split, e - split);
+            }
+            const std::string prefix_text = rendered.text.substr(0, split);
+            const std::string suffix_text = rendered.text.substr(split);
+            static_raw_count = tokenizer_->encode(
+                prefix_text, raw_tokens, cancel, byte_limit, prefix_lits
+            );
+            require(static_raw_count < capacity_, "chat_context_exceeded");
+            const auto suffix_count = tokenizer_->encode(
+                suffix_text,
+                std::span<std::uint32_t>(raw_tokens).subspan(static_raw_count),
+                cancel,
+                byte_limit,
+                suffix_lits
+            );
+            raw_count = static_raw_count + suffix_count;
+        } else {
+            raw_count = tokenizer_->encode(
+                rendered.text, raw_tokens, cancel, byte_limit, rendered.literal_ranges
+            );
+        }
         raw_tokens.resize(raw_count);
 
         // Expand each <|unused_200054|> placeholder into N_img placeholder tokens
@@ -235,8 +269,11 @@ public:
             for (const auto& png : msg.decoded_images)
                 message_images.push_back(&png);
 
+        std::size_t static_boundary = 0;
         if (message_images.empty()) {
             prompt_ = std::move(raw_tokens);
+            if (static_raw_count > 0 && static_raw_count < prompt_.size())
+                static_boundary = static_raw_count;
         } else {
             require(
                 id_image_placeholder_.has_value(), "chat_missing_image_placeholder"
@@ -245,7 +282,11 @@ public:
             prompt_.clear();
             prompt_.reserve(raw_count + message_images.size() * 256);
             std::size_t img_index = 0;
-            for (const auto id : raw_tokens) {
+            for (std::size_t ri = 0; ri < raw_tokens.size(); ++ri) {
+                if (static_raw_count > 0 && ri == static_raw_count
+                    && scheduled_images_.empty())
+                    static_boundary = prompt_.size();
+                const auto id = raw_tokens[ri];
                 if (id == placeholder) {
                     require(
                         img_index < message_images.size(),
@@ -308,78 +349,13 @@ public:
         for (const auto& img : scheduled_images_)
             prompt_images.push_back({img.offset, img.tokens, img.hash});
 
-        const bool reuse = input.reuse_prefix;
-        // Static prefix boundary: tool_declare + leading system messages + effort.
-        // Safe to share across fresh conversations with identical leading tokens.
-        std::size_t static_boundary = 0;
-        std::size_t system_count = 0;
-        while (system_count < input.messages.size()
-               && input.messages[system_count].role == "system")
-            ++system_count;
-        if (reuse && system_count > 0 && system_count < input.messages.size()) {
-            std::vector<std::uint32_t> tokens(capacity_);
-            const auto prefix = chat_messages(
-                std::span(input.messages).first(system_count),
-                byte_limit,
-                input.tools,
-                input.reasoning_effort,
-                true
-            );
-            const auto n = tokenizer_->encode(
-                prefix.text, tokens, cancel, byte_limit, prefix.literal_ranges
-            );
-            if (n > 0 && n < prompt_tokens_
-                && std::equal(tokens.begin(), tokens.begin() + n, prompt_.begin())
-                && text::images_match_prefix({}, prompt_images, n))
-                static_boundary = n;
-        }
-
-        // Keep the state at the end of the current user prompt (before the
-        // assistant's thinking block, which is omitted from future turn prompts)
-        // as a reusable conversation checkpoint so the next turn rewinds in
-        // place on GPU instead of re-prefilling the entire current turn.
+        // Keep the state at the end of the current prompt (including any vision
+        // embeddings already folded into KV cache, keyed by exact ImageTag hashes
+        // in CheckpointPool) as a reusable conversation checkpoint so the next turn
+        // rewinds in place on GPU instead of re-encoding images or re-prefilling.
         std::size_t leading = 0;
-        if (reuse && input.conversation_id) {
-            const bool any_images = std::any_of(
-                input.messages.begin(), input.messages.end(), [](const ChatMessage& m) {
-                    return !m.decoded_images.empty();
-                }
-            );
-            if (!any_images && prompt_tokens_ > static_boundary) {
-                leading = prompt_tokens_;
-            } else if (input.messages.size() > 1) {
-                const auto earlier =
-                    std::span(input.messages).first(input.messages.size() - 1);
-                const bool earlier_has_images = std::any_of(
-                    earlier.begin(), earlier.end(), [](const ChatMessage& m) {
-                        return !m.decoded_images.empty();
-                    }
-                );
-                if (!earlier_has_images) {
-                    const bool all_system = std::all_of(
-                        earlier.begin(), earlier.end(), [](const ChatMessage& m) {
-                            return m.role == "system";
-                        }
-                    );
-                    std::vector<std::uint32_t> tokens(capacity_);
-                    const auto prefix = chat_messages(
-                        earlier,
-                        byte_limit,
-                        input.tools,
-                        input.reasoning_effort,
-                        all_system
-                    );
-                    const auto n = tokenizer_->encode(
-                        prefix.text, tokens, cancel, byte_limit, prefix.literal_ranges
-                    );
-                    if (n > 0 && n < prompt_tokens_ && n != static_boundary
-                        && std::equal(
-                            tokens.begin(), tokens.begin() + n, prompt_.begin()
-                        )
-                        && text::images_match_prefix(prompt_images, prompt_images, n))
-                        leading = n;
-                }
-            }
+        if (reuse && input.conversation_id && prompt_tokens_ > static_boundary) {
+            leading = prompt_tokens_;
         }
         model_->checkpoint_static_at(static_boundary);
         model_->checkpoint_at(leading);
@@ -568,6 +544,15 @@ public:
         };
 
         {
+            struct AsyncStepGuard {
+                text::Engine* engine = nullptr;
+
+                ~AsyncStepGuard() {
+                    if (engine)
+                        engine->abort_step_async();
+                }
+            } async_guard{model_.get()};
+
             InferenceTrace tracing(request.trace, "decode");
             for (; generated < max_output_; ++generated) {
                 check_cancel(cancel);
@@ -575,12 +560,52 @@ public:
                     reason = "stop";
                     break;
                 }
+
+                // Overlap the next GPU CUDA Graph decode step with host
+                // detokenization, stream parsing, and WebSocket callbacks when
+                // the next step runs in greedy or GPU-temperature mode.
+                const auto sp = match_special(selected.id);
+                const bool next_in_thinking =
+                    sp ? (*sp == InklingStreamParser::Special::content_thinking)
+                       : parser.in_thinking();
+                const bool next_in_tool_json =
+                    sp ? (*sp == InklingStreamParser::Special::content_invoke_tool_json)
+                       : parser.in_tool_json();
+                const std::size_t next_thinking_tokens = (!sp && parser.in_thinking())
+                                                             ? (thinking_tokens + 1)
+                                                             : thinking_tokens;
+                const bool will_force_close =
+                    !forced_close_thinking && reasoning_tokens_.has_value()
+                    && next_in_thinking && next_thinking_tokens >= *reasoning_tokens_
+                    && id_end_message_ && id_message_model_ && id_content_text_
+                    && generated + 4 < max_output_;
+                const bool valid_non_special =
+                    sp.has_value() || !tokenizer_->is_special(selected.id);
+                bool launched_async = false;
+                if (valid_non_special && !will_force_close
+                    && generated + 1 < max_output_) {
+                    const auto next_mode =
+                        text::select_decode_step_mode(sampling_, next_in_tool_json);
+                    if (next_mode == text::DecodeStepMode::greedy) {
+                        launched_async =
+                            model_->begin_step_async(selected.id, false, 1.0f, 0ULL);
+                    } else if (next_mode == text::DecodeStepMode::gpu_temperature) {
+                        const auto candidate_seed = text::splitmix64(rng_state);
+                        if (model_->begin_step_async(
+                                selected.id, true, sampling_.temperature, candidate_seed
+                            )) {
+                            rng_state = candidate_seed;
+                            launched_async = true;
+                        }
+                    }
+                }
+
                 progress_("decode_token", generated + 1);
                 last = std::chrono::steady_clock::now();
                 if (!first_token_at)
                     first_token_at = last;
 
-                if (const auto sp = match_special(selected.id)) {
+                if (sp) {
                     flush_pending_utf8(true);
                     const bool was_thinking = parser.in_thinking();
                     parser.on_special(*sp);
@@ -669,7 +694,10 @@ public:
                 }
 
                 if (generated + 1 < max_output_) {
-                    selected = next_token(selected.id);
+                    if (launched_async)
+                        selected = model_->finish_step_async();
+                    else
+                        selected = next_token(selected.id);
                     ++steps;
                 }
             }

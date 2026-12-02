@@ -219,6 +219,14 @@ public:
     // inside the captured decode CUDA Graph; returns nullopt if unsupported.
     std::optional<serving::Token>
     step_sample(unsigned token, float temperature, std::uint64_t rng_seed);
+    // Optional pipelined async single-token decode: launches the next GPU CUDA
+    // Graph step without blocking so host detokenization and streaming overlap
+    // with GPU execution. Returns false if synchronous step/step_sample is needed.
+    bool begin_step_async(
+        unsigned token, bool stochastic, float temperature, std::uint64_t rng_seed
+    );
+    serving::Token finish_step_async();
+    void abort_step_async() noexcept;
     // Optional isolated GPU batch decision evaluation that preserves live chat
     // KV/boundaries/CUDA Graph without host D2H/H2D round-trips and projects
     // only the sparse candidate readout rows. Returns nullopt if unsupported.

@@ -983,6 +983,44 @@ public:
         return forward_select_gpu(tokens, position, progress, {}, &sp);
     }
 
+    bool begin_forward_async(
+        unsigned token,
+        std::size_t position,
+        bool stochastic,
+        float temperature,
+        std::uint64_t rng_seed
+    ) override {
+        if (!gpu_ || position + 1 > context_ || gpu_needs_upload_
+            || gpu_valid_tokens_ != position)
+            return false;
+        InklingGpuSampleParams sp{};
+        const InklingGpuSampleParams* sp_ptr = nullptr;
+        if (stochastic) {
+            if (!(temperature > 0.0f) || !std::isfinite(temperature))
+                return false;
+            sp = {1.0f / temperature, rng_seed, true};
+            sp_ptr = &sp;
+        }
+        const auto emb = embed_single_row(token);
+        if (!gpu_->begin_decode_async(emb, position, weights_.cancel(), sp_ptr))
+            return false;
+        async_position_ = position;
+        return true;
+    }
+
+    unsigned finish_forward_async(const Progress& progress) override {
+        const unsigned chosen = gpu_->finish_decode_async(progress);
+        gpu_succeeded_once_ = true;
+        gpu_valid_tokens_ = async_position_ + 1;
+        host_state_stale_ = true;
+        return chosen;
+    }
+
+    void abort_forward_async() noexcept override {
+        if (gpu_)
+            gpu_->abort_decode_async();
+    }
+
     std::optional<std::vector<std::vector<float>>> evaluate_decisions(
         std::span<const unsigned> shared_prefix,
         std::span<const std::span<const unsigned>> suffixes,
@@ -1031,7 +1069,14 @@ public:
         }
         if (!gpu_)
             return std::nullopt;
-        Vec cur = embed_rows(tokens, position, images);
+        std::span<const float> cur_span;
+        Vec cur_storage;
+        if (rows == 1 && images.empty()) {
+            cur_span = embed_single_row(tokens[0]);
+        } else {
+            cur_storage = embed_rows(tokens, position, images);
+            cur_span = cur_storage;
+        }
         if (rows > 1)
             weights_.check_unchanged();
         if (position == 0) {
@@ -1047,7 +1092,7 @@ public:
         Vec unused_logits;
         unsigned chosen = 0;
         if (gpu_->forward(
-                cur,
+                cur_span,
                 rows,
                 position,
                 false,
@@ -1244,6 +1289,23 @@ public:
     }
 
 private:
+    std::span<const float> embed_single_row(unsigned tok) {
+        need(tok < n_vocab_unpadded, "gguf_text_token_range");
+        if (embed_cache_.empty())
+            embed_cache_.resize(kEmbedCacheSlots);
+        auto& entry = embed_cache_[tok & (kEmbedCacheSlots - 1u)];
+        if (entry.token != tok) {
+            if (decode_emb_buf_.size() != n_embd)
+                decode_emb_buf_.resize(n_embd);
+            auto row_span = std::span(decode_emb_buf_);
+            weights_.rows("token_embd.weight", tok, row_span);
+            rms_norm(row_span, tok_norm_, rms_eps);
+            entry.token = tok;
+            std::memcpy(entry.vec.data(), row_span.data(), n_embd * sizeof(float));
+        }
+        return std::span<const float>(entry.vec.data(), n_embd);
+    }
+
     Vec embed_rows(
         std::span<const unsigned> tokens,
         std::size_t position,
@@ -2692,6 +2754,8 @@ private:
     };
 
     std::vector<EmbedCacheEntry> embed_cache_;
+    Vec decode_emb_buf_;
+    std::size_t async_position_ = 0;
 
     void fall_back_to_strata() {
         if (host_state_stale_ && gpu_) {
