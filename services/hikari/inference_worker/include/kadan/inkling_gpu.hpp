@@ -399,6 +399,11 @@ struct InklingGpuSampleParams {
     bool stochastic = false;
 };
 
+struct InklingGpuVerifyResult {
+    std::size_t accepted_drafts = 0;
+    unsigned next_token = 0;
+};
+
 struct InklingGpuDecisionSuffix {
     std::span<const float> embeddings;  // [rows * n_embd]
     std::size_t rows = 0;
@@ -539,6 +544,21 @@ public:
 
     // Safely drains any in-flight async decode launch on cancellation/error.
     virtual void abort_decode_async() noexcept {
+    }
+
+    // Verifies 1 committed token + k draft tokens (2 <= tokens.size() <= 8) in a
+    // single GPU forward pass + single-pass multi-row LM head argmax. Restores
+    // exact per-row short-conv state D2D on partial rejection and updates KV
+    // valid length to `position + out.accepted_drafts + 1`. Returns false when
+    // unsupported (e.g. hybrid CPU-offload mode or insufficient scratch).
+    virtual bool verify_greedy(
+        std::span<const float> /*input_embeddings*/,
+        std::size_t /*position*/,
+        std::span<const unsigned> /*tokens*/,
+        InklingGpuVerifyResult& /*out*/,
+        const std::atomic_bool& /*cancel*/
+    ) {
+        return false;
     }
 
     // Evaluates 1..8 decision questions in an isolated transient GPU KV overlay

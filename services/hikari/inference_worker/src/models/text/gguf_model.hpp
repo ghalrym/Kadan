@@ -498,6 +498,19 @@ public:
     virtual void abort_forward_async() noexcept {
     }
 
+    struct VerifyGreedyResult {
+        std::size_t accepted_drafts = 0;
+        unsigned next_token = 0;
+    };
+
+    // Optional multi-row greedy speculative verification (tokens[0] + drafts).
+    // Returns std::nullopt when unsupported (hybrid/CPU fallback).
+    virtual std::optional<VerifyGreedyResult> forward_verify_greedy(
+        std::span<const unsigned> /*tokens*/, std::size_t /*position*/
+    ) {
+        return std::nullopt;
+    }
+
     // Optional isolated GPU decision batch evaluation (leaves live chat KV,
     // GPU boundaries, and decode CUDA Graph untouched, projecting only the
     // sparse readout token rows). Returns std::nullopt if unsupported.

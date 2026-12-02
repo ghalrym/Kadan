@@ -227,6 +227,17 @@ public:
     );
     serving::Token finish_step_async();
     void abort_step_async() noexcept;
+
+    struct VerifyGreedyResult {
+        std::size_t accepted_drafts = 0;
+        serving::Token next;
+    };
+
+    // Optional lossless greedy speculative verification: evaluates tokens[0]
+    // plus draft tokens[1..k] in one GPU pass, commits accepted tokens + exact
+    // short-conv/KV state, and returns the exact next token (or nullopt if
+    // unsupported).
+    std::optional<VerifyGreedyResult> verify_greedy(std::span<const unsigned> tokens);
     // Optional isolated GPU batch decision evaluation that preserves live chat
     // KV/boundaries/CUDA Graph without host D2H/H2D round-trips and projects
     // only the sparse candidate readout rows. Returns nullopt if unsupported.

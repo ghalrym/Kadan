@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "kadan/chat_prompt.hpp"
+#include "kadan/prompt_ngram_drafter.hpp"
 
 using namespace kadan::serving;
 
@@ -649,6 +650,40 @@ void typed_request_units() {
         assert(e <= whole.static_prefix_bytes || s >= whole.static_prefix_bytes);
     const auto no_sys = chat_prompt(input.messages, 4096);
     assert(no_sys.static_prefix_bytes == 0);
+    // PromptNgramDrafter: defaults to >= 4-gram so prose avoids false hits,
+    // allows 3-gram while warm after an accepted span, respects allow_token,
+    // and cools immediately on a 0-accept miss.
+    {
+        const std::vector<unsigned> prompt_toks{
+            10, 20, 30, 40, 50, 60, 70, 99, 20, 30, 40, 81, 82, 83, 84
+        };
+        PromptNgramDrafter drafter(prompt_toks);
+        drafter.push(20);
+        drafter.push(30);
+        std::vector<unsigned> drafts;
+        // Cold state: 3-gram [20, 30, 40] does not match ([84, 20, 30, 40] is not in
+        // prompt)
+        const auto n0 = drafter.propose(40, 4, [](unsigned) { return true; }, drafts);
+        assert(n0 == 0);
+        // Warm state (after an accepted span): 3-gram prefers most recent match ->
+        // [81..84]
+        drafter.observe_outcome(2);
+        const auto n1 =
+            drafter.propose(40, 4, [](unsigned t) { return t != 99; }, drafts);
+        assert(n1 == 4 && drafts == (std::vector<unsigned>{81, 82, 83, 84}));
+        // A 0-accept miss immediately cools back to >= 4-gram
+        drafter.observe_outcome(0);
+        const auto n2 = drafter.propose(40, 4, [](unsigned) { return true; }, drafts);
+        assert(n2 == 0);
+        // 4-gram [10, 20, 30, 40] matches even when cold and stops before 99
+        PromptNgramDrafter drafter2(prompt_toks);
+        drafter2.push(10);
+        drafter2.push(20);
+        drafter2.push(30);
+        const auto n3 =
+            drafter2.propose(40, 5, [](unsigned t) { return t != 99; }, drafts);
+        assert(n3 == 3 && drafts == (std::vector<unsigned>{50, 60, 70}));
+    }
     {
         using S = InklingStreamParser::Special;
         InklingStreamParser parser;

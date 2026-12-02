@@ -889,6 +889,34 @@ void Engine::abort_step_async() noexcept {
         impl_->model->abort_forward_async();
 }
 
+std::optional<Engine::VerifyGreedyResult>
+Engine::verify_greedy(std::span<const unsigned> tokens) {
+    auto& m = *impl_;
+    if (m.async_pending)
+        abort_step_async();
+    if (!m.active || m.poisoned || tokens.size() < 2
+        || m.tokens + tokens.size() > m.p.context)
+        return std::nullopt;
+    try {
+        const auto res = m.model->forward_verify_greedy(tokens, m.tokens);
+        if (!res)
+            return std::nullopt;
+        const std::size_t committed = res->accepted_drafts + 1;
+        m.weights->advance(committed);
+        m.tokens += committed;
+        m.prefix.commit(tokens.first(committed));
+        return VerifyGreedyResult{
+            res->accepted_drafts,
+            serving::Token{res->next_token, m.model->eos(res->next_token), m.tokens}
+        };
+    } catch (...) {
+        m.poisoned = true;
+        m.prefix.clear();
+        m.live_images.clear();
+        throw;
+    }
+}
+
 std::optional<std::vector<std::vector<float>>> Engine::evaluate_decisions(
     std::span<const unsigned> shared_prefix,
     std::span<const std::span<const unsigned>> suffixes,

@@ -1021,6 +1021,32 @@ public:
             gpu_->abort_decode_async();
     }
 
+    std::optional<VerifyGreedyResult> forward_verify_greedy(
+        std::span<const unsigned> tokens, std::size_t position
+    ) override {
+        const std::size_t rows = tokens.size();
+        if (!gpu_ || rows < 2 || rows > 8 || position + rows > context_)
+            return std::nullopt;
+        if (position == 0) {
+            gpu_->reset();
+            gpu_valid_tokens_ = 0;
+            gpu_needs_upload_ = false;
+        } else if (gpu_needs_upload_ || gpu_valid_tokens_ != position) {
+            ensure_all_host_kv(position);
+            gpu_->sync_from_host(slots_, position, weights_.cancel());
+            gpu_valid_tokens_ = position;
+            gpu_needs_upload_ = false;
+        }
+        Vec embs = embed_rows(tokens, position, {});
+        InklingGpuVerifyResult gpu_out{};
+        if (!gpu_->verify_greedy(embs, position, tokens, gpu_out, weights_.cancel()))
+            return std::nullopt;
+        gpu_succeeded_once_ = true;
+        gpu_valid_tokens_ = position + gpu_out.accepted_drafts + 1;
+        host_state_stale_ = true;
+        return VerifyGreedyResult{gpu_out.accepted_drafts, gpu_out.next_token};
+    }
+
     std::optional<std::vector<std::vector<float>>> evaluate_decisions(
         std::span<const unsigned> shared_prefix,
         std::span<const std::span<const unsigned>> suffixes,

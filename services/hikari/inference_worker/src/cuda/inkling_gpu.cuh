@@ -1744,6 +1744,216 @@ __global__ __launch_bounds__(256, 4) void inkling_output_argmax_fused_kernel(
     }
 }
 
+// Persistent multi-row fused LM head + argmax_stage1 for lossless speculative
+// verification (2 <= rows <= 8). Reads each vocab row of `output.weight` ONCE
+// via __ldcs and computes exact argmax for all `rows` in registers.
+// Grid: 256 CTAs, Block: 256 threads (8 warps = 8 vocab cols/step).
+template <int Kind, unsigned kMaxRows = 8u>
+__global__ void inkling_output_argmax_multi_kernel(
+    const OutputChunkDesc* __restrict__ chunks,
+    unsigned n_chunks,
+    const Q8Block* __restrict__ x_q8,  // [rows, 72]
+    const float* __restrict__ x_f32,   // [rows, 2304]
+    std::size_t qs_row_bytes,
+    unsigned out_dim,
+    unsigned rows,
+    float* __restrict__ p_val,     // [rows, 256]
+    unsigned* __restrict__ p_idx,  // [rows, 256]
+    unsigned* __restrict__ p_bad   // [rows, 256]
+) {
+    constexpr unsigned n_blocks = G::n_embd >> 5;  // 72
+    __shared__ Q8Block s_x[Kind != kWKindF32 ? (kMaxRows * n_blocks) : 1];
+    __shared__ float sv[8];
+    __shared__ unsigned si[8];
+    __shared__ unsigned sb[8];
+    if constexpr (Kind != kWKindF32)
+        load_q8_shared(x_q8, s_x, rows * n_blocks);
+
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+
+    auto find_chunk_idx = [&](unsigned col) -> unsigned {
+        unsigned lo = 0, hi = n_chunks;
+        while (hi - lo > 1u) {
+            const unsigned mid = (lo + hi) >> 1;
+            if (chunks[mid].first_row <= col)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return lo;
+    };
+
+    float bv[kMaxRows];
+    unsigned bi[kMaxRows];
+    unsigned bad[kMaxRows];
+#pragma unroll
+    for (unsigned r = 0u; r < kMaxRows; ++r) {
+        bv[r] = -INFINITY;
+        bi[r] = 0xffffffffu;
+        bad[r] = 0u;
+    }
+
+    const unsigned stride = gridDim.x * 8u;
+    for (unsigned col = blockIdx.x * 8u + warp; col < out_dim; col += stride) {
+        const OutputChunkDesc ch = chunks[find_chunk_idx(col)];
+        const unsigned lr = col - ch.first_row;
+        const unsigned char* wrow = ch.qs + std::size_t(lr) * qs_row_bytes;
+        float sum[kMaxRows];
+#pragma unroll
+        for (unsigned r = 0u; r < kMaxRows; ++r)
+            sum[r] = 0.0f;
+
+        if constexpr (Kind == kWKindF32) {
+            const auto* wf = reinterpret_cast<const float4*>(wrow);
+            for (unsigned v = lane; v < (G::n_embd >> 2); v += 32u) {
+                const float4 w = __ldcs(wf + v);
+                for (unsigned r = 0u; r < rows; ++r) {
+                    const float4 x = reinterpret_cast<const float4*>(
+                        x_f32 + std::size_t(r) * G::n_embd
+                    )[v];
+                    sum[r] = fmaf(
+                        w.x, x.x, fmaf(w.y, x.y, fmaf(w.z, x.z, fmaf(w.w, x.w, sum[r])))
+                    );
+                }
+            }
+        } else {
+            const __half* sc = ch.scales + std::size_t(lr) * n_blocks;
+            for (unsigned b = lane; b < n_blocks; b += 32u) {
+                const float wd = __half2float(__ldcs(sc + b));
+                if constexpr (Kind == kWKindIQ4_NL) {
+                    const uint4 v = __ldcs(reinterpret_cast<const uint4*>(wrow) + b);
+                    const int32_t wl0 = iq4nl_unpack4(v.x);
+                    const int32_t wl1 = iq4nl_unpack4(v.y);
+                    const int32_t wl2 = iq4nl_unpack4(v.z);
+                    const int32_t wl3 = iq4nl_unpack4(v.w);
+                    const int32_t wh0 = iq4nl_unpack4(v.x >> 4);
+                    const int32_t wh1 = iq4nl_unpack4(v.y >> 4);
+                    const int32_t wh2 = iq4nl_unpack4(v.z >> 4);
+                    const int32_t wh3 = iq4nl_unpack4(v.w >> 4);
+                    for (unsigned r = 0u; r < rows; ++r) {
+                        const Q8Block& xb = s_x[r * n_blocks + b];
+                        int32_t a = __dp4a(wl0, xb.qs[0], 0);
+                        a = __dp4a(wl1, xb.qs[1], a);
+                        a = __dp4a(wl2, xb.qs[2], a);
+                        a = __dp4a(wl3, xb.qs[3], a);
+                        a = __dp4a(wh0, xb.qs[4], a);
+                        a = __dp4a(wh1, xb.qs[5], a);
+                        a = __dp4a(wh2, xb.qs[6], a);
+                        a = __dp4a(wh3, xb.qs[7], a);
+                        sum[r] += wd * xb.d * float(a);
+                    }
+                } else {
+                    const uint4 v0 =
+                        __ldcs(reinterpret_cast<const uint4*>(wrow) + b * 2u);
+                    const uint4 v1 =
+                        __ldcs(reinterpret_cast<const uint4*>(wrow) + b * 2u + 1u);
+                    for (unsigned r = 0u; r < rows; ++r) {
+                        const Q8Block& xb = s_x[r * n_blocks + b];
+                        int32_t a = __dp4a(static_cast<int32_t>(v0.x), xb.qs[0], 0);
+                        a = __dp4a(static_cast<int32_t>(v0.y), xb.qs[1], a);
+                        a = __dp4a(static_cast<int32_t>(v0.z), xb.qs[2], a);
+                        a = __dp4a(static_cast<int32_t>(v0.w), xb.qs[3], a);
+                        a = __dp4a(static_cast<int32_t>(v1.x), xb.qs[4], a);
+                        a = __dp4a(static_cast<int32_t>(v1.y), xb.qs[5], a);
+                        a = __dp4a(static_cast<int32_t>(v1.z), xb.qs[6], a);
+                        a = __dp4a(static_cast<int32_t>(v1.w), xb.qs[7], a);
+                        sum[r] += wd * xb.d * float(a);
+                    }
+                }
+            }
+        }
+
+        for (unsigned r = 0u; r < rows; ++r) {
+            float raw = sum[r];
+#pragma unroll
+            for (unsigned off = 16; off; off >>= 1)
+                raw += __shfl_down_sync(0xffffffffu, raw, off);
+            if (lane == 0u) {
+                if (!isfinite(raw)) {
+                    bad[r] = 1u;
+                } else if (
+                    bi[r] == 0xffffffffu || raw > bv[r] || (raw == bv[r] && col < bi[r])
+                ) {
+                    bv[r] = raw;
+                    bi[r] = col;
+                }
+            }
+        }
+    }
+
+    for (unsigned r = 0u; r < rows; ++r) {
+        if (lane == 0u) {
+            sv[warp] = bv[r];
+            si[warp] = bi[r];
+            sb[warp] = bad[r];
+        }
+        __syncthreads();
+        if (threadIdx.x < 32u) {
+            float v = threadIdx.x < 8u ? sv[threadIdx.x] : -INFINITY;
+            unsigned idx = threadIdx.x < 8u ? si[threadIdx.x] : 0xffffffffu;
+            unsigned b = threadIdx.x < 8u ? sb[threadIdx.x] : 0u;
+#pragma unroll
+            for (unsigned off = 4; off; off >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, v, off);
+                const unsigned oi = __shfl_down_sync(0xffffffffu, idx, off);
+                const unsigned ob = __shfl_down_sync(0xffffffffu, b, off);
+                argmax_merge(v, idx, b, ov, oi, ob);
+            }
+            if (threadIdx.x == 0u) {
+                p_val[r * 256u + blockIdx.x] = v;
+                p_idx[r * 256u + blockIdx.x] = idx;
+                p_bad[r * 256u + blockIdx.x] = b;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void inkling_argmax_stage2_multi_kernel(
+    const float* __restrict__ p_val,
+    const unsigned* __restrict__ p_idx,
+    const unsigned* __restrict__ p_bad,
+    ArgmaxResult* __restrict__ out
+) {
+    const unsigned r = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    const unsigned off_r = r * 256u;
+    float v = p_val[off_r + t];
+    unsigned idx = p_idx[off_r + t];
+    unsigned b = p_bad[off_r + t];
+    __shared__ float sv[8];
+    __shared__ unsigned si[8];
+    __shared__ unsigned sb[8];
+#pragma unroll
+    for (unsigned sh = 16; sh; sh >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, v, sh);
+        const unsigned oi = __shfl_down_sync(0xffffffffu, idx, sh);
+        const unsigned ob = __shfl_down_sync(0xffffffffu, b, sh);
+        argmax_merge(v, idx, b, ov, oi, ob);
+    }
+    if ((t & 31u) == 0u) {
+        sv[t >> 5] = v;
+        si[t >> 5] = idx;
+        sb[t >> 5] = b;
+    }
+    __syncthreads();
+    if (t < 32u) {
+        v = t < 8u ? sv[t] : -INFINITY;
+        idx = t < 8u ? si[t] : 0xffffffffu;
+        b = t < 8u ? sb[t] : 0u;
+#pragma unroll
+        for (unsigned sh = 4; sh; sh >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, v, sh);
+            const unsigned oi = __shfl_down_sync(0xffffffffu, idx, sh);
+            const unsigned ob = __shfl_down_sync(0xffffffffu, b, sh);
+            argmax_merge(v, idx, b, ov, oi, ob);
+        }
+        if (t == 0u)
+            out[r] = {idx, b};
+    }
+}
+
 // ============================================================================
 // Fused Inkling elementwise, residual-mixing, control, conv, and attention kernels
 // ============================================================================
@@ -2279,13 +2489,31 @@ __global__ void inkling_shortconv_commit_kernel(
     const float* __restrict__ cur,
     float* __restrict__ conv_state,
     unsigned rows,
-    unsigned channels
+    unsigned channels,
+    float* __restrict__ conv_snapshots = nullptr,
+    std::size_t snap_stride_floats = 0,
+    std::size_t slot_ch_offset = 0
 ) {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels)
         return;
     float* hist = conv_state + std::size_t(c) * 3;
     const float h1 = hist[1], h2 = hist[2];
+    if (conv_snapshots) {
+        const std::size_t ch_off3 = (slot_ch_offset + c) * 3;
+        for (unsigned r = 0u; r < rows; ++r) {
+            const unsigned r_len = r + 1u;
+            const float sn0 = r_len >= 3u ? cur[std::size_t(r_len - 3u) * channels + c]
+                                          : (r_len == 2u ? h2 : h1);
+            const float sn1 =
+                r_len >= 2u ? cur[std::size_t(r_len - 2u) * channels + c] : h2;
+            const float sn2 = cur[std::size_t(r_len - 1u) * channels + c];
+            float* dst = conv_snapshots + std::size_t(r) * snap_stride_floats + ch_off3;
+            dst[0] = sn0;
+            dst[1] = sn1;
+            dst[2] = sn2;
+        }
+    }
     const float n0 = rows >= 3u ? cur[std::size_t(rows - 3u) * channels + c]
                                 : (rows == 2u ? h2 : h1);
     const float n1 = rows >= 2u ? cur[std::size_t(rows - 2u) * channels + c] : h2;
@@ -7488,6 +7716,195 @@ public:
         }
     }
 
+    bool verify_greedy(
+        std::span<const float> input_embeddings,
+        std::size_t position,
+        std::span<const unsigned> tokens,
+        kadan::InklingGpuVerifyResult& out,
+        const std::atomic_bool& cancel
+    ) override {
+        if (async_pending_)
+            abort_decode_async();
+        const std::size_t rows = tokens.size();
+        if (hybrid_mode_ || rows < 2 || rows > 8 || active_variant_id_ >= 2u
+            || input_embeddings.size() != rows * G::n_embd
+            || position + rows > desc_.context)
+            return false;
+        require(!cancel.load(), "h3_cuda_cancelled");
+        for (float v : input_embeddings)
+            require(std::isfinite(v), "h3_cuda_nonfinite_input");
+
+        bool completed = false;
+        std::array<ArgmaxResult, 8> host_results{};
+        std::size_t accepted_drafts = 0;
+
+        run_on_state_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            bool legacy_dirty = false;
+            if (!ensure_weights_and_params(ws, cancel, failed, &legacy_dirty))
+                return;
+            const bool had_conv = arena.recurrent.count(kInklingConvKey) != 0;
+            const bool had_step = arena.recurrent.count(kInklingStepKey) != 0;
+            const bool had_adp = arena.recurrent.count(kInklingAdapterTableKey) != 0;
+            auto* conv_rec = ensure_conv_state(arena);
+            auto* step_rec = ensure_step_params(arena);
+            auto* adp_rec = ensure_adapter_table(arena);
+            if (!conv_rec || !step_rec || !adp_rec)
+                return;
+            if (!had_conv || !had_step || !had_adp)
+                legacy_dirty = true;
+
+            for (std::size_t s = 0; s < G::n_slots; ++s) {
+                const bool is_swa = G::is_swa_phys(G::slot_phys(s));
+                const std::size_t swa_win = G::slot_kv_capacity(s, desc_.context);
+                const std::size_t need_pos =
+                    is_swa ? 2 * swa_win : std::min(desc_.context, position + rows);
+                const std::size_t old_cap =
+                    arena.mirrors.count(s) ? arena.mirrors[s].capacity : 0;
+                if (old_cap < need_pos)
+                    arena.sync_inkling_stream();
+                auto* m = arena.mirror(
+                    s,
+                    need_pos,
+                    G::n_embd_k_gqa,
+                    false,
+                    is_swa ? 2 * swa_win : desc_.context,
+                    G::kv_q8_row_bytes
+                );
+                if (!m)
+                    return;
+                if (m->capacity != old_cap) {
+                    arena.invalidate_inkling_graph();
+                    legacy_dirty = true;
+                }
+            }
+
+            const auto dry =
+                ScratchViews::plan(rows, arena, false, false, alias_moe_act_);
+            const std::size_t conv_floats =
+                G::n_slots * G::n_conv_hist * G::n_conv_channels;
+            const std::size_t snap_offset =
+                (dry.total_bytes + 255u) & ~std::size_t(255u);
+            const std::size_t snap_bytes = rows * conv_floats * sizeof(float);
+            const std::size_t total_need = snap_offset + snap_bytes;
+            if (total_need > arena.scratch_limit)
+                return;
+            ws.ensure(total_need);
+            const auto sv =
+                ScratchViews::plan(rows, arena, true, false, alias_moe_act_);
+            auto* conv_snaps = arena.at<float>(snap_offset);
+
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            if (legacy_dirty)
+                checked(cuda_trace::synchronize(cudaStreamLegacy));
+
+            for (auto& b : gpu_boundaries_) {
+                if (b.valid && b.tokens > position)
+                    b = {};
+            }
+
+            auto pinned = ws.host_staging(gguf_projection_staging_bytes);
+            const std::size_t emb_bytes = rows * G::n_embd * sizeof(float);
+            if (emb_bytes <= 16384 * 6) {
+                std::memcpy(pinned.data(), input_embeddings.data(), emb_bytes);
+                checked(cudaMemcpyAsync(
+                    sv.residual[0],
+                    pinned.data(),
+                    emb_bytes,
+                    cudaMemcpyHostToDevice,
+                    stream
+                ));
+            } else {
+                checked(cudaMemcpyAsync(
+                    sv.residual[0],
+                    input_embeddings.data(),
+                    emb_bytes,
+                    cudaMemcpyHostToDevice,
+                    stream
+                ));
+            }
+
+            run_eager_forward(
+                ws,
+                arena,
+                sv,
+                conv_rec->data,
+                nullptr,
+                rows,
+                position,
+                true,
+                true,
+                {},
+                cancel,
+                failed,
+                stream,
+                nullptr,
+                0u,
+                conv_snaps,
+                conv_floats,
+                true
+            );
+
+            // Multi-row argmax results live at the tail of sv.logits staging.
+            const auto* d_multi_out = reinterpret_cast<const ArgmaxResult*>(
+                reinterpret_cast<const std::byte*>(sv.logits) + 24576u
+            );
+            auto* pinned_res = reinterpret_cast<ArgmaxResult*>(pinned.data() + 131072);
+            checked(cudaMemcpyAsync(
+                pinned_res,
+                d_multi_out,
+                rows * sizeof(ArgmaxResult),
+                cudaMemcpyDeviceToHost,
+                stream
+            ));
+            checked(cudaStreamSynchronize(stream));
+            for (std::size_t r = 0; r < rows; ++r)
+                host_results[r] = pinned_res[r];
+
+            // Determine exact greedy acceptance prefix.
+            accepted_drafts = 0;
+            for (std::size_t r = 0; r + 1 < rows; ++r) {
+                require(
+                    !host_results[r].nonfinite
+                        && host_results[r].token < G::n_vocab_unpadded,
+                    "h3_cuda_nonfinite_output"
+                );
+                if (host_results[r].token == tokens[r + 1]) {
+                    ++accepted_drafts;
+                } else {
+                    break;
+                }
+            }
+            require(
+                !host_results[accepted_drafts].nonfinite
+                    && host_results[accepted_drafts].token < G::n_vocab_unpadded,
+                "h3_cuda_nonfinite_output"
+            );
+
+            // On partial rejection, restore exact short-conv state after row
+            // `accepted_drafts` in ONE 3.66 MiB D2D copy (~4 us).
+            if (accepted_drafts + 1 < rows) {
+                checked(cudaMemcpyAsync(
+                    conv_rec->data,
+                    conv_snaps + accepted_drafts * conv_floats,
+                    conv_floats * sizeof(float),
+                    cudaMemcpyDeviceToDevice,
+                    stream
+                ));
+                checked(cudaStreamSynchronize(stream));
+            }
+            for (std::size_t s = 0; s < G::n_slots; ++s)
+                arena.mirrors[s].valid = position + accepted_drafts + 1;
+            completed = true;
+        });
+
+        if (!completed)
+            return false;
+        out.accepted_drafts = accepted_drafts;
+        out.next_token = host_results[accepted_drafts].token;
+        return true;
+    }
+
     bool evaluate_decisions(
         std::span<const float> prefix_embeddings,
         std::size_t prefix_rows,
@@ -9386,7 +9803,9 @@ private:
         const std::atomic_bool* cancel = nullptr,
         const std::atomic_bool* failed = nullptr,
         LayerPhase phase = LayerPhase::All,
-        float* cur_out = nullptr
+        float* cur_out = nullptr,
+        float* conv_snapshots = nullptr,
+        std::size_t snap_stride_floats = 0
     ) const {
         const auto& l = gpu_layers_[ip];
         float* const dst_cur = cur_out ? cur_out : cur_in;
@@ -9765,7 +10184,13 @@ private:
                 );
                 checked(cudaGetLastError());
                 inkling_shortconv_commit_kernel<<<grid_x, 256, 0, stream>>>(
-                    src, cstate, rows, channels
+                    src,
+                    cstate,
+                    rows,
+                    channels,
+                    conv_snapshots,
+                    snap_stride_floats,
+                    slot * G::n_conv_channels + ch_offset
                 );
                 checked(cudaGetLastError());
             }
@@ -10343,8 +10768,61 @@ private:
         cudaStream_t stream,
         const unsigned* d_subset_ids = nullptr,
         unsigned subset_count = 0u,
-        bool fuse_argmax_only = false
+        bool fuse_argmax_only = false,
+        bool verify_multi_argmax = false
     ) const {
+        if (verify_multi_argmax && rows > 1u && rows <= 8u && !d_subset_ids) {
+            // All `rows` hidden states -> mix + rms_norm + Q8 -> single-pass multi-row
+            // LM head argmax (reads output.weight ONCE for all rows!).
+            MixStatesArgs margs{};
+            for (unsigned b = 0; b < n_blocks; ++b)
+                margs.states[b] = blocks[b];
+            margs.states[n_blocks] = cur;
+            margs.n_states = n_blocks + 1u;
+            margs.n_queries = 1u;
+            margs.query = d_out_res_query_;
+            margs.outputs[0] = sv.inputs[0];
+            margs.outputs_q8[0] = (output_kind_ != kWKindF32) ? sv.x_q8 : nullptr;
+            margs.norm_w[0] = d_out_norm_;
+            margs.row_offset = 0u;
+            inkling_mix_states_norm_kernel<<<rows, 256, 0, stream>>>(margs);
+            checked(cudaGetLastError());
+
+            auto* scratch_b = reinterpret_cast<std::byte*>(sv.logits);
+            auto* p_val = reinterpret_cast<float*>(scratch_b);
+            auto* p_idx = reinterpret_cast<unsigned*>(scratch_b + 8192u);
+            auto* p_bad = reinterpret_cast<unsigned*>(scratch_b + 16384u);
+            auto* d_out = reinterpret_cast<ArgmaxResult*>(scratch_b + 24576u);
+            const unsigned out_dim = unsigned(G::n_vocab_unpadded);
+            auto launch_multi = [&](auto kind_tag) {
+                constexpr int K = decltype(kind_tag)::value;
+                inkling_output_argmax_multi_kernel<K, 8u><<<256, 256, 0, stream>>>(
+                    d_output_chunks_,
+                    output_chunk_count_,
+                    sv.x_q8,
+                    sv.inputs[0],
+                    output_qs_row_bytes_,
+                    out_dim,
+                    rows,
+                    p_val,
+                    p_idx,
+                    p_bad
+                );
+                checked(cudaGetLastError());
+            };
+            if (output_kind_ == kWKindF32)
+                launch_multi(std::integral_constant<int, kWKindF32>{});
+            else if (output_kind_ == kWKindQ8_0)
+                launch_multi(std::integral_constant<int, kWKindQ8_0>{});
+            else
+                launch_multi(std::integral_constant<int, kWKindIQ4_NL>{});
+            inkling_argmax_stage2_multi_kernel<<<rows, 256, 0, stream>>>(
+                p_val, p_idx, p_bad, d_out
+            );
+            checked(cudaGetLastError());
+            return;
+        }
+
         // Last row only: mix(blocks, cur, out_res_query) + fused rms_norm(out_norm)
         MixStatesArgs margs{};
         for (unsigned b = 0; b < n_blocks; ++b)
@@ -10836,7 +11314,10 @@ private:
         const std::atomic_bool& failed,
         cudaStream_t stream,
         const unsigned* d_subset_ids = nullptr,
-        unsigned subset_count = 0u
+        unsigned subset_count = 0u,
+        float* conv_snapshots = nullptr,
+        std::size_t snap_stride_floats = 0,
+        bool verify_multi_argmax = false
     ) const {
         float* cur = sv.residual[0];
         float* cur_alt = sv.residual[1];
@@ -10872,7 +11353,11 @@ private:
                 stream,
                 &ws,
                 &cancel,
-                &failed
+                &failed,
+                LayerPhase::All,
+                nullptr,
+                conv_snapshots,
+                snap_stride_floats
             );
             if (progress)
                 progress("layer", ++visit);
@@ -10937,7 +11422,11 @@ private:
                     stream,
                     &ws,
                     &cancel,
-                    &failed
+                    &failed,
+                    LayerPhase::All,
+                    nullptr,
+                    conv_snapshots,
+                    snap_stride_floats
                 );
                 if (progress)
                     progress("layer", ++visit);
@@ -10966,7 +11455,11 @@ private:
                 stream,
                 &ws,
                 &cancel,
-                &failed
+                &failed,
+                LayerPhase::All,
+                nullptr,
+                conv_snapshots,
+                snap_stride_floats
             );
             if (progress)
                 progress("layer", ++visit);
@@ -10983,7 +11476,9 @@ private:
                 d_step_params,
                 stream,
                 d_subset_ids,
-                subset_count
+                subset_count,
+                false,
+                verify_multi_argmax
             );
     }
 };

@@ -13,6 +13,7 @@
 #include "kadan/inkling_trainer.hpp"
 #include "kadan/inkling_variant.hpp"
 #include "kadan/preparation.hpp"
+#include "kadan/prompt_ngram_drafter.hpp"
 #include "kadan/text_decision.hpp"
 #include "kadan/text_sampling.hpp"
 #include "kadan/text_tokenizer.hpp"
@@ -553,53 +554,19 @@ public:
                 }
             } async_guard{model_.get()};
 
-            InferenceTrace tracing(request.trace, "decode");
-            for (; generated < max_output_; ++generated) {
-                check_cancel(cancel);
-                if (selected.eos) {
-                    reason = "stop";
-                    break;
-                }
+            // Zero-VRAM lossless prompt/context N-gram drafter for greedy decode.
+            PromptNgramDrafter drafter;
+            std::vector<unsigned> draft_buf;
+            std::vector<unsigned> verify_buf;
+            if (sampling_.is_greedy()) {
+                drafter = PromptNgramDrafter(prompt_);
+                draft_buf.reserve(8);
+                verify_buf.reserve(8);
+            }
 
-                // Overlap the next GPU CUDA Graph decode step with host
-                // detokenization, stream parsing, and WebSocket callbacks when
-                // the next step runs in greedy or GPU-temperature mode.
-                const auto sp = match_special(selected.id);
-                const bool next_in_thinking =
-                    sp ? (*sp == InklingStreamParser::Special::content_thinking)
-                       : parser.in_thinking();
-                const bool next_in_tool_json =
-                    sp ? (*sp == InklingStreamParser::Special::content_invoke_tool_json)
-                       : parser.in_tool_json();
-                const std::size_t next_thinking_tokens = (!sp && parser.in_thinking())
-                                                             ? (thinking_tokens + 1)
-                                                             : thinking_tokens;
-                const bool will_force_close =
-                    !forced_close_thinking && reasoning_tokens_.has_value()
-                    && next_in_thinking && next_thinking_tokens >= *reasoning_tokens_
-                    && id_end_message_ && id_message_model_ && id_content_text_
-                    && generated + 4 < max_output_;
-                const bool valid_non_special =
-                    sp.has_value() || !tokenizer_->is_special(selected.id);
-                bool launched_async = false;
-                if (valid_non_special && !will_force_close
-                    && generated + 1 < max_output_) {
-                    const auto next_mode =
-                        text::select_decode_step_mode(sampling_, next_in_tool_json);
-                    if (next_mode == text::DecodeStepMode::greedy) {
-                        launched_async =
-                            model_->begin_step_async(selected.id, false, 1.0f, 0ULL);
-                    } else if (next_mode == text::DecodeStepMode::gpu_temperature) {
-                        const auto candidate_seed = text::splitmix64(rng_state);
-                        if (model_->begin_step_async(
-                                selected.id, true, sampling_.temperature, candidate_seed
-                            )) {
-                            rng_state = candidate_seed;
-                            launched_async = true;
-                        }
-                    }
-                }
-
+            auto emit_token_body = [&](unsigned tok_id,
+                                       const std::optional<
+                                           InklingStreamParser::Special>& sp) {
                 progress_("decode_token", generated + 1);
                 last = std::chrono::steady_clock::now();
                 if (!first_token_at)
@@ -626,20 +593,122 @@ public:
                     }
                 } else {
                     require(
-                        !tokenizer_->is_special(selected.id),
-                        "chat_unexpected_control_token"
+                        !tokenizer_->is_special(tok_id), "chat_unexpected_control_token"
                     );
                     if (parser.in_thinking()) {
-                        record_penalty_token(thinking_history, selected.id);
+                        record_penalty_token(thinking_history, tok_id);
                         ++thinking_tokens;
                         if (!thinking_started_at)
                             thinking_started_at = last;
                         thinking_ended_at = last;
                     } else if (!parser.in_tool_json()) {
-                        record_penalty_token(conversation_history, selected.id);
+                        record_penalty_token(conversation_history, tok_id);
                     }
-                    pending += tokenizer_->decode(selected.id);
+                    pending += tokenizer_->decode(tok_id);
                     flush_pending_utf8(false);
+                }
+            };
+
+            InferenceTrace tracing(request.trace, "decode");
+            for (; generated < max_output_; ++generated) {
+                check_cancel(cancel);
+                if (selected.eos) {
+                    reason = "stop";
+                    break;
+                }
+
+                const auto sp = match_special(selected.id);
+                const bool next_in_thinking =
+                    sp ? (*sp == InklingStreamParser::Special::content_thinking)
+                       : parser.in_thinking();
+                const bool next_in_tool_json =
+                    sp ? (*sp == InklingStreamParser::Special::content_invoke_tool_json)
+                       : parser.in_tool_json();
+                const std::size_t next_thinking_tokens = (!sp && parser.in_thinking())
+                                                             ? (thinking_tokens + 1)
+                                                             : thinking_tokens;
+                const bool will_force_close =
+                    !forced_close_thinking && reasoning_tokens_.has_value()
+                    && next_in_thinking && next_thinking_tokens >= *reasoning_tokens_
+                    && id_end_message_ && id_message_model_ && id_content_text_
+                    && generated + 4 < max_output_;
+                const bool valid_non_special =
+                    sp.has_value() || !tokenizer_->is_special(selected.id);
+
+                // Lossless greedy speculative verification via prompt/context N-grams.
+                // Only proposes non-special/non-EOS continuation tokens when an exact
+                // 4-gram/5-gram (or warm 3-gram) suffix match exists in context,
+                // guaranteeing lossless greedy verification and ~0% overhead on prose.
+                if (sampling_.is_greedy() && valid_non_special && !will_force_close
+                    && generated + 3 < max_output_) {
+                    std::size_t k_max =
+                        std::min<std::size_t>(7, max_output_ - generated - 1);
+                    if (!forced_close_thinking && reasoning_tokens_.has_value()
+                        && next_in_thinking) {
+                        const std::size_t rem_think =
+                            (*reasoning_tokens_ > next_thinking_tokens)
+                                ? (*reasoning_tokens_ - next_thinking_tokens)
+                                : 0;
+                        k_max = std::min(k_max, rem_think > 1 ? rem_think - 1 : 0);
+                    }
+                    if (k_max >= 2
+                        && drafter.propose(
+                               selected.id,
+                               k_max,
+                               [&](unsigned cand) {
+                                   return !model_->eos(cand)
+                                          && !tokenizer_->is_special(cand);
+                               },
+                               draft_buf
+                           ) >= 2) {
+                        verify_buf.clear();
+                        verify_buf.push_back(selected.id);
+                        verify_buf.insert(
+                            verify_buf.end(), draft_buf.begin(), draft_buf.end()
+                        );
+                        if (const auto vres = model_->verify_greedy(verify_buf)) {
+                            emit_token_body(selected.id, sp);
+                            drafter.push(selected.id);
+                            for (std::size_t j = 0; j < vres->accepted_drafts; ++j) {
+                                ++generated;
+                                const unsigned dt = draft_buf[j];
+                                emit_token_body(dt, std::nullopt);
+                                drafter.push(dt);
+                            }
+                            drafter.observe_outcome(vres->accepted_drafts);
+                            steps += vres->accepted_drafts + 1;
+                            selected = vres->next;
+                            continue;
+                        }
+                    }
+                }
+
+                // Overlap the next GPU CUDA Graph decode step with host
+                // detokenization, stream parsing, and WebSocket callbacks when
+                // the next step runs in greedy or GPU-temperature mode.
+                bool launched_async = false;
+                if (valid_non_special && !will_force_close
+                    && generated + 1 < max_output_) {
+                    const auto next_mode =
+                        text::select_decode_step_mode(sampling_, next_in_tool_json);
+                    if (next_mode == text::DecodeStepMode::greedy) {
+                        launched_async =
+                            model_->begin_step_async(selected.id, false, 1.0f, 0ULL);
+                    } else if (next_mode == text::DecodeStepMode::gpu_temperature) {
+                        const auto candidate_seed = text::splitmix64(rng_state);
+                        if (model_->begin_step_async(
+                                selected.id, true, sampling_.temperature, candidate_seed
+                            )) {
+                            rng_state = candidate_seed;
+                            launched_async = true;
+                        }
+                    }
+                }
+
+                emit_token_body(selected.id, sp);
+                if (sampling_.is_greedy()) {
+                    drafter.push(selected.id);
+                    drafter.tick_regular_step();
                 }
 
                 auto next_token = [&](unsigned input_token) -> Token {
@@ -687,6 +756,11 @@ public:
                     parser.on_special(InklingStreamParser::Special::message_model);
                     parser.on_special(InklingStreamParser::Special::content_text);
                     push_break(conversation_history);
+                    if (sampling_.is_greedy()) {
+                        drafter.push(*id_end_message_);
+                        drafter.push(*id_message_model_);
+                        drafter.push(*id_content_text_);
+                    }
                     selected = next_token(*id_content_text_);
                     steps += 4;
                     generated += 3;
