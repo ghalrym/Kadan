@@ -1105,6 +1105,7 @@ class InklingHarnessSession(HarnessSession):
                 self._state.messages,
                 context_limit=context_limit,
                 tools_tokens=_STATIC_TOOLS_TOKENS,
+                force=force,
             )
             if prune_meta.get("changed"):
                 self._state.messages = pruned

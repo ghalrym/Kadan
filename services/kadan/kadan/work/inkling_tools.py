@@ -37,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from ..runner.agent_inference import unique_fields
 
 MAX_TOOL_RESULT_CHARS = 24_000
+MAX_CHATTY_TOOL_RESULT_CHARS = 14_000
 DEFAULT_READ_LINES = 300
 MAX_READ_LINES = 600
 MAX_FIND_RESULTS = 150
@@ -597,9 +598,11 @@ class InklingToolset:
         working_dir: str | Path,
         *,
         max_output_chars: int = MAX_TOOL_RESULT_CHARS,
+        max_chatty_output_chars: int = MAX_CHATTY_TOOL_RESULT_CHARS,
     ):
         self.working_dir = Path(working_dir).resolve()
         self.max_output_chars = max_output_chars
+        self.max_chatty_output_chars = min(max_output_chars, max_chatty_output_chars)
         self._active_procs: set[asyncio.subprocess.Process] = set()
 
     async def cancel_running(self) -> None:
@@ -761,7 +764,7 @@ class InklingToolset:
                 f"... [capped at {args.max_results} files; refine pattern or path]"
             )
         output, capped = cap_tool_output(
-            "\n".join(lines), max_chars=self.max_output_chars
+            "\n".join(lines), max_chars=self.max_chatty_output_chars
         )
         return ToolExecutionResult(
             ok=True, output=output, truncated=truncated or capped
@@ -834,7 +837,7 @@ class InklingToolset:
                 f"... [capped at {args.max_matches} matches; narrow path or query]"
             )
         output, capped = cap_tool_output(
-            "\n".join(cleaned), max_chars=self.max_output_chars
+            "\n".join(cleaned), max_chars=self.max_chatty_output_chars
         )
         return ToolExecutionResult(
             ok=True, output=output, truncated=truncated or capped
@@ -886,7 +889,7 @@ class InklingToolset:
                 f"... [capped at {args.max_matches} matches; narrow path or query]"
             )
         output, capped = cap_tool_output(
-            "\n".join(hits), max_chars=self.max_output_chars
+            "\n".join(hits), max_chars=self.max_chatty_output_chars
         )
         return ToolExecutionResult(
             ok=True, output=output, truncated=truncated or capped
@@ -1118,7 +1121,7 @@ class InklingToolset:
         if len(parts) == 1:
             parts.append("(no output)")
         output, truncated = cap_tool_output(
-            "\n".join(parts), max_chars=self.max_output_chars
+            "\n".join(parts), max_chars=self.max_chatty_output_chars
         )
         return ToolExecutionResult(
             ok=code == 0,

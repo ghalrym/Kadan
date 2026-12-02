@@ -6,9 +6,11 @@ and estimating only newly appended messages since the last observed step.
 
 Two-tier headroom management:
 - Tier 1 (`prune_history_for_headroom`, trigger 78%): zero-LLM-cost pruning that
-  drops `reasoning_content` from earlier completed user turns (strictly preserving
-  interleaved reasoning in the active turn) and collapses stale oversized tool outputs
-  older than the recent tail into 1-line stubs.
+  drops `reasoning_content` from earlier completed user turns and older active-turn
+  steps outside the recent tail (strictly preserving interleaved reasoning inside
+  the recent tail), collapses stale oversized tool outputs into 1-line stubs, and
+  enforces a minimum-gain hysteresis threshold so tiny micro-prunes never thrash
+  Hikari's live KV prefix cache (`will_live_hit`).
 - Tier 2 (`partition_messages_for_compaction` + `rebuild_compacted_messages`, trigger
   86%): structured working-memory compaction onto the immutable static system prefix
   without ever silently truncating or splitting tool-call groups.
@@ -33,6 +35,7 @@ MESSAGE_OVERHEAD_TOKENS = 12
 DEFAULT_OUTPUT_RESERVE_TOKENS = 8_192
 PRUNE_TRIGGER_RATIO = 0.78
 PRUNE_TARGET_RATIO = 0.68
+PRUNE_MIN_GAIN_RATIO = 0.12
 COMPACTION_TRIGGER_RATIO = 0.86
 COMPACTION_MAX_SUMMARY_CHARS = 6_000
 COMPACTION_RECENT_TAIL_GROUPS = 2
@@ -361,11 +364,15 @@ def prune_history_for_headroom(
     tools_tokens: int,
     target_ratio: float = PRUNE_TARGET_RATIO,
     keep_recent_groups: int = PRUNE_KEEP_RECENT_GROUPS,
+    min_gain_ratio: float = PRUNE_MIN_GAIN_RATIO,
+    force: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Tier-1 zero-LLM pruning: strip older turns' reasoning and stale huge tool outputs.
+    """Tier-1 zero-LLM pruning: strip stale reasoning and huge old tool outputs.
 
-    Strictly preserves `messages[0]` (immutable system prompt) and all `reasoning_content`
-    within the active user turn.
+    Strictly preserves `messages[0]` (immutable system prompt) and all
+    `reasoning_content` inside the most recent `keep_recent_groups` atomic groups.
+    Applies hysteresis (`min_gain_ratio`) unless `force=True` or `target_ratio` is
+    reached so single-message micro-prunes do not repeatedly bust Hikari's KV cache.
     """
     if len(messages) <= 2 or messages[0].get("role") != "system":
         return list(messages), {"changed": False}
@@ -373,9 +380,11 @@ def prune_history_for_headroom(
     before_tokens = estimate_messages_tokens(messages, tools_tokens=tools_tokens)
     limit = clamp_context_limit(context_limit)
     reserve = min(DEFAULT_OUTPUT_RESERVE_TOKENS, max(1024, limit // 4))
-    target_tokens = int(max(512, limit - reserve) * target_ratio)
+    available_tokens = max(512, limit - reserve)
+    target_tokens = int(available_tokens * target_ratio)
+    min_gain_tokens = int(available_tokens * max(0.0, min_gain_ratio))
 
-    # Identify index of the last user message so active-turn interleaved thinking stays untouched.
+    # Identify index of the last user message so Pass 1 targets earlier completed turns first.
     last_user_idx = 0
     for idx, msg in enumerate(messages):
         if idx > 0 and msg.get("role") == "user":
@@ -383,6 +392,7 @@ def prune_history_for_headroom(
 
     pruned: list[dict[str, Any]] = [dict(msg) for msg in messages]
     stripped_reasoning = 0
+    stripped_active_reasoning = 0
     pruned_tool_outputs = 0
 
     # Pass 1: Strip reasoning_content from assistant messages in earlier completed user turns.
@@ -394,7 +404,8 @@ def prune_history_for_headroom(
 
     current_tokens = estimate_messages_tokens(pruned, tools_tokens=tools_tokens)
 
-    # Pass 2: Collapse oversized tool results (and old tool images) outside the recent tail.
+    # Pass 2: Outside the recent tail, prune stale active-turn reasoning and collapse
+    # oversized tool results (and old tool images) into concise stubs.
     if current_tokens > target_tokens:
         groups = _group_atomic_messages(pruned[1:])
         cutoff_group = max(0, len(groups) - keep_recent_groups)
@@ -402,7 +413,11 @@ def prune_history_for_headroom(
         for g_idx, group in enumerate(groups):
             if g_idx < cutoff_group:
                 for msg in group:
-                    if msg.get("role") == "tool":
+                    if msg.get("role") == "assistant" and msg.get("reasoning_content"):
+                        msg = {k: v for k, v in msg.items() if k != "reasoning_content"}
+                        stripped_reasoning += 1
+                        stripped_active_reasoning += 1
+                    elif msg.get("role") == "tool":
                         tool_name = str(msg.get("name") or "tool")
                         content = msg.get("content")
                         if (
@@ -444,19 +459,25 @@ def prune_history_for_headroom(
         pruned = rebuilt
         current_tokens = estimate_messages_tokens(pruned, tools_tokens=tools_tokens)
 
-    changed = (stripped_reasoning > 0 or pruned_tool_outputs > 0) and (
-        current_tokens < before_tokens
+    saved_tokens = max(0, before_tokens - current_tokens)
+    has_edits = (stripped_reasoning > 0 or pruned_tool_outputs > 0) and saved_tokens > 0
+    meets_hysteresis = (
+        force or current_tokens <= target_tokens or saved_tokens >= min_gain_tokens
     )
-    return (
-        pruned if changed else list(messages),
-        {
-            "changed": changed,
-            "stripped_reasoning": stripped_reasoning,
-            "pruned_tool_outputs": pruned_tool_outputs,
-            "before_tokens": before_tokens,
-            "after_tokens": current_tokens if changed else before_tokens,
-        },
-    )
+    changed = has_edits and meets_hysteresis
+    meta: dict[str, Any] = {
+        "changed": changed,
+        "stripped_reasoning": stripped_reasoning if changed else 0,
+        "stripped_active_reasoning": stripped_active_reasoning if changed else 0,
+        "pruned_tool_outputs": pruned_tool_outputs if changed else 0,
+        "before_tokens": before_tokens,
+        "after_tokens": current_tokens if changed else before_tokens,
+    }
+    if has_edits and not meets_hysteresis:
+        meta["skipped_reason"] = "insufficient_gain"
+        meta["potential_saved_tokens"] = saved_tokens
+        meta["min_gain_tokens"] = min_gain_tokens
+    return (pruned if changed else list(messages), meta)
 
 
 def partition_messages_for_compaction(

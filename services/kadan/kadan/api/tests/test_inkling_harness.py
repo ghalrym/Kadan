@@ -565,6 +565,147 @@ def test_static_prefix_compactness_token_anchor_and_two_tier_context_management(
     assert "[Working-memory compaction checkpoint]" in rebuilt[1]["content"]
 
 
+def test_tier1_pruning_strips_stale_active_reasoning_and_enforces_hysteresis():
+    # Single long active turn with 5 tool-call groups and heavy reasoning on every step.
+    history: list[dict[str, Any]] = [
+        {"role": "system", "content": STATIC_SYSTEM_PROMPT},
+        {"role": "user", "content": "Investigate and fix the entire pipeline."},
+    ]
+    for step in range(5):
+        history.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": f"Step {step} deep reasoning " + ("r" * 4000),
+                "tool_calls": [
+                    {
+                        "id": f"call_{step}",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": {"path": f"f{step}.py"},
+                        },
+                    }
+                ],
+            }
+        )
+        history.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"call_{step}",
+                "name": "read_file",
+                "content": f"file {step} body " + ("x" * 2000),
+            }
+        )
+
+    # With keep_recent_groups=2, the 3 older active-turn groups have stale reasoning
+    # stripped while the 2 most recent groups retain full interleaved reasoning.
+    pruned, meta = prune_history_for_headroom(
+        history, context_limit=16384, tools_tokens=300, keep_recent_groups=2
+    )
+    assert meta["changed"] is True
+    assert meta["stripped_active_reasoning"] == 3
+    assert pruned[0] == history[0]
+    assert "reasoning_content" not in pruned[2]
+    assert "reasoning_content" not in pruned[4]
+    assert "reasoning_content" not in pruned[6]
+    assert "Step 3 deep reasoning" in pruned[8]["reasoning_content"]
+    assert "Step 4 deep reasoning" in pruned[10]["reasoning_content"]
+
+    # Hysteresis: when a micro-prune saves < 12% of available tokens and stays above
+    # target_ratio, leave history unmodified so Hikari keeps live KV prefix hits.
+    micro_history: list[dict[str, Any]] = [
+        {"role": "system", "content": STATIC_SYSTEM_PROMPT},
+        {"role": "user", "content": "Active turn"},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "small old thought " + ("a" * 300),
+            "tool_calls": [
+                {
+                    "id": "m0",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": {"path": "a.py"}},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "m0", "name": "read_file", "content": "short"},
+    ]
+    for step in range(1, 5):
+        micro_history.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "recent thought " + ("b" * 1600),
+                "tool_calls": [
+                    {
+                        "id": f"m{step}",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": {"path": f"b{step}.py"},
+                        },
+                    }
+                ],
+            }
+        )
+        micro_history.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"m{step}",
+                "name": "read_file",
+                "content": "big recent body " + ("y" * 6000),
+            }
+        )
+
+    untouched, skip_meta = prune_history_for_headroom(
+        micro_history, context_limit=16384, tools_tokens=300, keep_recent_groups=4
+    )
+    assert skip_meta["changed"] is False
+    assert skip_meta["skipped_reason"] == "insufficient_gain"
+    assert untouched == micro_history
+
+    # Explicit force=True bypasses hysteresis for emergency headroom recovery.
+    forced, force_meta = prune_history_for_headroom(
+        micro_history,
+        context_limit=16384,
+        tools_tokens=300,
+        keep_recent_groups=4,
+        force=True,
+    )
+    assert force_meta["changed"] is True
+    assert "reasoning_content" not in forced[2]
+
+
+@pytest.mark.anyio
+async def test_chatty_tools_use_tighter_output_cap_than_read_file(tmp_path):
+    from kadan.work.inkling_tools import (
+        MAX_CHATTY_TOOL_RESULT_CHARS,
+        MAX_TOOL_RESULT_CHARS,
+        InklingToolset,
+        ReadFileArgs,
+        RunCommandArgs,
+    )
+
+    big_file = tmp_path / "big.txt"
+    big_file.write_text("\n".join(f"line {i:04d} " + ("z" * 45) for i in range(400)))
+    executor = InklingToolset(tmp_path)
+
+    read_res = await executor.execute(
+        "read_file", ReadFileArgs(path="big.txt", start_line=1, end_line=400)
+    )
+    assert read_res.ok is True
+    assert len(read_res.output) > MAX_CHATTY_TOOL_RESULT_CHARS
+    assert len(read_res.output) <= MAX_TOOL_RESULT_CHARS + 300
+
+    cmd_res = await executor.execute(
+        "run_command", RunCommandArgs(command="python3 -c 'print(\"x\" * 20000)'")
+    )
+    assert cmd_res.ok is True
+    assert cmd_res.truncated is True
+    assert len(cmd_res.output) <= MAX_CHATTY_TOOL_RESULT_CHARS + 300
+
+
 # ── 3. Local deterministic policy guardrails (zero /v1/decisions) ────────────
 
 
