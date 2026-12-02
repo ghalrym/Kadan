@@ -141,6 +141,23 @@ public:
         }
     }
 
+    bool prefers_rebuild_on_growth(
+        const Footprint& old_budget, const Footprint& new_budget
+    ) const noexcept override {
+        // Full-VRAM resident Inkling engines keep weights + KV + CUDA Graphs
+        // intact across budget growth. Only hybrid CPU-offloaded engines request
+        // a rebuild when GPU VRAM grows by >= 1 GiB so offloaded experts promote.
+        if (!model_ || model_->supports_verify_greedy())
+            return false;
+        constexpr Bytes kPromoteThreshold = 1024ULL * 1024 * 1024;
+        for (std::size_t i = 1; i < old_budget.size() && i < new_budget.size(); ++i) {
+            if (new_budget[i] > old_budget[i]
+                && new_budget[i] - old_budget[i] >= kPromoteThreshold)
+                return true;
+        }
+        return false;
+    }
+
     bool try_hot_swap(
         const InferenceRequest& request,
         const Footprint&,

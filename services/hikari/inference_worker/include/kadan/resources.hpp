@@ -71,6 +71,21 @@ public:
         capacity_.swap(capacity);
     }
 
+    // Non-destructively updates capacity when all currently resident allocations
+    // already fit inside `new_capacity`. Returns false (leaving ledger untouched)
+    // if any dimension's resident `used_` exceeds `new_capacity`.
+    bool try_resize_capacity(Footprint new_capacity) {
+        std::lock_guard lock(mutex_);
+        if (new_capacity.size() != capacity_.size())
+            return false;
+        for (std::size_t i = 0; i < used_.size(); ++i)
+            if (used_[i] > new_capacity[i])
+                return false;
+        capacity_limit_ = new_capacity;
+        capacity_ = std::move(new_capacity);
+        return true;
+    }
+
     void refresh_available(const Footprint& available) {
         std::lock_guard lock(mutex_);
         if (available.size() != used_.size())

@@ -1385,10 +1385,30 @@ void offload_refuses_while_busy_and_releases_when_idle() {
     owner.submit(request("job"));
     assert(owner.advance());
     assert(busy && refused && shrink_refused && grew && !owner.busy());
-    // Growth while resident rebuilds the engine inside the new budget.
+    // Growth while resident that keeps the same GPU topology resizes in-place
+    // without tearing down the resident model or weights (#619).
     assert(owner.advance() && controls == std::vector<std::string>({"resized"}));
-    assert(owner.status().memory.residents == 0 && owner.status().model.empty());
+    assert(
+        owner.status().memory.residents == 1 && owner.status().model == "job"
+        && state.close_calls == 0
+    );
     state.during_execute = {};
+    // Shrinking unused headroom (used={10,0,0} <= {50,40,30}) also resizes in-place.
+    assert(owner.load({50, 40, 30}));
+    assert(owner.advance() && controls.back() == "resized");
+    assert(
+        owner.status().memory.residents == 1 && owner.status().model == "job"
+        && state.close_calls == 0
+    );
+    // Shrinking below resident usage ({5,40,30} < used={10,0,0}) MUST tear down
+    // so physical memory is released before acknowledging "resized".
+    assert(owner.load({5, 40, 30}));
+    assert(owner.advance() && controls.back() == "resized");
+    assert(
+        owner.status().memory.residents == 0 && owner.status().model.empty()
+        && state.close_calls == 1
+    );
+    assert(owner.load({100, 100, 100}));
     owner.submit(request("next"));
     assert(owner.advance());
     assert(owner.offload());

@@ -23,8 +23,11 @@ PRIORITY = {
 }
 TOP_PRIORITY = min(PRIORITY.values())
 
-# Growing a resident engine reloads it, so only grow for a worthwhile gain.
+# Growing a resident engine reloads it only when needed; require a worthwhile gain.
 GROWTH_THRESHOLD = GIB
+# Hysteresis cooldown before idle growth shrinks a recently-used warm donor
+# (active requests via plan_load still preempt immediately without waiting).
+GROWTH_DONOR_COOLDOWN_SECONDS = 30.0
 
 
 @dataclass
@@ -361,12 +364,18 @@ def _grown(ledger: MachineLedger, slot: WorkerSlot, free: list[float]) -> list[i
     return budget
 
 
-def plan_growth(ledger: MachineLedger) -> list[Action]:
+def plan_growth(
+    ledger: MachineLedger,
+    *,
+    now: float | None = None,
+    donor_cooldown_seconds: float = 0.0,
+) -> list[Action]:
     """Let idle workers grow toward their preference once nothing is waiting.
 
-    A worker may take free memory, and memory from idle lower-priority workers,
-    which shrink toward their minimum (they stay loaded). Plans on a copy; the
-    caller applies each action once the worker accepts it.
+    A worker may take free memory immediately, and memory from idle lower-priority
+    workers once they have been idle past `donor_cooldown_seconds`, shrinking
+    donors toward their minimum (they stay loaded). Plans on a copy; the caller
+    applies each action once the worker accepts it.
     """
     ledger = deepcopy(ledger)
     if any(needs_grant(ledger, slot) for slot in ledger.workers.values()):
@@ -393,6 +402,12 @@ def plan_growth(ledger: MachineLedger) -> list[Action]:
                 or donor.pending
                 or donor.releasing
                 or shrunk is None
+            ):
+                continue
+            if (
+                now is not None
+                and donor_cooldown_seconds > 0
+                and (now - donor.last_used) < donor_cooldown_seconds
             ):
                 continue
             # Give up only what the grower would actually take, down to the

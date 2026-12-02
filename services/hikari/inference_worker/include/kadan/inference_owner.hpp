@@ -94,6 +94,15 @@ public:
         return false;
     }
 
+    // True when the resident engine benefits from tearing down and rebuilding on
+    // budget growth (e.g. a hybrid CPU-offloaded LLM promoted to full-VRAM budget).
+    // Engines returning false resize in-place when all resident allocations fit.
+    virtual bool prefers_rebuild_on_growth(
+        const Footprint& /*old_budget*/, const Footprint& /*new_budget*/
+    ) const noexcept {
+        return false;
+    }
+
     virtual std::unique_ptr<InferenceCache> take_cache() {
         return {};
     }
@@ -171,12 +180,15 @@ public:
             shrinks = shrinks || budget[i] < ceiling_[i];
         if (shrinks && executing_)
             return false;
-        // A resident engine is rebuilt inside a changed budget before its next
-        // job; growth waits for the running job instead of being refused. A
-        // shrink is always acknowledged once memory is physically free, so the
-        // API never credits memory an engine still holds.
-        if (shrinks || (budget != ceiling_ && !model_.empty()))
+        // A resident engine resizes in-place whenever all current allocations fit
+        // the new budget (preserving CUDA weights, KV cache, and CUDA Graphs); it
+        // only tears down when shrinking below resident usage, changing active GPU
+        // topology, or explicitly requesting a rebuild on growth (hybrid -> full).
+        if (shrinks || (budget != ceiling_ && !model_.empty())) {
+            if (!release_requested_)
+                release_prev_ceiling_ = ceiling_;
             release_requested_ = true;
+        }
         cache_idle_ = cache_idle;
         ceiling_ = std::move(budget);
         loaded_ = true;
@@ -330,8 +342,34 @@ public:
         if (release) {
             if (discard)
                 clear_detached();  // A second offload reclaims the remaining RAM.
-            cleanup(true);
-            {
+            const bool is_loaded = loaded();
+            bool resized_in_place = false;
+            if (is_loaded && engine_) {
+                Footprint old_ceiling, new_ceiling;
+                {
+                    std::lock_guard guard(mutex_);
+                    old_ceiling = release_prev_ceiling_;
+                    new_ceiling = ceiling_;
+                }
+                bool same_gpu_mask = (old_ceiling.size() == new_ceiling.size());
+                for (std::size_t i = 1; same_gpu_mask && i < new_ceiling.size(); ++i)
+                    same_gpu_mask = ((old_ceiling[i] > 0) == (new_ceiling[i] > 0));
+                bool grew = false;
+                for (std::size_t i = 0; i < new_ceiling.size(); ++i)
+                    grew = grew || new_ceiling[i] > old_ceiling[i];
+                const bool wants_rebuild =
+                    grew
+                    && engine_->prefers_rebuild_on_growth(old_ceiling, new_ceiling);
+                if (same_gpu_mask && !wants_rebuild) {
+                    const auto free = bounded_probe();
+                    if (resources_->try_resize_capacity(new_ceiling)) {
+                        resources_->refresh_available(free);
+                        resized_in_place = true;
+                    }
+                }
+            }
+            if (!resized_in_place) {
+                cleanup(true);
                 std::lock_guard guard(mutex_);
                 model_.clear();
                 // Optional state must fit the acknowledged host grant.
@@ -866,6 +904,7 @@ private:
     std::chrono::steady_clock::time_point next_cache_probe_{};
     std::chrono::seconds cache_idle_{3600};
     Footprint ceiling_;
+    Footprint release_prev_ceiling_;
     std::shared_ptr<Resources> resources_;
     Factory factory_;
     Probe probe_;

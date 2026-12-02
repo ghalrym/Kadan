@@ -383,6 +383,25 @@ class MultiGpuTests(unittest.TestCase):
         grown = plan_growth(machine)[0].budget
         self.assertLessEqual(sum(grown[1:]), 22 * GIB)
 
+    def test_growth_donor_cooldown_prevents_immediate_eviction_thrash(self):
+        machine = ledger(ram=64, vram=(24,))
+        load(machine, "llm", [30, 16], need=requirement(10, 10, 30, 22))
+        load(machine, "tts", [8, 8], need=requirement(2, 2, 8, 8))
+        machine.workers["tts"].last_used = 100.0
+        # Recently-used warm donor is protected during cooldown window (#619).
+        self.assertEqual(
+            plan_growth(machine, now=105.0, donor_cooldown_seconds=30.0), []
+        )
+        # Once idle past cooldown, idle growth reclaims donor headroom cleanly.
+        actions = plan_growth(machine, now=135.0, donor_cooldown_seconds=30.0)
+        self.assertEqual(
+            actions,
+            [
+                Action("load", "tts", [8 * GIB, 2 * GIB]),
+                Action("load", "llm", [30 * GIB, 22 * GIB]),
+            ],
+        )
+
     def test_language_reserve_spans_gpus_like_a_real_grant(self):
         machine = ledger(ram=64, vram=(24, 24))
         machine.workers["llm"].requirement = spread(10, 30, 10, 30, 2)

@@ -35,6 +35,7 @@ from api.services.inference_worker import (
 )
 from api.services.memory_scheduler import (
     GIB,
+    GROWTH_DONOR_COOLDOWN_SECONDS,
     PRIORITY,
     TOP_PRIORITY,
     Action,
@@ -268,6 +269,7 @@ class WorkerHub:
         worker_settings = WorkerSettings()
         self.model_idle_seconds = worker_settings.model_idle_seconds
         self.kv_cache_idle_seconds = worker_settings.kv_cache_idle_seconds
+        self.growth_donor_cooldown_seconds = GROWTH_DONOR_COOLDOWN_SECONDS
         self.workers: dict[str, Worker] = {}
         self.computers: dict[str, Computer] = {}
         self.jobs: dict[str, InferenceJob] = {}
@@ -1090,4 +1092,11 @@ class WorkerHub:
                 ):
                     await self._apply(computer, [Action("offload", slot.name)])
                     return
-        await self._apply(computer, plan_growth(ledger))
+        await self._apply(
+            computer,
+            plan_growth(
+                ledger,
+                now=time.monotonic(),
+                donor_cooldown_seconds=self.growth_donor_cooldown_seconds,
+            ),
+        )
