@@ -1281,7 +1281,10 @@ public:
         std::uint64_t kv_gen = 0;
         std::size_t full_cap = 0;
         bool argmax_mode = false;
+        bool fuse_argmax_only = false;
         bool hybrid_mode = false;
+        bool lora_active = false;
+        bool ffn_active = false;
         bool operator==(const InklingGraphKey&) const = default;
     };
 

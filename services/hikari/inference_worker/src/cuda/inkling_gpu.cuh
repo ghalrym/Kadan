@@ -170,8 +170,25 @@ __global__ void inkling_lora_a_kernel(
     const float* xrow = x + std::size_t(row) * tgt.in_dim;
     const __half* arow = tgt.a + std::size_t(r) * tgt.in_dim;
     float sum = 0.0f;
-    for (unsigned i = lane; i < tgt.in_dim; i += 32u)
-        sum = fmaf(__half2float(arow[i]), xrow[i], sum);
+    if ((tgt.in_dim & 3u) == 0u) {
+        const auto* x4 = reinterpret_cast<const float4*>(xrow);
+        const auto* a2 = reinterpret_cast<const uint2*>(arow);
+        const unsigned n4 = tgt.in_dim >> 2;
+        for (unsigned i = lane; i < n4; i += 32u) {
+            const float4 xv = x4[i];
+            const uint2 av = a2[i];
+            const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&av.x));
+            const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&av.y));
+            sum = fmaf(
+                a01.x,
+                xv.x,
+                fmaf(a01.y, xv.y, fmaf(a23.x, xv.z, fmaf(a23.y, xv.w, sum)))
+            );
+        }
+    } else {
+        for (unsigned i = lane; i < tgt.in_dim; i += 32u)
+            sum = fmaf(__half2float(arow[i]), xrow[i], sum);
+    }
 #pragma unroll
     for (unsigned off = 16; off; off >>= 1)
         sum += __shfl_down_sync(0xffffffffu, sum, off);
@@ -259,15 +276,28 @@ __global__ void inkling_residual_ffn_gate_up_kernel(
         return;
 
     const unsigned row = blockIdx.y;
-    const float* xrow = x + std::size_t(row) * G::n_embd;
-    const __half* grow = fl.w_gate + std::size_t(h) * G::n_embd;
-    const __half* urow = fl.w_up + std::size_t(h) * G::n_embd;
+    const auto* x4 = reinterpret_cast<const float4*>(x + std::size_t(row) * G::n_embd);
+    const auto* g2 =
+        reinterpret_cast<const uint2*>(fl.w_gate + std::size_t(h) * G::n_embd);
+    const auto* u2 =
+        reinterpret_cast<const uint2*>(fl.w_up + std::size_t(h) * G::n_embd);
     float gsum = 0.0f;
     float usum = 0.0f;
-    for (unsigned i = lane; i < G::n_embd; i += 32u) {
-        const float xv = xrow[i];
-        gsum = fmaf(__half2float(grow[i]), xv, gsum);
-        usum = fmaf(__half2float(urow[i]), xv, usum);
+    constexpr unsigned kEmbd4 = unsigned(G::n_embd >> 2);
+    for (unsigned i = lane; i < kEmbd4; i += 32u) {
+        const float4 xv = x4[i];
+        const uint2 gv = g2[i];
+        const uint2 uv = u2[i];
+        const float2 g01 = __half22float2(*reinterpret_cast<const __half2*>(&gv.x));
+        const float2 g23 = __half22float2(*reinterpret_cast<const __half2*>(&gv.y));
+        const float2 u01 = __half22float2(*reinterpret_cast<const __half2*>(&uv.x));
+        const float2 u23 = __half22float2(*reinterpret_cast<const __half2*>(&uv.y));
+        gsum = fmaf(
+            g01.x, xv.x, fmaf(g01.y, xv.y, fmaf(g23.x, xv.z, fmaf(g23.y, xv.w, gsum)))
+        );
+        usum = fmaf(
+            u01.x, xv.x, fmaf(u01.y, xv.y, fmaf(u23.x, xv.z, fmaf(u23.y, xv.w, usum)))
+        );
     }
 #pragma unroll
     for (unsigned off = 16; off; off >>= 1) {
@@ -795,6 +825,42 @@ __device__ inline float q8_0_dot_q8_blk(
     return (wd * xb.d) * float(acc);
 }
 
+// Cache-streaming (LDG.CS) variants for 1-shot weights (e.g. 490 MB output.weight)
+// so reading the LM head never evicts hot KV/looped-core weights from L2 cache.
+__device__ inline float iq4nl_dot_q8_blk_cs(
+    const unsigned char* qs_row, const __half* sc_row, unsigned b, const Q8Block& xb
+) {
+    const uint4 v = __ldcs(reinterpret_cast<const uint4*>(qs_row) + b);
+    const float wd = __half2float(__ldcs(sc_row + b));
+    int32_t acc = __dp4a(iq4nl_unpack4(v.x), xb.qs[0], 0);
+    acc = __dp4a(iq4nl_unpack4(v.x >> 4), xb.qs[4], acc);
+    acc = __dp4a(iq4nl_unpack4(v.y), xb.qs[1], acc);
+    acc = __dp4a(iq4nl_unpack4(v.y >> 4), xb.qs[5], acc);
+    acc = __dp4a(iq4nl_unpack4(v.z), xb.qs[2], acc);
+    acc = __dp4a(iq4nl_unpack4(v.z >> 4), xb.qs[6], acc);
+    acc = __dp4a(iq4nl_unpack4(v.w), xb.qs[3], acc);
+    acc = __dp4a(iq4nl_unpack4(v.w >> 4), xb.qs[7], acc);
+    return (wd * xb.d) * float(acc);
+}
+
+__device__ inline float q8_0_dot_q8_blk_cs(
+    const unsigned char* qs_row, const __half* sc_row, unsigned b, const Q8Block& xb
+) {
+    const auto* q4 = reinterpret_cast<const uint4*>(qs_row);
+    const uint4 v0 = __ldcs(q4 + b * 2u);
+    const uint4 v1 = __ldcs(q4 + b * 2u + 1u);
+    const float wd = __half2float(__ldcs(sc_row + b));
+    int32_t acc = __dp4a(static_cast<int32_t>(v0.x), xb.qs[0], 0);
+    acc = __dp4a(static_cast<int32_t>(v0.y), xb.qs[1], acc);
+    acc = __dp4a(static_cast<int32_t>(v0.z), xb.qs[2], acc);
+    acc = __dp4a(static_cast<int32_t>(v0.w), xb.qs[3], acc);
+    acc = __dp4a(static_cast<int32_t>(v1.x), xb.qs[4], acc);
+    acc = __dp4a(static_cast<int32_t>(v1.y), xb.qs[5], acc);
+    acc = __dp4a(static_cast<int32_t>(v1.z), xb.qs[6], acc);
+    acc = __dp4a(static_cast<int32_t>(v1.w), xb.qs[7], acc);
+    return (wd * xb.d) * float(acc);
+}
+
 // Cooperatively loads `n_blocks` Q8Blocks into shared memory (9 int32/block).
 __device__ inline void
 load_q8_shared(const Q8Block* __restrict__ src, Q8Block* dst, unsigned n_blocks) {
@@ -945,8 +1011,9 @@ __global__ void inkling_fused_decode_proj_kernel(FusedDecodeProjArgs args) {
     const unsigned n_blocks = args.in_dim >> 5;
     const bool use_smem = (args.n_inputs * n_blocks <= 216u);
     if (use_smem) {
-        for (unsigned inp = 0u; inp < args.n_inputs; ++inp) {
-            if (args.x_q8[inp]) {
+#pragma unroll
+        for (unsigned inp = 0u; inp < 3u; ++inp) {
+            if (inp < args.n_inputs && args.x_q8[inp]) {
                 const auto* s = reinterpret_cast<const std::int32_t*>(args.x_q8[inp]);
                 auto* d = reinterpret_cast<std::int32_t*>(s_x + inp * n_blocks);
                 const unsigned total_words =
@@ -962,57 +1029,98 @@ __global__ void inkling_fused_decode_proj_kernel(FusedDecodeProjArgs args) {
     if (pair_col >= args.total_cols)
         return;
 
-    unsigned idx = 0u;
-    for (unsigned i = 1u; i < args.count; ++i) {
-        if (pair_col >= args.entries[i].col_offset)
-            idx = i;
+    DecodeProjEntry e = args.entries[0];
+#pragma unroll
+    for (unsigned i = 1u; i < 8u; ++i) {
+        if (i < args.count && pair_col >= args.entries[i].col_offset)
+            e = args.entries[i];
     }
-    const DecodeProjEntry& e = args.entries[idx];
     const unsigned col0 = pair_col - e.col_offset;
-    const bool has_c1 = (col0 + 1u) < e.out_dim;
+    const bool has1 = (col0 + 1u) < e.out_dim;
     const unsigned lane = threadIdx.x & 31u;
-    const unsigned char* wrow0 = e.qs + std::size_t(col0) * e.qs_row_bytes;
-    const unsigned char* wrow1 =
-        has_c1 ? (e.qs + std::size_t(col0 + 1u) * e.qs_row_bytes) : wrow0;
     float sum0 = 0.0f, sum1 = 0.0f;
+    float tail_sum = 0.0f;
+    bool has_grouped_tail = false;
+
+    const float* x_f32_ptr = (e.x_slot == 0u)
+                                 ? args.x_f32[0]
+                                 : ((e.x_slot == 1u) ? args.x_f32[1] : args.x_f32[2]);
+    const Q8Block* x_q8_ptr = (e.x_slot == 0u)
+                                  ? args.x_q8[0]
+                                  : ((e.x_slot == 1u) ? args.x_q8[1] : args.x_q8[2]);
 
     if (e.kind == kWKindF32) {
-        const auto* wf0 = reinterpret_cast<const float4*>(wrow0);
-        const auto* wf1 = reinterpret_cast<const float4*>(wrow1);
-        const auto* xf = reinterpret_cast<const float4*>(args.x_f32[e.x_slot]);
+        const auto* xf = reinterpret_cast<const float4*>(x_f32_ptr);
         const unsigned n_vec = args.in_dim >> 2;
+        const auto* w0 =
+            reinterpret_cast<const float4*>(e.qs + std::size_t(col0) * e.qs_row_bytes);
+        const auto* w1 = has1 ? reinterpret_cast<const float4*>(
+                                    e.qs + std::size_t(col0 + 1u) * e.qs_row_bytes
+                                )
+                              : nullptr;
         for (unsigned v = lane; v < n_vec; v += 32u) {
-            const float4 x = xf[v], w0 = wf0[v];
+            const float4 x = xf[v];
+            const float4 a0 = w0[v];
             sum0 = fmaf(
-                w0.x, x.x, fmaf(w0.y, x.y, fmaf(w0.z, x.z, fmaf(w0.w, x.w, sum0)))
+                a0.x, x.x, fmaf(a0.y, x.y, fmaf(a0.z, x.z, fmaf(a0.w, x.w, sum0)))
             );
-            if (has_c1) {
-                const float4 w1 = wf1[v];
+            if (w1) {
+                const float4 a1 = w1[v];
                 sum1 = fmaf(
-                    w1.x, x.x, fmaf(w1.y, x.y, fmaf(w1.z, x.z, fmaf(w1.w, x.w, sum1)))
+                    a1.x, x.x, fmaf(a1.y, x.y, fmaf(a1.z, x.z, fmaf(a1.w, x.w, sum1)))
                 );
             }
         }
     } else {
-        const __half* sc0 = e.scales + std::size_t(col0) * n_blocks;
-        const __half* sc1 =
-            has_c1 ? (e.scales + std::size_t(col0 + 1u) * n_blocks) : sc0;
-        const Q8Block* x_src =
-            use_smem ? (s_x + e.x_slot * n_blocks) : args.x_q8[e.x_slot];
-        if (n_blocks >= 32u) {
+        const Q8Block* x_src = use_smem ? (s_x + e.x_slot * n_blocks) : x_q8_ptr;
+        const unsigned char* w0 = e.qs + std::size_t(col0) * e.qs_row_bytes;
+        const __half* s0 = e.scales + std::size_t(col0) * n_blocks;
+        const unsigned char* w1 =
+            has1 ? (e.qs + std::size_t(col0 + 1u) * e.qs_row_bytes) : nullptr;
+        const __half* s1 =
+            has1 ? (e.scales + std::size_t(col0 + 1u) * n_blocks) : nullptr;
+        if (n_blocks == 72u && has1) {
+            // 2 cols/warp for n_embd=2304 (72 blocks = 32 + 32 + 8): zero stack, low
+            // registers, 2x s_x reuse, and 16-lane grouped tail pass across both cols.
+            has_grouped_tail = true;
             if (e.kind == kWKindIQ4_NL) {
-                for (unsigned b = lane; b < n_blocks; b += 32u) {
-                    const Q8Block xb = x_src[b];
-                    sum0 += iq4nl_dot_q8_blk(wrow0, sc0, b, xb);
-                    if (has_c1)
-                        sum1 += iq4nl_dot_q8_blk(wrow1, sc1, b, xb);
+                const Q8Block xb0 = x_src[lane];
+                sum0 = iq4nl_dot_q8_blk(w0, s0, lane, xb0);
+                sum1 = iq4nl_dot_q8_blk(w1, s1, lane, xb0);
+                const Q8Block xb1 = x_src[32u + lane];
+                sum0 += iq4nl_dot_q8_blk(w0, s0, 32u + lane, xb1);
+                sum1 += iq4nl_dot_q8_blk(w1, s1, 32u + lane, xb1);
+                if (lane < 16u) {
+                    const bool is1 = (lane >= 8u);
+                    const unsigned bt = 64u + (lane & 7u);
+                    tail_sum =
+                        iq4nl_dot_q8_blk(is1 ? w1 : w0, is1 ? s1 : s0, bt, x_src[bt]);
                 }
             } else {
-                for (unsigned b = lane; b < n_blocks; b += 32u) {
-                    const Q8Block xb = x_src[b];
-                    sum0 += q8_0_dot_q8_blk(wrow0, sc0, b, xb);
-                    if (has_c1)
-                        sum1 += q8_0_dot_q8_blk(wrow1, sc1, b, xb);
+                const Q8Block xb0 = x_src[lane];
+                sum0 = q8_0_dot_q8_blk(w0, s0, lane, xb0);
+                sum1 = q8_0_dot_q8_blk(w1, s1, lane, xb0);
+                const Q8Block xb1 = x_src[32u + lane];
+                sum0 += q8_0_dot_q8_blk(w0, s0, 32u + lane, xb1);
+                sum1 += q8_0_dot_q8_blk(w1, s1, 32u + lane, xb1);
+                if (lane < 16u) {
+                    const bool is1 = (lane >= 8u);
+                    const unsigned bt = 64u + (lane & 7u);
+                    tail_sum =
+                        q8_0_dot_q8_blk(is1 ? w1 : w0, is1 ? s1 : s0, bt, x_src[bt]);
+                }
+            }
+#pragma unroll
+            for (unsigned off = 4; off; off >>= 1)
+                tail_sum += __shfl_down_sync(0xffffffffu, tail_sum, off);
+        } else if (n_blocks >= 32u) {
+            for (unsigned b = lane; b < n_blocks; b += 32u) {
+                const Q8Block xb = x_src[b];
+                sum0 += (e.kind == kWKindIQ4_NL) ? iq4nl_dot_q8_blk(w0, s0, b, xb)
+                                                 : q8_0_dot_q8_blk(w0, s0, b, xb);
+                if (w1) {
+                    sum1 += (e.kind == kWKindIQ4_NL) ? iq4nl_dot_q8_blk(w1, s1, b, xb)
+                                                     : q8_0_dot_q8_blk(w1, s1, b, xb);
                 }
             }
         } else {
@@ -1021,25 +1129,25 @@ __global__ void inkling_fused_decode_proj_kernel(FusedDecodeProjArgs args) {
             for (unsigned b = grp; b < n_blocks; b += 8u) {
                 const Q8Block xb = x_src[b];
                 auto eval_row = [&](const unsigned char* wr,
-                                    const __half* sc) -> float {
-                    int32_t w0, w1;
+                                    const __half* sr) -> float {
+                    int32_t rw0, rw1;
                     const float wd =
                         (e.kind == kWKindIQ4_NL)
-                            ? load_iq4nl_soa_quarter(wr, sc, b, sub, w0, w1)
-                            : load_q8_0_soa_quarter(wr, sc, b, sub, w0, w1);
-                    int32_t acc;
+                            ? load_iq4nl_soa_quarter(wr, sr, b, sub, rw0, rw1)
+                            : load_q8_0_soa_quarter(wr, sr, b, sub, rw0, rw1);
+                    int32_t acc_i;
                     if (e.kind == kWKindIQ4_NL) {
-                        acc = __dp4a(w0, xb.qs[sub], 0);
-                        acc = __dp4a(w1, xb.qs[sub + 4u], acc);
+                        acc_i = __dp4a(rw0, xb.qs[sub], 0);
+                        acc_i = __dp4a(rw1, xb.qs[sub + 4u], acc_i);
                     } else {
-                        acc = __dp4a(w0, xb.qs[sub * 2u], 0);
-                        acc = __dp4a(w1, xb.qs[sub * 2u + 1u], acc);
+                        acc_i = __dp4a(rw0, xb.qs[sub * 2u], 0);
+                        acc_i = __dp4a(rw1, xb.qs[sub * 2u + 1u], acc_i);
                     }
-                    return wd * xb.d * float(acc);
+                    return wd * xb.d * float(acc_i);
                 };
-                sum0 += eval_row(wrow0, sc0);
-                if (has_c1)
-                    sum1 += eval_row(wrow1, sc1);
+                sum0 += eval_row(w0, s0);
+                if (w1)
+                    sum1 += eval_row(w1, s1);
             }
         }
     }
@@ -1049,9 +1157,17 @@ __global__ void inkling_fused_decode_proj_kernel(FusedDecodeProjArgs args) {
         sum0 += __shfl_down_sync(0xffffffffu, sum0, off);
         sum1 += __shfl_down_sync(0xffffffffu, sum1, off);
     }
+    if (has_grouped_tail) {
+        const float t0 = __shfl_sync(0xffffffffu, tail_sum, 0u);
+        const float t1 = __shfl_sync(0xffffffffu, tail_sum, 8u);
+        if (lane == 0u) {
+            sum0 += t0;
+            sum1 += t1;
+        }
+    }
     if (lane == 0u) {
         e.out[col0] = sum0;
-        if (has_c1)
+        if (has1)
             e.out[col0 + 1u] = sum1;
     }
 }
@@ -1373,6 +1489,257 @@ __global__ void inkling_argmax_stage2_kernel(
         if (threadIdx.x == 0u) {
             out->token = (bi == 0xffffffffu) ? 0u : bi;
             out->nonfinite = bad;
+        }
+    }
+}
+
+// Persistent grid-stride fused LM head + argmax_stage1 (256 CTAs x 256 threads = 8
+// warps). Eliminates 24,752 redundant CTA s_x SMEM reloads, 800 KB logit HBM
+// write+read, 200k tanhf() calls on greedy decode, and 1 launch barrier, while using
+// LDG.CS (__ldcs) so reading the 490 MB output.weight never flushes hot KV/looped-core
+// weights from L2.
+template <int Kind>
+__global__ __launch_bounds__(256, 4) void inkling_output_argmax_fused_kernel(
+    const OutputChunkDesc* __restrict__ chunks,
+    unsigned n_chunks,
+    const Q8Block* __restrict__ x_q8,
+    const float* __restrict__ x_f32,
+    std::size_t qs_row_bytes,
+    unsigned out_dim,
+    const StepParams* __restrict__ sp,
+    float* __restrict__ p_val,
+    unsigned* __restrict__ p_idx,
+    unsigned* __restrict__ p_bad
+) {
+    constexpr unsigned n_blocks = G::n_embd >> 5;  // 72
+    __shared__ Q8Block s_x[Kind != kWKindF32 ? n_blocks : 1];
+    __shared__ float sv[8];
+    __shared__ unsigned si[8];
+    __shared__ unsigned sb[8];
+    if constexpr (Kind != kWKindF32)
+        load_q8_shared(x_q8, s_x, n_blocks);
+
+    const unsigned warp = threadIdx.x >> 5;  // 0..7
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned sample_mode = sp ? sp->sample_mode : 0u;
+    const float inv_temp = sp ? sp->inv_temp : 1.0f;
+    const std::uint64_t rng_seed = sp ? sp->rng_seed : 0ULL;
+
+    auto find_chunk_idx = [&](unsigned col) -> unsigned {
+        unsigned lo = 0, hi = n_chunks;
+        while (hi - lo > 1u) {
+            const unsigned mid = (lo + hi) >> 1;
+            if (chunks[mid].first_row <= col)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return lo;
+    };
+
+    float bv = -INFINITY;
+    unsigned bi = 0xffffffffu;
+    unsigned bad = 0u;
+
+    const unsigned stride = gridDim.x * 32u;  // 8 warps * 4 cols/warp = 32 cols/CTA
+    for (unsigned base = (blockIdx.x * 8u + warp) * 4u; base < out_dim;
+         base += stride) {
+        const bool full4 = (base + 3u) < out_dim;
+        const unsigned cidx0 = find_chunk_idx(base);
+        const OutputChunkDesc ch0 = chunks[cidx0];
+        const bool same_chunk = full4
+                                && ((cidx0 + 1u >= n_chunks)
+                                    || ((base + 3u) < chunks[cidx0 + 1u].first_row));
+
+        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+        float tail_sum = 0.0f;
+        bool has_grouped_tail = false;
+
+        if (same_chunk) {
+            const unsigned lr0 = base - ch0.first_row;
+            const unsigned char* w0 = ch0.qs + std::size_t(lr0) * qs_row_bytes;
+            const unsigned char* w1 = ch0.qs + std::size_t(lr0 + 1u) * qs_row_bytes;
+            const unsigned char* w2 = ch0.qs + std::size_t(lr0 + 2u) * qs_row_bytes;
+            const unsigned char* w3 = ch0.qs + std::size_t(lr0 + 3u) * qs_row_bytes;
+            if constexpr (Kind == kWKindF32) {
+                const auto* xf = reinterpret_cast<const float4*>(x_f32);
+                for (unsigned v = lane; v < (G::n_embd >> 2); v += 32u) {
+                    const float4 x = xf[v];
+                    const float4 a0 = __ldcs(reinterpret_cast<const float4*>(w0) + v);
+                    const float4 a1 = __ldcs(reinterpret_cast<const float4*>(w1) + v);
+                    const float4 a2 = __ldcs(reinterpret_cast<const float4*>(w2) + v);
+                    const float4 a3 = __ldcs(reinterpret_cast<const float4*>(w3) + v);
+                    sum0 = fmaf(
+                        a0.x,
+                        x.x,
+                        fmaf(a0.y, x.y, fmaf(a0.z, x.z, fmaf(a0.w, x.w, sum0)))
+                    );
+                    sum1 = fmaf(
+                        a1.x,
+                        x.x,
+                        fmaf(a1.y, x.y, fmaf(a1.z, x.z, fmaf(a1.w, x.w, sum1)))
+                    );
+                    sum2 = fmaf(
+                        a2.x,
+                        x.x,
+                        fmaf(a2.y, x.y, fmaf(a2.z, x.z, fmaf(a2.w, x.w, sum2)))
+                    );
+                    sum3 = fmaf(
+                        a3.x,
+                        x.x,
+                        fmaf(a3.y, x.y, fmaf(a3.z, x.z, fmaf(a3.w, x.w, sum3)))
+                    );
+                }
+            } else {
+                has_grouped_tail = true;
+                const __half* s0 = ch0.scales + std::size_t(lr0) * n_blocks;
+                const __half* s1 = ch0.scales + std::size_t(lr0 + 1u) * n_blocks;
+                const __half* s2 = ch0.scales + std::size_t(lr0 + 2u) * n_blocks;
+                const __half* s3 = ch0.scales + std::size_t(lr0 + 3u) * n_blocks;
+                const Q8Block xb0 = s_x[lane];
+                if constexpr (Kind == kWKindIQ4_NL) {
+                    sum0 = iq4nl_dot_q8_blk_cs(w0, s0, lane, xb0);
+                    sum1 = iq4nl_dot_q8_blk_cs(w1, s1, lane, xb0);
+                    sum2 = iq4nl_dot_q8_blk_cs(w2, s2, lane, xb0);
+                    sum3 = iq4nl_dot_q8_blk_cs(w3, s3, lane, xb0);
+                } else {
+                    sum0 = q8_0_dot_q8_blk_cs(w0, s0, lane, xb0);
+                    sum1 = q8_0_dot_q8_blk_cs(w1, s1, lane, xb0);
+                    sum2 = q8_0_dot_q8_blk_cs(w2, s2, lane, xb0);
+                    sum3 = q8_0_dot_q8_blk_cs(w3, s3, lane, xb0);
+                }
+                const Q8Block xb1 = s_x[32u + lane];
+                if constexpr (Kind == kWKindIQ4_NL) {
+                    sum0 += iq4nl_dot_q8_blk_cs(w0, s0, 32u + lane, xb1);
+                    sum1 += iq4nl_dot_q8_blk_cs(w1, s1, 32u + lane, xb1);
+                    sum2 += iq4nl_dot_q8_blk_cs(w2, s2, 32u + lane, xb1);
+                    sum3 += iq4nl_dot_q8_blk_cs(w3, s3, 32u + lane, xb1);
+                } else {
+                    sum0 += q8_0_dot_q8_blk_cs(w0, s0, 32u + lane, xb1);
+                    sum1 += q8_0_dot_q8_blk_cs(w1, s1, 32u + lane, xb1);
+                    sum2 += q8_0_dot_q8_blk_cs(w2, s2, 32u + lane, xb1);
+                    sum3 += q8_0_dot_q8_blk_cs(w3, s3, 32u + lane, xb1);
+                }
+                const unsigned jt = lane >> 3;
+                const unsigned bt = 64u + (lane & 7u);
+                const unsigned char* wt = ch0.qs + std::size_t(lr0 + jt) * qs_row_bytes;
+                const __half* st = ch0.scales + std::size_t(lr0 + jt) * n_blocks;
+                if constexpr (Kind == kWKindIQ4_NL)
+                    tail_sum = iq4nl_dot_q8_blk_cs(wt, st, bt, s_x[bt]);
+                else
+                    tail_sum = q8_0_dot_q8_blk_cs(wt, st, bt, s_x[bt]);
+#pragma unroll
+                for (unsigned off = 4; off; off >>= 1)
+                    tail_sum += __shfl_down_sync(0xffffffffu, tail_sum, off);
+            }
+        } else {
+            auto eval_boundary = [&](unsigned j) -> float {
+                const unsigned col = base + j;
+                if (col >= out_dim)
+                    return 0.0f;
+                const OutputChunkDesc ch = chunks[find_chunk_idx(col)];
+                const unsigned lr = col - ch.first_row;
+                const unsigned char* wr = ch.qs + std::size_t(lr) * qs_row_bytes;
+                float s = 0.0f;
+                if constexpr (Kind == kWKindF32) {
+                    const auto* xf = reinterpret_cast<const float4*>(x_f32);
+                    const auto* wf = reinterpret_cast<const float4*>(wr);
+                    for (unsigned v = lane; v < (G::n_embd >> 2); v += 32u) {
+                        const float4 x = xf[v], w = __ldcs(wf + v);
+                        s = fmaf(
+                            w.x, x.x, fmaf(w.y, x.y, fmaf(w.z, x.z, fmaf(w.w, x.w, s)))
+                        );
+                    }
+                } else {
+                    const __half* sr = ch.scales + std::size_t(lr) * n_blocks;
+                    for (unsigned b = lane; b < n_blocks; b += 32u) {
+                        if constexpr (Kind == kWKindIQ4_NL)
+                            s += iq4nl_dot_q8_blk_cs(wr, sr, b, s_x[b]);
+                        else
+                            s += q8_0_dot_q8_blk_cs(wr, sr, b, s_x[b]);
+                    }
+                }
+                return s;
+            };
+            sum0 = eval_boundary(0u);
+            sum1 = eval_boundary(1u);
+            sum2 = eval_boundary(2u);
+            sum3 = eval_boundary(3u);
+        }
+
+        auto finish_col = [&](unsigned j, float raw) {
+#pragma unroll
+            for (unsigned off = 16; off; off >>= 1)
+                raw += __shfl_down_sync(0xffffffffu, raw, off);
+            if constexpr (Kind != kWKindF32) {
+                if (has_grouped_tail) {
+                    const float tj = __shfl_sync(0xffffffffu, tail_sum, j * 8u);
+                    if (lane == 0u)
+                        raw += tj;
+                }
+            }
+            if (lane == 0u) {
+                const unsigned col = base + j;
+                if (col < out_dim) {
+                    if (!isfinite(raw)) {
+                        bad = 1u;
+                    } else {
+                        float score = raw;
+                        if (sample_mode == 1u) {
+                            const float v =
+                                kFinalSoftcap * tanhf(raw * (1.0f / kFinalSoftcap));
+                            std::uint64_t h =
+                                rng_seed ^ (std::uint64_t(col) * 0x9e3779b97f4a7c15ULL);
+                            h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                            h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+                            h ^= (h >> 31);
+                            const float u = fminf(
+                                fmaf(
+                                    float((h >> 41) & 0x7fffffu),
+                                    (1.0f / 8388608.0f),
+                                    (0.5f / 8388608.0f)
+                                ),
+                                0.99999988f
+                            );
+                            const float g = -logf(-logf(u));
+                            score = fmaf(v, inv_temp, g);
+                        }
+                        if (bi == 0xffffffffu || score > bv
+                            || (score == bv && col < bi)) {
+                            bv = score;
+                            bi = col;
+                        }
+                    }
+                }
+            }
+        };
+        finish_col(0u, sum0);
+        finish_col(1u, sum1);
+        finish_col(2u, sum2);
+        finish_col(3u, sum3);
+    }
+
+    if (lane == 0u) {
+        sv[warp] = bv;
+        si[warp] = bi;
+        sb[warp] = bad;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32u) {
+        bv = threadIdx.x < 8u ? sv[threadIdx.x] : -INFINITY;
+        bi = threadIdx.x < 8u ? si[threadIdx.x] : 0xffffffffu;
+        bad = threadIdx.x < 8u ? sb[threadIdx.x] : 0u;
+#pragma unroll
+        for (unsigned off = 4; off; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const unsigned oi = __shfl_down_sync(0xffffffffu, bi, off);
+            const unsigned ob = __shfl_down_sync(0xffffffffu, bad, off);
+            argmax_merge(bv, bi, bad, ov, oi, ob);
+        }
+        if (threadIdx.x == 0u) {
+            p_val[blockIdx.x] = bv;
+            p_idx[blockIdx.x] = bi;
+            p_bad[blockIdx.x] = bad;
         }
     }
 }
@@ -2142,10 +2509,11 @@ __global__ void inkling_kv_conv_qkvr_store_decode_kernel(
 }
 
 // GQA-grouped vectorized Q8_0 decode attention stage 1 with fixed adaptive split-K.
-// Grid: dim3(n_kv_heads=8, num_splits, rows), Block: 128 threads (4 warps).
-// Reads each KV head ONCE for all 3 grouped Q heads (3x fewer KV HBM reads),
-// uses 128-byte coalesced int32x32 Q8_0 loads, zero __syncthreads() in KV loop,
-// and dynamically partitions visible tokens across fixed num_splits (infinite ctx!).
+// GQA-grouped INT8 __dp4a + 16-lane coalesced LDG.64 Q8_0 decode attention stage 1.
+// Grid: dim3(n_kv_heads=8, num_splits, rows), Block: 128 threads (8 x 16-lane groups).
+// Quantizes Q to Q8 in registers, uses __dp4a for Q.K, base-2 exp2f (MUFU.EX2) online
+// softmax, 1-to-1 16-lane rel_bias (zero divergence), and reads each KV head ONCE for
+// all 3 grouped Q heads across 8 concurrent KV tokens per CTA iteration.
 __global__ void inkling_decode_attention_q8_kernel(
     const float* __restrict__ q,
     const float* __restrict__ rel_q,
@@ -2162,14 +2530,16 @@ __global__ void inkling_decode_attention_q8_kernel(
 ) {
     constexpr unsigned GQA = G::n_heads / G::n_kv_heads;  // 3
     constexpr unsigned dim = G::head_dim;                 // 128
-    constexpr unsigned warps = 4u;
+    constexpr unsigned groups = 8u;                       // 128 / 16 = 8 half-warps
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
 
     const unsigned kv = blockIdx.x;
     const unsigned split = blockIdx.y;
     const unsigned row = blockIdx.z;
     const unsigned num_splits = gridDim.y;
-    const unsigned lane = threadIdx.x & 31u;
-    const unsigned warp = threadIdx.x >> 5;
+    const unsigned grp = threadIdx.x >> 4;   // 0..7
+    const unsigned sub = threadIdx.x & 15u;  // 0..15
 
     const unsigned position = step_params ? step_params->position : base_position;
     const unsigned pos_q = position + row;
@@ -2192,114 +2562,149 @@ __global__ void inkling_decode_attention_q8_kernel(
     }
     const unsigned end = min(visible, begin + per_split);
 
-    __shared__ float s_rel_q[GQA][G::n_rel];
-    __shared__ float s_wm[GQA][warps];
-    __shared__ float s_wl[GQA][warps];
-    __shared__ __align__(16) float s_wacc[GQA][warps][dim];
+    __shared__ float s_wm[GQA][groups];
+    __shared__ float s_wl[GQA][groups];
+    __shared__ __align__(16) float s_wacc[GQA][groups][dim];
 
-    if (threadIdx.x < GQA * G::n_rel) {
-        const unsigned g = threadIdx.x / G::n_rel;
-        const unsigned r_i = threadIdx.x % G::n_rel;
-        const unsigned head = kv * GQA + g;
-        s_rel_q[g][r_i] =
-            rel_q[(std::size_t(row) * G::n_heads + head) * G::n_rel + r_i];
-    }
-    __syncthreads();
-
-    // Each lane holds 4 contiguous dims [lane*4 .. lane*4+3] in Q8 block (lane >> 3).
-    float4 qv[GQA];
+    // Each lane `sub` (0..15) owns 8 contiguous dims [sub*8 .. sub*8+7] in Q8 block
+    // (sub >> 2), plus exact 1-to-1 rel_q[sub] in registers (zero SMEM rel_q reads!).
+    int32_t qi0[GQA], qi1[GQA];
+    float q_scale_log2[GQA];
+    float rq[GQA];
     float m[GQA];
     float l[GQA];
-    float4 acc[GQA];
+    float4 acc0[GQA], acc1[GQA];
+
+    auto pack4_i8 = [](float a, float b, float c, float d, float inv_d) -> int32_t {
+        const unsigned b0 =
+            static_cast<unsigned>(max(-127, min(127, __float2int_rn(a * inv_d))))
+            & 0xffu;
+        const unsigned b1 =
+            static_cast<unsigned>(max(-127, min(127, __float2int_rn(b * inv_d))))
+            & 0xffu;
+        const unsigned b2 =
+            static_cast<unsigned>(max(-127, min(127, __float2int_rn(c * inv_d))))
+            & 0xffu;
+        const unsigned b3 =
+            static_cast<unsigned>(max(-127, min(127, __float2int_rn(d * inv_d))))
+            & 0xffu;
+        return static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    };
+
 #pragma unroll
     for (unsigned g = 0; g < GQA; ++g) {
         const unsigned head = kv * GQA + g;
-        const float4 raw_q = reinterpret_cast<const float4*>(
+        const auto* q4 = reinterpret_cast<const float4*>(
             q + (std::size_t(row) * G::n_heads + head) * dim
-        )[lane];
-        qv[g] = make_float4(
-            raw_q.x * scale, raw_q.y * scale, raw_q.z * scale, raw_q.w * scale
         );
+        const float4 raw0 = q4[sub * 2u];
+        const float4 raw1 = q4[sub * 2u + 1u];
+        float amax = fmaxf(
+            fmaxf(
+                fmaxf(fabsf(raw0.x), fabsf(raw0.y)), fmaxf(fabsf(raw0.z), fabsf(raw0.w))
+            ),
+            fmaxf(
+                fmaxf(fabsf(raw1.x), fabsf(raw1.y)), fmaxf(fabsf(raw1.z), fabsf(raw1.w))
+            )
+        );
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        const float qd = amax * (1.0f / 127.0f);
+        const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        qi0[g] = pack4_i8(raw0.x, raw0.y, raw0.z, raw0.w, inv_d);
+        qi1[g] = pack4_i8(raw1.x, raw1.y, raw1.z, raw1.w, inv_d);
+        q_scale_log2[g] = qd * scale * kLog2E;
+        rq[g] = rel_q[(std::size_t(row) * G::n_heads + head) * G::n_rel + sub] * kLog2E;
         m[g] = -INFINITY;
         l[g] = 0.0f;
-        acc[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        acc0[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        acc1[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
-    const unsigned blk = lane >> 3;  // 0..3
+    const unsigned blk = sub >> 2;  // 0..3
+    const unsigned hmask = (threadIdx.x & 16u) ? 0xffff0000u : 0x0000ffffu;
     const std::size_t kv_off = std::size_t(kv) * dim;
     const std::size_t sc_off = std::size_t(kv) * 4u + blk;
 
-    for (unsigned t = begin + warp; t < end; t += warps) {
+    for (unsigned t = begin + grp; t < end; t += groups) {
         const unsigned pos_k = pos_k_min + t;
         const unsigned slot_k =
             ring_mask ? (pos_k & ring_mask) : (ring_cap ? (pos_k % ring_cap) : pos_k);
         const unsigned char* k_row = keys + std::size_t(slot_k) * G::kv_q8_row_bytes;
-        const int32_t k_pack = reinterpret_cast<const int32_t*>(k_row + kv_off)[lane];
+        const uint2 k2 = reinterpret_cast<const uint2*>(k_row + kv_off)[sub];
         const float ks = __half2float(
             reinterpret_cast<const __half*>(k_row + G::kv_q8_scales_offset)[sc_off]
         );
-        const float k0 = float(static_cast<signed char>(k_pack & 0xff)) * ks;
-        const float k1 = float(static_cast<signed char>((k_pack >> 8) & 0xff)) * ks;
-        const float k2 = float(static_cast<signed char>((k_pack >> 16) & 0xff)) * ks;
-        const float k3 = float(static_cast<signed char>((k_pack >> 24) & 0xff)) * ks;
 
         float score[GQA];
 #pragma unroll
         for (unsigned g = 0; g < GQA; ++g) {
-            float dot =
-                fmaf(qv[g].x, k0, fmaf(qv[g].y, k1, fmaf(qv[g].z, k2, qv[g].w * k3)));
+            int32_t idot = __dp4a(qi0[g], static_cast<int32_t>(k2.x), 0);
+            idot = __dp4a(qi1[g], static_cast<int32_t>(k2.y), idot);
+            float dot = float(idot) * (q_scale_log2[g] * ks);
 #pragma unroll
-            for (unsigned off = 16; off; off >>= 1)
-                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            for (unsigned off = 8; off; off >>= 1)
+                dot += __shfl_xor_sync(hmask, dot, off);
             score[g] = dot;
         }
 
         const unsigned dist = pos_q - pos_k;
         if (dist < G::n_rel_extent) {
-            const float rb =
-                lane < G::n_rel ? rel_bias[std::size_t(dist) * G::n_rel + lane] : 0.0f;
+            const float rb = rel_bias[std::size_t(dist) * G::n_rel + sub];
 #pragma unroll
             for (unsigned g = 0; g < GQA; ++g) {
-                float rd = lane < G::n_rel ? s_rel_q[g][lane] * rb : 0.0f;
+                float rd = rq[g] * rb;
 #pragma unroll
                 for (unsigned off = 8; off; off >>= 1)
-                    rd += __shfl_xor_sync(0xffffffffu, rd, off);
-                score[g] += __shfl_sync(0xffffffffu, rd, 0);
+                    rd += __shfl_xor_sync(hmask, rd, off);
+                score[g] += rd;
             }
         }
 
         const unsigned char* v_row = values + std::size_t(slot_k) * G::kv_q8_row_bytes;
-        const int32_t v_pack = reinterpret_cast<const int32_t*>(v_row + kv_off)[lane];
+        const uint2 v2 = reinterpret_cast<const uint2*>(v_row + kv_off)[sub];
         const float vs = __half2float(
             reinterpret_cast<const __half*>(v_row + G::kv_q8_scales_offset)[sc_off]
         );
-        const float v0 = float(static_cast<signed char>(v_pack & 0xff)) * vs;
-        const float v1 = float(static_cast<signed char>((v_pack >> 8) & 0xff)) * vs;
-        const float v2 = float(static_cast<signed char>((v_pack >> 16) & 0xff)) * vs;
-        const float v3 = float(static_cast<signed char>((v_pack >> 24) & 0xff)) * vs;
+        const float v0 = float(static_cast<signed char>(v2.x & 0xffu));
+        const float v1 = float(static_cast<signed char>((v2.x >> 8) & 0xffu));
+        const float v2f = float(static_cast<signed char>((v2.x >> 16) & 0xffu));
+        const float v3 = float(static_cast<signed char>((v2.x >> 24) & 0xffu));
+        const float v4 = float(static_cast<signed char>(v2.y & 0xffu));
+        const float v5 = float(static_cast<signed char>((v2.y >> 8) & 0xffu));
+        const float v6 = float(static_cast<signed char>((v2.y >> 16) & 0xffu));
+        const float v7 = float(static_cast<signed char>((v2.y >> 24) & 0xffu));
 
 #pragma unroll
         for (unsigned g = 0; g < GQA; ++g) {
             const float new_m = fmaxf(m[g], score[g]);
-            const float corr = isfinite(m[g]) ? expf(m[g] - new_m) : 0.0f;
-            const float p = expf(score[g] - new_m);
+            const float corr = isfinite(m[g]) ? exp2f(m[g] - new_m) : 0.0f;
+            const float p = exp2f(score[g] - new_m);
+            const float pv = p * vs;
             m[g] = new_m;
-            l[g] = l[g] * corr + p;
-            acc[g].x = fmaf(p, v0, acc[g].x * corr);
-            acc[g].y = fmaf(p, v1, acc[g].y * corr);
-            acc[g].z = fmaf(p, v2, acc[g].z * corr);
-            acc[g].w = fmaf(p, v3, acc[g].w * corr);
+            l[g] = fmaf(l[g], corr, p);
+            acc0[g].x = fmaf(pv, v0, acc0[g].x * corr);
+            acc0[g].y = fmaf(pv, v1, acc0[g].y * corr);
+            acc0[g].z = fmaf(pv, v2f, acc0[g].z * corr);
+            acc0[g].w = fmaf(pv, v3, acc0[g].w * corr);
+            acc1[g].x = fmaf(pv, v4, acc1[g].x * corr);
+            acc1[g].y = fmaf(pv, v5, acc1[g].y * corr);
+            acc1[g].z = fmaf(pv, v6, acc1[g].z * corr);
+            acc1[g].w = fmaf(pv, v7, acc1[g].w * corr);
         }
     }
 
-    // Store each warp's partial (m, l, acc[128]) and merge across 4 warps.
+    // Store each half-warp's partial (m in ln space, l, acc[128]) and merge across 8
+    // groups.
 #pragma unroll
     for (unsigned g = 0; g < GQA; ++g) {
-        if (lane == 0u) {
-            s_wm[g][warp] = m[g];
-            s_wl[g][warp] = l[g];
+        if (sub == 0u) {
+            s_wm[g][grp] = isfinite(m[g]) ? (m[g] * kLn2) : -INFINITY;
+            s_wl[g][grp] = l[g];
         }
-        reinterpret_cast<float4*>(s_wacc[g][warp])[lane] = acc[g];
+        auto* dst4 = reinterpret_cast<float4*>(s_wacc[g][grp]);
+        dst4[sub * 2u] = acc0[g];
+        dst4[sub * 2u + 1u] = acc1[g];
     }
     __syncthreads();
 
@@ -2308,14 +2713,14 @@ __global__ void inkling_decode_attention_q8_kernel(
     for (unsigned g = 0; g < GQA; ++g) {
         float mg = -INFINITY;
 #pragma unroll
-        for (unsigned w = 0; w < warps; ++w)
+        for (unsigned w = 0; w < groups; ++w)
             if (s_wl[g][w] > 0.0f)
                 mg = fmaxf(mg, s_wm[g][w]);
         float lg = 0.0f;
         float og = 0.0f;
         if (isfinite(mg)) {
 #pragma unroll
-            for (unsigned w = 0; w < warps; ++w) {
+            for (unsigned w = 0; w < groups; ++w) {
                 if (s_wl[g][w] > 0.0f) {
                     const float sc = expf(s_wm[g][w] - mg);
                     lg += s_wl[g][w] * sc;
@@ -2810,6 +3215,132 @@ __global__ void inkling_moe_route_kernel(
     }
 }
 
+// Fused decode (rows == 1) MoE router projection + top-8 routing in ONE launch.
+// Grid: 64 CTAs (2 warps = 2 experts/CTA -> all 128 experts across 64 SMs),
+// Block: 64 threads. The last CTA to finish performs warp-parallel top-8 selection
+// (each thread handles 2 experts) and resets *done_counter to 0 so CUDA Graph replays
+// are self-cleaning.
+template <int Kind>
+__global__ void inkling_moe_router_route_decode_kernel(
+    const unsigned char* __restrict__ qs,
+    const __half* __restrict__ scales,
+    const Q8Block* __restrict__ x_q8,
+    const float* __restrict__ x_f32,
+    std::size_t qs_row_bytes,
+    const float* __restrict__ exp_bias,   // nullable
+    float* __restrict__ router_logits,    // [128]
+    unsigned* __restrict__ done_counter,  // [1], zero-initialized
+    unsigned* __restrict__ out_experts,   // [8]
+    float* __restrict__ out_weights       // [8]
+) {
+    constexpr unsigned n_blocks = G::n_embd >> 5;  // 72
+    __shared__ Q8Block s_x[Kind != kWKindF32 ? n_blocks : 1];
+    __shared__ bool s_is_last;
+    __shared__ float s_probs[G::n_experts];
+    __shared__ float s_wval[2];
+    __shared__ unsigned s_widx[2];
+    __shared__ unsigned s_top_e[G::n_experts_used];
+
+    if constexpr (Kind != kWKindF32)
+        load_q8_shared(x_q8, s_x, n_blocks);
+
+    const unsigned warp = threadIdx.x >> 5;  // 0..1
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned col = blockIdx.x * 2u + warp;
+    if (col < G::n_experts) {
+        const unsigned char* wrow = qs + std::size_t(col) * qs_row_bytes;
+        float sum = 0.0f;
+        if constexpr (Kind == kWKindF32) {
+            const auto* wf = reinterpret_cast<const float4*>(wrow);
+            const auto* xf = reinterpret_cast<const float4*>(x_f32);
+            for (unsigned v = lane; v < (G::n_embd >> 2); v += 32u) {
+                const float4 w = wf[v], x = xf[v];
+                sum =
+                    fmaf(w.x, x.x, fmaf(w.y, x.y, fmaf(w.z, x.z, fmaf(w.w, x.w, sum))));
+            }
+        } else {
+            const __half* sc = scales + std::size_t(col) * n_blocks;
+            for (unsigned b = lane; b < n_blocks; b += 32u) {
+                const Q8Block xb = s_x[b];
+                if constexpr (Kind == kWKindIQ4_NL)
+                    sum += iq4nl_dot_q8_blk(wrow, sc, b, xb);
+                else
+                    sum += q8_0_dot_q8_blk(wrow, sc, b, xb);
+            }
+        }
+#pragma unroll
+        for (unsigned off = 16; off; off >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0u)
+            router_logits[col] = sum;
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        __threadfence();
+        const unsigned finished = atomicAdd(done_counter, 1u) + 1u;
+        s_is_last = (finished == gridDim.x);
+    }
+    __syncthreads();
+    if (!s_is_last)
+        return;
+
+    const unsigned e0 = threadIdx.x;        // 0..63
+    const unsigned e1 = threadIdx.x + 64u;  // 64..127
+    const float p0 = 1.0f / (1.0f + expf(-router_logits[e0]));
+    const float p1 = 1.0f / (1.0f + expf(-router_logits[e1]));
+    s_probs[e0] = p0;
+    s_probs[e1] = p1;
+    float sc0 = p0 + (exp_bias ? exp_bias[e0] : 0.0f);
+    float sc1 = p1 + (exp_bias ? exp_bias[e1] : 0.0f);
+    __syncthreads();
+
+    // Warp-parallel 8-round top-1 extraction across 64 threads (2 experts/thread,
+    // preserving lowest-index tie).
+    for (unsigned k = 0; k < G::n_experts_used; ++k) {
+        float bv = (sc1 > sc0) ? sc1 : sc0;
+        unsigned bi = (sc1 > sc0) ? e1 : e0;
+#pragma unroll
+        for (unsigned off = 16; off; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const unsigned oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_wval[warp] = bv;
+            s_widx[warp] = bi;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            const bool take1 = (s_wval[1] > s_wval[0])
+                               || (s_wval[1] == s_wval[0] && s_widx[1] < s_widx[0]);
+            s_top_e[k] = take1 ? s_widx[1] : s_widx[0];
+        }
+        __syncthreads();
+        const unsigned picked = s_top_e[k];
+        if (e0 == picked)
+            sc0 = -INFINITY;
+        if (e1 == picked)
+            sc1 = -INFINITY;
+    }
+
+    if (threadIdx.x == 0u) {
+        double sum = 0.0;
+        for (unsigned k = 0; k < G::n_experts_used; ++k)
+            sum += double(s_probs[s_top_e[k]]);
+        const float inv = kExpertScale / float(sum + double(kExpertNormEps));
+        for (unsigned k = 0; k < G::n_experts_used; ++k) {
+            const unsigned ex = s_top_e[k];
+            out_experts[k] = ex;
+            out_weights[k] = s_probs[ex] * inv;
+        }
+        *done_counter = 0u;
+    }
+}
+
 __device__ inline float situ_act(float g, float u) {
     const float g_act =
         kSituBeta * tanhf(g * (1.0f / kSituBeta)) * (1.0f / (1.0f + expf(-g)));
@@ -2924,27 +3455,87 @@ __global__ void inkling_moe_decode_gate_up_situ_kernel(
                 }
             }
         } else {
-            // Hoist s_x[b] into registers ONCE across all 4 columns (8 LDG.128 in
-            // flight!)
-            for (unsigned b = lane; b < n_blocks; b += 32u) {
-                const Q8Block xb = s_x[b];
+            // 100%-active 72-block path: 2 full 32-lane passes (0..31, 32..63) hoisting
+            // s_x[b] across all 4 cols + 1 grouped 32-lane tail pass covering blocks
+            // 64..71 across all 4 cols simultaneously (zero 24-lane warp tail waste!).
+            const Q8Block xb0 = s_x[lane];
 #pragma unroll
-                for (unsigned j = 0; j < 4u; ++j) {
-                    const unsigned c = col_base + j;
-                    const unsigned char* w_gate =
-                        w_base + std::size_t(c) * qs_row_bytes;
-                    const unsigned char* w_up =
-                        w_base + std::size_t(c + G::n_ff_exp) * qs_row_bytes;
-                    const __half* sc_gate = sc_base + std::size_t(c) * n_blocks;
-                    const __half* sc_up =
-                        sc_base + std::size_t(c + G::n_ff_exp) * n_blocks;
-                    if constexpr (Kind == kWKindIQ4_NL) {
-                        g_sum[j] += iq4nl_dot_q8_blk(w_gate, sc_gate, b, xb);
-                        u_sum[j] += iq4nl_dot_q8_blk(w_up, sc_up, b, xb);
-                    } else {
-                        g_sum[j] += q8_0_dot_q8_blk(w_gate, sc_gate, b, xb);
-                        u_sum[j] += q8_0_dot_q8_blk(w_up, sc_up, b, xb);
-                    }
+            for (unsigned j = 0; j < 4u; ++j) {
+                const unsigned c = col_base + j;
+                const unsigned char* w_gate = w_base + std::size_t(c) * qs_row_bytes;
+                const unsigned char* w_up =
+                    w_base + std::size_t(c + G::n_ff_exp) * qs_row_bytes;
+                const __half* sc_gate = sc_base + std::size_t(c) * n_blocks;
+                const __half* sc_up = sc_base + std::size_t(c + G::n_ff_exp) * n_blocks;
+                if constexpr (Kind == kWKindIQ4_NL) {
+                    g_sum[j] += iq4nl_dot_q8_blk(w_gate, sc_gate, lane, xb0);
+                    u_sum[j] += iq4nl_dot_q8_blk(w_up, sc_up, lane, xb0);
+                } else {
+                    g_sum[j] += q8_0_dot_q8_blk(w_gate, sc_gate, lane, xb0);
+                    u_sum[j] += q8_0_dot_q8_blk(w_up, sc_up, lane, xb0);
+                }
+            }
+            const Q8Block xb1 = s_x[32u + lane];
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                const unsigned c = col_base + j;
+                const unsigned char* w_gate = w_base + std::size_t(c) * qs_row_bytes;
+                const unsigned char* w_up =
+                    w_base + std::size_t(c + G::n_ff_exp) * qs_row_bytes;
+                const __half* sc_gate = sc_base + std::size_t(c) * n_blocks;
+                const __half* sc_up = sc_base + std::size_t(c + G::n_ff_exp) * n_blocks;
+                if constexpr (Kind == kWKindIQ4_NL) {
+                    g_sum[j] += iq4nl_dot_q8_blk(w_gate, sc_gate, 32u + lane, xb1);
+                    u_sum[j] += iq4nl_dot_q8_blk(w_up, sc_up, 32u + lane, xb1);
+                } else {
+                    g_sum[j] += q8_0_dot_q8_blk(w_gate, sc_gate, 32u + lane, xb1);
+                    u_sum[j] += q8_0_dot_q8_blk(w_up, sc_up, 32u + lane, xb1);
+                }
+            }
+            const unsigned jt = lane >> 3;          // 0..3
+            const unsigned bt = 64u + (lane & 7u);  // 64..71
+            const unsigned ct = col_base + jt;
+            const Q8Block xbt = s_x[bt];
+            float tg, tu;
+            if constexpr (Kind == kWKindIQ4_NL) {
+                tg = iq4nl_dot_q8_blk(
+                    w_base + std::size_t(ct) * qs_row_bytes,
+                    sc_base + std::size_t(ct) * n_blocks,
+                    bt,
+                    xbt
+                );
+                tu = iq4nl_dot_q8_blk(
+                    w_base + std::size_t(ct + G::n_ff_exp) * qs_row_bytes,
+                    sc_base + std::size_t(ct + G::n_ff_exp) * n_blocks,
+                    bt,
+                    xbt
+                );
+            } else {
+                tg = q8_0_dot_q8_blk(
+                    w_base + std::size_t(ct) * qs_row_bytes,
+                    sc_base + std::size_t(ct) * n_blocks,
+                    bt,
+                    xbt
+                );
+                tu = q8_0_dot_q8_blk(
+                    w_base + std::size_t(ct + G::n_ff_exp) * qs_row_bytes,
+                    sc_base + std::size_t(ct + G::n_ff_exp) * n_blocks,
+                    bt,
+                    xbt
+                );
+            }
+#pragma unroll
+            for (unsigned off = 4; off; off >>= 1) {
+                tg += __shfl_down_sync(0xffffffffu, tg, off);
+                tu += __shfl_down_sync(0xffffffffu, tu, off);
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                const float tgj = __shfl_sync(0xffffffffu, tg, j * 8u);
+                const float tuj = __shfl_sync(0xffffffffu, tu, j * 8u);
+                if (lane == 0u) {
+                    g_sum[j] += tgj;
+                    u_sum[j] += tuj;
                 }
             }
         }
@@ -4439,6 +5030,7 @@ struct ScratchViews {
     unsigned* argmax_p_idx = nullptr;     // [256]
     unsigned* argmax_p_bad = nullptr;     // [256]
     ArgmaxResult* argmax_out = nullptr;   // [1]
+    unsigned* router_done = nullptr;      // [1] atomic counter for fused decode router
     float* adapter_mid =
         nullptr;  // [rows, max(kMaxStackedLoraRank, kMaxResidualFfnDim)]
     float* adapter_delta = nullptr;  // [6, n_embd] (rows == 1 fused wo/moe/ctrl deltas)
@@ -4604,6 +5196,7 @@ struct ScratchViews {
         const auto off_api = ml.add(256 * sizeof(unsigned));
         const auto off_apb = ml.add(256 * sizeof(unsigned));
         const auto off_ao = ml.add(sizeof(ArgmaxResult));
+        const auto off_rd = ml.add(sizeof(unsigned));
         require(ml.bytes <= kRoutingMetaBytes, "inkling_gpu_meta_scratch");
         v.row_experts = arena.at<unsigned>(off_meta + off_re);
         v.row_weights = arena.at<float>(off_meta + off_rw);
@@ -4614,6 +5207,7 @@ struct ScratchViews {
         v.argmax_p_idx = arena.at<unsigned>(off_meta + off_api);
         v.argmax_p_bad = arena.at<unsigned>(off_meta + off_apb);
         v.argmax_out = arena.at<ArgmaxResult>(off_meta + off_ao);
+        v.router_done = arena.at<unsigned>(off_meta + off_rd);
         v.adapter_mid = arena.at<float>(off_adapter_mid);
         v.adapter_delta = arena.at<float>(off_adapter_delta);
         v.adapter_ctrl_cat = arena.at<float>(off_adapter_ctrl_cat);
@@ -6157,18 +6751,29 @@ public:
                                                  * (G::head_dim + 2) * sizeof(float);
                 require(partial_need <= kAttnPartialBytes, "inkling_gpu_partial_limit");
 
+                const bool fuse_argmax_only = want_argmax && !want_logits;
+                const bool lora_active =
+                    (active_adapter_slot_idx_ != 0u && active_lora_scale_ != 0.0f);
+                const bool ffn_active =
+                    (active_adapter_slot_idx_ != 0u && active_ffn_scale_ != 0.0f);
                 const CudaDeviceOperations::InklingGraphKey key{
                     arena.data,
                     arena.inkling_kv_gen,
                     full_cap,
                     want_argmax,
-                    hybrid_mode_
+                    fuse_argmax_only,
+                    hybrid_mode_,
+                    lora_active,
+                    ffn_active
                 };
                 const bool have_graph = hybrid_mode_
                                             ? !arena.inkling_hybrid_steps.empty()
                                             : (arena.inkling_graph != nullptr);
                 if (!have_graph || arena.inkling_graph_key != key) {
                     arena.invalidate_inkling_graph();
+                    checked(
+                        cudaMemsetAsync(sv.router_done, 0, sizeof(unsigned), stream)
+                    );
                     if (!hybrid_mode_) {
                         cudaGraph_t graph = nullptr;
                         checked(cudaStreamBeginCapture(
@@ -6182,6 +6787,7 @@ public:
                                 reinterpret_cast<const StepParams*>(step_rec->data),
                                 full_segs,
                                 want_argmax,
+                                fuse_argmax_only,
                                 stream
                             );
                             checked(cudaStreamEndCapture(stream, &graph));
@@ -6189,13 +6795,7 @@ public:
                                 &arena.inkling_graph, graph, nullptr, nullptr, 0
                             ));
                             cudaGraphDestroy(graph);
-                            arena.inkling_graph_key = {
-                                arena.data,
-                                arena.inkling_kv_gen,
-                                full_cap,
-                                want_argmax,
-                                false
-                            };
+                            arena.inkling_graph_key = key;
                         } catch (...) {
                             cudaGraph_t discard = nullptr;
                             cudaStreamEndCapture(stream, &discard);
@@ -6214,15 +6814,10 @@ public:
                             reinterpret_cast<const StepParams*>(step_rec->data),
                             full_segs,
                             want_argmax,
+                            fuse_argmax_only,
                             stream
                         );
-                        arena.inkling_graph_key = {
-                            arena.data,
-                            arena.inkling_kv_gen,
-                            full_cap,
-                            want_argmax,
-                            true
-                        };
+                        arena.inkling_graph_key = key;
                     }
                 }
                 stop(cancel, failed);
@@ -7302,10 +7897,8 @@ private:
         bool overwrite,
         cudaStream_t stream
     ) const {
-        if (!d_adapter_table_)
-            return;
-        if (!d_step_params
-            && (active_adapter_slot_idx_ == 0u || active_lora_scale_ == 0.0f))
+        if (!d_adapter_table_ || active_adapter_slot_idx_ == 0u
+            || active_lora_scale_ == 0.0f)
             return;
         const unsigned tid = unsigned(kadan::lora_target_index(key));
         const auto dims = kadan::lora_target_dims(key);
@@ -7351,10 +7944,8 @@ private:
         bool overwrite,
         cudaStream_t stream
     ) const {
-        if (!d_adapter_table_)
-            return;
-        if (!d_step_params
-            && (active_adapter_slot_idx_ == 0u || active_ffn_scale_ == 0.0f))
+        if (!d_adapter_table_ || active_adapter_slot_idx_ == 0u
+            || active_ffn_scale_ == 0.0f)
             return;
         inkling_residual_ffn_gate_up_kernel<<<
             dim3(unsigned(kadan::kMaxResidualFfnDim / 4u), rows),
@@ -8328,9 +8919,11 @@ private:
         DeviceWorkspace* ws = nullptr,
         const std::atomic_bool* cancel = nullptr,
         const std::atomic_bool* failed = nullptr,
-        LayerPhase phase = LayerPhase::All
+        LayerPhase phase = LayerPhase::All,
+        float* cur_out = nullptr
     ) const {
         const auto& l = gpu_layers_[ip];
+        float* const dst_cur = cur_out ? cur_out : cur_in;
         float* slot_conv = conv_base + slot * (G::n_conv_hist * G::n_conv_channels);
         if (phase == LayerPhase::PostMoe) {
             apply_residual_ffn_gpu(
@@ -8349,13 +8942,13 @@ private:
                 nullptr,
                 cur_alt,
                 cstate,
-                cur_in,
+                dst_cur,
                 unsigned(G::n_embd),
                 0u,
                 post_conv_scale
             );
             checked(cudaGetLastError());
-            return cur_in;
+            return dst_cur;
         }
         const bool shared_swa = l.is_swa && !has_messages;
 
@@ -9045,18 +9638,49 @@ private:
         }
 
         // 8. MoE Router + Expert execution (sv.x_q8 already populated for rows == 1!)
-        if (rows > 1u)
-            prep_input(ffn_h);
-        project_matrix(
-            arena.blas, l.wffn_router, ffn_h, sv.x_q8, sv.router_logits, rows, stream
-        );
-        inkling_moe_route_kernel<<<rows, G::n_experts, 0, stream>>>(
-            sv.router_logits,
-            l.has_exp_bias ? l.ffn_exp_probs_b : nullptr,
-            sv.row_experts,
-            sv.row_weights
-        );
-        checked(cudaGetLastError());
+        if (rows == 1u && d_step_params) {
+            auto launch_router_fused = [&](auto kind_tag) {
+                constexpr int K = decltype(kind_tag)::value;
+                inkling_moe_router_route_decode_kernel<K><<<64, 64, 0, stream>>>(
+                    l.wffn_router.qs,
+                    l.wffn_router.scales,
+                    sv.x_q8,
+                    ffn_h,
+                    l.wffn_router.qs_row_bytes,
+                    l.has_exp_bias ? l.ffn_exp_probs_b : nullptr,
+                    sv.router_logits,
+                    sv.router_done,
+                    sv.row_experts,
+                    sv.row_weights
+                );
+                checked(cudaGetLastError());
+            };
+            if (l.wffn_router.kind == kWKindF32)
+                launch_router_fused(std::integral_constant<int, kWKindF32>{});
+            else if (l.wffn_router.kind == kWKindQ8_0)
+                launch_router_fused(std::integral_constant<int, kWKindQ8_0>{});
+            else
+                launch_router_fused(std::integral_constant<int, kWKindIQ4_NL>{});
+        } else {
+            if (rows > 1u)
+                prep_input(ffn_h);
+            project_matrix(
+                arena.blas,
+                l.wffn_router,
+                ffn_h,
+                sv.x_q8,
+                sv.router_logits,
+                rows,
+                stream
+            );
+            inkling_moe_route_kernel<<<rows, G::n_experts, 0, stream>>>(
+                sv.router_logits,
+                l.has_exp_bias ? l.ffn_exp_probs_b : nullptr,
+                sv.row_experts,
+                sv.row_weights
+            );
+            checked(cudaGetLastError());
+        }
 
         if (phase == LayerPhase::PreMoe)
             return cur_in;
@@ -9130,7 +9754,7 @@ private:
                         l.d_down_ptrs,
                         act_q8_buf,
                         sv.act_out,
-                        cur_in,
+                        dst_cur,
                         l.down_qs_row_bytes,
                         l.down_scales_offset,
                         l.ffn_post_conv[0],
@@ -9152,7 +9776,7 @@ private:
                 launch_dn(std::integral_constant<int, kWKindQ8_0>{});
             else
                 launch_dn(std::integral_constant<int, kWKindIQ4_NL>{});
-            return cur_in;
+            return dst_cur;
         } else {
             // Prefill MoE (rows > 1): 100% async GPU-side CSR bucketing (zero host
             // syncs!)
@@ -9227,10 +9851,10 @@ private:
             ffn_inp,
             2 * G::n_embd_k_gqa + G::n_embd,
             unsigned(G::n_embd),
-            cur_in,
+            dst_cur,
             post_conv_scale
         );
-        return cur_in;
+        return dst_cur;
     }
 
     void run_output_head_gpu(
@@ -9243,7 +9867,8 @@ private:
         const StepParams* d_step_params,
         cudaStream_t stream,
         const unsigned* d_subset_ids = nullptr,
-        unsigned subset_count = 0u
+        unsigned subset_count = 0u,
+        bool fuse_argmax_only = false
     ) const {
         // Last row only: mix(blocks, cur, out_res_query) + fused rms_norm(out_norm)
         MixStatesArgs margs{};
@@ -9263,6 +9888,36 @@ private:
         const unsigned out_dim = (d_subset_ids && subset_count > 0u)
                                      ? subset_count
                                      : unsigned(G::n_vocab_unpadded);
+        if (run_argmax && fuse_argmax_only && !d_subset_ids) {
+            auto launch_fused = [&](auto kind_tag) {
+                constexpr int K = decltype(kind_tag)::value;
+                inkling_output_argmax_fused_kernel<K><<<256, 256, 0, stream>>>(
+                    d_output_chunks_,
+                    output_chunk_count_,
+                    sv.x_q8,
+                    sv.inputs[0],
+                    output_qs_row_bytes_,
+                    out_dim,
+                    d_step_params,
+                    sv.argmax_p_val,
+                    sv.argmax_p_idx,
+                    sv.argmax_p_bad
+                );
+                checked(cudaGetLastError());
+            };
+            if (output_kind_ == kWKindF32)
+                launch_fused(std::integral_constant<int, kWKindF32>{});
+            else if (output_kind_ == kWKindQ8_0)
+                launch_fused(std::integral_constant<int, kWKindQ8_0>{});
+            else
+                launch_fused(std::integral_constant<int, kWKindIQ4_NL>{});
+            inkling_argmax_stage2_kernel<<<1, 256, 0, stream>>>(
+                sv.argmax_p_val, sv.argmax_p_idx, sv.argmax_p_bad, sv.argmax_out
+            );
+            checked(cudaGetLastError());
+            return;
+        }
+
         const unsigned grid = (out_dim + 7u) / 8u;
         if (output_kind_ == kWKindF32)
             inkling_output_softcap_kernel<kWKindF32><<<grid, 128, 0, stream>>>(
@@ -9317,6 +9972,8 @@ private:
     }
 
     // Complete 48-slot decode + output head captured inside a single CUDA Graph.
+    // Uses zero-copy residual buffer rotation across passes 0/1/2 (eliminating all
+    // 7 loop-pass D2D cudaMemcpyAsync nodes!).
     void run_graph_body_decode(
         CudaDeviceOperations& arena,
         const ScratchViews& sv,
@@ -9324,19 +9981,20 @@ private:
         const StepParams* d_step_params,
         unsigned full_segs,
         bool run_argmax,
+        bool fuse_argmax_only,
         cudaStream_t stream
     ) const {
         float* cur = sv.residual[0];
         float* cur_alt = sv.residual[1];
-        float* prelude = sv.residual[2];
-        float* bank0 = sv.residual[3];
-        float* bank_out = sv.residual[4];
+        float* prelude = nullptr;
+        float* bank0 = nullptr;
+        float* bank_out = nullptr;
         float* blocks[4] = {
             sv.residual[5], sv.residual[6], sv.residual[7], sv.residual[8]
         };
         unsigned n_blocks = 0;
 
-        // Prelude: ip 0..5 (slots 0..5)
+        // Prelude: ip 0..5 (slots 0..5); ip=0 saves input in blocks[0] = r[5]
         for (std::size_t ip = 0; ip < G::loop_start; ++ip) {
             cur = run_layer_gpu(
                 arena,
@@ -9358,36 +10016,32 @@ private:
             );
         }
 
-        // Save prelude (blocks[0] is prelude_blocks[0] and never overwritten)
-        checked(cudaMemcpyAsync(
-            prelude, cur, G::n_embd * sizeof(float), cudaMemcpyDeviceToDevice, stream
-        ));
-
-        // Looped core: passes 0, 1, 2 over ip 6..17
+        // Looped core: passes 0, 1, 2 over ip 6..17 (zero D2D copies via buffer
+        // rotation) Pass 0: cur=r[0], blocks={r[5], r[6]=prelude, r[7]=bank0, r[8]}
+        // Pass 1: bank0=r[7], bank_out=r[0], ip=6 reads r[6]->r[2], blocks={r[5], r[3],
+        // r[4], r[8]} Pass 2: bank0=r[4], bank_out=r[2], ip=6 reads r[6]->r[0],
+        // blocks={r[5], r[7], r[8], r[3]}
         for (std::size_t pass = 0; pass < G::loop_passes; ++pass) {
-            if (pass > 0) {
-                checked(cudaMemcpyAsync(
-                    bank0,
-                    blocks[2],
-                    G::n_embd * sizeof(float),
-                    cudaMemcpyDeviceToDevice,
-                    stream
-                ));
-                checked(cudaMemcpyAsync(
-                    bank_out,
-                    cur,
-                    G::n_embd * sizeof(float),
-                    cudaMemcpyDeviceToDevice,
-                    stream
-                ));
-                checked(cudaMemcpyAsync(
-                    cur,
-                    prelude,
-                    G::n_embd * sizeof(float),
-                    cudaMemcpyDeviceToDevice,
-                    stream
-                ));
-                n_blocks = 1u;  // restore prelude_blocks = [blocks[0]]
+            float* pass_first_out = nullptr;
+            if (pass == 1) {
+                prelude = sv.residual[6];  // saved by pass 0 ip=6 block_push_dst
+                bank0 = sv.residual[7];
+                bank_out = sv.residual[0];
+                cur = prelude;
+                pass_first_out = sv.residual[2];
+                blocks[1] = sv.residual[3];
+                blocks[2] = sv.residual[4];
+                blocks[3] = sv.residual[8];
+                n_blocks = 1u;
+            } else if (pass == 2) {
+                bank0 = sv.residual[4];
+                bank_out = sv.residual[2];
+                cur = prelude;
+                pass_first_out = sv.residual[0];
+                blocks[1] = sv.residual[7];
+                blocks[2] = sv.residual[8];
+                blocks[3] = sv.residual[3];
+                n_blocks = 1u;
             }
             for (std::size_t ip = G::loop_start; ip < G::loop_end; ++ip) {
                 const std::size_t slot = pass == 0
@@ -9408,6 +10062,7 @@ private:
                     inkling_mix_states_norm_kernel<<<1, 256, 0, stream>>>(margs);
                     checked(cudaGetLastError());
                 }
+                float* step_out = (ip == G::loop_start) ? pass_first_out : nullptr;
                 cur = run_layer_gpu(
                     arena,
                     sv,
@@ -9424,7 +10079,12 @@ private:
                     0u,
                     1u,
                     full_segs,
-                    stream
+                    stream,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    LayerPhase::All,
+                    step_out
                 );
             }
         }
@@ -9452,7 +10112,17 @@ private:
         }
 
         run_output_head_gpu(
-            sv, blocks, n_blocks, cur, 1u, run_argmax, d_step_params, stream
+            sv,
+            blocks,
+            n_blocks,
+            cur,
+            1u,
+            run_argmax,
+            d_step_params,
+            stream,
+            nullptr,
+            0u,
+            fuse_argmax_only
         );
     }
 
@@ -9467,13 +10137,14 @@ private:
         const StepParams* d_step_params,
         unsigned full_segs,
         bool run_argmax,
+        bool fuse_argmax_only,
         cudaStream_t stream
     ) const {
         float* cur = sv.residual[0];
         float* cur_alt = sv.residual[1];
-        float* prelude = sv.residual[2];
-        float* bank0 = sv.residual[3];
-        float* bank_out = sv.residual[4];
+        float* prelude = nullptr;
+        float* bank0 = nullptr;
+        float* bank_out = nullptr;
         float* blocks[4] = {
             sv.residual[5], sv.residual[6], sv.residual[7], sv.residual[8]
         };
@@ -9506,7 +10177,8 @@ private:
         auto emit_slot = [&](std::size_t slot,
                              std::size_t ip,
                              bool has_messages,
-                             const LoopLayerGpu* loop) {
+                             const LoopLayerGpu* loop,
+                             float* step_out = nullptr) {
             if (gpu_layers_[ip].all_experts_resident) {
                 cur = run_layer_gpu(
                     arena,
@@ -9528,7 +10200,8 @@ private:
                     nullptr,
                     nullptr,
                     nullptr,
-                    LayerPhase::All
+                    LayerPhase::All,
+                    step_out
                 );
             } else {
                 cur = run_layer_gpu(
@@ -9551,7 +10224,8 @@ private:
                     nullptr,
                     nullptr,
                     nullptr,
-                    LayerPhase::PreMoe
+                    LayerPhase::PreMoe,
+                    step_out
                 );
                 end_piece(true, ip);
                 begin_piece();
@@ -9575,7 +10249,8 @@ private:
                     nullptr,
                     nullptr,
                     nullptr,
-                    LayerPhase::PostMoe
+                    LayerPhase::PostMoe,
+                    step_out
                 );
             }
         };
@@ -9587,40 +10262,29 @@ private:
             for (std::size_t ip = 0; ip < G::loop_start; ++ip)
                 emit_slot(ip, ip, false, nullptr);
 
-            // Save prelude (blocks[0] is prelude_blocks[0] and never overwritten)
-            checked(cudaMemcpyAsync(
-                prelude,
-                cur,
-                G::n_embd * sizeof(float),
-                cudaMemcpyDeviceToDevice,
-                stream
-            ));
-
-            // Looped core: passes 0, 1, 2 over ip 6..17
+            // Looped core: passes 0, 1, 2 over ip 6..17 (zero D2D copies via buffer
+            // rotation)
             for (std::size_t pass = 0; pass < G::loop_passes; ++pass) {
-                if (pass > 0) {
-                    checked(cudaMemcpyAsync(
-                        bank0,
-                        blocks[2],
-                        G::n_embd * sizeof(float),
-                        cudaMemcpyDeviceToDevice,
-                        stream
-                    ));
-                    checked(cudaMemcpyAsync(
-                        bank_out,
-                        cur,
-                        G::n_embd * sizeof(float),
-                        cudaMemcpyDeviceToDevice,
-                        stream
-                    ));
-                    checked(cudaMemcpyAsync(
-                        cur,
-                        prelude,
-                        G::n_embd * sizeof(float),
-                        cudaMemcpyDeviceToDevice,
-                        stream
-                    ));
-                    n_blocks = 1u;  // restore prelude_blocks = [blocks[0]]
+                float* pass_first_out = nullptr;
+                if (pass == 1) {
+                    prelude = sv.residual[6];
+                    bank0 = sv.residual[7];
+                    bank_out = sv.residual[0];
+                    cur = prelude;
+                    pass_first_out = sv.residual[2];
+                    blocks[1] = sv.residual[3];
+                    blocks[2] = sv.residual[4];
+                    blocks[3] = sv.residual[8];
+                    n_blocks = 1u;
+                } else if (pass == 2) {
+                    bank0 = sv.residual[4];
+                    bank_out = sv.residual[2];
+                    cur = prelude;
+                    pass_first_out = sv.residual[0];
+                    blocks[1] = sv.residual[7];
+                    blocks[2] = sv.residual[8];
+                    blocks[3] = sv.residual[3];
+                    n_blocks = 1u;
                 }
                 for (std::size_t ip = G::loop_start; ip < G::loop_end; ++ip) {
                     const std::size_t slot =
@@ -9641,7 +10305,13 @@ private:
                         inkling_mix_states_norm_kernel<<<1, 256, 0, stream>>>(margs);
                         checked(cudaGetLastError());
                     }
-                    emit_slot(slot, ip, pass > 0, loop);
+                    emit_slot(
+                        slot,
+                        ip,
+                        pass > 0,
+                        loop,
+                        (ip == G::loop_start) ? pass_first_out : nullptr
+                    );
                 }
             }
 
@@ -9650,7 +10320,17 @@ private:
                 emit_slot(ip, ip, false, nullptr);
 
             run_output_head_gpu(
-                sv, blocks, n_blocks, cur, 1u, run_argmax, d_step_params, stream
+                sv,
+                blocks,
+                n_blocks,
+                cur,
+                1u,
+                run_argmax,
+                d_step_params,
+                stream,
+                nullptr,
+                0u,
+                fuse_argmax_only
             );
             end_piece(false, 0);
         } catch (...) {
