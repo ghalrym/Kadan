@@ -18,6 +18,8 @@ namespace inkling_gpu_detail {
 using G = kadan::InklingGeometry;
 
 constexpr std::uint64_t kInklingConvKey = 0x494E4B0000000001ULL;
+constexpr std::uint64_t kInklingDecisionConvKey = 0x494E4B0000000002ULL;
+constexpr std::uint64_t kInklingDecisionConvSnapKey = 0x494E4B0000000003ULL;
 constexpr std::uint64_t kInklingParamsKey = 0x494E4B0000000002ULL;
 constexpr std::uint64_t kInklingStepKey = 0x494E4B0000000003ULL;
 constexpr std::uint64_t kInklingAdapterTableKey = 0x494E4B0000000004ULL;
@@ -2009,7 +2011,13 @@ struct MixStatesArgs {
 // Fused block-attention residual mixing + optional per-query RMSNorm + optional Q8
 // store. Grid: rows blocks, Block: 256 threads (9 elements/thread = 2304 exact).
 __global__ void inkling_mix_states_norm_kernel(MixStatesArgs args) {
-    __shared__ float s_red[8];
+    __shared__ float s_red[2][8];
+    unsigned red_buf = 0u;
+    auto bsum = [&](float v) -> float {
+        const float r = block_sum_256(v, s_red[red_buf]);
+        red_buf ^= 1u;
+        return r;
+    };
     const unsigned row = blockIdx.x;
     const unsigned src_row = args.row_offset + row;
     const unsigned t = threadIdx.x;
@@ -2025,7 +2033,7 @@ __global__ void inkling_mix_states_norm_kernel(MixStatesArgs args) {
             ns[s][j] = v;
             sq = fmaf(v, v, sq);
         }
-        const float inv = rsqrtf(block_sum_256(sq, s_red) * (1.0f / 2304.0f) + kRmsEps);
+        const float inv = rsqrtf(bsum(sq) * (1.0f / 2304.0f) + kRmsEps);
 #pragma unroll
         for (unsigned j = 0; j < 9; ++j)
             ns[s][j] *= inv;
@@ -2046,7 +2054,7 @@ __global__ void inkling_mix_states_norm_kernel(MixStatesArgs args) {
             for (unsigned j = 0; j < 9; ++j)
                 dot = fmaf(ns[s][j], qr[j], dot);
             // 1 / sqrt(2304) == 1 / 48 exact
-            sc[s] = block_sum_256(dot, s_red) * (1.0f / 48.0f);
+            sc[s] = bsum(dot) * (1.0f / 48.0f);
             max_sc = fmaxf(max_sc, sc[s]);
         }
         float denom = 0.0f;
@@ -2072,8 +2080,7 @@ __global__ void inkling_mix_states_norm_kernel(MixStatesArgs args) {
 #pragma unroll
             for (unsigned j = 0; j < 9; ++j)
                 osq = fmaf(outv[j], outv[j], osq);
-            const float oinv =
-                rsqrtf(block_sum_256(osq, s_red) * (1.0f / 2304.0f) + kRmsEps);
+            const float oinv = rsqrtf(bsum(osq) * (1.0f / 2304.0f) + kRmsEps);
 #pragma unroll
             for (unsigned j = 0; j < 9; ++j) {
                 const unsigned idx = t + j * 256u;
@@ -2127,7 +2134,7 @@ struct CtrlDecodeArgs {
 // Grid: dim3(64/8 = 8, count), Block: 256 threads (8 warps = 8 cols).
 template <bool IsF32>
 __global__ void inkling_ctrl_down_decode_kernel(CtrlDecodeArgs args) {
-    __shared__ float s_red[8];
+    __shared__ float s_red[2][8];
     __shared__ Q8Block s_x[IsF32 ? 1 : 144];
     __shared__ __align__(16) float s_f[IsF32 ? 4608 : 1];
     const unsigned k = blockIdx.y;
@@ -2148,8 +2155,10 @@ __global__ void inkling_ctrl_down_decode_kernel(CtrlDecodeArgs args) {
         sqa = fmaf(ra[j], ra[j], sqa);
         sqb = fmaf(rb[j], rb[j], sqb);
     }
-    const float inv_a = rsqrtf(block_sum_256(sqa, s_red) * (1.0f / 2304.0f) + kRmsEps);
-    const float inv_b = rsqrtf(block_sum_256(sqb, s_red) * (1.0f / 2304.0f) + kRmsEps);
+    const float inv_a =
+        rsqrtf(block_sum_256(sqa, s_red[0]) * (1.0f / 2304.0f) + kRmsEps);
+    const float inv_b =
+        rsqrtf(block_sum_256(sqb, s_red[1]) * (1.0f / 2304.0f) + kRmsEps);
 
     if (args.cat_out && blockIdx.x == 0u) {
         const bool lora_on = args.step_params
@@ -2344,7 +2353,7 @@ __global__ void inkling_ctrl_pack_kernel(
     const float* __restrict__ msg,
     float* __restrict__ cat
 ) {
-    __shared__ float s_red[8];
+    __shared__ float s_red[2][8];
     const unsigned row = blockIdx.x;
     const unsigned t = threadIdx.x;
     const float* a = target + std::size_t(row) * G::n_embd;
@@ -2362,8 +2371,10 @@ __global__ void inkling_ctrl_pack_kernel(
         sqa = fmaf(ra[j], ra[j], sqa);
         sqb = fmaf(rb[j], rb[j], sqb);
     }
-    const float inv_a = rsqrtf(block_sum_256(sqa, s_red) * (1.0f / 2304.0f) + kRmsEps);
-    const float inv_b = rsqrtf(block_sum_256(sqb, s_red) * (1.0f / 2304.0f) + kRmsEps);
+    const float inv_a =
+        rsqrtf(block_sum_256(sqa, s_red[0]) * (1.0f / 2304.0f) + kRmsEps);
+    const float inv_b =
+        rsqrtf(block_sum_256(sqb, s_red[1]) * (1.0f / 2304.0f) + kRmsEps);
 #pragma unroll
     for (unsigned j = 0; j < 9; ++j) {
         const unsigned idx = t + j * 256u;
@@ -2569,17 +2580,20 @@ __global__ void inkling_qkvr_prep_kv_store_kernel(
         const float factor = (norm > kQkClip ? (kQkClip / norm) : 1.0f) * tau;
         ptr[d] = val * factor;
     } else if (task < 48u) {
-        if (d < G::n_rel) {
+        if (d < 16u) {
             const unsigned h = task - 24u;
             float* ptr = r_cur + (std::size_t(row) * G::n_heads + h) * G::n_rel;
-            float val = ptr[d] * rel_clip[h * G::n_rel + d];
+            const float val =
+                (d < G::n_rel) ? (ptr[d] * rel_clip[h * G::n_rel + d]) : 0.0f;
             float sq = val * val;
 #pragma unroll
             for (unsigned off = 8; off; off >>= 1)
                 sq += __shfl_xor_sync(0x0000ffffu, sq, off);
-            const float norm = sqrtf(sq);
-            const float factor = (norm > kRelClip ? (kRelClip / norm) : 1.0f) * tau;
-            ptr[d] = val * factor;
+            if (d < G::n_rel) {
+                const float norm = sqrtf(sq);
+                const float factor = (norm > kRelClip ? (kRelClip / norm) : 1.0f) * tau;
+                ptr[d] = val * factor;
+            }
         }
     } else {
         const bool is_k = task < 56u;
@@ -2671,17 +2685,20 @@ __global__ void inkling_kv_conv_qkvr_store_decode_kernel(
         const float factor = (norm > kQkClip ? (kQkClip / norm) : 1.0f) * tau;
         ptr[d] = val * factor;
     } else if (task < 48u) {
-        if (d < G::n_rel) {
+        if (d < 16u) {
             const unsigned h = task - 24u;
             float* ptr = r_cur + std::size_t(h) * G::n_rel;
-            const float val = ptr[d] * rel_clip[h * G::n_rel + d];
+            const float val =
+                (d < G::n_rel) ? (ptr[d] * rel_clip[h * G::n_rel + d]) : 0.0f;
             float sq = val * val;
 #pragma unroll
             for (unsigned off = 8; off; off >>= 1)
                 sq += __shfl_xor_sync(0x0000ffffu, sq, off);
-            const float norm = sqrtf(sq);
-            const float factor = (norm > kRelClip ? (kRelClip / norm) : 1.0f) * tau;
-            ptr[d] = val * factor;
+            if (d < G::n_rel) {
+                const float norm = sqrtf(sq);
+                const float factor = (norm > kRelClip ? (kRelClip / norm) : 1.0f) * tau;
+                ptr[d] = val * factor;
+            }
         }
     } else {
         const bool is_k = task < 56u;
@@ -5609,7 +5626,7 @@ struct ScratchViews {
 
         Layout l_aout;
         const auto rel_attn_out = l_aout.add(rows * G::n_embd_q * sizeof(float));
-        const auto rel_partial = (rows < 16) ? l_aout.add(kAttnPartialBytes) : 0;
+        const auto rel_partial = l_aout.add(kAttnPartialBytes);
 
         const std::size_t attn_bytes =
             attn_tail_base + std::max(l_kv.bytes, l_aout.bytes);
@@ -5820,6 +5837,7 @@ public:
             std::atomic_bool no_cancel{false};
             run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
                 auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+                release_decision_slot(arena);
                 arena.release_variant_slabs();
             });
         } catch (...) {
@@ -5886,6 +5904,8 @@ public:
         std::atomic_bool no_cancel{false};
         run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
             auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            if (arena.decision_mirrors.empty())
+                decision_slot_ = {};
             arena.invalidate_inkling_graph();
             if (auto it = arena.recurrent.find(kInklingConvKey);
                 it != arena.recurrent.end() && it->second.data) {
@@ -5917,6 +5937,7 @@ public:
         std::atomic_bool no_cancel{false};
         run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
             auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            release_decision_slot(arena);
             arena.release_weights();
         });
     }
@@ -6344,6 +6365,8 @@ public:
             active_lora_scale_ = st.has_lora ? lora_scale : 0.0f;
             active_ffn_scale_ = st.has_ffn ? ffn_scale : 0.0f;
         }
+        if (active_cache_tag_id_ != cache_tag_id)
+            decision_slot_.prefix_tokens.clear();
         active_cache_tag_id_ = cache_tag_id;
     }
 
@@ -6352,6 +6375,7 @@ public:
         active_lora_scale_ = 0.0f;
         active_ffn_scale_ = 0.0f;
         host_adapter_table_ = {};
+        decision_slot_.prefix_tokens.clear();
         std::atomic_bool no_cancel{false};
         run_on_state_(no_cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
             auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
@@ -6482,11 +6506,12 @@ public:
                 }
             }
 
-            // Isolate live KV/conv state and GPU boundaries across variants
-            // while keeping all buffer addresses and any captured decode
-            // CUDA Graph completely intact.
+            // Isolate live KV/conv state, persistent decision slot prefix, and
+            // GPU boundaries across variants while keeping all buffer addresses
+            // and any captured decode CUDA Graph completely intact.
             for (auto& b : gpu_boundaries_)
                 b = {};
+            decision_slot_.prefix_tokens.clear();
             if (auto it = arena.recurrent.find(kInklingConvKey);
                 it != arena.recurrent.end() && it->second.data) {
                 checked(cudaMemsetAsync(
@@ -6907,8 +6932,20 @@ public:
                     G::kv_q8_row_bytes
                 );
                 if (!m) {
-                    // Reclaim optional GPU boundary snapshots before ever falling
-                    // back to slower Strata execution during mirror growth.
+                    // First reclaim optional persistent secondary Decisions KV slot
+                    // (#621), then optional GPU boundary snapshots before ever falling
+                    // back to slower Strata execution during primary KV mirror growth.
+                    if (decision_slot_.allocated) {
+                        release_decision_slot(arena);
+                        m = arena.mirror(
+                            s,
+                            need_pos,
+                            G::n_embd_k_gqa,
+                            false,
+                            is_swa ? 2 * swa_win : desc_.context,
+                            G::kv_q8_row_bytes
+                        );
+                    }
                     for (unsigned bi = 0; bi < G::n_gpu_boundary_slots && !m; ++bi) {
                         const std::uint64_t bkey = kInklingBoundaryKeyBase + bi;
                         if (auto it = arena.recurrent.find(bkey);
@@ -7194,8 +7231,20 @@ public:
                     G::kv_q8_row_bytes
                 );
                 if (!m) {
-                    // Reclaim optional GPU boundary snapshots before ever falling
-                    // back to slower Strata execution during mirror growth.
+                    // First reclaim optional persistent secondary Decisions KV slot
+                    // (#621), then optional GPU boundary snapshots before ever falling
+                    // back to slower Strata execution during primary KV mirror growth.
+                    if (decision_slot_.allocated) {
+                        release_decision_slot(arena);
+                        m = arena.mirror(
+                            s,
+                            need_pos,
+                            G::n_embd_k_gqa,
+                            false,
+                            is_swa ? 2 * swa_win : desc_.context,
+                            G::kv_q8_row_bytes
+                        );
+                    }
                     for (unsigned bi = 0; bi < G::n_gpu_boundary_slots && !m; ++bi) {
                         const std::uint64_t bkey = kInklingBoundaryKeyBase + bi;
                         if (auto it = arena.recurrent.find(bkey);
@@ -7914,34 +7963,66 @@ public:
         return true;
     }
 
+    std::size_t decision_prefix_match(
+        std::span<const unsigned> prefix_tokens, std::size_t max_total_tokens = 0
+    ) const noexcept override {
+        if (!decision_slot_.allocated || decision_slot_.prefix_tokens.empty())
+            return 0;
+        if (decision_slot_.variant_id != active_variant_id_
+            || decision_slot_.cache_tag_id != active_cache_tag_id_)
+            return 0;
+        const std::size_t need_len = std::max(prefix_tokens.size(), max_total_tokens);
+        if (need_len > decision_slot_.capacity)
+            return 0;
+        const auto& cached = decision_slot_.prefix_tokens;
+        if (prefix_tokens.size() < cached.size())
+            return 0;
+        for (std::size_t i = 0; i < cached.size(); ++i) {
+            if (prefix_tokens[i] != cached[i])
+                return 0;
+        }
+        return cached.size();
+    }
+
     bool evaluate_decisions(
+        std::span<const unsigned> prefix_tokens,
         std::span<const float> prefix_embeddings,
         std::size_t prefix_rows,
         std::span<const InklingGpuDecisionSuffix> suffixes,
         std::vector<std::vector<float>>& readout_logits_out,
         const std::atomic_bool& cancel
     ) override {
+        if (async_pending_)
+            abort_decode_async();
         require(!cancel.load(), "h3_cuda_cancelled");
         require(active_variant_id_ < 2u, "inkling_gpu_variant_corrupted");
         if (suffixes.empty())
             return false;
         require(
-            prefix_embeddings.size() == prefix_rows * G::n_embd,
-            "inkling_gpu_decision_prefix_shape"
+            prefix_tokens.size() == prefix_rows, "inkling_gpu_decision_prefix_shape"
         );
         std::size_t max_len = prefix_rows;
-        std::size_t max_chunk = std::min<std::size_t>(prefix_rows, 512);
         for (const auto& s : suffixes) {
             if (s.rows == 0 || s.embeddings.size() != s.rows * G::n_embd
                 || s.readout_ids.empty() || s.readout_ids.size() > 256)
                 return false;
             max_len = std::max(max_len, prefix_rows + s.rows);
-            max_chunk = std::max(max_chunk, std::min<std::size_t>(s.rows, 512));
         }
         // Keep isolated SWA mirrors non-wrapping across shared prefix + suffix
         // so only the 3.66 MiB conv state needs snapshotting between questions.
         if (max_len > 2 * G::n_swa_window || max_len > desc_.context)
             return false;
+
+        const std::size_t hint_reuse = decision_prefix_match(prefix_tokens, max_len);
+        const bool has_full_prefix_emb =
+            (prefix_embeddings.size() == prefix_rows * G::n_embd);
+        if (!has_full_prefix_emb) {
+            require(
+                prefix_embeddings.size() == (prefix_rows - hint_reuse) * G::n_embd,
+                "inkling_gpu_decision_prefix_shape"
+            );
+        }
+
         for (float v : prefix_embeddings)
             require(std::isfinite(v), "h3_cuda_nonfinite_input");
         for (const auto& s : suffixes)
@@ -7961,6 +8042,41 @@ public:
                 return;
             if (!ensure_adapter_table(arena))
                 return;
+
+            const std::size_t conv_floats =
+                G::n_slots * G::n_conv_hist * G::n_conv_channels;
+            float* persist_conv = nullptr;
+            float* persist_conv_snap = nullptr;
+            auto bind_persistent_conv = [&]() -> bool {
+                const auto it_c = arena.recurrent.find(kInklingDecisionConvKey);
+                const auto it_s = arena.recurrent.find(kInklingDecisionConvSnapKey);
+                if (it_c == arena.recurrent.end() || !it_c->second.data
+                    || it_c->second.floats != conv_floats
+                    || it_s == arena.recurrent.end() || !it_s->second.data
+                    || it_s->second.floats != conv_floats)
+                    return false;
+                persist_conv = it_c->second.data;
+                persist_conv_snap = it_s->second.data;
+                return true;
+            };
+
+            const bool existing_slot_intact =
+                !hybrid_mode_ && decision_slot_.allocated
+                && decision_slot_.capacity >= max_len
+                && arena.decision_mirrors.size() == G::n_slots
+                && bind_persistent_conv();
+            const std::size_t reuse_rows = existing_slot_intact ? hint_reuse : 0;
+            if (reuse_rows == 0 && !has_full_prefix_emb && prefix_rows > 0)
+                return;
+            const std::size_t delta_rows = prefix_rows - reuse_rows;
+            const std::span<const float> prefix_delta_emb =
+                has_full_prefix_emb ? prefix_embeddings.subspan(reuse_rows * G::n_embd)
+                                    : prefix_embeddings;
+
+            std::size_t max_chunk = std::min<std::size_t>(delta_rows, 512);
+            for (const auto& s : suffixes)
+                max_chunk = std::max(max_chunk, std::min<std::size_t>(s.rows, 512));
+
             const auto dry = ScratchViews::plan(
                 std::max<std::size_t>(max_chunk, 1),
                 arena,
@@ -7979,18 +8095,15 @@ public:
                 alias_moe_act_
             );
 
-            // Allocate isolated transient KV mirrors + conv + optional prefix conv
-            // snapshot without disturbing live chat KV mirrors or GPU boundaries.
+            // Transient fallback overlay used on tight VRAM / hybrid budgets so
+            // low-VRAM users pay zero persistent VRAM overhead.
             struct DecisionOverlay {
                 CudaDeviceOperations& arena;
                 std::map<std::uint64_t, CudaDeviceOperations::KvMirror> mirrors;
                 CudaDeviceOperations::Recurrent conv{};
                 CudaDeviceOperations::Recurrent conv_snap{};
-                bool swapped = false;
 
                 ~DecisionOverlay() {
-                    if (swapped)
-                        std::swap(arena.mirrors, mirrors);
                     for (auto& [k, m] : mirrors)
                         arena.release_mirror(m);
                     arena.release_recurrent(conv);
@@ -7998,46 +8111,119 @@ public:
                 }
             } overlay{arena};
 
-            const Bytes kv_slot_bytes = Bytes(2) * dec_cap * G::kv_q8_row_bytes;
-            for (std::size_t s = 0; s < G::n_slots; ++s) {
-                float* ptr = nullptr;
-                Handle res = 0;
-                if (!arena.admit_state(kv_slot_bytes, ptr, res))
-                    return;
-                overlay.mirrors[s] = {
-                    ptr, dec_cap, 0, G::n_embd_k_gqa, res, false, G::kv_q8_row_bytes
-                };
+            struct MirrorSwapGuard {
+                std::map<std::uint64_t, CudaDeviceOperations::KvMirror>& a;
+                std::map<std::uint64_t, CudaDeviceOperations::KvMirror>& b;
+                bool active = false;
+                void swap_in() {
+                    std::swap(a, b);
+                    active = true;
+                }
+                ~MirrorSwapGuard() {
+                    if (active)
+                        std::swap(a, b);
+                }
+            };
+
+            bool use_persistent = existing_slot_intact;
+            if (!use_persistent && !hybrid_mode_) {
+                if (decision_slot_.allocated || !arena.decision_mirrors.empty())
+                    release_decision_slot(arena);
+                const std::size_t target_cap = std::min<std::size_t>(
+                    2 * G::n_swa_window, std::max<std::size_t>(2048, dec_cap)
+                );
+                const Bytes kv_slot_bytes = Bytes(2) * target_cap * G::kv_q8_row_bytes;
+                const Bytes slot_bytes = Bytes(G::n_slots) * kv_slot_bytes
+                                         + Bytes(2) * conv_floats * sizeof(float);
+                constexpr Bytes kPersistentDecisionHeadroom = Bytes(512) << 20;
+                if (arena.spare_vram_bytes()
+                    >= slot_bytes + kPersistentDecisionHeadroom) {
+                    bool ok = true;
+                    for (std::size_t s = 0; s < G::n_slots; ++s) {
+                        float* ptr = nullptr;
+                        Handle res = 0;
+                        if (!arena.admit_state(kv_slot_bytes, ptr, res)) {
+                            ok = false;
+                            break;
+                        }
+                        arena.decision_mirrors[s] = {
+                            ptr,
+                            target_cap,
+                            0,
+                            G::n_embd_k_gqa,
+                            res,
+                            false,
+                            G::kv_q8_row_bytes
+                        };
+                    }
+                    if (ok) {
+                        auto* c_rec = arena.recurrent_state(
+                            kInklingDecisionConvKey, conv_floats, true
+                        );
+                        auto* s_rec =
+                            c_rec ? arena.recurrent_state(
+                                        kInklingDecisionConvSnapKey, conv_floats, true
+                                    )
+                                  : nullptr;
+                        if (c_rec && c_rec->data && s_rec && s_rec->data) {
+                            persist_conv = c_rec->data;
+                            persist_conv_snap = s_rec->data;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if (ok) {
+                        decision_slot_.allocated = true;
+                        decision_slot_.capacity = target_cap;
+                        use_persistent = true;
+                    } else {
+                        release_decision_slot(arena);
+                    }
+                }
             }
-            const std::size_t conv_floats =
-                G::n_slots * G::n_conv_hist * G::n_conv_channels;
-            if (!arena.admit_state(
-                    conv_floats * sizeof(float),
-                    overlay.conv.data,
-                    overlay.conv.reservation
-                ))
-                return;
-            overlay.conv.floats = conv_floats;
-            if (prefix_rows > 0 && suffixes.size() > 1) {
+
+            if (!use_persistent) {
+                const Bytes kv_slot_bytes = Bytes(2) * dec_cap * G::kv_q8_row_bytes;
+                for (std::size_t s = 0; s < G::n_slots; ++s) {
+                    float* ptr = nullptr;
+                    Handle res = 0;
+                    if (!arena.admit_state(kv_slot_bytes, ptr, res))
+                        return;
+                    overlay.mirrors[s] = {
+                        ptr, dec_cap, 0, G::n_embd_k_gqa, res, false, G::kv_q8_row_bytes
+                    };
+                }
                 if (!arena.admit_state(
                         conv_floats * sizeof(float),
-                        overlay.conv_snap.data,
-                        overlay.conv_snap.reservation
+                        overlay.conv.data,
+                        overlay.conv.reservation
                     ))
                     return;
-                overlay.conv_snap.floats = conv_floats;
+                overlay.conv.floats = conv_floats;
+                if (prefix_rows > 0 && suffixes.size() > 1) {
+                    if (!arena.admit_state(
+                            conv_floats * sizeof(float),
+                            overlay.conv_snap.data,
+                            overlay.conv_snap.reservation
+                        ))
+                        return;
+                    overlay.conv_snap.floats = conv_floats;
+                }
             }
+
+            auto& active_mirrors =
+                use_persistent ? arena.decision_mirrors : overlay.mirrors;
+            float* conv_ptr = use_persistent ? persist_conv : overlay.conv.data;
+            float* conv_snap_ptr =
+                use_persistent ? persist_conv_snap : overlay.conv_snap.data;
 
             cudaStream_t stream = arena.ensure_inkling_stream();
             arena.sync_inkling_stream();
             if (legacy_dirty)
                 checked(cuda_trace::synchronize(cudaStreamLegacy));
 
-            std::swap(arena.mirrors, overlay.mirrors);
-            overlay.swapped = true;
-
-            checked(cudaMemsetAsync(
-                overlay.conv.data, 0, conv_floats * sizeof(float), stream
-            ));
+            MirrorSwapGuard swap_guard{arena.mirrors, active_mirrors};
+            swap_guard.swap_in();
 
             struct BlasScope {
                 cublasHandle_t h = nullptr;
@@ -8114,7 +8300,7 @@ public:
                         ws,
                         arena,
                         sv,
-                        overlay.conv.data,
+                        conv_ptr,
                         nullptr,
                         chunk,
                         start_pos + done,
@@ -8133,12 +8319,36 @@ public:
                 }
             };
 
-            if (prefix_rows > 0) {
-                run_chunks(prefix_embeddings, prefix_rows, 0, nullptr);
-                if (overlay.conv_snap.data) {
+            const bool exact_prefix_hit =
+                use_persistent && reuse_rows == prefix_rows && prefix_rows > 0;
+            if (!exact_prefix_hit) {
+                if (use_persistent)
+                    decision_slot_.prefix_tokens.clear();
+                if (reuse_rows > 0 && use_persistent) {
                     checked(cudaMemcpyAsync(
-                        overlay.conv_snap.data,
-                        overlay.conv.data,
+                        conv_ptr,
+                        conv_snap_ptr,
+                        conv_floats * sizeof(float),
+                        cudaMemcpyDeviceToDevice,
+                        stream
+                    ));
+                    for (std::size_t s = 0; s < G::n_slots; ++s)
+                        arena.mirrors[s].valid = reuse_rows;
+                    if (delta_rows > 0)
+                        run_chunks(prefix_delta_emb, delta_rows, reuse_rows, nullptr);
+                } else {
+                    checked(cudaMemsetAsync(
+                        conv_ptr, 0, conv_floats * sizeof(float), stream
+                    ));
+                    for (std::size_t s = 0; s < G::n_slots; ++s)
+                        arena.mirrors[s].valid = 0;
+                    if (prefix_rows > 0)
+                        run_chunks(prefix_delta_emb, prefix_rows, 0, nullptr);
+                }
+                if (prefix_rows > 0 && conv_snap_ptr) {
+                    checked(cudaMemcpyAsync(
+                        conv_snap_ptr,
+                        conv_ptr,
                         conv_floats * sizeof(float),
                         cudaMemcpyDeviceToDevice,
                         stream
@@ -8148,18 +8358,18 @@ public:
 
             for (std::size_t qi = 0; qi < suffixes.size(); ++qi) {
                 stop(cancel, failed);
-                if (qi > 0) {
-                    if (prefix_rows > 0 && overlay.conv_snap.data) {
+                if (qi > 0 || exact_prefix_hit) {
+                    if (prefix_rows > 0 && conv_snap_ptr) {
                         checked(cudaMemcpyAsync(
-                            overlay.conv.data,
-                            overlay.conv_snap.data,
+                            conv_ptr,
+                            conv_snap_ptr,
                             conv_floats * sizeof(float),
                             cudaMemcpyDeviceToDevice,
                             stream
                         ));
                     } else {
                         checked(cudaMemsetAsync(
-                            overlay.conv.data, 0, conv_floats * sizeof(float), stream
+                            conv_ptr, 0, conv_floats * sizeof(float), stream
                         ));
                     }
                     for (std::size_t s = 0; s < G::n_slots; ++s)
@@ -8178,6 +8388,13 @@ public:
                     require(std::isfinite(v), "h3_cuda_nonfinite_output");
             }
             checked(cudaStreamSynchronize(stream));
+            if (use_persistent) {
+                decision_slot_.variant_id = active_variant_id_;
+                decision_slot_.cache_tag_id = active_cache_tag_id_;
+                decision_slot_.prefix_tokens.assign(
+                    prefix_tokens.begin(), prefix_tokens.end()
+                );
+            }
             completed = true;
         });
         return completed;
@@ -8205,6 +8422,41 @@ private:
         std::uint64_t cache_tag_id = 0;
     };
 
+    struct PersistentDecisionSlot {
+        bool allocated = false;
+        std::size_t capacity = 0;
+        std::uint32_t variant_id = 0;
+        std::uint64_t cache_tag_id = 0;
+        std::vector<unsigned> prefix_tokens;
+    };
+
+    void release_decision_slot(CudaDeviceOperations& arena) {
+        const bool has_conv = arena.recurrent.count(kInklingDecisionConvKey) != 0;
+        const bool has_snap = arena.recurrent.count(kInklingDecisionConvSnapKey) != 0;
+        if (decision_slot_.allocated || !arena.decision_mirrors.empty() || has_conv
+            || has_snap) {
+            arena.sync_inkling_stream();
+            for (auto& [k, m] : arena.decision_mirrors)
+                arena.release_mirror(m);
+            arena.decision_mirrors.clear();
+            if (auto it = arena.recurrent.find(kInklingDecisionConvKey);
+                it != arena.recurrent.end()) {
+                arena.release_recurrent(it->second);
+                arena.recurrent.erase(it);
+            }
+            if (auto it = arena.recurrent.find(kInklingDecisionConvSnapKey);
+                it != arena.recurrent.end()) {
+                arena.release_recurrent(it->second);
+                arena.recurrent.erase(it);
+            }
+        }
+        decision_slot_.allocated = false;
+        decision_slot_.capacity = 0;
+        decision_slot_.variant_id = 0;
+        decision_slot_.cache_tag_id = 0;
+        decision_slot_.prefix_tokens.clear();
+    }
+
     StateRunner run_on_state_;
     kadan::InklingGpuModelDesc desc_;
     std::uint32_t active_variant_id_ = 0;
@@ -8223,6 +8475,7 @@ private:
     std::vector<HostPhysParams> host_layers_;
     std::vector<HostLoopParams> host_loops_;
     std::array<GpuBoundaryMeta, G::n_gpu_boundary_slots> gpu_boundaries_{};
+    PersistentDecisionSlot decision_slot_{};
     bool async_pending_ = false;
     std::size_t async_position_ = 0;
     const ArgmaxResult* async_pinned_arg_ = nullptr;

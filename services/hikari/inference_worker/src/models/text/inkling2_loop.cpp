@@ -1120,7 +1120,12 @@ public:
         }
         std::vector<std::vector<float>> out;
         if (!gpu_->evaluate_decisions(
-                prefix_emb, shared_prefix.size(), gpu_sufs, out, weights_.cancel()
+                shared_prefix,
+                prefix_emb,
+                shared_prefix.size(),
+                gpu_sufs,
+                out,
+                weights_.cancel()
             ))
             return std::nullopt;
         return out;

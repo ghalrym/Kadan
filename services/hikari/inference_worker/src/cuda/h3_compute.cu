@@ -1173,6 +1173,7 @@ public:
     };
 
     std::map<std::uint64_t, KvMirror> mirrors;
+    std::map<std::uint64_t, KvMirror> decision_mirrors;
 
     CudaDeviceOperations(
         Resources& resources, int device, Workload workload, Bytes limit, Bytes scratch
@@ -1491,6 +1492,9 @@ public:
         for (auto& [layer, m] : mirrors)
             release_mirror(m);
         mirrors.clear();
+        for (auto& [layer, m] : decision_mirrors)
+            release_mirror(m);
+        decision_mirrors.clear();
         for (auto& [layer, r] : recurrent)
             release_recurrent(r);
         recurrent.clear();
@@ -2122,6 +2126,15 @@ class Compute final : public DenseCompute {
                             static_cast<CudaDeviceOperations&>(workspace.operations());
                         state[devices_[i] + 1] += workspace.retained_bytes();
                         for (const auto& [layer, mirror] : ops.mirrors) {
+                            const std::size_t rbytes =
+                                mirror.row_bytes ? mirror.row_bytes
+                                                 : (mirror.width
+                                                    * (mirror.fp16 ? sizeof(__half)
+                                                                   : sizeof(float)));
+                            state[devices_[i] + 1] +=
+                                Bytes(2) * mirror.capacity * rbytes;
+                        }
+                        for (const auto& [layer, mirror] : ops.decision_mirrors) {
                             const std::size_t rbytes =
                                 mirror.row_bytes ? mirror.row_bytes
                                                  : (mirror.width

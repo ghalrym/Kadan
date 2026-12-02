@@ -611,11 +611,22 @@ public:
         return false;
     }
 
-    // Evaluates 1..8 decision questions in an isolated transient GPU KV overlay
+    // Returns how many leading tokens of `prefix_tokens` are already warm in the
+    // dedicated persistent secondary Decisions GPU KV slot (0 if cold/unavailable).
+    virtual std::size_t decision_prefix_match(
+        std::span<const unsigned> /*prefix_tokens*/,
+        std::size_t /*max_total_tokens*/ = 0
+    ) const noexcept {
+        return 0;
+    }
+
+    // Evaluates 1..8 decision questions in an isolated secondary GPU KV slot
+    // (persistent when VRAM headroom allows, or transient overlay on tight VRAM)
     // without disturbing live chat KV mirrors, GPU boundary snapshots, or the
     // captured decode CUDA Graph, projecting only each question's readout rows.
-    // Returns false when transient VRAM cannot be admitted (clean fallback).
+    // Returns false when VRAM cannot be admitted (clean fallback).
     virtual bool evaluate_decisions(
+        std::span<const unsigned> /*prefix_tokens*/,
         std::span<const float> /*prefix_embeddings*/,
         std::size_t /*prefix_rows*/,
         std::span<const InklingGpuDecisionSuffix> /*suffixes*/,
