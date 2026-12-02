@@ -67,6 +67,7 @@ private:
 class GgufWeights {
 public:
     GgufWeights(const char* root, const std::atomic_bool* cancel);
+    ~GgufWeights();
 
     const checkpoint::GgufCheckpoint& gguf() const {
         return *gguf_;
@@ -135,10 +136,57 @@ public:
         return ram_budget_;
     }
 
-    // Loads packed bytes for `(name, expert)` from the hybrid host RAM LRU cache
-    // (bounded by `ram_budget_`) or from the active checkpoint on miss. Returned
+    // Uninitialized host expert slab (avoids multi-MB zero-fill page-fault churn on
+    // cold misses) with optional CUDA pinned-memory registration for zero-copy H2D
+    // DMA during hybrid prefill streaming.
+    struct HostExpertSlab {
+        std::unique_ptr<std::byte[]> buf;
+        std::size_t bytes = 0;
+        bool pinned = false;
+        DenseCompute* pin_compute = nullptr;
+        std::atomic<Bytes>* pin_counter = nullptr;
+
+        HostExpertSlab() = default;
+        HostExpertSlab(const HostExpertSlab&) = delete;
+        HostExpertSlab& operator=(const HostExpertSlab&) = delete;
+
+        ~HostExpertSlab() {
+            if (pinned && pin_compute && buf) {
+                pin_compute->unregister_host_pinned(buf.get());
+                if (pin_counter)
+                    pin_counter->fetch_sub(bytes, std::memory_order_relaxed);
+            }
+        }
+
+        const std::byte* data() const noexcept {
+            return buf.get();
+        }
+
+        std::byte* writable_data() noexcept {
+            return buf.get();
+        }
+
+        std::size_t size() const noexcept {
+            return bytes;
+        }
+    };
+
+    // Enables best-effort CUDA host pinning (`cudaHostRegister`) on hybrid expert
+    // slabs when explicitly requested by GPU streaming prefill (`pin_host_slabs`).
+    // Passing `nullptr` disables pinning.
+    void
+    set_hybrid_pin_compute(DenseCompute* compute, Bytes max_pinned_bytes = 0) const;
+
+    // Best-effort lazy pinning of already-cached host slabs for zero-copy GPU H2D DMA
+    // in `stream_offloaded_phase`. Avoids `cudaHostRegister` syscalls and THP page
+    // splits on decode-only cold misses.
+    void
+    pin_host_slabs(std::span<const std::shared_ptr<const HostExpertSlab>> slabs) const;
+
+    // Thread-safe O(1) LRU host RAM cache for offloaded routed expert slices in
+    // hybrid single-GPU mode. Bounded strictly by `ram_budget_`; the returned
     // shared_ptr keeps the slice alive even if later reads evict it from the cache.
-    std::shared_ptr<const std::vector<std::byte>> read_or_cache_host_slice(
+    std::shared_ptr<const HostExpertSlab> read_or_cache_host_slice(
         const std::string& name, std::size_t expert, const std::atomic_bool& cancel
     ) const;
 
@@ -147,7 +195,7 @@ public:
     void read_or_cache_host_slices(
         const std::string& name,
         std::span<const unsigned> experts,
-        std::span<std::shared_ptr<const std::vector<std::byte>>> out,
+        std::span<std::shared_ptr<const HostExpertSlab>> out,
         const std::atomic_bool& cancel
     ) const;
 
@@ -157,6 +205,34 @@ public:
         const std::string& name,
         std::size_t expert,
         std::span<std::byte> dst,
+        const std::atomic_bool& cancel
+    ) const;
+
+    // Opaque pre-resolved handle for a bound matrix to avoid per-layer map and
+    // tensor metadata lookups on the hot hybrid CPU MoE path.
+    struct HostMatrixHandle {
+        const void* entry = nullptr;
+        std::uint32_t type = 0;
+        std::size_t row_bytes = 0;
+        std::size_t experts = 0;
+    };
+
+    HostMatrixHandle
+    resolve_host_matrix(const std::string& name, std::size_t rows_per_expert) const;
+
+    // Lock-free flat pointer fast path for hot hybrid decode: succeeds without
+    // acquiring `hybrid_cache_mutex_` or touching `shared_ptr` refcounts when the
+    // host cache is not under eviction pressure and all requested experts are cached.
+    bool try_get_flat_host_slices(
+        const HostMatrixHandle& handle,
+        std::span<const unsigned> experts,
+        std::span<const std::byte*> out_ptrs
+    ) const noexcept;
+
+    void read_or_cache_host_slices(
+        const HostMatrixHandle& handle,
+        std::span<const unsigned> experts,
+        std::span<std::shared_ptr<const HostExpertSlab>> out,
         const std::atomic_bool& cancel
     ) const;
 
@@ -252,6 +328,11 @@ private:
         std::size_t rows, columns, experts;
         std::uint32_t id = 0;
         bool is_variant = false;
+        mutable std::vector<std::shared_ptr<const HostExpertSlab>> host_slots;
+        // Fixed-size atomic raw-pointer mirror allocated once at matrix() bind time
+        // (never resized), enabling lock-free reads when `hybrid_cache_evicting_` is
+        // false.
+        mutable std::unique_ptr<std::atomic<const std::byte*>[]> host_ptrs;
     };
 
     std::unique_ptr<checkpoint::GgufCheckpoint> gguf_;
@@ -275,13 +356,20 @@ private:
     // single-GPU mode, strictly bounded by `ram_budget_`. Keyed by
     // `(uint64_t(matrix.id) << 32) | expert` to avoid per-lookup string copies.
     struct HybridCacheEntry {
-        std::shared_ptr<const std::vector<std::byte>> data;
+        std::shared_ptr<const HostExpertSlab> data;
         std::list<std::uint64_t>::iterator lru_it;
+        const Matrix* matrix = nullptr;
+        std::size_t expert = 0;
         bool is_variant = false;
     };
 
     mutable std::mutex hybrid_cache_mutex_;
     mutable Bytes hybrid_cache_used_ = 0;
+    mutable std::atomic<bool> hybrid_cache_evicting_{false};
+    mutable DenseCompute* hybrid_pin_compute_ = nullptr;
+    mutable Bytes hybrid_pin_budget_ = 0;
+    mutable std::atomic<Bytes> hybrid_pinned_used_{0};
+    mutable std::atomic<bool> hybrid_pin_exhausted_{false};
     mutable std::list<std::uint64_t> hybrid_cache_lru_;
     mutable std::unordered_map<std::uint64_t, HybridCacheEntry> hybrid_cache_;
     // Identities derive from each file's opening stat; every projection batch
@@ -505,6 +593,10 @@ public:
 
     // Optional multi-row greedy speculative verification (tokens[0] + drafts).
     // Returns std::nullopt when unsupported (hybrid/CPU fallback).
+    virtual bool supports_verify_greedy() const noexcept {
+        return false;
+    }
+
     virtual std::optional<VerifyGreedyResult> forward_verify_greedy(
         std::span<const unsigned> /*tokens*/, std::size_t /*position*/
     ) {

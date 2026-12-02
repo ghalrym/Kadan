@@ -237,6 +237,7 @@ public:
     // plus draft tokens[1..k] in one GPU pass, commits accepted tokens + exact
     // short-conv/KV state, and returns the exact next token (or nullopt if
     // unsupported).
+    bool supports_verify_greedy() const noexcept;
     std::optional<VerifyGreedyResult> verify_greedy(std::span<const unsigned> tokens);
     // Optional isolated GPU batch decision evaluation that preserves live chat
     // KV/boundaries/CUDA Graph without host D2H/H2D round-trips and projects

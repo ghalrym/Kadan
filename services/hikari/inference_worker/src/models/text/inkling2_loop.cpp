@@ -521,6 +521,15 @@ struct PhysLayer {
     std::string wq, wk, wv, wo, wgate, wrel, wsink;
     std::string wk_conv_proj, wv_conv_proj;
     std::string wffn_router, wffn_gate_up, wffn_down;
+
+    // Pre-resolved handles & metadata for zero-lookup hybrid CPU MoE execution.
+    GgufWeights::HostMatrixHandle gu_host;
+    GgufWeights::HostMatrixHandle dn_host;
+    bool host_moe_supported = false;
+    bool fuse_dn_quant = false;
+    std::size_t gu_in_bytes = 0;
+    std::size_t dn_in_bytes = 0;
+    std::size_t dn_chunk_bytes = 0;
 };
 
 struct LoopLayer {
@@ -615,6 +624,37 @@ public:
         }
 
         init_state();
+        refresh_host_moe_handles();
+    }
+
+    static constexpr std::size_t kHostDecodeGuUnitCols = 64;
+
+    void refresh_host_moe_handles() {
+        constexpr std::size_t kGuUnitCols = kHostDecodeGuUnitCols;
+        for (auto& l : layers_) {
+            l.gu_host = weights_.resolve_host_matrix(l.wffn_gate_up, 2 * n_ff_exp);
+            l.dn_host = weights_.resolve_host_matrix(l.wffn_down, n_embd);
+            l.host_moe_supported = l.gu_host.entry && l.dn_host.entry
+                                   && CpuMatvec::supported(l.gu_host.type, n_embd)
+                                   && CpuMatvec::supported(l.dn_host.type, n_ff_exp);
+            if (l.host_moe_supported) {
+                l.gu_in_bytes = CpuMatvec::input_row_bytes(l.gu_host.type, n_embd);
+                l.dn_in_bytes = CpuMatvec::input_row_bytes(l.dn_host.type, n_ff_exp);
+                const std::size_t dn_blck = CpuMatvec::input_block_size(l.dn_host.type);
+                l.fuse_dn_quant =
+                    (dn_blck > 0 && (kGuUnitCols % dn_blck == 0)
+                     && (n_ff_exp % kGuUnitCols == 0));
+                l.dn_chunk_bytes =
+                    l.fuse_dn_quant
+                        ? CpuMatvec::input_row_bytes(l.dn_host.type, kGuUnitCols)
+                        : 0;
+            } else {
+                l.gu_in_bytes = 0;
+                l.dn_in_bytes = 0;
+                l.fuse_dn_quant = false;
+                l.dn_chunk_bytes = 0;
+            }
+        }
     }
 
     std::size_t vocabulary() const override {
@@ -958,6 +998,7 @@ public:
         active_adapter_slot_idx_ = 0u;
         active_lora_scale_ = 0.0f;
         active_ffn_scale_ = 0.0f;
+        refresh_host_moe_handles();
         return true;
     }
 
@@ -990,7 +1031,7 @@ public:
         float temperature,
         std::uint64_t rng_seed
     ) override {
-        if (!gpu_ || position + 1 > context_ || gpu_needs_upload_
+        if (!gpu_ || gpu_->is_hybrid() || position + 1 > context_ || gpu_needs_upload_
             || gpu_valid_tokens_ != position)
             return false;
         InklingGpuSampleParams sp{};
@@ -1021,11 +1062,16 @@ public:
             gpu_->abort_decode_async();
     }
 
+    bool supports_verify_greedy() const noexcept override {
+        return gpu_ && !gpu_->is_hybrid();
+    }
+
     std::optional<VerifyGreedyResult> forward_verify_greedy(
         std::span<const unsigned> tokens, std::size_t position
     ) override {
         const std::size_t rows = tokens.size();
-        if (!gpu_ || rows < 2 || rows > 8 || position + rows > context_)
+        if (!gpu_ || gpu_->is_hybrid() || rows < 2 || rows > 8
+            || position + rows > context_)
             return std::nullopt;
         if (position == 0) {
             gpu_->reset();
@@ -2233,67 +2279,111 @@ private:
             "inkling_host_moe_shape"
         );
         const auto& l = layers_[phys_layer];
-        const auto& gu_gguf = weights_.tensor_checkpoint(l.wffn_gate_up);
-        const auto& dn_gguf = weights_.tensor_checkpoint(l.wffn_down);
-        const auto& gu_tensor = gu_gguf.tensor(l.wffn_gate_up);
-        const auto& dn_tensor = dn_gguf.tensor(l.wffn_down);
-        if (!CpuMatvec::supported(gu_tensor.type, n_embd)
-            || !CpuMatvec::supported(dn_tensor.type, n_ff_exp))
+        if (!l.host_moe_supported)
             return false;
 
         const std::size_t count = experts.size();
-        const std::size_t gu_row_bytes = (gu_tensor.bytes / n_experts) / (2 * n_ff_exp);
-        const std::size_t dn_row_bytes = (dn_tensor.bytes / n_experts) / n_embd;
+        const std::uint32_t gu_type = l.gu_host.type;
+        const std::uint32_t dn_type = l.dn_host.type;
+        const std::size_t gu_row_bytes = l.gu_host.row_bytes;
+        const std::size_t dn_row_bytes = l.dn_host.row_bytes;
 
-        std::array<std::shared_ptr<const std::vector<std::byte>>, n_experts_used>
-            gu_slices;
-        std::array<std::shared_ptr<const std::vector<std::byte>>, n_experts_used>
-            dn_slices;
-        weights_.read_or_cache_host_slices(
-            l.wffn_gate_up, experts, std::span(gu_slices).first(count), cancel
-        );
-        weights_.read_or_cache_host_slices(
-            l.wffn_down, experts, std::span(dn_slices).first(count), cancel
-        );
+        std::array<const std::byte*, n_experts_used> gu_ptrs{};
+        std::array<const std::byte*, n_experts_used> dn_ptrs{};
+        std::array<std::shared_ptr<const GgufWeights::HostExpertSlab>, n_experts_used>
+            gu_keep;
+        std::array<std::shared_ptr<const GgufWeights::HostExpertSlab>, n_experts_used>
+            dn_keep;
+        if (!weights_.try_get_flat_host_slices(
+                l.gu_host, experts, std::span(gu_ptrs).first(count)
+            )) {
+            weights_.read_or_cache_host_slices(
+                l.gu_host, experts, std::span(gu_keep).first(count), cancel
+            );
+            for (std::size_t j = 0; j < count; ++j)
+                gu_ptrs[j] = gu_keep[j]->data();
+        }
+        if (!weights_.try_get_flat_host_slices(
+                l.dn_host, experts, std::span(dn_ptrs).first(count)
+            )) {
+            weights_.read_or_cache_host_slices(
+                l.dn_host, experts, std::span(dn_keep).first(count), cancel
+            );
+            for (std::size_t j = 0; j < count; ++j)
+                dn_ptrs[j] = dn_keep[j]->data();
+        }
 
-        const CpuMatvec gu_mv(gu_tensor.type, ffn_h, n_embd);
-        constexpr std::size_t gu_unit_cols = 64;
+        constexpr std::size_t kMaxGuInBytes = n_embd * sizeof(float);
+        constexpr std::size_t kMaxDnInBytes = n_ff_exp * sizeof(float);
+        need(
+            l.gu_in_bytes <= kMaxGuInBytes && l.dn_in_bytes <= kMaxDnInBytes,
+            "inkling_host_moe_shape"
+        );
+        alignas(64) std::array<std::byte, kMaxGuInBytes> gu_in;
+        CpuMatvec::quantize_input(gu_type, ffn_h.data(), n_embd, gu_in.data());
+
+        const bool fuse_dn_q = l.fuse_dn_quant;
+        const std::size_t dn_chunk_bytes = l.dn_chunk_bytes;
+        alignas(64) std::array<std::array<std::byte, kMaxDnInBytes>, n_experts_used>
+            dn_in;
+        std::array<std::array<float, n_ff_exp>, n_experts_used> act_fallback;
+
+        // Barrier 1: fine-grained 64-col chunks (144 tasks for 8 experts -> full
+        // 16-core dynamic load balancing) fusing gate + up + SiTU + inline Q8_0
+        // activation quantization directly into stack-local `dn_in` (eliminating
+        // both heap allocations and the separate quantization barrier).
+        constexpr std::size_t gu_unit_cols = kHostDecodeGuUnitCols;
         constexpr std::size_t gu_units = (n_ff_exp + gu_unit_cols - 1) / gu_unit_cols;
-        const float inv_beta = 1.0f / situ_beta;
-        const float inv_lb = 1.0f / situ_linear_beta;
-        std::array<std::array<float, n_ff_exp>, n_experts_used> act;
-
-        // Barrier 1: fused gate + up + SiTU per 64-col chunk (zero gu_out heap alloc).
         weights_.parallel(count * gu_units, [&](std::size_t u) {
             const std::size_t j = u / gu_units;
-            const std::size_t first = (u % gu_units) * gu_unit_cols;
+            const std::size_t chunk_idx = u % gu_units;
+            const std::size_t first = chunk_idx * gu_unit_cols;
             const std::size_t end = std::min(first + gu_unit_cols, n_ff_exp);
             const std::size_t len = end - first;
             float g_buf[gu_unit_cols];
             float u_buf[gu_unit_cols];
-            const std::byte* gu_ptr = gu_slices[j]->data();
-            gu_mv.run_slice(gu_ptr, gu_row_bytes, first, end, g_buf);
-            gu_mv.run_slice(
-                gu_ptr, gu_row_bytes, n_ff_exp + first, n_ff_exp + end, u_buf
+            const std::byte* gu_ptr = gu_ptrs[j];
+            CpuMatvec::dot_slice(
+                gu_type, n_embd, gu_ptr, gu_row_bytes, first, end, gu_in.data(), g_buf
             );
-            float* dst = act[j].data() + first;
-            for (std::size_t k = 0; k < len; ++k) {
-                const float g = g_buf[k];
-                const float uv = u_buf[k];
-                const float g_act = situ_beta * std::tanh(g * inv_beta) * sigmoid(g);
-                const float u_act = situ_linear_beta * std::tanh(uv * inv_lb);
-                dst[k] = g_act * u_act;
+            CpuMatvec::dot_slice(
+                gu_type,
+                n_embd,
+                gu_ptr,
+                gu_row_bytes,
+                n_ff_exp + first,
+                n_ff_exp + end,
+                gu_in.data(),
+                u_buf
+            );
+            if (fuse_dn_q) {
+                float act_buf[gu_unit_cols];
+                CpuMatvec::situ_activate(
+                    g_buf, u_buf, len, situ_beta, situ_linear_beta, act_buf
+                );
+                CpuMatvec::quantize_input(
+                    dn_type, act_buf, len, dn_in[j].data() + chunk_idx * dn_chunk_bytes
+                );
+            } else {
+                float* dst = act_fallback[j].data() + first;
+                CpuMatvec::situ_activate(
+                    g_buf, u_buf, len, situ_beta, situ_linear_beta, dst
+                );
             }
         });
 
         need(!cancel.load(), "gguf_text_cancelled");
-        std::array<std::optional<CpuMatvec>, n_experts_used> dn_mvs;
-        weights_.parallel(count, [&](std::size_t j) {
-            dn_mvs[j].emplace(dn_tensor.type, act[j], n_ff_exp);
-        });
+        if (!fuse_dn_q) {
+            weights_.parallel(count, [&](std::size_t j) {
+                CpuMatvec::quantize_input(
+                    dn_type, act_fallback[j].data(), n_ff_exp, dn_in[j].data()
+                );
+            });
+        }
 
-        // Barrier 3: fused down projection + weighted expert reduction + finite check
-        // (zero dn_out allocation and zero serial post-loop).
+        // Barrier 2: fused down projection + weighted expert reduction + finite
+        // check across 72 fine-grained 32-col chunks (zero partial buffer, full
+        // 16-core dynamic load balance).
         constexpr std::size_t dn_unit_cols = 32;
         constexpr std::size_t dn_units = (n_embd + dn_unit_cols - 1) / dn_unit_cols;
         std::atomic<bool> nonfinite{false};
@@ -2303,13 +2393,29 @@ private:
             const std::size_t len = end - first;
             float acc[dn_unit_cols];
             float tmp[dn_unit_cols];
-            dn_mvs[0]->run_slice(dn_slices[0]->data(), dn_row_bytes, first, end, tmp);
+            CpuMatvec::dot_slice(
+                dn_type,
+                n_ff_exp,
+                dn_ptrs[0],
+                dn_row_bytes,
+                first,
+                end,
+                dn_in[0].data(),
+                tmp
+            );
             const float w0 = exp_weights[0];
             for (std::size_t k = 0; k < len; ++k)
                 acc[k] = w0 * tmp[k];
             for (std::size_t j = 1; j < count; ++j) {
-                dn_mvs[j]->run_slice(
-                    dn_slices[j]->data(), dn_row_bytes, first, end, tmp
+                CpuMatvec::dot_slice(
+                    dn_type,
+                    n_ff_exp,
+                    dn_ptrs[j],
+                    dn_row_bytes,
+                    first,
+                    end,
+                    dn_in[j].data(),
+                    tmp
                 );
                 const float w = exp_weights[j];
                 for (std::size_t k = 0; k < len; ++k)
@@ -2393,18 +2499,20 @@ private:
         const std::size_t gu_row_bytes = (gu_tensor.bytes / n_experts) / (2 * n_ff_exp);
         const std::size_t dn_row_bytes = (dn_tensor.bytes / n_experts) / n_embd;
 
-        std::vector<std::shared_ptr<const std::vector<std::byte>>> gu_slices(n_active);
-        std::vector<std::shared_ptr<const std::vector<std::byte>>> dn_slices(n_active);
-        weights_.read_or_cache_host_slices(
-            l.wffn_gate_up, active_experts, gu_slices, cancel
+        std::vector<std::shared_ptr<const GgufWeights::HostExpertSlab>> gu_slices(
+            n_active
+        );
+        std::vector<std::shared_ptr<const GgufWeights::HostExpertSlab>> dn_slices(
+            n_active
         );
         weights_.read_or_cache_host_slices(
-            l.wffn_down, active_experts, dn_slices, cancel
+            l.gu_host, active_experts, gu_slices, cancel
+        );
+        weights_.read_or_cache_host_slices(
+            l.dn_host, active_experts, dn_slices, cancel
         );
 
         const CpuMatvec gu_mv(gu_tensor.type, ffn_h, n_embd);
-        const float inv_beta = 1.0f / situ_beta;
-        const float inv_lb = 1.0f / situ_linear_beta;
         Vec slot_out(total_missed * n_embd);
 
         if (n_active >= 24) {
@@ -2433,14 +2541,14 @@ private:
                     n_ff_exp
                 );
                 const std::size_t total_act = m * n_ff_exp;
-                for (std::size_t idx = 0; idx < total_act; ++idx) {
-                    const float g = gate_buf[idx];
-                    const float uv = up_buf[idx];
-                    const float g_act =
-                        situ_beta * std::tanh(g * inv_beta) * sigmoid(g);
-                    const float u_act = situ_linear_beta * std::tanh(uv * inv_lb);
-                    gate_buf[idx] = g_act * u_act;
-                }
+                CpuMatvec::situ_activate(
+                    gate_buf.data(),
+                    up_buf.data(),
+                    total_act,
+                    situ_beta,
+                    situ_linear_beta,
+                    gate_buf.data()
+                );
                 const CpuMatvec dn_mv(dn_tensor.type, gate_buf, n_ff_exp);
                 dn_mv.run(
                     dn_slices[ai]->data(),
@@ -2486,14 +2594,9 @@ private:
                     float* dst = act.data() + (slot_base + k) * n_ff_exp + first;
                     const float* gp = g_buf.data() + k * len;
                     const float* up = u_buf.data() + k * len;
-                    for (std::size_t c = 0; c < len; ++c) {
-                        const float g = gp[c];
-                        const float uv = up[c];
-                        const float g_act =
-                            situ_beta * std::tanh(g * inv_beta) * sigmoid(g);
-                        const float u_act = situ_linear_beta * std::tanh(uv * inv_lb);
-                        dst[c] = g_act * u_act;
-                    }
+                    CpuMatvec::situ_activate(
+                        gp, up, len, situ_beta, situ_linear_beta, dst
+                    );
                 }
             });
             need(!cancel.load(), "gguf_text_cancelled");
@@ -2591,11 +2694,11 @@ private:
         if (experts.empty())
             return;
         const auto& l = layers_[phys_layer];
-        const auto& name = is_down ? l.wffn_down : l.wffn_gate_up;
-        std::vector<std::shared_ptr<const std::vector<std::byte>>> slices(
+        const auto& handle = is_down ? l.dn_host : l.gu_host;
+        std::vector<std::shared_ptr<const GgufWeights::HostExpertSlab>> slices(
             experts.size()
         );
-        weights_.read_or_cache_host_slices(name, experts, slices, cancel);
+        weights_.read_or_cache_host_slices(handle, experts, slices, cancel);
         auto copy_one = [&](std::size_t b) {
             need(slices[b]->size() == expert_bytes, "gguf_text_projection_shape");
             std::memcpy(dst_base + b * dst_stride, slices[b]->data(), expert_bytes);
@@ -2604,6 +2707,38 @@ private:
             weights_.parallel(experts.size(), copy_one);
         else
             copy_one(0);
+    }
+
+    std::shared_ptr<const void> pin_host_experts_batch(
+        std::size_t phys_layer,
+        std::span<const unsigned> experts,
+        bool is_down,
+        std::size_t expert_bytes,
+        std::span<const std::byte*> out_ptrs,
+        std::span<std::uint8_t> out_pinned,
+        const std::atomic_bool& cancel
+    ) const {
+        need(
+            phys_layer < n_phys && experts.size() == out_ptrs.size()
+                && experts.size() == out_pinned.size(),
+            "inkling_host_moe_shape"
+        );
+        if (experts.empty())
+            return {};
+        const auto& l = layers_[phys_layer];
+        const auto& handle = is_down ? l.dn_host : l.gu_host;
+        auto guard = std::make_shared<
+            std::vector<std::shared_ptr<const GgufWeights::HostExpertSlab>>>(
+            experts.size()
+        );
+        weights_.read_or_cache_host_slices(handle, experts, *guard, cancel);
+        weights_.pin_host_slabs(*guard);
+        for (std::size_t b = 0; b < experts.size(); ++b) {
+            need((*guard)[b]->size() == expert_bytes, "gguf_text_projection_shape");
+            out_ptrs[b] = (*guard)[b]->data();
+            out_pinned[b] = (*guard)[b]->pinned ? 1u : 0u;
+        }
+        return guard;
     }
 
     std::unique_ptr<InklingGpuExecutor> try_create_gpu_executor() {
@@ -2738,7 +2873,27 @@ private:
                 phys_layer, experts, is_down, dst_base, dst_stride, expert_bytes, cancel
             );
         };
+        desc.host_pin_experts_batch = [this](
+                                          std::size_t phys_layer,
+                                          std::span<const unsigned> experts,
+                                          bool is_down,
+                                          std::size_t expert_bytes,
+                                          std::span<const std::byte*> out_ptrs,
+                                          std::span<std::uint8_t> out_pinned,
+                                          const std::atomic_bool& cancel
+                                      ) {
+            return pin_host_experts_batch(
+                phys_layer, experts, is_down, expert_bytes, out_ptrs, out_pinned, cancel
+            );
+        };
         auto gpu = compute_.create_inkling_gpu(std::move(desc), weights_.cancel());
+        if (gpu && gpu->is_hybrid()) {
+            const Bytes pin_cap =
+                std::min<Bytes>(weights_.ram_budget() / 2, 8ULL << 30);
+            weights_.set_hybrid_pin_compute(&compute_, pin_cap);
+        } else {
+            weights_.set_hybrid_pin_compute(nullptr, 0);
+        }
         if (gpu && active_adapter_slot_ && !active_adapter_slot_->empty()
             && active_adapter_slot_idx_ > 0u) {
             if (!gpu->mount_adapter_slot(
@@ -2793,6 +2948,7 @@ private:
             gpu_->release_weights();
             gpu_.reset();
         }
+        weights_.set_hybrid_pin_compute(nullptr, 0);
         weights_.clear_hybrid_host_cache();
         weights_.reset_placement();
         gpu_valid_tokens_ = 0;

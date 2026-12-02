@@ -177,6 +177,10 @@ GgufWeights::GgufWeights(const char* root, const std::atomic_bool* cancel) {
         packed_ = checkpoint::weight_bytes_add(packed_, gguf_->tensor_at(i).bytes);
 }
 
+GgufWeights::~GgufWeights() {
+    clear_hybrid_host_cache();
+}
+
 void GgufWeights::check_cancel() const {
     need(!cancel_->load(), "gguf_text_cancelled");
 }
@@ -211,10 +215,22 @@ void GgufWeights::matrix(
         "gguf_text_matrix"
     );
     bind(name);
+    std::unique_ptr<std::atomic<const std::byte*>[]> ptrs;
+    if (experts > 0) {
+        ptrs = std::make_unique<std::atomic<const std::byte*>[]>(experts);
+        for (std::size_t i = 0; i < experts; ++i)
+            ptrs[i].store(nullptr, std::memory_order_relaxed);
+    }
     matrices_.emplace(
         name,
         Matrix{
-            rows, columns, experts, next_matrix_id_++, is_inkling_variant_tensor(name)
+            rows,
+            columns,
+            experts,
+            next_matrix_id_++,
+            is_inkling_variant_tensor(name),
+            {},
+            std::move(ptrs)
         }
     );
     execution_ = checkpoint::weight_bytes_add(
@@ -233,10 +249,22 @@ void GgufWeights::table(
         "gguf_text_table"
     );
     bind(name);
+    std::unique_ptr<std::atomic<const std::byte*>[]> ptrs;
+    if (experts > 0) {
+        ptrs = std::make_unique<std::atomic<const std::byte*>[]>(experts);
+        for (std::size_t i = 0; i < experts; ++i)
+            ptrs[i].store(nullptr, std::memory_order_relaxed);
+    }
     matrices_.emplace(
         name,
         Matrix{
-            rows, columns, experts, next_matrix_id_++, is_inkling_variant_tensor(name)
+            rows,
+            columns,
+            experts,
+            next_matrix_id_++,
+            is_inkling_variant_tensor(name),
+            {},
+            std::move(ptrs)
         }
     );
 }
@@ -787,6 +815,15 @@ void GgufWeights::commit_variant_checkpoint(
         std::lock_guard lock(hybrid_cache_mutex_);
         for (auto it = hybrid_cache_.begin(); it != hybrid_cache_.end();) {
             if (it->second.is_variant) {
+                if (it->second.matrix) {
+                    if (it->second.matrix->host_ptrs
+                        && it->second.expert < it->second.matrix->experts)
+                        it->second.matrix->host_ptrs[it->second.expert].store(
+                            nullptr, std::memory_order_release
+                        );
+                    if (it->second.expert < it->second.matrix->host_slots.size())
+                        it->second.matrix->host_slots[it->second.expert].reset();
+                }
                 hybrid_cache_used_ -= it->second.data->size();
                 hybrid_cache_lru_.erase(it->second.lru_it);
                 it = hybrid_cache_.erase(it);
@@ -798,7 +835,93 @@ void GgufWeights::commit_variant_checkpoint(
     variant_gguf_ = std::move(target);
 }
 
-std::shared_ptr<const std::vector<std::byte>> GgufWeights::read_or_cache_host_slice(
+void GgufWeights::set_hybrid_pin_compute(
+    DenseCompute* compute, Bytes max_pinned_bytes
+) const {
+    std::lock_guard lock(hybrid_cache_mutex_);
+    hybrid_pin_compute_ = compute;
+    hybrid_pin_budget_ = max_pinned_bytes;
+    hybrid_pin_exhausted_.store(false, std::memory_order_relaxed);
+}
+
+void GgufWeights::pin_host_slabs(
+    std::span<const std::shared_ptr<const HostExpertSlab>> slabs
+) const {
+    if (slabs.empty() || hybrid_pin_exhausted_.load(std::memory_order_relaxed))
+        return;
+    DenseCompute* pin_compute = nullptr;
+    Bytes pin_budget = 0;
+    {
+        std::lock_guard lock(hybrid_cache_mutex_);
+        pin_compute = hybrid_pin_compute_;
+        pin_budget = hybrid_pin_budget_;
+    }
+    if (!pin_compute || pin_budget == 0)
+        return;
+    for (const auto& sp : slabs) {
+        if (!sp || sp->pinned || !sp->buf || sp->bytes == 0)
+            continue;
+        auto* slab = const_cast<HostExpertSlab*>(sp.get());
+        const Bytes cur_pinned = hybrid_pinned_used_.load(std::memory_order_relaxed);
+        if (cur_pinned + slab->bytes > pin_budget)
+            break;
+        if (pin_compute->register_host_pinned(slab->writable_data(), slab->bytes)) {
+            slab->pinned = true;
+            slab->pin_compute = pin_compute;
+            slab->pin_counter = &hybrid_pinned_used_;
+            hybrid_pinned_used_.fetch_add(slab->bytes, std::memory_order_relaxed);
+        } else {
+            hybrid_pin_exhausted_.store(true, std::memory_order_relaxed);
+            break;
+        }
+    }
+}
+
+GgufWeights::HostMatrixHandle GgufWeights::resolve_host_matrix(
+    const std::string& name, std::size_t rows_per_expert
+) const {
+    const auto mit = matrices_.find(name);
+    if (mit == matrices_.end())
+        return {};
+    const auto& m = mit->second;
+    const auto& source_gguf = tensor_checkpoint(name);
+    const auto& tensor = source_gguf.tensor(name);
+    if (m.experts == 0 || rows_per_expert == 0)
+        return {};
+    return HostMatrixHandle{
+        &(*mit),
+        tensor.type,
+        (tensor.bytes / m.experts) / rows_per_expert,
+        m.experts,
+    };
+}
+
+bool GgufWeights::try_get_flat_host_slices(
+    const HostMatrixHandle& handle,
+    std::span<const unsigned> experts,
+    std::span<const std::byte*> out_ptrs
+) const noexcept {
+    if (hybrid_cache_evicting_.load(std::memory_order_acquire) || !handle.entry
+        || experts.size() != out_ptrs.size())
+        return false;
+    using MapEntry = std::map<std::string, Matrix, std::less<>>::value_type;
+    const Matrix& m = static_cast<const MapEntry*>(handle.entry)->second;
+    if (!m.host_ptrs)
+        return false;
+    for (std::size_t i = 0; i < experts.size(); ++i) {
+        const std::size_t e = experts[i];
+        if (e >= m.experts)
+            return false;
+        const std::byte* ptr = m.host_ptrs[e].load(std::memory_order_acquire);
+        if (!ptr)
+            return false;
+        out_ptrs[i] = ptr;
+    }
+    return true;
+}
+
+std::shared_ptr<const GgufWeights::HostExpertSlab>
+GgufWeights::read_or_cache_host_slice(
     const std::string& name, std::size_t expert, const std::atomic_bool& cancel
 ) const {
     need(!cancel.load(), "gguf_text_cancelled");
@@ -809,9 +932,13 @@ std::shared_ptr<const std::vector<std::byte>> GgufWeights::read_or_cache_host_sl
     const std::uint64_t key = hybrid_cache_key(m.id, expert);
     {
         std::lock_guard lock(hybrid_cache_mutex_);
+        const bool under_pressure =
+            ram_budget_ > 0 && hybrid_cache_used_ * 4 >= ram_budget_ * 3;
+        if (!under_pressure && expert < m.host_slots.size() && m.host_slots[expert])
+            return m.host_slots[expert];
         const auto it = hybrid_cache_.find(key);
         if (it != hybrid_cache_.end()) {
-            if (it->second.lru_it != hybrid_cache_lru_.begin()) {
+            if (under_pressure && it->second.lru_it != hybrid_cache_lru_.begin()) {
                 hybrid_cache_lru_.splice(
                     hybrid_cache_lru_.begin(), hybrid_cache_lru_, it->second.lru_it
                 );
@@ -822,11 +949,15 @@ std::shared_ptr<const std::vector<std::byte>> GgufWeights::read_or_cache_host_sl
     const auto& source_gguf = tensor_checkpoint(name);
     const auto& tensor = source_gguf.tensor(name);
     const Bytes bytes = tensor.bytes / m.experts;
-    auto buffer = std::make_shared<std::vector<std::byte>>(bytes);
-    source_gguf.read_packed_rows(name, expert, 0, *buffer, cancel);
+    auto slab = std::make_shared<HostExpertSlab>();
+    slab->buf.reset(new std::byte[bytes]);
+    slab->bytes = bytes;
+    source_gguf.read_packed_rows(
+        name, expert, 0, std::span<std::byte>(slab->writable_data(), bytes), cancel
+    );
     if (tensor.type == 0) {
         const std::span values(
-            reinterpret_cast<const float*>(buffer->data()), m.rows * m.columns
+            reinterpret_cast<const float*>(slab->data()), m.rows * m.columns
         );
         need(
             std::all_of(
@@ -836,7 +967,7 @@ std::shared_ptr<const std::vector<std::byte>> GgufWeights::read_or_cache_host_sl
         );
     }
     if (bytes > ram_budget_)
-        return buffer;
+        return slab;
     std::lock_guard lock(hybrid_cache_mutex_);
     if (const auto it = hybrid_cache_.find(key); it != hybrid_cache_.end()) {
         if (it->second.lru_it != hybrid_cache_lru_.begin()) {
@@ -847,70 +978,111 @@ std::shared_ptr<const std::vector<std::byte>> GgufWeights::read_or_cache_host_sl
         return it->second.data;
     }
     while (hybrid_cache_used_ + bytes > ram_budget_ && !hybrid_cache_lru_.empty()) {
+        hybrid_cache_evicting_.store(true, std::memory_order_release);
         const std::uint64_t victim = hybrid_cache_lru_.back();
         hybrid_cache_lru_.pop_back();
         const auto vit = hybrid_cache_.find(victim);
         if (vit != hybrid_cache_.end()) {
+            if (vit->second.matrix) {
+                if (vit->second.matrix->host_ptrs
+                    && vit->second.expert < vit->second.matrix->experts)
+                    vit->second.matrix->host_ptrs[vit->second.expert].store(
+                        nullptr, std::memory_order_release
+                    );
+                if (vit->second.expert < vit->second.matrix->host_slots.size())
+                    vit->second.matrix->host_slots[vit->second.expert].reset();
+            }
             hybrid_cache_used_ -= vit->second.data->size();
             hybrid_cache_.erase(vit);
         }
     }
     if (hybrid_cache_used_ + bytes <= ram_budget_) {
         hybrid_cache_lru_.push_front(key);
+        if (m.host_slots.size() < m.experts)
+            m.host_slots.resize(m.experts);
+        m.host_slots[expert] = slab;
+        if (m.host_ptrs)
+            m.host_ptrs[expert].store(slab->data(), std::memory_order_release);
         hybrid_cache_.emplace(
-            key, HybridCacheEntry{buffer, hybrid_cache_lru_.begin(), m.is_variant}
+            key,
+            HybridCacheEntry{slab, hybrid_cache_lru_.begin(), &m, expert, m.is_variant}
         );
         hybrid_cache_used_ += bytes;
     }
-    return buffer;
+    return slab;
 }
 
 void GgufWeights::read_or_cache_host_slices(
-    const std::string& name,
+    const HostMatrixHandle& handle,
     std::span<const unsigned> experts,
-    std::span<std::shared_ptr<const std::vector<std::byte>>> out,
+    std::span<std::shared_ptr<const HostExpertSlab>> out,
     const std::atomic_bool& cancel
 ) const {
     need(!cancel.load(), "gguf_text_cancelled");
-    need(experts.size() == out.size(), "gguf_text_projection_shape");
+    need(handle.entry && experts.size() == out.size(), "gguf_text_projection_shape");
     if (experts.empty())
         return;
-    const auto mit = matrices_.find(name);
-    need(mit != matrices_.end(), "gguf_text_missing_matrix");
-    const auto& m = mit->second;
-    std::vector<std::size_t> miss_indices;
+    using MapEntry = std::map<std::string, Matrix, std::less<>>::value_type;
+    const auto& kv = *static_cast<const MapEntry*>(handle.entry);
+    const std::string& name = kv.first;
+    const Matrix& m = kv.second;
+
+    std::array<std::size_t, 128> miss_stack{};
+    std::size_t miss_count = 0;
+    std::vector<std::size_t> miss_overflow;
+    auto push_miss = [&](std::size_t idx) {
+        if (miss_count < miss_stack.size())
+            miss_stack[miss_count++] = idx;
+        else
+            miss_overflow.push_back(idx);
+    };
     {
         std::lock_guard lock(hybrid_cache_mutex_);
+        const bool under_pressure =
+            ram_budget_ > 0 && hybrid_cache_used_ * 4 >= ram_budget_ * 3;
+        const bool has_slots = m.host_slots.size() == m.experts;
         for (std::size_t i = 0; i < experts.size(); ++i) {
             const std::size_t e = experts[i];
             need(e < m.experts, "gguf_text_projection_shape");
+            if (!under_pressure && has_slots && m.host_slots[e]) {
+                out[i] = m.host_slots[e];
+                continue;
+            }
             const std::uint64_t key = hybrid_cache_key(m.id, e);
             const auto it = hybrid_cache_.find(key);
             if (it != hybrid_cache_.end()) {
-                if (it->second.lru_it != hybrid_cache_lru_.begin()) {
+                if (under_pressure && it->second.lru_it != hybrid_cache_lru_.begin()) {
                     hybrid_cache_lru_.splice(
                         hybrid_cache_lru_.begin(), hybrid_cache_lru_, it->second.lru_it
                     );
                 }
                 out[i] = it->second.data;
             } else {
-                miss_indices.push_back(i);
+                push_miss(i);
             }
         }
     }
-    if (miss_indices.empty())
+    const std::size_t total_misses = miss_count + miss_overflow.size();
+    if (total_misses == 0)
         return;
+    auto miss_at = [&](std::size_t mi) -> std::size_t {
+        return mi < miss_count ? miss_stack[mi] : miss_overflow[mi - miss_count];
+    };
     const auto& source_gguf = tensor_checkpoint(name);
     const auto& tensor = source_gguf.tensor(name);
     const Bytes bytes = tensor.bytes / m.experts;
     auto load_one = [&](std::size_t mi) {
-        const std::size_t i = miss_indices[mi];
+        const std::size_t i = miss_at(mi);
         const std::size_t e = experts[i];
-        auto buffer = std::make_shared<std::vector<std::byte>>(bytes);
-        source_gguf.read_packed_rows(name, e, 0, *buffer, cancel);
+        auto slab = std::make_shared<HostExpertSlab>();
+        slab->buf.reset(new std::byte[bytes]);
+        slab->bytes = bytes;
+        source_gguf.read_packed_rows(
+            name, e, 0, std::span<std::byte>(slab->writable_data(), bytes), cancel
+        );
         if (tensor.type == 0) {
             const std::span values(
-                reinterpret_cast<const float*>(buffer->data()), m.rows * m.columns
+                reinterpret_cast<const float*>(slab->data()), m.rows * m.columns
             );
             need(
                 std::all_of(
@@ -921,16 +1093,19 @@ void GgufWeights::read_or_cache_host_slices(
                 "gguf_text_nonfinite_weight"
             );
         }
-        out[i] = std::move(buffer);
+        out[i] = std::move(slab);
     };
-    if (miss_indices.size() >= 2)
-        parallel(miss_indices.size(), load_one);
+    if (total_misses >= 2)
+        parallel(total_misses, load_one);
     else
         load_one(0);
     if (bytes > ram_budget_)
         return;
     std::lock_guard lock(hybrid_cache_mutex_);
-    for (const std::size_t i : miss_indices) {
+    if (m.host_slots.size() < m.experts)
+        m.host_slots.resize(m.experts);
+    for (std::size_t mi = 0; mi < total_misses; ++mi) {
+        const std::size_t i = miss_at(mi);
         const std::size_t e = experts[i];
         const std::uint64_t key = hybrid_cache_key(m.id, e);
         if (const auto it = hybrid_cache_.find(key); it != hybrid_cache_.end()) {
@@ -943,22 +1118,48 @@ void GgufWeights::read_or_cache_host_slices(
             continue;
         }
         while (hybrid_cache_used_ + bytes > ram_budget_ && !hybrid_cache_lru_.empty()) {
+            hybrid_cache_evicting_.store(true, std::memory_order_release);
             const std::uint64_t victim = hybrid_cache_lru_.back();
             hybrid_cache_lru_.pop_back();
             const auto vit = hybrid_cache_.find(victim);
             if (vit != hybrid_cache_.end()) {
+                if (vit->second.matrix) {
+                    if (vit->second.matrix->host_ptrs
+                        && vit->second.expert < vit->second.matrix->experts)
+                        vit->second.matrix->host_ptrs[vit->second.expert].store(
+                            nullptr, std::memory_order_release
+                        );
+                    if (vit->second.expert < vit->second.matrix->host_slots.size())
+                        vit->second.matrix->host_slots[vit->second.expert].reset();
+                }
                 hybrid_cache_used_ -= vit->second.data->size();
                 hybrid_cache_.erase(vit);
             }
         }
         if (hybrid_cache_used_ + bytes <= ram_budget_) {
             hybrid_cache_lru_.push_front(key);
+            m.host_slots[e] = out[i];
+            if (m.host_ptrs)
+                m.host_ptrs[e].store(out[i]->data(), std::memory_order_release);
             hybrid_cache_.emplace(
-                key, HybridCacheEntry{out[i], hybrid_cache_lru_.begin(), m.is_variant}
+                key,
+                HybridCacheEntry{out[i], hybrid_cache_lru_.begin(), &m, e, m.is_variant}
             );
             hybrid_cache_used_ += bytes;
         }
     }
+}
+
+void GgufWeights::read_or_cache_host_slices(
+    const std::string& name,
+    std::span<const unsigned> experts,
+    std::span<std::shared_ptr<const HostExpertSlab>> out,
+    const std::atomic_bool& cancel
+) const {
+    const auto mit = matrices_.find(name);
+    need(mit != matrices_.end(), "gguf_text_missing_matrix");
+    HostMatrixHandle handle{&(*mit), 0, 0, mit->second.experts};
+    read_or_cache_host_slices(handle, experts, out, cancel);
 }
 
 void GgufWeights::read_host_slice_into(
@@ -974,9 +1175,18 @@ void GgufWeights::read_host_slice_into(
 
 void GgufWeights::clear_hybrid_host_cache() const {
     std::lock_guard lock(hybrid_cache_mutex_);
+    for (const auto& [name, m] : matrices_) {
+        if (m.host_ptrs) {
+            for (std::size_t i = 0; i < m.experts; ++i)
+                m.host_ptrs[i].store(nullptr, std::memory_order_release);
+        }
+        m.host_slots.clear();
+    }
     hybrid_cache_.clear();
     hybrid_cache_lru_.clear();
     hybrid_cache_used_ = 0;
+    hybrid_cache_evicting_.store(false, std::memory_order_release);
+    hybrid_pin_exhausted_.store(false, std::memory_order_relaxed);
 }
 
 void GgufWeights::reset_placement(DenseCompute* compute) const {

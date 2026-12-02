@@ -430,10 +430,15 @@ struct PhysLayerGpu {
     std::size_t gate_up_scales_offset = 0;
     std::size_t down_qs_row_bytes = 0;
     std::size_t down_scales_offset = 0;
-    std::array<const unsigned char*, G::n_experts> gate_up_ptrs{};
-    std::array<const unsigned char*, G::n_experts> down_ptrs{};
+    mutable std::array<const unsigned char*, G::n_experts> gate_up_ptrs{};
+    mutable std::array<const unsigned char*, G::n_experts> down_ptrs{};
     const unsigned char* const* d_gate_up_ptrs = nullptr;
     const unsigned char* const* d_down_ptrs = nullptr;
+    // Per-layer routing frequency counters for hot-expert VRAM swapping on partial
+    // hybrid layers (unused when all_experts_resident == true or resident_expert_count
+    // == 0).
+    mutable std::array<std::uint32_t, G::n_experts> expert_hits{};
+    mutable std::uint32_t routing_tokens = 0;
 };
 
 struct LoopLayerGpu {
@@ -7716,6 +7721,10 @@ public:
         }
     }
 
+    bool is_hybrid() const noexcept override {
+        return hybrid_mode_;
+    }
+
     bool verify_greedy(
         std::span<const float> input_embeddings,
         std::size_t position,
@@ -9166,6 +9175,8 @@ private:
             unsigned gpu_count = 0u;
             for (unsigned k = 0; k < G::n_experts_used; ++k) {
                 const unsigned e = h_experts[k];
+                if (l.resident_expert_count > 0u && e < G::n_experts)
+                    ++l.expert_hits[e];
                 if (e < G::n_experts && l.gate_up_ptrs[e] && l.down_ptrs[e]) {
                     ++gpu_count;
                 } else {
@@ -9173,6 +9184,153 @@ private:
                     miss_weights[miss_count] = h_weights[k];
                     ++miss_count;
                 }
+            }
+
+            // Periodic in-place hot-expert VRAM swapping on partial hybrid layers:
+            // promotes frequently routed offloaded experts into the device buffers of
+            // cold resident experts without reallocating VRAM or breaking CUDA Graphs.
+            if (l.resident_expert_count > 0u && !l.all_experts_resident
+                && !variant_cache_initialized_ && desc_.host_read_expert
+                && (++l.routing_tokens & 127u) == 0u) {
+                unsigned hottest_off = G::n_experts;
+                std::uint32_t hottest_hits = 0u;
+                unsigned coldest_res = G::n_experts;
+                std::uint32_t coldest_hits = ~std::uint32_t(0);
+                for (unsigned e = 0; e < G::n_experts; ++e) {
+                    const std::uint32_t hits = l.expert_hits[e];
+                    if (l.gate_up_ptrs[e] && l.down_ptrs[e]) {
+                        if (hits < coldest_hits) {
+                            coldest_hits = hits;
+                            coldest_res = e;
+                        }
+                    } else if (hits > hottest_hits) {
+                        hottest_hits = hits;
+                        hottest_off = e;
+                    }
+                }
+                if (hottest_off < G::n_experts && coldest_res < G::n_experts
+                    && hottest_hits >= coldest_hits * 2u + 16u) {
+                    const auto& gu_desc = desc_.layers[ip].wffn_gate_up[hottest_off];
+                    const auto& dn_desc = desc_.layers[ip].wffn_down[hottest_off];
+                    const std::size_t gu_bytes = gu_desc.out * gu_desc.row_bytes;
+                    const std::size_t dn_bytes = dn_desc.out * dn_desc.row_bytes;
+                    const std::size_t gu_aligned =
+                        (gu_bytes + 255u) & ~std::size_t(255u);
+                    if (gu_aligned + dn_bytes <= ScratchViews::kHybridHalfBytes) {
+                        auto* gu_stage = pinned.data() + ScratchViews::kHybridHalfBytes;
+                        auto* dn_stage = gu_stage + gu_aligned;
+                        auto swap_one = [&](bool is_down,
+                                            std::byte* stage_buf,
+                                            std::size_t bytes,
+                                            WeightKind kind,
+                                            std::size_t scales_off,
+                                            const InklingMatrixDesc& mdesc,
+                                            unsigned char* dst_buf) {
+                            desc_.host_read_expert(
+                                ip,
+                                hottest_off,
+                                is_down,
+                                std::span<std::byte>(stage_buf, bytes),
+                                cancel
+                            );
+                            if (kind == kWKindF32) {
+                                checked(cudaMemcpyAsync(
+                                    dst_buf,
+                                    stage_buf,
+                                    bytes,
+                                    cudaMemcpyHostToDevice,
+                                    stream
+                                ));
+                            } else {
+                                checked(cudaMemcpyAsync(
+                                    sv.hybrid_raw[0],
+                                    stage_buf,
+                                    bytes,
+                                    cudaMemcpyHostToDevice,
+                                    stream
+                                ));
+                                const std::size_t elem_count =
+                                    (mdesc.out * mdesc.in) / 32u;
+                                checked(cudaMemsetAsync(
+                                    sv.hybrid_status, 0, sizeof(unsigned), stream
+                                ));
+                                inkling_repack_soa_validate_kernel<<<
+                                    unsigned((elem_count + 255u) / 256u),
+                                    256,
+                                    0,
+                                    stream>>>(
+                                    sv.hybrid_raw[0],
+                                    dst_buf,
+                                    reinterpret_cast<__half*>(dst_buf + scales_off),
+                                    elem_count,
+                                    int(kind),
+                                    sv.hybrid_status
+                                );
+                                checked(cudaGetLastError());
+                            }
+                        };
+                        auto* old_gu =
+                            const_cast<unsigned char*>(l.gate_up_ptrs[coldest_res]);
+                        auto* old_dn =
+                            const_cast<unsigned char*>(l.down_ptrs[coldest_res]);
+                        swap_one(
+                            false,
+                            gu_stage,
+                            gu_bytes,
+                            l.gate_up_kind,
+                            l.gate_up_scales_offset,
+                            gu_desc,
+                            old_gu
+                        );
+                        swap_one(
+                            true,
+                            dn_stage,
+                            dn_bytes,
+                            l.down_kind,
+                            l.down_scales_offset,
+                            dn_desc,
+                            old_dn
+                        );
+                        l.gate_up_ptrs[coldest_res] = nullptr;
+                        l.down_ptrs[coldest_res] = nullptr;
+                        l.gate_up_ptrs[hottest_off] = old_gu;
+                        l.down_ptrs[hottest_off] = old_dn;
+                        checked(cudaMemcpyAsync(
+                            const_cast<const unsigned char**>(l.d_gate_up_ptrs),
+                            l.gate_up_ptrs.data(),
+                            G::n_experts * sizeof(const unsigned char*),
+                            cudaMemcpyHostToDevice,
+                            stream
+                        ));
+                        checked(cudaMemcpyAsync(
+                            const_cast<const unsigned char**>(l.d_down_ptrs),
+                            l.down_ptrs.data(),
+                            G::n_experts * sizeof(const unsigned char*),
+                            cudaMemcpyHostToDevice,
+                            stream
+                        ));
+                        // Ensure staged host buffers are consumed before `h_moe_out`
+                        // reuses them.
+                        checked(cudaStreamSynchronize(stream));
+                        // Recompute gpu_count / miss_experts if hottest_off was in this
+                        // token.
+                        gpu_count = 0u;
+                        miss_count = 0u;
+                        for (unsigned k = 0; k < G::n_experts_used; ++k) {
+                            const unsigned e = h_experts[k];
+                            if (e < G::n_experts && l.gate_up_ptrs[e]
+                                && l.down_ptrs[e]) {
+                                ++gpu_count;
+                            } else {
+                                miss_experts[miss_count] = e;
+                                miss_weights[miss_count] = h_weights[k];
+                                ++miss_count;
+                            }
+                        }
+                    }
+                }
+                for (auto& h : l.expert_hits)
+                    h >>= 1u;
             }
 
             auto launch_gpu_decode = [&](bool check_null) {
@@ -9539,10 +9697,18 @@ private:
                 aligned_stride <= ScratchViews::kHybridHalfBytes,
                 "inkling_hybrid_expert_staging"
             );
+            constexpr std::size_t kHybridMetaPad = 256u;
+            const std::size_t data_budget =
+                (ScratchViews::kHybridHalfBytes > kHybridMetaPad
+                 && aligned_stride <= ScratchViews::kHybridHalfBytes - kHybridMetaPad)
+                    ? (ScratchViews::kHybridHalfBytes - kHybridMetaPad)
+                    : ScratchViews::kHybridHalfBytes;
             const std::size_t max_batch = std::min<std::size_t>(
-                ScratchViews::kMaxHybridBatch,
-                ScratchViews::kHybridHalfBytes / aligned_stride
+                ScratchViews::kMaxHybridBatch, data_budget / aligned_stride
             );
+            const bool pinned_meta =
+                (max_batch * aligned_stride + kHybridMetaPad
+                 <= ScratchViews::kHybridHalfBytes);
             const std::size_t elem_count =
                 (kind == kWKindF32) ? (sample_desc.out * sample_desc.in)
                                     : ((sample_desc.out * sample_desc.in) / 32u);
@@ -9555,6 +9721,10 @@ private:
             };
             checked(cudaMemsetAsync(sv.hybrid_status, 0, sizeof(unsigned), stream));
 
+            // Declared before `copy_guard` so `copy_stream` always synchronizes before
+            // pinned host expert slabs are released, even on early exit or
+            // cancellation.
+            std::shared_ptr<const void> batch_keep[2];
             // Dedicated non-blocking copy stream + persistent events overlap H2D
             // expert DMA with GPU SoA repack and MMQ compute on `stream`.
             cudaStream_t copy_stream = arena.ensure_inkling_copy_stream();
@@ -9568,21 +9738,73 @@ private:
 
             bool h2d_busy[2] = {false, false};
             bool compute_busy[2] = {false, false};
-            unsigned h_be[2][ScratchViews::kMaxHybridBatch]{};
-            const unsigned char* h_bp[2][ScratchViews::kMaxHybridBatch]{};
+            unsigned stack_be[2][ScratchViews::kMaxHybridBatch]{};
+            const unsigned char* stack_bp[2][ScratchViews::kMaxHybridBatch]{};
+            unsigned* h_be[2] = {
+                pinned_meta ? reinterpret_cast<unsigned*>(
+                                  pinned_half[0] + ScratchViews::kHybridHalfBytes
+                                  - kHybridMetaPad
+                              )
+                            : stack_be[0],
+                pinned_meta ? reinterpret_cast<unsigned*>(
+                                  pinned_half[1] + ScratchViews::kHybridHalfBytes
+                                  - kHybridMetaPad
+                              )
+                            : stack_be[1],
+            };
+            const unsigned char** h_bp[2] = {
+                pinned_meta ? reinterpret_cast<const unsigned char**>(
+                                  pinned_half[0] + ScratchViews::kHybridHalfBytes
+                                  - kHybridMetaPad + 128u
+                              )
+                            : stack_bp[0],
+                pinned_meta ? reinterpret_cast<const unsigned char**>(
+                                  pinned_half[1] + ScratchViews::kHybridHalfBytes
+                                  - kHybridMetaPad + 128u
+                              )
+                            : stack_bp[1],
+            };
 
             unsigned batch_idx = 0u;
             for (std::size_t start = 0; start < missed.size(); start += max_batch) {
                 const unsigned p = batch_idx++ & 1u;
-                // Wait only for previous H2D on `pinned_half[p]` to finish so CPU
-                // can refill staging while `stream` runs MMQ on the other half.
+                // Wait only for previous H2D on `pinned_half[p]` / `batch_keep[p]` to
+                // finish so CPU can refill staging while `stream` runs MMQ on the other
+                // half.
                 if (h2d_busy[p]) {
                     checked(cudaEventSynchronize(arena.inkling_h2d_ev[p]));
                     h2d_busy[p] = false;
+                    batch_keep[p].reset();
                 }
                 stop(cancel, failed);
                 const std::size_t batch_n = std::min(max_batch, missed.size() - start);
-                if (desc_.host_read_experts_batch) {
+                const std::byte* direct_ptrs[ScratchViews::kMaxHybridBatch]{};
+                std::uint8_t direct_pinned[ScratchViews::kMaxHybridBatch]{};
+                bool used_pin_api = false;
+                if (desc_.host_pin_experts_batch) {
+                    batch_keep[p] = desc_.host_pin_experts_batch(
+                        ip,
+                        std::span<const unsigned>(missed.data() + start, batch_n),
+                        is_down,
+                        expert_bytes,
+                        std::span<const std::byte*>(direct_ptrs, batch_n),
+                        std::span<std::uint8_t>(direct_pinned, batch_n),
+                        cancel
+                    );
+                    used_pin_api = true;
+                    stop(cancel, failed);
+                    // Only copy unpinned fallback slabs into pinned_half[p]; pinned
+                    // slabs DMA straight from host cache with zero CPU memcpy.
+                    for (std::size_t b = 0; b < batch_n; ++b) {
+                        if (!direct_pinned[b]) {
+                            std::memcpy(
+                                pinned_half[p] + b * aligned_stride,
+                                direct_ptrs[b],
+                                expert_bytes
+                            );
+                        }
+                    }
+                } else if (desc_.host_read_experts_batch) {
                     desc_.host_read_experts_batch(
                         ip,
                         std::span<const unsigned>(missed.data() + start, batch_n),
@@ -9609,6 +9831,14 @@ private:
                         stop(cancel, failed);
                     }
                 }
+                for (std::size_t b = 0; b < batch_n; ++b) {
+                    unsigned char* raw_ptr = sv.hybrid_raw[p] + b * aligned_stride;
+                    unsigned char* soa_ptr =
+                        (kind == kWKindF32) ? raw_ptr
+                                            : (sv.hybrid_soa[p] + b * aligned_stride);
+                    h_be[p][b] = missed[start + b];
+                    h_bp[p][b] = soa_ptr;
+                }
                 // GPU-side dependency: wait for previous compute on `hybrid_raw[p]`
                 // before overwriting it via `copy_stream` (no host stall).
                 if (compute_busy[p]) {
@@ -9616,10 +9846,39 @@ private:
                         cudaStreamWaitEvent(copy_stream, arena.inkling_compute_ev[p], 0)
                     );
                 }
+                if (used_pin_api) {
+                    for (std::size_t b = 0; b < batch_n; ++b) {
+                        const std::byte* src_ptr =
+                            direct_pinned[b] ? direct_ptrs[b]
+                                             : (pinned_half[p] + b * aligned_stride);
+                        checked(cudaMemcpyAsync(
+                            sv.hybrid_raw[p] + b * aligned_stride,
+                            src_ptr,
+                            expert_bytes,
+                            cudaMemcpyHostToDevice,
+                            copy_stream
+                        ));
+                    }
+                } else {
+                    checked(cudaMemcpyAsync(
+                        sv.hybrid_raw[p],
+                        pinned_half[p],
+                        batch_n * aligned_stride,
+                        cudaMemcpyHostToDevice,
+                        copy_stream
+                    ));
+                }
                 checked(cudaMemcpyAsync(
-                    sv.hybrid_raw[p],
-                    pinned_half[p],
-                    batch_n * aligned_stride,
+                    sv.hybrid_batch_experts[p],
+                    h_be[p],
+                    batch_n * sizeof(unsigned),
+                    cudaMemcpyHostToDevice,
+                    copy_stream
+                ));
+                checked(cudaMemcpyAsync(
+                    sv.hybrid_batch_ptrs[p],
+                    h_bp[p],
+                    batch_n * sizeof(const unsigned char*),
                     cudaMemcpyHostToDevice,
                     copy_stream
                 ));
@@ -9652,23 +9911,7 @@ private:
                         sv.hybrid_status
                     );
                     checked(cudaGetLastError());
-                    h_be[p][b] = missed[start + b];
-                    h_bp[p][b] = soa_ptr;
                 }
-                checked(cudaMemcpyAsync(
-                    sv.hybrid_batch_experts[p],
-                    h_be[p],
-                    batch_n * sizeof(unsigned),
-                    cudaMemcpyHostToDevice,
-                    stream
-                ));
-                checked(cudaMemcpyAsync(
-                    sv.hybrid_batch_ptrs[p],
-                    h_bp[p],
-                    batch_n * sizeof(const unsigned char*),
-                    cudaMemcpyHostToDevice,
-                    stream
-                ));
                 Q8Block* act_q8_buf = sv.x_q8 + std::size_t(rows) * (G::n_embd >> 5);
                 if (!is_down) {
                     launch_moe_prefill_gu<false, true>(

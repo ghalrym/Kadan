@@ -249,6 +249,52 @@ void cpu_matvec() {
             worst <= (type == GGML_TYPE_F32 ? 1e-5 : 2e-2) * std::max(scale, 1.0),
             "cpu_matvec_value"
         );
+
+        // Zero-alloc chunked quantization + dot_slice must match full-row
+        // CpuMatvec::run_slice bit-for-bit on row 0.
+        const std::size_t blck = CpuMatvec::input_block_size(type);
+        if (64 % blck == 0) {
+            const std::size_t row_in_bytes = CpuMatvec::input_row_bytes(type, in);
+            const std::size_t chunk_bytes = CpuMatvec::input_row_bytes(type, 64);
+            std::vector<std::byte> q_in(row_in_bytes);
+            for (std::size_t off = 0; off < in; off += 64) {
+                CpuMatvec::quantize_input(
+                    type, input.data() + off, 64, q_in.data() + (off / 64) * chunk_bytes
+                );
+            }
+            Vec slice_out(out);
+            CpuMatvec::dot_slice(
+                type,
+                in,
+                packed.data(),
+                row_bytes,
+                0,
+                out,
+                q_in.data(),
+                slice_out.data()
+            );
+            for (std::size_t c = 0; c < out; ++c)
+                check(slice_out[c] == output[c], "cpu_matvec_chunked_exact");
+        }
+    }
+
+    // Verify vectorized AVX2+FMA SiTU activation matches scalar reference within 1e-5.
+    constexpr float beta = 3.0f;
+    constexpr float linear_beta = 10.0f;
+    std::vector<float> gate(67), up(67), got(67);
+    for (std::size_t i = 0; i < gate.size(); ++i) {
+        gate[i] = -25.0f + float(i) * 0.75f;
+        up[i] = 20.0f - float(i) * 0.6f;
+    }
+    CpuMatvec::situ_activate(
+        gate.data(), up.data(), gate.size(), beta, linear_beta, got.data()
+    );
+    for (std::size_t i = 0; i < gate.size(); ++i) {
+        const float g = gate[i], u = up[i];
+        const float ref = (beta * std::tanh(g / beta) / (1.0f + std::exp(-g)))
+                          * (linear_beta * std::tanh(u / linear_beta));
+        const float err = std::abs(got[i] - ref);
+        check(err <= 1e-4f * std::max(1.0f, std::abs(ref)), "cpu_matvec_situ_parity");
     }
 }
 

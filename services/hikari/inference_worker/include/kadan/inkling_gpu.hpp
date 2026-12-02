@@ -189,6 +189,20 @@ struct InklingGpuModelDesc {
         const std::atomic_bool& cancel
     )>
         host_read_experts_batch;
+    // Optional zero-copy pinned host slab lookup for hybrid prefill streaming:
+    // populates `out_ptrs[i]` and `out_pinned[i]` (1 when backed by CUDA-pinned
+    // memory safe for direct `cudaMemcpyAsync` without staging memcpy) and returns
+    // an opaque lifetime guard that keeps the slabs alive until DMA finishes.
+    std::function<std::shared_ptr<const void>(
+        std::size_t phys_layer,
+        std::span<const unsigned> experts,
+        bool is_down,
+        std::size_t expert_bytes,
+        std::span<const std::byte*> out_ptrs,
+        std::span<std::uint8_t> out_pinned,
+        const std::atomic_bool& cancel
+    )>
+        host_pin_experts_batch;
 };
 
 // Pure-C++ hybrid VRAM expert placement plan (unit-testable without CUDA).
@@ -544,6 +558,11 @@ public:
 
     // Safely drains any in-flight async decode launch on cancellation/error.
     virtual void abort_decode_async() noexcept {
+    }
+
+    // True when routed MoE experts are partially or fully offloaded to host RAM.
+    virtual bool is_hybrid() const noexcept {
+        return false;
     }
 
     // Verifies 1 committed token + k draft tokens (2 <= tokens.size() <= 8) in a

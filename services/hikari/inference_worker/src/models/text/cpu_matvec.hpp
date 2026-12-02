@@ -15,6 +15,35 @@ public:
     // of `in` values are not whole blocks of it and of its dot type.
     static bool supported(std::uint32_t type, std::size_t in = 0);
 
+    // Block size and quantized row byte size of the activation dot type for
+    // `type` (enables zero-allocation stack quantization in hot hybrid decode).
+    static std::size_t input_block_size(std::uint32_t type);
+    static std::size_t input_row_bytes(std::uint32_t type, std::size_t in);
+    static void quantize_input(
+        std::uint32_t type, const float* input, std::size_t in, std::byte* out
+    );
+    static void dot_slice(
+        std::uint32_t type,
+        std::size_t in,
+        const std::byte* weights,
+        std::size_t row_bytes,
+        std::size_t first,
+        std::size_t end,
+        const std::byte* q_input,
+        float* output
+    );
+    // Vectorized SiTU activation:
+    //   out[i] = (beta * tanh(g[i] / beta) * sigmoid(g[i]))
+    //            * (linear_beta * tanh(u[i] / linear_beta))
+    static void situ_activate(
+        const float* gate,
+        const float* up,
+        std::size_t count,
+        float beta,
+        float linear_beta,
+        float* out
+    );
+
     // Quantizes rows of `in` values once for every later run().
     CpuMatvec(std::uint32_t type, std::span<const float> input, std::size_t in);
 

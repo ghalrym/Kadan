@@ -554,11 +554,14 @@ public:
                 }
             } async_guard{model_.get()};
 
-            // Zero-VRAM lossless prompt/context N-gram drafter for greedy decode.
+            // Zero-VRAM lossless prompt/context N-gram drafter for greedy decode
+            // (auto-gated off in hybrid CPU-offload mode to eliminate overhead).
+            const bool can_spec_verify =
+                sampling_.is_greedy() && model_->supports_verify_greedy();
             PromptNgramDrafter drafter;
             std::vector<unsigned> draft_buf;
             std::vector<unsigned> verify_buf;
-            if (sampling_.is_greedy()) {
+            if (can_spec_verify) {
                 drafter = PromptNgramDrafter(prompt_);
                 draft_buf.reserve(8);
                 verify_buf.reserve(8);
@@ -639,7 +642,7 @@ public:
                 // Only proposes non-special/non-EOS continuation tokens when an exact
                 // 4-gram/5-gram (or warm 3-gram) suffix match exists in context,
                 // guaranteeing lossless greedy verification and ~0% overhead on prose.
-                if (sampling_.is_greedy() && valid_non_special && !will_force_close
+                if (can_spec_verify && valid_non_special && !will_force_close
                     && generated + 3 < max_output_) {
                     std::size_t k_max =
                         std::min<std::size_t>(7, max_output_ - generated - 1);
@@ -706,7 +709,7 @@ public:
                 }
 
                 emit_token_body(selected.id, sp);
-                if (sampling_.is_greedy()) {
+                if (can_spec_verify) {
                     drafter.push(selected.id);
                     drafter.tick_regular_step();
                 }
@@ -756,7 +759,7 @@ public:
                     parser.on_special(InklingStreamParser::Special::message_model);
                     parser.on_special(InklingStreamParser::Special::content_text);
                     push_break(conversation_history);
-                    if (sampling_.is_greedy()) {
+                    if (can_spec_verify) {
                         drafter.push(*id_end_message_);
                         drafter.push(*id_message_model_);
                         drafter.push(*id_content_text_);

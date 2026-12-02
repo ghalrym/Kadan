@@ -347,6 +347,16 @@ public:
         return nullptr;
     }
 
+    // Optional host-memory pinning hooks for zero-copy H2D DMA from the hybrid
+    // host expert cache. Returns false gracefully when unsupported or when OS
+    // pinned-memory limits are reached.
+    virtual bool register_host_pinned(void* /*ptr*/, std::size_t /*bytes*/) noexcept {
+        return false;
+    }
+
+    virtual void unregister_host_pinned(void* /*ptr*/) noexcept {
+    }
+
     // One gated delta-net step over `rows` in order (llama.cpp delta-net-base):
     // causal depthwise convolution with SiLU over qkv, L2-normalized q and k,
     // then per value head the decayed delta rule, RMSNorm by `norm` and the

@@ -4565,6 +4565,24 @@ public:
         return exec;
     }
 
+    bool register_host_pinned(void* ptr, std::size_t bytes) noexcept override {
+        if (!ptr || bytes == 0)
+            return false;
+        const cudaError_t err = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
+        if (err == cudaSuccess)
+            return true;
+        // Clear sticky last error so subsequent CUDA calls stay clean.
+        (void)cudaGetLastError();
+        return false;
+    }
+
+    void unregister_host_pinned(void* ptr) noexcept override {
+        if (!ptr)
+            return;
+        if (cudaHostUnregister(ptr) != cudaSuccess)
+            (void)cudaGetLastError();
+    }
+
     void copy_recurrent_state(
         std::uint64_t layer, std::span<float> state, std::span<float> history
     ) override {

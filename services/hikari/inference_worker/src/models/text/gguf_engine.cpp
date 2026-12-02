@@ -889,6 +889,10 @@ void Engine::abort_step_async() noexcept {
         impl_->model->abort_forward_async();
 }
 
+bool Engine::supports_verify_greedy() const noexcept {
+    return impl_ && impl_->model && impl_->model->supports_verify_greedy();
+}
+
 std::optional<Engine::VerifyGreedyResult>
 Engine::verify_greedy(std::span<const unsigned> tokens) {
     auto& m = *impl_;
