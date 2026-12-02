@@ -212,8 +212,15 @@ class Worker:
             budget[index] = value
         return budget
 
-    async def send(self, message: dict | bytes, *, job: InferenceJob | None = None):
-        text = message if isinstance(message, bytes) else encode_request(message)
+    async def send(
+        self, message: dict | bytes | str, *, job: InferenceJob | None = None
+    ):
+        if isinstance(message, str):
+            text = message
+        elif isinstance(message, bytes):
+            text = message.decode()
+        else:
+            text = encode_request(message).decode()
         async with self.write_lock:
             if job is not None:
                 if job.cancel_requested or job.failure is not None:
@@ -227,7 +234,7 @@ class Worker:
                 job.sent = True
             # Once entered, a write may have delivered even if its caller leaves.
             write = asyncio.create_task(
-                asyncio.wait_for(self.websocket.send_text(text.decode()), 10)
+                asyncio.wait_for(self.websocket.send_text(text), 10)
             )
             try:
                 await asyncio.shield(write)
@@ -530,9 +537,13 @@ class WorkerHub:
         if job.cancel_requested or job.failure is not None:
             self._settle(job)
             return
-        message = job.request.model_dump(mode="json")
-        if job.tracing is not None:
-            message.update(job.tracing.parent)
+        payload = job.encoded_payload
+        if payload is None:
+            message = job.request.model_dump(mode="json")
+            if job.tracing is not None:
+                message.update(job.tracing.parent)
+            payload = encode_request(message).decode()
+            job.encoded_payload = payload
         targets = (
             self._store_targets(job.request)
             if job.worker is None
@@ -547,7 +558,7 @@ class WorkerHub:
                 if worker.id not in self.workers:
                     job.failure = InferenceFailure("Worker disconnected.", 503)
                     break
-                await worker.send(message, job=job)
+                await worker.send(payload, job=job)
         except BaseException as error:
             if isinstance(error, InferenceFailure):
                 job.failure = job.failure or error
@@ -574,12 +585,22 @@ class WorkerHub:
         if self.closing:
             raise InferenceFailure("Inference is stopping.")
         await self._wait_for_worker(request)
-        # Reject oversized input before registering a job that was never queued.
-        encode_request(request.model_dump(mode="json"))
+        tracing = JobTracing()
+        payload_dict = request.model_dump(mode="json")
+        payload_dict.update(tracing.parent)
+        # Reject oversized input before registering a job that was never queued,
+        # and reuse the serialized payload bytes when transmitting to workers.
+        try:
+            encoded_payload = encode_request(payload_dict).decode()
+        except BaseException:
+            tracing.end(failed=True)
+            raise
         if request.id in self.jobs:
+            tracing.end(failed=True)
             raise InferenceFailure("Request is already active.", 409)
         job = InferenceJob(request, streaming)
-        job.tracing = JobTracing()
+        job.tracing = tracing
+        job.encoded_payload = encoded_payload
         job.worker = target_worker(request)
         self.jobs[request.id] = job
         try:

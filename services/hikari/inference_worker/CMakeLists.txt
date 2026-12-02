@@ -13,11 +13,16 @@ option(KADAN_ENABLE_CUDA "Build native CUDA inference engines (LLM, Speech, TTS,
 option(KADAN_ALLOW_MULTI_ARCH "Allow multi-architecture CUDA builds for release packaging" ON)
 option(KADAN_ENABLE_IMAGE_GENERATION "Build native CUDA image generation (enabled automatically with CUDA)" ON)
 if(KADAN_ENABLE_CUDA)
+  set(_KADAN_DEFAULT_CUDA_ARCHS OFF)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(_KADAN_DEFAULT_CUDA_ARCHS ON)
     set(CMAKE_CUDA_ARCHITECTURES "80;86;89;90")
   endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
+  if(_KADAN_DEFAULT_CUDA_ARCHS AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+    list(APPEND CMAKE_CUDA_ARCHITECTURES "120")
+  endif()
   # Compiler checks only. No CUDA device test is registered in CTest.
   add_library(kadan_cuda INTERFACE)
   target_link_libraries(kadan_cuda INTERFACE CUDA::cudart)
@@ -141,7 +146,7 @@ target_link_libraries(kadan_gguf_text PUBLIC kadan_gguf_checkpoint kadan_metadat
   kadan_inkling_adapter kadan_inkling_trainer kadan_text_tokenizer
   PRIVATE ggml-base ggml-cpu PNG::PNG)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(kadan_gguf_text PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(kadan_gguf_text PRIVATE ${KADAN_STRICT_CXX_FLAGS})
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -183,7 +188,7 @@ if(KADAN_ENABLE_CUDA)
 
   target_link_libraries(kadan_h3_cuda PUBLIC kadan_resources kadan_checkpoint kadan_inkling_adapter CUDA::cudart CUDA::cublas CUDA::cuda_driver)
   set_target_properties(kadan_h3_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
-  target_compile_options(kadan_h3_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=legacy;--ftz=false;--fmad=false>)
+  target_compile_options(kadan_h3_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--ftz=false>)
 endif()
 
 # Native Qwen3-ASR 1.7B speech recognition engine (AuT audio encoder + Qwen3 decoder).
@@ -237,7 +242,7 @@ if(KADAN_ENABLE_CUDA AND KADAN_ENABLE_IMAGE_GENERATION)
     CUDA_STANDARD_REQUIRED YES
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   target_compile_options(kadan_flux2_cuda PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=legacy;--ftz=false;--fmad=false>)
+    $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--ftz=false>)
 
   add_library(kadan_image_aten src/models/image/image_aten.cpp src/models/image/image_checkpoint_config.cpp)
   target_link_libraries(kadan_image_aten PRIVATE kadan_flux2_cuda CUDA::cudart

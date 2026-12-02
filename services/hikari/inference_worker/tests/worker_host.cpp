@@ -42,6 +42,7 @@ struct FakeEngine : InferenceEngine {
 struct Harness {
     std::vector<Json> sent;
     std::vector<std::string> prepared, cleaned;
+    std::size_t models_calls = 0;
     std::unique_ptr<WorkerHost> host;
 
     explicit Harness(Workload workload = Workload::llm) {
@@ -76,7 +77,8 @@ struct Harness {
         hooks.machine = [] {
             return Json{{"name", "box"}};
         };
-        hooks.models = [] {
+        hooks.models = [this] {
+            ++models_calls;
             return Json{{"models", Json::array()}};
         };
         hooks.cleanup = [this](const std::string& id) {
@@ -132,6 +134,7 @@ void inference_waits_for_a_budget_on_its_own_worker() {
     assert(done["result"]["model"] == "fake");
     assert(harness.prepared == std::vector<std::string>({"llm:" + id('a')}));
     assert(harness.cleaned == std::vector<std::string>({id('a')}));
+    assert(harness.models_calls == 0);
     harness.host->stop();
 }
 
@@ -155,6 +158,7 @@ void downloads_and_settings_run_on_the_store_worker() {
     assert(harness.last(id('c'))["state"] == "succeeded");
     assert(harness.last(id('c'))["worker"] == "store");
     assert(harness.last(id('d'))["worker"] == "store");
+    assert(harness.models_calls == 2);
     harness.host->stop();
 }
 

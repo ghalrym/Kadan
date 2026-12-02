@@ -114,6 +114,7 @@ class InferenceJob:
     def __init__(self, request: InferenceTask, streaming: bool):
         self.tracing = None
         self.request = request
+        self.encoded_payload: str | None = None
         self.sent = False
         self.submissions = 0
         self.cancel_requested = False

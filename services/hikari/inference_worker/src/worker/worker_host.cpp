@@ -157,7 +157,8 @@ void WorkerHost::publish(
             }
         }
         hooks_.cleanup(id);
-        hooks_.send({{"state", "models"}, {"models", hooks_.models()}});
+        if (worker.spec.name == "store")
+            hooks_.send({{"state", "models"}, {"models", hooks_.models()}});
     }
     const auto snapshot = worker.owner->snapshot();
     message["memory"] = {
