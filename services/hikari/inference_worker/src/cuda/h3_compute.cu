@@ -2060,6 +2060,7 @@ __global__ void narrow_bias(
 
 #include "inkling_gpu.cuh"
 #include "inkling_train.cuh"
+#include "inkling_vision_gpu.cuh"
 
 class Compute final : public DenseCompute {
     std::shared_ptr<Resources> resources_;
@@ -4563,6 +4564,25 @@ public:
         if (!exec->initialize(cancel))
             return nullptr;
         return exec;
+    }
+
+    bool encode_inkling_vision(
+        const InklingVisionEncodeDesc& desc, const std::atomic_bool& cancel
+    ) override {
+        require(!cancel.load(), "h3_cuda_cancelled");
+        if (threads_.empty() || workload_ != Workload::llm)
+            return false;
+        bool ok = false;
+        run_on_state_device(
+            cancel,
+            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+                ok = inkling_vision_gpu_detail::run_inkling_vision_gpu(
+                    ws, desc, cancel, failed
+                );
+            },
+            false
+        );
+        return ok;
     }
 
     bool register_host_pinned(void* ptr, std::size_t bytes) noexcept override {

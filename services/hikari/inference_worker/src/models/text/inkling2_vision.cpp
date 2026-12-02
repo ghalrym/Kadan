@@ -7,6 +7,7 @@
 #include <png.h>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace kadan::text {
@@ -209,6 +210,31 @@ struct InklingVision::Impl {
     Vec pre_ln_w, pre_ln_b;
     std::vector<VisionBlock> blocks;
     std::vector<WeightIdentity> matrix_identities;
+    // Lazy host-RAM cache of raw packed mmproj matrix bytes (~346 MB for Q8_0),
+    // avoiding disk re-reads on repeated images while using 0 persistent VRAM.
+    mutable std::unordered_map<std::string, std::vector<std::byte>> raw_matrix_cache;
+
+    InklingVisionMatrixDesc make_gpu_mat(
+        const std::string& name, std::size_t out_rows, std::size_t in_cols
+    ) const {
+        const auto& t = weights->gguf().tensor(name);
+        InklingVisionMatrixDesc d;
+        d.ggml_type = t.type;
+        d.in = in_cols;
+        d.out = out_rows;
+        d.bytes = t.bytes;
+        d.read_raw = [this, name](std::span<std::byte> dst) {
+            auto it = raw_matrix_cache.find(name);
+            if (it == raw_matrix_cache.end()) {
+                std::vector<std::byte> buf(dst.size());
+                weights->gguf().read_packed_rows(name, 0, 0, buf, weights->cancel());
+                it = raw_matrix_cache.emplace(name, std::move(buf)).first;
+            }
+            need(it->second.size() == dst.size(), "inkling2v_matrix_bytes");
+            std::memcpy(dst.data(), it->second.data(), dst.size());
+        };
+        return d;
+    }
 
     Impl(const std::string& mmproj_path, const std::atomic_bool* cancel) {
         weights = std::make_unique<GgufWeights>(mmproj_path.c_str(), cancel);
@@ -348,6 +374,58 @@ struct InklingVision::Impl {
         const std::size_t grid_h = aligned_h / v_patch_size;
         const std::size_t n_patches = grid_w * grid_h;
         const std::size_t n_pos = n_patches + 1;
+
+        // Fast GPU-resident vision encoder path (zero per-layer CPU round-trips,
+        // bounded inside DeviceWorkspace scratch with zero LLM weight eviction).
+        {
+            const std::size_t merged_w = grid_w / v_merge;
+            const std::size_t merged_h = grid_h / v_merge;
+            const std::size_t n_tokens = merged_w * merged_h;
+            Vec projected(n_tokens * v_proj_dim);
+            std::vector<InklingVisionBlockDesc> gpu_blocks(v_layers);
+            for (std::size_t i = 0; i < v_layers; ++i) {
+                const auto& b = blocks[i];
+                auto& gb = gpu_blocks[i];
+                gb.ln1_w = b.ln1_w;
+                gb.ln1_b = b.ln1_b;
+                gb.ln2_w = b.ln2_w;
+                gb.ln2_b = b.ln2_b;
+                gb.ls1_w = b.ls1_w;
+                gb.ls2_w = b.ls2_w;
+                gb.q_b = b.q_b;
+                gb.k_b = b.k_b;
+                gb.v_b = b.v_b;
+                gb.out_b = b.out_b;
+                gb.up_b = b.up_b;
+                gb.down_b = b.down_b;
+                gb.q_w = make_gpu_mat(b.q_w, v_embd, v_embd);
+                gb.k_w = make_gpu_mat(b.k_w, v_embd, v_embd);
+                gb.v_w = make_gpu_mat(b.v_w, v_embd, v_embd);
+                gb.out_w = make_gpu_mat(b.out_w, v_embd, v_embd);
+                gb.up_w = make_gpu_mat(b.up_w, v_ff, v_embd);
+                gb.down_w = make_gpu_mat(b.down_w, v_embd, v_ff);
+            }
+            InklingVisionEncodeDesc desc;
+            desc.grid_w = grid_w;
+            desc.grid_h = grid_h;
+            desc.pixels = pixels;
+            desc.patch_embd = patch_embd;
+            desc.position_embd = position_embd;
+            desc.class_embd = class_embd;
+            desc.class_pos_embd = class_pos_embd;
+            desc.pre_ln_w = pre_ln_w;
+            desc.pre_ln_b = pre_ln_b;
+            desc.blocks = gpu_blocks;
+            desc.mm1_w = make_gpu_mat("mm.1.weight", v_ff, v_ff);
+            desc.mm2_w = make_gpu_mat("mm.2.weight", v_proj_dim, v_ff);
+            desc.output = projected;
+            if (compute.encode_inkling_vision(desc, weights->cancel())) {
+                ImageSpan span;
+                span.tokens = n_tokens;
+                span.embeddings = std::move(projected);
+                return span;
+            }
+        }
 
         // Patch embedding conv2d (20x20, stride 20) + resized 32x32 position
         // embeddings. Layout: row 0 = CLS token, rows 1..n_patches = patches in

@@ -347,6 +347,15 @@ public:
         return nullptr;
     }
 
+    // Optional GPU-resident Inkling 2 Mini Vision (mmproj) encoder executing inside
+    // bounded workspace scratch with zero LLM weight eviction. Returns false if
+    // unsupported or if scratch cannot fit, so caller falls back to CPU-hybrid path.
+    virtual bool encode_inkling_vision(
+        const InklingVisionEncodeDesc& /*desc*/, const std::atomic_bool& /*cancel*/
+    ) {
+        return false;
+    }
+
     // Optional host-memory pinning hooks for zero-copy H2D DMA from the hybrid
     // host expert cache. Returns false gracefully when unsupported or when OS
     // pinned-memory limits are reached.

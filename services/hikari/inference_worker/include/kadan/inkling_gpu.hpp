@@ -424,6 +424,37 @@ struct InklingGpuDecisionSuffix {
     std::span<const std::uint32_t> readout_ids;  // unique vocab rows to project
 };
 
+// Descriptor for GPU-resident Inkling 2 Mini Vision encoder (mmproj ViT + MLP).
+struct InklingVisionMatrixDesc {
+    std::uint32_t ggml_type = 0;  // 0=F32, 1=F16, 8=Q8_0, 30=BF16
+    std::size_t in = 0;
+    std::size_t out = 0;
+    std::size_t bytes = 0;
+    std::function<void(std::span<std::byte>)> read_raw;
+};
+
+struct InklingVisionBlockDesc {
+    std::span<const float> ln1_w, ln1_b, ln2_w, ln2_b, ls1_w, ls2_w;
+    std::span<const float> q_b, k_b, v_b, out_b, up_b, down_b;
+    InklingVisionMatrixDesc q_w, k_w, v_w, out_w, up_w, down_w;
+};
+
+struct InklingVisionEncodeDesc {
+    std::size_t grid_w = 0;
+    std::size_t grid_h = 0;
+    std::span<const float> pixels;                   // [aligned_h * aligned_w * 3] F32
+    std::span<const float> patch_embd;               // [1024, 3, 20, 20] F32
+    std::span<const float> position_embd;            // [32*32, 1024] F32
+    std::span<const float> class_embd;               // [1024] F32
+    std::span<const float> class_pos_embd;           // [1024] F32
+    std::span<const float> pre_ln_w;                 // [1024] F32
+    std::span<const float> pre_ln_b;                 // [1024] F32
+    std::span<const InklingVisionBlockDesc> blocks;  // [23]
+    InklingVisionMatrixDesc mm1_w;                   // [4096 x 4096]
+    InklingVisionMatrixDesc mm2_w;                   // [2304 x 4096]
+    std::span<float> output;  // [(grid_w/2)*(grid_h/2) * 2304] F32
+};
+
 // GPU-resident Inkling 2 Mini forward executor owned by a single-GPU
 // DenseCompute when the model's packed weights + FP16 KV state fit in VRAM.
 class InklingGpuExecutor {
