@@ -82,6 +82,11 @@ from .mcp_runtime import (
 )
 from .memories import AgentMemories
 from .pet_expressions import PetExpressions
+from .time_context import (
+    build_event_time_boundary,
+    plan_episode_boundaries,
+    resolve_agent_timezone,
+)
 from .tools import (
     ALL_TOOLS,
     CONVERSATION_TOOLS,
@@ -1080,6 +1085,8 @@ class AgentRuns(RunClient):
         uncompacted: list[Message],
         compacted_summary: str | None,
         inference_status,
+        *,
+        tz_name: str | None = None,
     ) -> tuple[Resource, str | None, list[Message]]:
         to_compact = [
             message
@@ -1092,6 +1099,9 @@ class AgentRuns(RunClient):
             status = inference_status or await self.services.inference_status()
             if status.state != "ready":
                 return conversation, compacted_summary, uncompacted
+            resolved_tz = tz_name or await resolve_agent_timezone(
+                self.services, run.agent_key
+            )
             new_summary = await generate_rolling_summary(
                 self.inference,
                 agent_key=run.agent_key,
@@ -1101,6 +1111,7 @@ class AgentRuns(RunClient):
                 model_id=status.model_id,
                 context_limit=getattr(status, "context_limit", None),
                 priority="interactive",
+                tz_name=resolved_tz,
             )
             snapshot_kwargs: dict[str, object] = {}
             if hasattr(self.services, "list_resource_kinds"):
@@ -1187,13 +1198,15 @@ class AgentRuns(RunClient):
         instructions += "\n\n" + character_persona_section(
             agent.name, owned_persona.markdown if owned_persona else None
         )
+        tz_name = await resolve_agent_timezone(self.services, run.agent_key)
+        sleep_cue: str | None = None
+        sleep_now: datetime | None = None
         sleep_manager = getattr(self.services, "sleep", None)
         if sleep_manager is not None and not is_group_chat_run(run):
+            sleep_now = datetime.now(UTC)
             sleep_cue = await sleep_manager.build_turn_sleep_cue(
-                run.agent_key, run, conversation.messages
+                run.agent_key, run, conversation.messages, now=sleep_now
             )
-            if sleep_cue:
-                instructions += "\n\n" + sleep_cue
         base_system = RunMessage(role="system", content=instructions)
         messages = conversation.messages
         # A later queued request may already be saved when this one starts.
@@ -1307,6 +1320,7 @@ class AgentRuns(RunClient):
                 uncompacted,
                 compacted_summary,
                 inference_status,
+                tz_name=tz_name,
             )
             effective_core_snapshot = conversation.core_memories_snapshot
 
@@ -1384,6 +1398,7 @@ class AgentRuns(RunClient):
         )
 
         history: list[RunMessage] = []
+        included_messages: list[Message] = []
         included_message_ids: set[UUID] = set()
         for message in reversed(uncompacted):
             if message.role not in {"user", "assistant"}:
@@ -1403,6 +1418,7 @@ class AgentRuns(RunClient):
                     )
                 break
             history.append(turn)
+            included_messages.append(message)
             included_message_ids.add(message.id)
             budget -= size
 
@@ -1493,38 +1509,86 @@ class AgentRuns(RunClient):
             else None
         )
         ordered_history = list(reversed(history))
+        ordered_messages = list(reversed(included_messages))
         include_errors = (
             error_context is not None and entry_characters(error_context) <= budget
         )
         if include_errors:
             assert error_context is not None
             budget -= entry_characters(error_context)
-        if (
+
+        eligible_all = [item for item in messages if item.role in {"user", "assistant"}]
+        previous_message: Message | None = None
+        if ordered_messages:
+            first_id = ordered_messages[0].id
+            first_idx = next(
+                (i for i, item in enumerate(eligible_all) if item.id == first_id),
+                None,
+            )
+            if first_idx is not None and first_idx > 0:
+                previous_message = eligible_all[first_idx - 1]
+        elif eligible_all:
+            previous_message = eligible_all[-1]
+
+        planned_boundaries = plan_episode_boundaries(
+            ordered_messages,
+            tz_name=tz_name,
+            previous_message=previous_message,
+            trigger_message_id=run.trigger_message_id,
+            sleep_cue=sleep_cue,
+            sleep_now=sleep_now,
+        )
+        included_boundaries: dict[int, RunObservation] = {}
+        for idx in sorted(planned_boundaries, reverse=True):
+            boundary_obs = planned_boundaries[idx]
+            obs_size = entry_characters(boundary_obs)
+            if obs_size <= budget:
+                included_boundaries[idx] = boundary_obs
+                budget -= obs_size
+
+        event_time_boundary: RunObservation | None = None
+        if event is not None and run.trigger_message_id is None:
+            candidate = build_event_time_boundary(
+                run.created_at,
+                included_messages=ordered_messages,
+                previous_message=previous_message,
+                tz_name=tz_name,
+                boundaries=included_boundaries,
+                sleep_cue=sleep_cue,
+            )
+            if candidate is not None and entry_characters(candidate) <= budget:
+                event_time_boundary = candidate
+                budget -= entry_characters(candidate)
+
+        place_errors_before_trigger = (
             include_errors
             and run.trigger_message_id is not None
-            and ordered_history
+            and bool(ordered_history)
             and ordered_history[-1].role == "user"
-        ):
-            # Place error context before the triggering user turn so generation
-            # immediately follows the user's message rather than a synthetic tool call.
-            assert error_context is not None
-            context: list[TranscriptEntry] = [
-                system,
-                *ordered_history[:-1],
-                error_context,
-                ordered_history[-1],
-            ]
-        else:
-            context = [system, *ordered_history]
-            if include_errors:
+        )
+        last_index = len(ordered_history) - 1
+        context: list[TranscriptEntry] = [system]
+        for idx, turn in enumerate(ordered_history):
+            boundary_obs = included_boundaries.get(idx)
+            if boundary_obs is not None:
+                context.append(boundary_obs)
+            if place_errors_before_trigger and idx == last_index:
+                # Place error context before the triggering user turn so generation
+                # immediately follows the user's message rather than a synthetic tool call.
                 assert error_context is not None
                 context.append(error_context)
+            context.append(turn)
+        if include_errors and not place_errors_before_trigger:
+            assert error_context is not None
+            context.append(error_context)
         if (
             recalled_observation is not None
             and entry_characters(recalled_observation) <= budget
         ):
             context.append(recalled_observation)
             budget -= entry_characters(recalled_observation)
+        if event_time_boundary is not None:
+            context.append(event_time_boundary)
         if event is not None:
             context.append(event)
         return context

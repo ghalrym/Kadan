@@ -42,6 +42,7 @@ from kadan.runner.agent_runs import (
     context_characters,
 )
 from kadan.runner.tools import ALL_TOOLS
+from kadan.runner.transcript import entry_characters
 
 
 class Boundary:
@@ -695,7 +696,8 @@ def test_pending_images_do_not_change_an_ordinary_message(boundary):
     asyncio.run(boundary.controller.process(boundary.current))
     assert boundary.jobs
     assert asyncio.run(boundary.controller.context(boundary.current)) == before
-    assert [item.role for item in before] == ["system", "user"]
+    assert [item.role for item in before] == ["system", "observation", "user"]
+    assert before[1].name == "time_context"
     assert before[-1].content == "Hello"
 
 
@@ -706,7 +708,11 @@ def test_attachment_references_preserve_the_message_body(boundary):
     target.attachment_ids = [asset]
     boundary.controller.inference = Commands(finish())
     asyncio.run(boundary.controller.process(boundary.current))
-    _, user, lookup, result = boundary.controller.inference.calls[0]
+    _, time_call, time_result, user, lookup, result = (
+        boundary.controller.inference.calls[0]
+    )
+    assert time_call.tool_calls[0]["name"] == "time_context"
+    assert time_result.type == "tool"
     assert (user.type, user.content) == ("human", target.content)
     assert lookup.tool_calls[0]["id"] == result.tool_call_id
     assert result.type == "tool"
@@ -716,7 +722,7 @@ def test_attachment_references_preserve_the_message_body(boundary):
 
 def test_history_budget_reserves_bound_tool_definitions(boundary, monkeypatch):
     baseline = asyncio.run(boundary.controller.context(boundary.current))
-    budget = sum(len(message.content) for message in baseline)
+    budget = sum(entry_characters(item) for item in baseline)
     monkeypatch.setattr("kadan.runner.agent_runs.MAX_CONTEXT", budget)
     with pytest.raises(ServiceError, match="context"):
         asyncio.run(boundary.controller.context(boundary.current))
@@ -1681,11 +1687,15 @@ def test_queued_turn_ends_at_actual_request_and_preserves_literal_text(boundary)
     asyncio.run(boundary.controller.process(boundary.current))
     assert boundary.current.status == "completed"
     history = boundary.controller.inference.calls[0][1:]
-    assert [(item.type, item.content) for item in history] == [
+    assert history[0].type == "ai"
+    assert history[0].tool_calls[0]["name"] == "time_context"
+    assert history[1].type == "tool"
+    assert history[1].name == "time_context"
+    assert [(item.type, item.content) for item in history[2:]] == [
         ("ai", earlier.content),
         ("human", target.content),
     ]
-    assert not history[0].tool_calls
+    assert not history[2].tool_calls
 
 
 def test_target_over_budget_fails_before_inference(boundary):
@@ -1716,7 +1726,10 @@ def test_runs_keep_history_and_tool_results_up_to_the_models_window(boundary):
     boundary.controller.inference = Commands(finish())
     asyncio.run(boundary.controller.process(boundary.current))
     assert boundary.current.status == "completed"
-    assert any("x" * 60000 in item.content for item in boundary.current.transcript)
+    assert any(
+        isinstance(item, RunMessage) and "x" * 60000 in item.content
+        for item in boundary.current.transcript
+    )
 
 
 def test_no_tool_call_completes_after_one_inference_without_delivery(boundary):

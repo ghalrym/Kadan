@@ -8,10 +8,11 @@ from kadan.runner.tools.workspace import create_workspace_document
 
 
 def test_every_tool_has_a_unique_name_and_a_description():
-    assert len(ALL_TOOLS) == 41
+    assert len(ALL_TOOLS) == 42
     assert len(TOOLS_BY_NAME) == len(ALL_TOOLS)
-    assert len(CONVERSATION_TOOLS) == 33
+    assert len(CONVERSATION_TOOLS) == 34
     assert "rename_self" in TOOLS_BY_NAME
+    assert "get_current_time" in TOOLS_BY_NAME
     assert "check_app_update" in TOOLS_BY_NAME
     assert "install_app_update" in TOOLS_BY_NAME
     for name in (

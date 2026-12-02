@@ -19,6 +19,7 @@ from ..api.pydantic_models.resources import Message, Resource, ResourceKind
 from ..api.services import parse_resource
 from .agent_inference import AgentInference
 from .image_jobs import has_active_image_jobs
+from .time_context import format_local_coarse_stamp, resolve_agent_timezone
 
 if TYPE_CHECKING:
     from ..api.services import LocalServices
@@ -51,6 +52,9 @@ COMPACTION_SYSTEM_PROMPT = (
     "- Important facts, user preferences, names, goals, constraints, and decisions\n"
     "- Ongoing projects, open tasks, commitments, and unresolved questions\n"
     "- Key outcomes, file/document/memory titles mentioned, and context needed to continue naturally\n"
+    "- Explicit local calendar dates for time-sensitive events, plans, and commitments "
+    '(for example, "Dec 1 evening" rather than floating relative words like "today", '
+    '"this morning", "yesterday", or "tonight") so older context never reads like the present moment\n'
     "Omit greetings, filler, and redundant repetition. Write clear, compact plain "
     "Markdown (aim for under 3,500 characters). Output only the updated summary, "
     "with no preamble or commentary."
@@ -127,8 +131,10 @@ def should_compact_in_run(
     )
 
 
-def format_message_for_compaction(message: Message, max_chars: int) -> str:
-    stamp = message.created_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+def format_message_for_compaction(
+    message: Message, max_chars: int, *, tz_name: str | None = None
+) -> str:
+    stamp = format_local_coarse_stamp(message.created_at, tz_name)
     speaker = "User" if message.role == "user" else "Assistant"
     header = f"[{stamp}] {speaker}: "
     limit = max(32, max_chars - len(header))
@@ -139,14 +145,17 @@ def format_message_for_compaction(message: Message, max_chars: int) -> str:
 
 
 def chunk_messages_for_compaction(
-    messages: Sequence[Message], chunk_char_budget: int
+    messages: Sequence[Message],
+    chunk_char_budget: int,
+    *,
+    tz_name: str | None = None,
 ) -> list[list[str]]:
     budget = max(1000, chunk_char_budget)
     chunks: list[list[str]] = []
     current: list[str] = []
     used = 0
     for message in messages:
-        line = format_message_for_compaction(message, budget)
+        line = format_message_for_compaction(message, budget, tz_name=tz_name)
         added = len(line) + (1 if current else 0)
         if current and used + added > budget:
             chunks.append(current)
@@ -189,6 +198,7 @@ async def generate_rolling_summary(
     model_id: str | None,
     context_limit: int | None = None,
     priority: Literal["interactive", "background"] = "background",
+    tz_name: str | None = None,
 ) -> str:
     if not messages:
         raise ValueError("Compaction requires at least one message.")
@@ -201,7 +211,7 @@ async def generate_rolling_summary(
         - min(len(rolling or ""), MAX_SUMMARY_CHARACTERS)
         - 512,
     )
-    chunks = chunk_messages_for_compaction(messages, usable)
+    chunks = chunk_messages_for_compaction(messages, usable, tz_name=tz_name)
     for chunk in chunks:
         prompt = build_compaction_messages(rolling, chunk)
         rolling = await inference.complete_text(
@@ -411,6 +421,7 @@ class IdleCompactor:
         model_id: str | None,
         context_limit: int | None,
     ) -> bool:
+        tz_name = await resolve_agent_timezone(self.services, agent_key)
         new_summary = await generate_rolling_summary(
             self.inference,
             agent_key=agent_key,
@@ -420,6 +431,7 @@ class IdleCompactor:
             model_id=model_id,
             context_limit=context_limit,
             priority="background",
+            tz_name=tz_name,
         )
         now = datetime.now(UTC)
         snapshot_kwargs: dict[str, object] = {}
