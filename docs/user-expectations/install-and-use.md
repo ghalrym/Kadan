@@ -11,6 +11,8 @@ Switching takes effect immediately. All settings live on one [Settings](settings
 
 When connected to another computer, closing the window keeps Kadan in the system tray by default. Once signed in, the tray status reads **Ready for tasks**. Choose **Open Kadan** to reopen the window, or **Quit Kadan** to stop tasks on this computer and take it offline. To quit automatically whenever you close the window, turn off **Keep this computer available when the window is closed** under **Settings → Computers & folders**.
 
+On a computer connected to another one, tasks keep running while Kadan restarts, for example to install an update. If Kadan closes unexpectedly, a task that is in the middle of a step finishes that step in the background, and reopening Kadan carries on from there. Nothing is left running for long: with Kadan closed, tasks stop about a minute after the current step ends, and a step that is still going after 30 minutes is stopped. **Quit Kadan** stops tasks right away. On the computer running Kadan, restarting Kadan still interrupts its tasks, because Kadan itself restarts.
+
 Existing installations keep working as before: a computer running Kadan keeps running with its existing data, and a Kadan app pointed at another computer stays connected to it.
 
 ## AI models and hardware

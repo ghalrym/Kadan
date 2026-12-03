@@ -83,7 +83,11 @@ pub fn run() {
                 cfg,
                 web_root,
                 Some(handle.clone()),
-                WorkSidecar::new(resource_dir),
+                WorkSidecar::new(
+                    resource_dir,
+                    path.parent()
+                        .map(|dir| dir.join(work_sidecar::SIDECAR_RECORD_FILE)),
+                ),
                 computer,
                 supervisor,
                 host_updater,

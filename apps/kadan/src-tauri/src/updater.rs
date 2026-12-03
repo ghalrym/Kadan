@@ -416,6 +416,10 @@ pub async fn download_and_install(
         tokio::time::sleep(Duration::from_millis(800)).await;
         if install_and_relaunch(&install_kind, &final_path).is_ok() {
             if let Some(handle) = app_handle {
+                use tauri::Manager;
+                if let Some(desktop) = handle.try_state::<crate::proxy::ProxyState>() {
+                    desktop.keep_work_through_restart();
+                }
                 handle.exit(0);
             } else {
                 std::process::exit(0);
