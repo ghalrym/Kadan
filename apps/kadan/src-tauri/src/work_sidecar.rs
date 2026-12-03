@@ -174,6 +174,27 @@ pub struct WorkHealth {
 pub const SIDECAR_RECORD_FILE: &str = "work-sidecar.json";
 const LEASE_RENEW_EVERY: Duration = Duration::from_secs(4);
 
+/// Stable identifier for the bundled runtime.
+/// On Linux AppImage, `services_root` lives inside an ephemeral `/tmp/.mount_*`
+/// directory that changes on every launch, so identify by the AppImage path instead.
+fn runtime_identity(services_root: &Path, appimage: Option<&str>) -> String {
+    if let Some(path) = appimage.map(str::trim).filter(|path| !path.is_empty()) {
+        return format!("appimage:{path}");
+    }
+    services_root.display().to_string()
+}
+
+fn current_appimage() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("APPIMAGE").ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Where a running sidecar can be found again after the app restarts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SidecarRecord {
@@ -299,31 +320,59 @@ struct RunningSidecar {
     child: Option<Child>,
     /// The process ID, when a previous run of the app started it.
     pid: Option<u32>,
+    /// Instance ID reported by `/api/work/health`, used to verify an adopted process.
+    instance_id: Option<String>,
     /// Whether the sidecar stops by itself when the app stops renewing its lease.
     leased: bool,
+    /// True when this sidecar belongs to another version and is only finishing its active turn.
+    retiring: bool,
     lease_renewed: Option<Instant>,
 }
 
 impl RunningSidecar {
-    fn is_alive(&mut self) -> Result<bool, String> {
-        match (self.child.as_mut(), self.pid) {
-            (Some(child), _) => Ok(child.try_wait().map_err(|e| e.to_string())?.is_none()),
-            (None, Some(pid)) => Ok(process_exists(pid)),
-            (None, None) => Ok(true),
+    async fn is_alive(&mut self, client: &reqwest::Client) -> Result<bool, String> {
+        if let Some(child) = self.child.as_mut() {
+            return Ok(child.try_wait().map_err(|e| e.to_string())?.is_none());
         }
+        if let Some(pid) = self.pid {
+            if !process_exists(pid) {
+                return Ok(false);
+            }
+            if self.retiring {
+                return Ok(self.matches_health(client).await);
+            }
+        }
+        Ok(true)
     }
 
-    async fn renew_lease(&mut self, client: &reqwest::Client) {
+    async fn matches_health(&self, client: &reqwest::Client) -> bool {
+        let Some(expected) = self.instance_id.as_deref() else {
+            return true;
+        };
+        fetch_health(client, &self.base_url)
+            .await
+            .is_some_and(|health| health.instance_id.as_deref() == Some(expected))
+    }
+
+    /// Renews the sidecar's lease when due. Returns `false` if an adopted
+    /// sidecar no longer answers with its expected instance ID.
+    async fn renew_lease(&mut self, client: &reqwest::Client) -> bool {
         if !self.leased
+            || self.retiring
             || self
                 .lease_renewed
                 .is_some_and(|renewed| renewed.elapsed() < LEASE_RENEW_EVERY)
         {
-            return;
+            return true;
         }
         if post_lifetime(client, &self.base_url, "lease").await {
             self.lease_renewed = Some(Instant::now());
+            return true;
         }
+        if self.child.is_none() && self.pid.is_some() {
+            return self.matches_health(client).await;
+        }
+        true
     }
 
     async fn stop(mut self, client: &reqwest::Client) {
@@ -413,8 +462,16 @@ impl WorkSidecar {
             remove_record(path);
             return None;
         };
-        let winding_down = matches!(health.lifetime.as_deref(), Some("retiring" | "stopping"));
-        if winding_down || !record.matches_app(runtime) {
+        if health.lifetime.as_deref() == Some("stopping") {
+            if !wait_for_exit(record.pid, Duration::from_secs(3)).await {
+                kill_process(record.pid);
+            }
+            remove_record(path);
+            return None;
+        }
+        let retiring =
+            health.lifetime.as_deref() == Some("retiring") || !record.matches_app(runtime);
+        if retiring {
             // Another version of Kadan started it. It finishes the step it is on,
             // then exits so this version can start its own.
             post_lifetime(client, &base_url, "retire").await;
@@ -422,13 +479,26 @@ impl WorkSidecar {
                 remove_record(path);
                 return None;
             }
+            // Leave the retiring sidecar's upstream untouched so its active turn finishes.
+            return Some(RunningSidecar {
+                base_url,
+                upstream: upstream.clone(),
+                child: None,
+                pid: Some(record.pid),
+                instance_id: Some(record.instance_id),
+                leased: true,
+                retiring: true,
+                lease_renewed: None,
+            });
         }
         let mut running = RunningSidecar {
             base_url,
             upstream: upstream.clone(),
             child: None,
             pid: Some(record.pid),
+            instance_id: Some(record.instance_id),
             leased: true,
+            retiring: false,
             lease_renewed: None,
         };
         if let Err(error) = update_upstream(client, &running.base_url, upstream).await {
@@ -489,13 +559,14 @@ impl WorkSidecar {
             return Err("Kadan is closing.".to_string());
         }
         if let Some(running) = guard.as_mut() {
-            if running.is_alive()? {
-                if running.upstream != upstream {
+            if running.is_alive(client).await? {
+                if !running.retiring && running.upstream != upstream {
                     update_upstream(client, &running.base_url, &upstream).await?;
-                    running.upstream = upstream;
+                    running.upstream = upstream.clone();
                 }
-                running.renew_lease(client).await;
-                return Ok(running.base_url.clone());
+                if running.renew_lease(client).await {
+                    return Ok(running.base_url.clone());
+                }
             }
             *guard = None;
         }
@@ -508,17 +579,20 @@ impl WorkSidecar {
                 upstream,
                 child: None,
                 pid: None,
+                instance_id: None,
                 leased: false,
+                retiring: false,
                 lease_renewed: None,
             });
             return Ok(url.clone());
         }
 
         let paths = discover_sidecar_paths(self.resource_dir.as_deref());
+        let appimage = current_appimage();
         let runtime = paths
             .services_root
             .as_ref()
-            .map(|root| root.display().to_string());
+            .map(|root| runtime_identity(root, appimage.as_deref()));
         if let Some(running) = self.attach(client, &upstream, runtime.as_deref()).await {
             let base_url = running.base_url.clone();
             *guard = Some(running);
@@ -567,9 +641,9 @@ impl WorkSidecar {
                 let record = SidecarRecord {
                     port,
                     pid,
-                    instance_id,
+                    instance_id: instance_id.clone(),
                     app_version: APP_VERSION.to_string(),
-                    runtime: services_root.display().to_string(),
+                    runtime: runtime_identity(&services_root, appimage.as_deref()),
                 };
                 if let Err(error) = write_record(path, &record) {
                     eprintln!("Could not remember the local Work process: {error}");
@@ -581,7 +655,9 @@ impl WorkSidecar {
                 upstream,
                 child: Some(child),
                 pid: None,
+                instance_id: Some(instance_id),
                 leased: true,
+                retiring: false,
                 lease_renewed: None,
             };
             running.renew_lease(client).await;
@@ -740,13 +816,28 @@ fn sidecar_command(
     .env("PYTHONUNBUFFERED", "1")
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::inherit())
+    .stderr(if detached {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    })
     // A sidecar that outlives the app stops by its lease instead.
     .kill_on_drop(!detached);
     #[cfg(unix)]
     if detached {
         // Signals sent to the app's process group must not reach it.
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let flags = if detached {
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        } else {
+            CREATE_NO_WINDOW
+        };
+        cmd.creation_flags(flags);
     }
     if let Some(hostname) = sysinfo::System::host_name() {
         cmd.env("KADAN_MACHINE_HOSTNAME", hostname);
@@ -866,6 +957,24 @@ mod tests {
     }
 
     #[test]
+    fn runtime_identity_ignores_ephemeral_appimage_mount_paths() {
+        let first = runtime_identity(
+            Path::new("/tmp/.mount_Kadan111/usr/lib/kadan/runtime/services"),
+            Some("/home/user/Applications/Kadan.AppImage"),
+        );
+        let second = runtime_identity(
+            Path::new("/tmp/.mount_Kadan222/usr/lib/kadan/runtime/services"),
+            Some("/home/user/Applications/Kadan.AppImage"),
+        );
+        assert_eq!(first, second);
+        assert_eq!(first, "appimage:/home/user/Applications/Kadan.AppImage");
+        assert_eq!(
+            runtime_identity(Path::new("/opt/kadan/services"), None),
+            "/opt/kadan/services"
+        );
+    }
+
+    #[test]
     fn only_a_connect_computer_keeps_its_sidecar_through_a_restart() {
         assert!(outlives_app(&upstream(RunMode::Connect)));
         assert!(!outlives_app(&upstream(RunMode::Host)));
@@ -938,15 +1047,36 @@ mod tests {
             .expect("the recorded sidecar is reused");
         assert_eq!(running.base_url, format!("http://127.0.0.1:{port}"));
         assert_eq!(seen(&calls), ["upstream", "lease"]);
-        assert!(running.is_alive().unwrap());
+        assert!(running.is_alive(&client).await.unwrap());
         assert!(read_record(&path).is_some());
 
         // The lease is renewed on a timer, not on every request.
-        running.renew_lease(&client).await;
+        assert!(running.renew_lease(&client).await);
         assert_eq!(seen(&calls), ["upstream", "lease"]);
         running.lease_renewed = Some(Instant::now() - LEASE_RENEW_EVERY);
-        running.renew_lease(&client).await;
+        assert!(running.renew_lease(&client).await);
         assert_eq!(seen(&calls), ["upstream", "lease", "lease"]);
+    }
+
+    #[tokio::test]
+    async fn adopted_sidecar_is_considered_dead_when_server_disappears_even_if_pid_exists() {
+        let client = reqwest::Client::new();
+        let mut running = RunningSidecar {
+            base_url: "http://127.0.0.1:9".to_string(),
+            upstream: upstream(RunMode::Connect),
+            child: None,
+            pid: Some(std::process::id()),
+            instance_id: Some("sidecar-a".to_string()),
+            leased: true,
+            retiring: false,
+            lease_renewed: None,
+        };
+        // Even if the OS reused the recorded PID, a failed lease renewal checks health
+        // and reports the sidecar dead so the app starts a fresh one.
+        assert!(!running.renew_lease(&client).await);
+
+        running.retiring = true;
+        assert!(!running.is_alive(&client).await.unwrap());
     }
 
     #[tokio::test]
@@ -974,7 +1104,8 @@ mod tests {
     async fn a_sidecar_from_another_version_is_asked_to_finish_and_leave() {
         let client = reqwest::Client::new();
 
-        // Still on a step: the app keeps using it until it exits.
+        // Still on a step: the app asks it to retire and leaves its upstream untouched
+        // so the running turn finishes instead of being cancelled by a version update.
         let (port, calls) = fake_sidecar("owned").await;
         let path = record_file("retire-busy", &record(port, std::process::id()));
         let sidecar = WorkSidecar::new(None, Some(path.clone()));
@@ -984,9 +1115,10 @@ mod tests {
                 &upstream(RunMode::Connect),
                 Some("/opt/kadan-next/services"),
             )
-            .await;
-        assert!(attached.is_some());
-        assert_eq!(seen(&calls), ["retire", "upstream", "lease"]);
+            .await
+            .expect("the retiring sidecar stays attached until its active step ends");
+        assert!(attached.retiring);
+        assert_eq!(seen(&calls), ["retire"]);
         assert!(read_record(&path).is_some());
 
         // Already gone: the app starts its own.
@@ -1002,6 +1134,21 @@ mod tests {
             .await;
         assert!(attached.is_none());
         assert_eq!(seen(&calls), ["retire"]);
+        assert_eq!(read_record(&path), None);
+
+        // Already stopping: wait for exit, forget it, and start a fresh one.
+        let (port, calls) = fake_sidecar("stopping").await;
+        let path = record_file("stopping", &record(port, GONE_PID));
+        let sidecar = WorkSidecar::new(None, Some(path.clone()));
+        let attached = sidecar
+            .attach(
+                &client,
+                &upstream(RunMode::Connect),
+                Some("/opt/kadan/services"),
+            )
+            .await;
+        assert!(attached.is_none());
+        assert!(seen(&calls).is_empty());
         assert_eq!(read_record(&path), None);
     }
 
