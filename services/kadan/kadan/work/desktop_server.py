@@ -47,6 +47,18 @@ from .runner import WorkRunner
 logger = logging.getLogger(__name__)
 
 
+_RECONNECT_FIELDS = (
+    "tsuchi_url",
+    "hikari_url",
+    "kadan_server_url",
+    "machine_id",
+    "machine_role",
+    "local_auth_token",
+    "session_cookie",
+    "device_token",
+)
+
+
 class UpstreamUpdateRequest(BaseModel):
     active_host: str
     session_cookie: str | None = None
@@ -355,7 +367,10 @@ def create_desktop_work_app(
         @app.post("/api/work/lifetime/retire")
         async def retire(request: Request):
             lifetime.retire()
-            return lifetime_status(request)
+            status = lifetime_status(request)
+            if lifetime.should_exit(status["active_runs"]) and request_exit is not None:
+                request_exit()
+            return status
 
         @app.post("/api/work/lifetime/stop")
         async def stop(request: Request):
@@ -399,7 +414,10 @@ def create_desktop_work_app(
                     "kadan_server_url": server_url,
                 }
             )
-            if updated != old:
+            if any(
+                getattr(updated, field) != getattr(old, field)
+                for field in _RECONNECT_FIELDS
+            ):
                 await previous.close()
                 services = LocalServices(services.client, updated)
                 presence = DesktopWorkPresence(services, start_runner=start_runner)
@@ -409,6 +427,9 @@ def create_desktop_work_app(
                 request.app.state.services = services
                 request.app.state.work_presence = presence
                 presence.start()
+            elif updated != old:
+                # Metadata updates (such as app_version) must not cancel active runs.
+                services.settings = updated
         return {
             "status": "ok",
             "tsuchi_url": tsuchi_url,

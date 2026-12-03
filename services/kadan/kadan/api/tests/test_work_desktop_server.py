@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -170,20 +172,39 @@ async def test_sidecar_lease_retire_and_stop_controls(tmp_path, monkeypatch):
             assert renewed == {"lifetime": "owned", "active_runs": 0}
             assert runner.accepting_runs is True
 
-            retired = (await api.post("/api/work/lifetime/retire")).json()
-            assert retired["lifetime"] == "retiring"
-            assert runner.accepting_runs is False
-            # A new connection made while retiring must not start taking turns.
-            await api.put(
-                "/api/work/upstream", json={"active_host": "http://10.0.0.5:8630/"}
+            # A busy sidecar finishes its turn when asked to retire.
+            busy_thread = uuid4()
+            runner._active[busy_thread] = SimpleNamespace(
+                cancelled=False, session=None, task=None
             )
-            assert desktop_app.state.work_presence.runner is not runner
-            assert desktop_app.state.work_presence.runner.accepting_runs is False
+            retired = (await api.post("/api/work/lifetime/retire")).json()
+            assert retired == {"lifetime": "retiring", "active_runs": 1}
+            assert runner.accepting_runs is False
             assert exits == []
+
+            # Updating only app_version must not tear down the active runner.
+            await api.put(
+                "/api/work/upstream",
+                json={"active_host": "http://10.0.0.5:8630/", "app_version": "1.2.3"},
+            )
+            retargeted_runner = desktop_app.state.work_presence.runner
+            assert retargeted_runner is not runner
+            assert retargeted_runner.accepting_runs is False
+            await api.put(
+                "/api/work/upstream",
+                json={"active_host": "http://10.0.0.5:8630/", "app_version": "1.2.4"},
+            )
+            assert desktop_app.state.work_presence.runner is retargeted_runner
+            assert (await api.get("/api/work/health")).json()["app_version"] == "1.2.4"
+
+            # Retiring an idle sidecar requests exit immediately without waiting for the watchdog.
+            idle_retired = (await api.post("/api/work/lifetime/retire")).json()
+            assert idle_retired == {"lifetime": "retiring", "active_runs": 0}
+            assert exits == ["retiring"]
 
             stopped = (await api.post("/api/work/lifetime/stop")).json()
             assert stopped["lifetime"] == "stopping"
-            assert exits == ["stopping"]
+            assert exits == ["retiring", "stopping"]
 
 
 @pytest.mark.anyio
