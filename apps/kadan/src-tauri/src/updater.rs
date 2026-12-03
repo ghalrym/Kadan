@@ -413,17 +413,25 @@ pub async fn download_and_install(
     }
 
     tokio::spawn(async move {
+        use tauri::Manager;
         tokio::time::sleep(Duration::from_millis(800)).await;
+        if let Some(desktop) = app_handle
+            .as_ref()
+            .and_then(|handle| handle.try_state::<crate::proxy::ProxyState>())
+        {
+            desktop.prepare_work_for_restart().await;
+        }
         if install_and_relaunch(&install_kind, &final_path).is_ok() {
             if let Some(handle) = app_handle {
-                use tauri::Manager;
-                if let Some(desktop) = handle.try_state::<crate::proxy::ProxyState>() {
-                    desktop.keep_work_through_restart();
-                }
                 handle.exit(0);
             } else {
                 std::process::exit(0);
             }
+        } else if let Some(desktop) = app_handle
+            .as_ref()
+            .and_then(|handle| handle.try_state::<crate::proxy::ProxyState>())
+        {
+            desktop.cancel_work_restart();
         }
     });
 
@@ -509,6 +517,46 @@ fn replace_appimage_file(staged_file: &Path, target_appimage: &Path) -> Result<(
     Ok(())
 }
 
+/// Builds the PowerShell helper used for silent Windows NSIS self-updates.
+///
+/// Before launching the installer, any locked `.exe`/`.dll`/`.pyd` files inside
+/// the bundled runtime directories (for example a detached Work sidecar finishing
+/// an active turn) are renamed to `*.kadan-old.<pid>` on the same volume so NSIS
+/// can extract fresh runtime binaries without hitting Windows file locks.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_nsis_update_script(
+    pid: u32,
+    installer: &Path,
+    current_exe: &Path,
+    script_path: &Path,
+) -> String {
+    let installer = installer.to_string_lossy().replace('\'', "''");
+    let exe_str = current_exe.to_string_lossy().replace('\'', "''");
+    let script_self = script_path.to_string_lossy().replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         try {{ Wait-Process -Id {pid} -Timeout 30 }} catch {{}}\n\
+         $installDir = Split-Path -Parent '{exe_str}'\n\
+         foreach ($rel in @('runtime', 'work-runtime', 'resources\\runtime')) {{\n\
+             $rt = Join-Path $installDir $rel\n\
+             if (Test-Path $rt) {{\n\
+                 Get-ChildItem -Path $rt -Recurse -File | Where-Object {{ $_.Name -notlike '*.kadan-old.*' -and $_.Extension -in '.exe', '.dll', '.pyd' }} | ForEach-Object {{\n\
+                     try {{\n\
+                         $s = [System.IO.File]::Open($_.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)\n\
+                         $s.Close()\n\
+                     }} catch {{\n\
+                         Move-Item -LiteralPath $_.FullName -Destination ($_.FullName + '.kadan-old.{pid}') -Force\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         Start-Process -FilePath '{installer}' -ArgumentList '/S' -Wait\n\
+         if (Test-Path '{exe_str}') {{ Start-Process -FilePath '{exe_str}' }}\n\
+         Remove-Item -Force '{installer}'\n\
+         Remove-Item -Force '{script_self}'\n"
+    )
+}
+
 fn install_and_relaunch(install_kind: &InstallKind, staged_path: &Path) -> Result<(), String> {
     match install_kind {
         InstallKind::Appimage => {
@@ -542,17 +590,8 @@ fn install_and_relaunch(install_kind: &InstallKind, staged_path: &Path) -> Resul
                 let pid = std::process::id();
                 let script_path =
                     std::env::temp_dir().join(format!("kadan-desktop-update-{pid}.ps1"));
-                let installer = staged_path.to_string_lossy().replace('\'', "''");
-                let exe_str = current_exe.to_string_lossy().replace('\'', "''");
-                let script_self = script_path.to_string_lossy().replace('\'', "''");
-                let script = format!(
-                    "$ErrorActionPreference = 'SilentlyContinue'\n\
-                     try {{ Wait-Process -Id {pid} -Timeout 30 }} catch {{}}\n\
-                     Start-Process -FilePath '{installer}' -ArgumentList '/S' -Wait\n\
-                     if (Test-Path '{exe_str}') {{ Start-Process -FilePath '{exe_str}' }}\n\
-                     Remove-Item -Force '{installer}'\n\
-                     Remove-Item -Force '{script_self}'\n"
-                );
+                let script =
+                    windows_nsis_update_script(pid, staged_path, &current_exe, &script_path);
                 std::fs::write(&script_path, script)
                     .map_err(|e| format!("Could not prepare Windows update helper: {e}"))?;
                 std::process::Command::new("powershell")
@@ -667,5 +706,24 @@ mod tests {
     fn compares_desktop_versions() {
         assert!(is_newer_version("0.1.0", "v0.1.20261126"));
         assert!(!is_newer_version("0.1.20261126", "0.1.20261126"));
+    }
+
+    #[test]
+    fn windows_nsis_update_script_moves_locked_runtime_binaries_before_install() {
+        let script = windows_nsis_update_script(
+            4242,
+            Path::new(r"C:\Temp\Kadan_setup.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\Kadan\Kadan.exe"),
+            Path::new(r"C:\Temp\kadan-update-4242.ps1"),
+        );
+        assert!(script.contains("Wait-Process -Id 4242 -Timeout 30"));
+        assert!(script.contains("'.exe', '.dll', '.pyd'"));
+        assert!(script.contains(".kadan-old.4242"));
+        assert!(script.contains(
+            "Start-Process -FilePath 'C:\\Temp\\Kadan_setup.exe' -ArgumentList '/S' -Wait"
+        ));
+        assert!(script.contains(
+            "Start-Process -FilePath 'C:\\Users\\alice\\AppData\\Local\\Kadan\\Kadan.exe'"
+        ));
     }
 }

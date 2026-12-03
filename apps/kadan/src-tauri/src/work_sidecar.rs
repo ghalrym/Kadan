@@ -169,6 +169,8 @@ pub struct WorkHealth {
     pub instance_id: Option<String>,
     #[serde(default)]
     pub lifetime: Option<String>,
+    #[serde(default)]
+    pub active_runs: usize,
 }
 
 pub const SIDECAR_RECORD_FILE: &str = "work-sidecar.json";
@@ -288,10 +290,28 @@ async fn post_lifetime(client: &reqwest::Client, base_url: &str, action: &str) -
         .is_ok_and(|response| response.status().is_success())
 }
 
-/// A Connect computer's sidecar keeps working while the app restarts. A hosting
-/// app restarts Kadan Server too, so its sidecar stops and starts with the app.
-fn outlives_app(upstream: &WorkUpstream) -> bool {
-    upstream.machine_role == RunMode::Connect.work_role()
+/// Removes `.kadan-old.<pid>` files left behind when a Windows update moved
+/// locked runtime binaries aside while a busy sidecar finished its step.
+fn cleanup_stale_runtime_backups(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            cleanup_stale_runtime_backups(&path);
+        } else if file_type.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains(".kadan-old."))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// True when the sidecar can run in its own user scope, so that stopping the
@@ -607,8 +627,14 @@ impl WorkSidecar {
             "Local Work runtime files were not found on this computer.".to_string()
         })?;
 
-        let detached = outlives_app(&upstream);
-        let own_scope: &[bool] = if detached && user_scope_available() {
+        if let Some(runtime_dir) = services_root.parent() {
+            cleanup_stale_runtime_backups(runtime_dir);
+        }
+
+        // Both Host and Connect sidecars outlive app restarts/crashes and stop
+        // by their lease (or explicit Quit / server switch / sign-out).
+        let detached = true;
+        let own_scope: &[bool] = if user_scope_available() {
             &[true, false]
         } else {
             &[false]
@@ -693,10 +719,65 @@ impl WorkSidecar {
             .ok()
     }
 
-    /// Call before the app exits to install an update: a Connect computer's
-    /// sidecar keeps working and the updated app picks it up again.
-    pub fn keep_through_restart(&self) {
-        self.restarting.store(true, Ordering::Relaxed);
+    /// Call before exiting to install an update.
+    ///
+    /// If the sidecar is idle (`active_runs == 0`), stop it right away so no
+    /// runtime files stay open during the update and the new app starts fresh.
+    /// If a task step is running (or health cannot be read), leave the sidecar
+    /// running through the restart so the updated app can retire it after the
+    /// step finishes.
+    pub async fn prepare_for_restart(&self, client: &reqwest::Client) {
+        let (has_attached, target) = {
+            let guard = self.state.lock().await;
+            if let Some(running) = guard.as_ref() {
+                (
+                    true,
+                    Some((running.base_url.clone(), running.instance_id.clone())),
+                )
+            } else {
+                let recorded = self
+                    .record_path
+                    .as_deref()
+                    .and_then(read_record)
+                    .map(|record| (record.base_url(), Some(record.instance_id)));
+                (false, recorded)
+            }
+        };
+
+        let Some((base_url, expected_id)) = target else {
+            return;
+        };
+        let health = fetch_health(client, &base_url)
+            .await
+            .filter(|h| expected_id.is_none() || h.instance_id == expected_id);
+
+        match health {
+            Some(h) if h.active_runs == 0 => {
+                self.restarting.store(false, Ordering::Relaxed);
+                if has_attached {
+                    self.shutdown(client).await;
+                } else {
+                    self.stop_recorded(client).await;
+                }
+            }
+            Some(_) => {
+                self.restarting.store(true, Ordering::Relaxed);
+            }
+            None => {
+                // If an attached sidecar did not answer health in time, avoid killing
+                // a potentially busy step; if only a stale record existed, forget it.
+                if has_attached {
+                    self.restarting.store(true, Ordering::Relaxed);
+                } else if let Some(path) = self.record_path.as_deref() {
+                    remove_record(path);
+                }
+            }
+        }
+    }
+
+    /// Reverts `prepare_for_restart` if installing the update fails before exit.
+    pub fn cancel_restart(&self) {
+        self.restarting.store(false, Ordering::Relaxed);
     }
 
     pub async fn shutdown(&self, client: &reqwest::Client) -> bool {
@@ -704,7 +785,7 @@ impl WorkSidecar {
             self.stop_recorded(client).await;
             return false;
         };
-        if self.restarting.load(Ordering::Relaxed) && outlives_app(&running.upstream) {
+        if self.restarting.load(Ordering::Relaxed) {
             // Its lease runs out if the app does not come back.
             return true;
         }
@@ -867,6 +948,10 @@ mod tests {
     const GONE_PID: u32 = u32::MAX - 1;
 
     async fn fake_sidecar(lifetime: &'static str) -> (u16, Calls) {
+        fake_sidecar_with_runs(lifetime, 0).await
+    }
+
+    async fn fake_sidecar_with_runs(lifetime: &'static str, active_runs: usize) -> (u16, Calls) {
         let calls: Calls = Arc::default();
         let app = Router::new()
             .route(
@@ -876,6 +961,7 @@ mod tests {
                         "auth_revoked": false,
                         "instance_id": "sidecar-a",
                         "lifetime": lifetime,
+                        "active_runs": active_runs,
                     }))
                 }),
             )
@@ -889,9 +975,9 @@ mod tests {
             .route(
                 "/api/work/lifetime/{action}",
                 post(
-                    |State(calls): State<Calls>, RoutePath(action): RoutePath<String>| async move {
+                    move |State(calls): State<Calls>, RoutePath(action): RoutePath<String>| async move {
                         calls.lock().unwrap().push(action);
-                        Json(json!({"lifetime": "owned", "active_runs": 0}))
+                        Json(json!({"lifetime": "owned", "active_runs": active_runs}))
                     },
                 ),
             )
@@ -975,13 +1061,27 @@ mod tests {
     }
 
     #[test]
-    fn only_a_connect_computer_keeps_its_sidecar_through_a_restart() {
-        assert!(outlives_app(&upstream(RunMode::Connect)));
-        assert!(!outlives_app(&upstream(RunMode::Host)));
+    fn cleanup_stale_runtime_backups_removes_only_kadan_old_files() {
+        let dir = std::env::temp_dir().join(format!("kadan-cleanup-{}", uuid::Uuid::new_v4()));
+        let nested = dir.join("venv").join("Scripts");
+        std::fs::create_dir_all(&nested).unwrap();
+        let keep = nested.join("python.exe");
+        let stale_exe = nested.join("python.exe.kadan-old.1234");
+        let stale_dll = dir.join("python312.dll.kadan-old.5678");
+        std::fs::write(&keep, b"live").unwrap();
+        std::fs::write(&stale_exe, b"old").unwrap();
+        std::fs::write(&stale_dll, b"old").unwrap();
+
+        cleanup_stale_runtime_backups(&dir);
+
+        assert!(keep.exists());
+        assert!(!stale_exe.exists());
+        assert!(!stale_dll.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_sidecar_started_for_a_connect_computer_is_not_tied_to_the_app() {
+    fn sidecars_for_both_host_and_connect_run_detached_with_owner_lease() {
         let command = |role, own_scope| {
             let cmd = sidecar_command(
                 Path::new("/opt/kadan/python"),
@@ -989,7 +1089,7 @@ mod tests {
                 4100,
                 "sidecar-a",
                 &upstream(role),
-                role == RunMode::Connect,
+                true,
                 own_scope,
             );
             let std_cmd = cmd.as_std();
@@ -1027,7 +1127,7 @@ mod tests {
 
         let (hosted, killed_with_app) = command(RunMode::Host, false);
         assert!(hosted.contains(&"--owner-lease".to_string()));
-        assert!(killed_with_app);
+        assert!(!killed_with_app);
     }
 
     #[tokio::test]
@@ -1189,24 +1289,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restarting_for_an_update_leaves_a_connect_sidecar_working() {
+    async fn restarting_for_an_update_keeps_busy_sidecars_and_stops_idle_ones_in_both_modes() {
         let client = reqwest::Client::new();
-        let (port, calls) = fake_sidecar("owned").await;
-        let path = record_file("restart", &record(port, GONE_PID));
-        let sidecar = WorkSidecar::new(None, Some(path.clone()));
-        adopt(&sidecar, RunMode::Connect).await;
-        sidecar.keep_through_restart();
 
-        assert!(sidecar.shutdown(&client).await);
-        assert_eq!(seen(&calls), ["upstream", "lease"]);
-        assert!(read_record(&path).is_some());
+        // Busy sidecars keep running through updates in both Connect and Host modes.
+        for (name, role) in [
+            ("restart-busy-connect", RunMode::Connect),
+            ("restart-busy-host", RunMode::Host),
+        ] {
+            let (port, calls) = fake_sidecar_with_runs("owned", 1).await;
+            let path = record_file(name, &record(port, GONE_PID));
+            let sidecar = WorkSidecar::new(None, Some(path.clone()));
+            adopt(&sidecar, role).await;
 
-        // A hosting app restarts Kadan Server too, so its sidecar stops with it.
-        let (port, calls) = fake_sidecar("owned").await;
-        let path = record_file("restart-host", &record(port, GONE_PID));
+            sidecar.prepare_for_restart(&client).await;
+            assert!(sidecar.shutdown(&client).await);
+            assert_eq!(seen(&calls), ["upstream", "lease"]);
+            assert!(read_record(&path).is_some());
+        }
+
+        // Idle sidecars stop immediately before the installer runs, freeing runtime files.
+        for (name, role) in [
+            ("restart-idle-connect", RunMode::Connect),
+            ("restart-idle-host", RunMode::Host),
+        ] {
+            let (port, calls) = fake_sidecar_with_runs("owned", 0).await;
+            let path = record_file(name, &record(port, GONE_PID));
+            let sidecar = WorkSidecar::new(None, Some(path.clone()));
+            adopt(&sidecar, role).await;
+
+            sidecar.prepare_for_restart(&client).await;
+            assert_eq!(seen(&calls), ["upstream", "lease", "upstream", "stop"]);
+            assert_eq!(read_record(&path), None);
+        }
+
+        // If an update fails before exit, cancel_restart restores normal quit behavior.
+        let (port, calls) = fake_sidecar_with_runs("owned", 1).await;
+        let path = record_file("restart-cancelled", &record(port, GONE_PID));
         let sidecar = WorkSidecar::new(None, Some(path.clone()));
         adopt(&sidecar, RunMode::Host).await;
-        sidecar.keep_through_restart();
+        sidecar.prepare_for_restart(&client).await;
+        sidecar.cancel_restart();
 
         sidecar.shutdown(&client).await;
         assert_eq!(seen(&calls), ["upstream", "lease", "upstream", "stop"]);

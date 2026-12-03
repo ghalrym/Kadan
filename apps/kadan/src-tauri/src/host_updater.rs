@@ -812,9 +812,22 @@ impl AppUpdater {
                 } else {
                     Duration::from_millis(1200)
                 };
+                use tauri::Manager;
                 tokio::time::sleep(delay).await;
+                if let Some(desktop) = app_handle
+                    .as_ref()
+                    .and_then(|handle| handle.try_state::<crate::proxy::ProxyState>())
+                {
+                    desktop.prepare_work_for_restart().await;
+                }
                 supervisor.stop_all().await;
                 if let Err(err) = install_and_relaunch(&staged_update) {
+                    if let Some(desktop) = app_handle
+                        .as_ref()
+                        .and_then(|handle| handle.try_state::<crate::proxy::ProxyState>())
+                    {
+                        desktop.cancel_work_restart();
+                    }
                     {
                         let mut guard = updater.state.lock().unwrap();
                         guard.phase = "error".to_string();
@@ -967,16 +980,11 @@ fn install_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
                     .map_err(|e| format!("Could not locate current executable: {e}"))?;
                 let pid = std::process::id();
                 let script_path = std::env::temp_dir().join(format!("kadan-update-{pid}.ps1"));
-                let installer = staged.asset_path.to_string_lossy().replace('\'', "''");
-                let exe_str = current_exe.to_string_lossy().replace('\'', "''");
-                let script_self = script_path.to_string_lossy().replace('\'', "''");
-                let script = format!(
-                    "$ErrorActionPreference = 'SilentlyContinue'\n\
-                     try {{ Wait-Process -Id {pid} -Timeout 30 }} catch {{}}\n\
-                     Start-Process -FilePath '{installer}' -ArgumentList '/S' -Wait\n\
-                     if (Test-Path '{exe_str}') {{ Start-Process -FilePath '{exe_str}' }}\n\
-                     Remove-Item -Force '{installer}'\n\
-                     Remove-Item -Force '{script_self}'\n"
+                let script = crate::updater::windows_nsis_update_script(
+                    pid,
+                    &staged.asset_path,
+                    &current_exe,
+                    &script_path,
                 );
                 std::fs::write(&script_path, script)
                     .map_err(|e| format!("Could not prepare Windows update helper: {e}"))?;
