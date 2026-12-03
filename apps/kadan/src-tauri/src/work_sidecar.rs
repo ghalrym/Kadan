@@ -99,7 +99,11 @@ fn allocate_loopback_port() -> Result<u16, String> {
 }
 
 fn build_pythonpath(services_root: &Path) -> String {
-    let mut parts: Vec<PathBuf> = vec![services_root.join("kadan"), services_root.join("tracing")];
+    let mut parts: Vec<PathBuf> = vec![
+        services_root.join("kadan"),
+        services_root.join("tsuchi"),
+        services_root.join("tracing"),
+    ];
     if let Ok(existing) = std::env::var("PYTHONPATH") {
         if !existing.trim().is_empty() {
             parts.push(PathBuf::from(existing));
@@ -162,7 +166,7 @@ impl WorkUpstream {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct WorkHealth {
     pub auth_revoked: bool,
     #[serde(default)]
@@ -171,6 +175,12 @@ pub struct WorkHealth {
     pub lifetime: Option<String>,
     #[serde(default)]
     pub active_runs: usize,
+    #[serde(default)]
+    pub local_active_runs: usize,
+    #[serde(default)]
+    pub local_store_enabled: bool,
+    #[serde(default)]
+    pub dirty_sync_pending: bool,
 }
 
 pub const SIDECAR_RECORD_FILE: &str = "work-sidecar.json";
@@ -439,6 +449,8 @@ pub struct WorkSidecar {
     fixed_url: Option<String>,
     /// Remembers the running sidecar so the next launch of the app can find it.
     record_path: Option<PathBuf>,
+    /// Per-installation directory holding offline local SQLite Work mirrors.
+    local_work_dir: Option<PathBuf>,
     state: Arc<Mutex<Option<RunningSidecar>>>,
     app_exiting: Arc<AtomicBool>,
     restarting: Arc<AtomicBool>,
@@ -451,10 +463,16 @@ impl WorkSidecar {
             #[cfg(test)]
             fixed_url: None,
             record_path,
+            local_work_dir: None,
             state: Arc::new(Mutex::new(None)),
             app_exiting: Arc::new(AtomicBool::new(false)),
             restarting: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_local_work_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.local_work_dir = dir;
+        self
     }
 
     #[cfg(test)]
@@ -653,6 +671,7 @@ impl WorkSidecar {
                 port,
                 &instance_id,
                 &upstream,
+                self.local_work_dir.as_deref(),
                 detached,
                 *scoped,
             );
@@ -692,6 +711,29 @@ impl WorkSidecar {
             return Ok(base_url);
         }
         Err(failure)
+    }
+
+    pub async fn current_health(&self, client: &reqwest::Client) -> Option<WorkHealth> {
+        let url = {
+            let guard = self.state.lock().await;
+            guard.as_ref()?.base_url.clone()
+        };
+        fetch_health(client, &url).await
+    }
+
+    pub async fn trigger_sync(&self, client: &reqwest::Client) {
+        let url = {
+            let guard = self.state.lock().await;
+            let Some(running) = guard.as_ref() else {
+                return;
+            };
+            running.base_url.clone()
+        };
+        let _ = client
+            .post(format!("{url}/api/work/sync/now"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
     }
 
     pub async fn health(
@@ -852,6 +894,7 @@ fn sidecar_command(
     port: u16,
     instance_id: &str,
     upstream: &WorkUpstream,
+    local_work_dir: Option<&Path>,
     detached: bool,
     own_scope: bool,
 ) -> Command {
@@ -904,6 +947,11 @@ fn sidecar_command(
     })
     // A sidecar that outlives the app stops by its lease instead.
     .kill_on_drop(!detached);
+    if let Some(local_dir) = local_work_dir {
+        cmd.arg("--local-work-dir")
+            .arg(local_dir)
+            .env("KADAN_LOCAL_WORK_DIR", local_dir);
+    }
     #[cfg(unix)]
     if detached {
         // Signals sent to the app's process group must not reach it.
@@ -1089,6 +1137,7 @@ mod tests {
                 4100,
                 "sidecar-a",
                 &upstream(role),
+                Some(Path::new("/tmp/kadan-work-local")),
                 true,
                 own_scope,
             );
@@ -1107,6 +1156,12 @@ mod tests {
         assert!(direct
             .windows(3)
             .any(|w| w == ["--owner-lease", "--instance-id", "sidecar-a"]));
+        assert!(direct
+            .windows(2)
+            .any(|w| w == ["--local-work-dir", "/tmp/kadan-work-local"]));
+        let pythonpath = build_pythonpath(Path::new("/opt/kadan/services"));
+        assert!(pythonpath.contains("tsuchi"));
+        assert!(pythonpath.contains("kadan"));
         assert!(!killed_with_app);
 
         let (scoped, killed_with_app) = command(RunMode::Connect, true);

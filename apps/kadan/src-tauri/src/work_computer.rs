@@ -1,6 +1,8 @@
 use crate::computer_config::{ComputerConfig, DeviceCredential};
 use crate::config::RunMode;
-use crate::work_sidecar::{WorkSidecar, WorkUpstream, APP_VERSION, OWNER_SESSION_COOKIE};
+use crate::work_sidecar::{
+    WorkHealth, WorkSidecar, WorkUpstream, APP_VERSION, OWNER_SESSION_COOKIE,
+};
 use axum::http::header::{COOKIE, ORIGIN};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -91,15 +93,40 @@ impl WorkComputer {
         self.sidecar.ensure_running(client, upstream).await
     }
 
+    /// Starts or attaches the local Work sidecar for offline/ADE usage even when
+    /// Kadan Server is unreachable or not signed in.
+    pub async fn ensure_local_running(&self, client: &reqwest::Client) -> Result<String, String> {
+        let upstream = self.upstream().unwrap_or_else(|| WorkUpstream {
+            active_host: "http://127.0.0.1:8000".to_string(),
+            machine_id: self.config.machine_id.clone(),
+            machine_role: self
+                .target
+                .as_ref()
+                .map(|t| t.mode.work_role())
+                .unwrap_or("remote"),
+            app_version: APP_VERSION,
+            local_auth_token: None,
+            device_token: None,
+            session_cookie: None,
+        });
+        self.sidecar.ensure_running(client, upstream).await
+    }
+
+    pub async fn sidecar_health(&self, client: &reqwest::Client) -> Option<WorkHealth> {
+        self.sidecar.current_health(client).await
+    }
+
     pub async fn maintain(&mut self, client: &reqwest::Client) -> Result<(), String> {
-        // Keep the local sign-in helpers ready and clear revoked credentials
-        // even when the window is hidden.
+        // Keep the local Work sidecar and sign-in helpers ready even when the
+        // window is hidden or Kadan Server is offline, and clear revoked credentials.
         self.refresh_auth(client).await?;
         if self.upstream().is_some() && !self.auth_revoked() {
             self.ensure_running(client).await?;
             if let Some(cookie) = self.session_cookie.clone() {
                 self.observe_session(client, cookie, false).await?;
             }
+        } else {
+            self.ensure_local_running(client).await?;
         }
         Ok(())
     }

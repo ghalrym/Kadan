@@ -353,6 +353,33 @@ impl ServerSupervisor {
         }
     }
 
+    pub async fn stop_one_service(&self, id: ServiceId) {
+        if id == ServiceId::Api {
+            self.stop_all().await;
+            return;
+        }
+        self.stop_service(id).await;
+    }
+
+    pub async fn start_one_service(&self, id: ServiceId) -> Result<(), String> {
+        if id == ServiceId::Api {
+            self.state.lock().unwrap().running = true;
+        }
+        self.start_service(id).await?;
+        if id == ServiceId::Api {
+            let cfg = self.state.lock().unwrap().config.clone();
+            let base = format!("http://127.0.0.1:{}", cfg.server_port);
+            self.wait_healthy(
+                id,
+                &format!("{base}/kadan/api/health"),
+                &base,
+                Duration::from_secs(25),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn restart_service(&self, id: ServiceId) -> Result<(), String> {
         self.stop_service(id).await;
         self.start_service(id).await?;

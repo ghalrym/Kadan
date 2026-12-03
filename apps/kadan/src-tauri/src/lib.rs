@@ -87,7 +87,8 @@ pub fn run() {
                     resource_dir,
                     path.parent()
                         .map(|dir| dir.join(work_sidecar::SIDECAR_RECORD_FILE)),
-                ),
+                )
+                .with_local_work_dir(path.parent().map(|dir| dir.join("work-local"))),
                 computer,
                 supervisor,
                 host_updater,
