@@ -151,7 +151,15 @@ export interface WorkHarnessModel {
 }
 
 export interface WorkHarnessAuth {
-  status: "ready" | "sign_in_required" | "starting" | "waiting" | "verifying" | "unavailable" | "error";
+  status:
+    | "ready"
+    | "sign_in_required"
+    | "starting"
+    | "waiting"
+    | "verifying"
+    | "unavailable"
+    | "not_connected"
+    | "error";
   login_method: "device_code" | "oauth_code" | "api_key" | "browser" | "local" | "none";
   authorize_url: string | null;
   user_code: string | null;
@@ -655,6 +663,7 @@ function isSigningIn(auth: WorkHarnessAuth): boolean {
 /** The one status a coding tool shows, worded as what to do next. */
 export function harnessStatus(auth: WorkHarnessAuth, installed: boolean): HarnessStatus {
   if (auth.login_method === "local") {
+    if (auth.status === "not_connected") return { kind: "offline", label: "Not connected", tone: "muted" };
     if (!installed) return { kind: "offline", label: "Can't connect to Kadan", tone: "problem" };
     if (auth.status === "ready") return { kind: "ready", label: "Ready", tone: "ok" };
     if (isSigningIn(auth)) return { kind: "getting_ready", label: "Downloading AI model…", tone: "busy" };

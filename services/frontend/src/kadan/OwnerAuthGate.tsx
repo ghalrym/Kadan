@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ApiError } from "./api";
 import {
   AUTH_CHANGED_EVENT,
@@ -6,27 +6,76 @@ import {
   getAuthStatus,
   type OwnerAuthStatus,
 } from "./auth";
+import {
+  getDesktopConnection,
+  isDesktopApp,
+  type DesktopConnectionStatus,
+  type DesktopServerState,
+} from "./desktop";
 import OwnerSignIn from "./OwnerSignIn";
+import { ServerConnectionContext, type ServerConnectionInfo } from "./serverConnection";
 
 type GateState =
   | { kind: "loading" }
   | { kind: "connecting"; detail: string }
-  | { kind: "ready"; status: OwnerAuthStatus };
+  | { kind: "ready"; status: OwnerAuthStatus; connection: DesktopConnectionStatus | null }
+  | {
+      kind: "offline";
+      serverState: Exclude<DesktopServerState, "connected">;
+      detail: string;
+      connection: DesktopConnectionStatus | null;
+      authStatus?: OwnerAuthStatus;
+    };
 
 export default function OwnerAuthGate({ children }: { children: ReactNode }) {
+  const desktopMode = isDesktopApp();
   const [state, setState] = useState<GateState>({ kind: "loading" });
   const checkRevision = useRef(0);
+  const enteredApp = useRef(false);
+  const forceSignIn = useRef(false);
 
   const checkAuth = useCallback(async () => {
     const rev = ++checkRevision.current;
+    const connection = desktopMode ? await getDesktopConnection() : null;
+    if (rev !== checkRevision.current) return;
+
+    if (desktopMode && connection?.server_state === "disconnected") {
+      enteredApp.current = true;
+      forceSignIn.current = false;
+      setState({
+        kind: "offline",
+        serverState: "disconnected",
+        detail: connection.detail || "",
+        connection,
+      });
+      return;
+    }
+
     try {
       const status = await getAuthStatus();
       if (rev !== checkRevision.current) return;
-      setState({ kind: "ready", status });
+      if (status.authenticated) {
+        enteredApp.current = true;
+        forceSignIn.current = false;
+        setState({ kind: "ready", status, connection });
+        return;
+      }
+      if (desktopMode && enteredApp.current && !forceSignIn.current) {
+        setState({
+          kind: "offline",
+          serverState: "auth_required",
+          detail: connection?.detail || "",
+          connection,
+          authStatus: status,
+        });
+        return;
+      }
+      setState({ kind: "ready", status, connection });
     } catch (err) {
       if (rev !== checkRevision.current) return;
       if (err instanceof ApiError && err.status === 404) {
         // Older backend without owner auth endpoint: do not block the UI.
+        enteredApp.current = true;
         setState({
           kind: "ready",
           status: {
@@ -37,15 +86,28 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
             session_id: null,
             password_updated_at: null,
           },
+          connection,
+        });
+        return;
+      }
+      const detail = (err as Error).message || connection?.detail || "";
+      if (desktopMode) {
+        enteredApp.current = true;
+        forceSignIn.current = false;
+        setState({
+          kind: "offline",
+          serverState: "disconnected",
+          detail,
+          connection,
         });
         return;
       }
       setState({
         kind: "connecting",
-        detail: (err as Error).message || "",
+        detail,
       });
     }
-  }, []);
+  }, [desktopMode]);
 
   useEffect(() => {
     void checkAuth();
@@ -59,8 +121,30 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
     return () => clearTimeout(timer);
   }, [state, checkAuth]);
 
+  // Desktop offline mode: watch for Kadan to start or reconnect in the background.
+  useEffect(() => {
+    if (!desktopMode || state.kind !== "offline") return;
+    const timer = setInterval(() => {
+      void checkAuth();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [desktopMode, state.kind, checkAuth]);
+
+  // Desktop connected mode: detect if Kadan stops or disconnects so the UI updates promptly.
+  useEffect(() => {
+    if (!desktopMode || state.kind !== "ready" || !state.status.authenticated) return;
+    const timer = setInterval(() => {
+      void getDesktopConnection().then((connection) => {
+        if (!connection || connection.server_state === "connected") return;
+        void checkAuth();
+      });
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [desktopMode, state, checkAuth]);
+
   // Waiting for a Kadan password to be created on the other computer: check by itself.
-  const waitingForPassword = state.kind === "ready" && !state.status.authenticated && !state.status.configured;
+  const waitingForPassword =
+    state.kind === "ready" && !state.status.authenticated && !state.status.configured;
   useEffect(() => {
     if (!waitingForPassword) return;
     const timer = setInterval(() => {
@@ -81,6 +165,59 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
     };
   }, [checkAuth]);
 
+  const openSignIn = useCallback(() => {
+    forceSignIn.current = true;
+    void checkAuth();
+  }, [checkAuth]);
+
+  const continueOffline = useCallback(() => {
+    enteredApp.current = true;
+    forceSignIn.current = false;
+    setState((current) => {
+      if (current.kind === "ready") {
+        return {
+          kind: "offline",
+          serverState: "auth_required",
+          detail: current.connection?.detail || "",
+          connection: current.connection,
+          authStatus: current.status,
+        };
+      }
+      return {
+        kind: "offline",
+        serverState: "disconnected",
+        detail: current.kind === "connecting" ? current.detail : "",
+        connection: null,
+      };
+    });
+  }, []);
+
+  const connectionInfo = useMemo<ServerConnectionInfo>(() => {
+    if (state.kind === "offline") {
+      return {
+        state: state.serverState,
+        detail: state.detail,
+        mode: state.connection?.mode ?? null,
+        activeHost: state.connection?.active_host ?? "",
+        workLocalReady: state.connection?.work_local_ready ?? true,
+        dirtySyncPending: state.connection?.dirty_sync_pending ?? false,
+        retry: () => void checkAuth(),
+        openSignIn,
+      };
+    }
+    const conn = state.kind === "ready" ? state.connection : null;
+    return {
+      state: "connected",
+      detail: conn?.detail ?? "",
+      mode: conn?.mode ?? null,
+      activeHost: conn?.active_host ?? "",
+      workLocalReady: conn?.work_local_ready ?? false,
+      dirtySyncPending: conn?.dirty_sync_pending ?? false,
+      retry: () => void checkAuth(),
+      openSignIn,
+    };
+  }, [state, checkAuth, openSignIn]);
+
   if (state.kind === "loading") {
     return null;
   }
@@ -90,24 +227,43 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
       <OwnerSignIn
         mode="connecting"
         detail={state.detail}
-        onAuthenticated={(status) => setState({ kind: "ready", status })}
+        onAuthenticated={(status) => {
+          enteredApp.current = true;
+          forceSignIn.current = false;
+          setState({ kind: "ready", status, connection: null });
+        }}
         onRetry={() => void checkAuth()}
+        onContinueOffline={desktopMode ? continueOffline : undefined}
       />
     );
   }
 
-  if (!state.status.authenticated) {
+  if (state.kind === "ready" && !state.status.authenticated) {
     return (
       <OwnerSignIn
         mode={state.status.configured ? "signin" : "not_configured"}
-        onAuthenticated={(status) => setState({ kind: "ready", status })}
+        onAuthenticated={(status) => {
+          enteredApp.current = true;
+          forceSignIn.current = false;
+          setState({ kind: "ready", status, connection: state.connection });
+        }}
         onRetry={() => void checkAuth()}
+        onContinueOffline={desktopMode ? continueOffline : undefined}
       />
     );
   }
 
-  const sessionKey = state.status.is_local
-    ? "local"
-    : state.status.session_id || "remote";
-  return <div key={sessionKey} className="owner-auth-shell">{children}</div>;
+  const sessionKey = desktopMode
+    ? "desktop"
+    : state.kind === "ready"
+      ? state.status.is_local
+        ? "local"
+        : state.status.session_id || "remote"
+      : "desktop";
+
+  return (
+    <ServerConnectionContext.Provider value={connectionInfo}>
+      <div key={sessionKey} className="owner-auth-shell">{children}</div>
+    </ServerConnectionContext.Provider>
+  );
 }

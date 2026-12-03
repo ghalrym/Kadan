@@ -38,8 +38,9 @@ export function hostSummary(status: HostStatus["status"]): { tone: StatusTone; l
   const phases = status.services.map((service) => service.phase);
   if (phases.includes("error")) return { tone: "problem", label: "Part of Kadan isn't working" };
   if (!status.running) return { tone: "muted", label: "Kadan is stopped" };
+  if (phases.includes("starting")) return { tone: "busy", label: "Kadan is starting…" };
   if (phases.every((phase) => phase === "running")) return { tone: "ok", label: "Kadan is running on this computer" };
-  return { tone: "busy", label: "Kadan is starting…" };
+  return { tone: "ok", label: "Kadan is running (some parts stopped)" };
 }
 
 /**
@@ -214,7 +215,7 @@ function MoreOptions({ settings, running, onSaved }: { settings: HostSettings; r
   );
 }
 
-/** Each part of Kadan with its own restart, plus Stop or Start for all of it. */
+/** Each part of Kadan with its own controls, plus Stop or Start for all of it. */
 function Parts({ host, busy, act, onStop }: {
   host: HostStatus;
   busy: boolean;
@@ -228,6 +229,8 @@ function Parts({ host, busy, act, onStop }: {
       <ul className="settings-list">
         {host.status.services.map((service) => {
           const name = PART_NAME[service.id] ?? service.label;
+          const canToggle = running && service.id !== "api";
+          const stopped = service.phase === "stopped";
           return (
             <li key={service.id} className="settings-list-item">
               <div className="settings-row">
@@ -237,7 +240,20 @@ function Parts({ host, busy, act, onStop }: {
                 </div>
                 <div className="settings-row-actions">
                   <StatusPill tone={PHASE[service.phase].tone}>{PHASE[service.phase].label}</StatusPill>
-                  <Button aria-label={`Restart ${name}`} disabled={busy || !running}
+                  {canToggle && (
+                    stopped ? (
+                      <Button aria-label={`Start ${name}`} disabled={busy}
+                        onClick={() => void act(() => startHost(service.id))}>
+                        Start
+                      </Button>
+                    ) : (
+                      <Button aria-label={`Stop ${name}`} disabled={busy}
+                        onClick={() => void act(() => stopHost(service.id))}>
+                        Stop
+                      </Button>
+                    )
+                  )}
+                  <Button aria-label={`Restart ${name}`} disabled={busy || !running || stopped}
                     onClick={() => void act(() => restartHostService(service.id))}>
                     Restart
                   </Button>
@@ -250,7 +266,7 @@ function Parts({ host, busy, act, onStop }: {
       <div className="form-actions advanced-parts-actions">
         {running
           ? <Button variant="danger" disabled={busy} onClick={onStop}>Stop Kadan</Button>
-          : <Button disabled={busy} onClick={() => void act(startHost)}>Start Kadan</Button>}
+          : <Button disabled={busy} onClick={() => void act(() => startHost())}>Start Kadan</Button>}
       </div>
     </section>
   );
@@ -315,6 +331,9 @@ export default function ThisComputer({ onOpenServerSettings, troubleshooting }: 
     setError("");
     try {
       await work();
+      if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+        window.dispatchEvent(new CustomEvent("kadan:auth-changed"));
+      }
     } catch (failure) {
       setError(retryable(failure, () => void act(work, which)));
     } finally {
@@ -384,9 +403,18 @@ export default function ThisComputer({ onOpenServerSettings, troubleshooting }: 
       {confirmStop && (
         <ConfirmDialog
           title="Stop Kadan?"
-          message="Chat and tasks stop working until you start Kadan again."
+          message="Chat stops working until you start Kadan again. Your coding tools on this computer still work."
           confirm="Stop"
-          onConfirm={async () => { try { await stopHost(); } finally { reload(); } }}
+          onConfirm={async () => {
+            try {
+              await stopHost();
+              if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+                window.dispatchEvent(new CustomEvent("kadan:auth-changed"));
+              }
+            } finally {
+              reload();
+            }
+          }}
           onClose={() => setConfirmStop(false)}
         />
       )}

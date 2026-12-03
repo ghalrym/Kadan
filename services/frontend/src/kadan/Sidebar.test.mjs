@@ -761,3 +761,48 @@ test("routines that loaded empty still say No routines yet", () => {
   const routines = nodes.find(node => node.props?.["aria-label"] === "Routines");
   assert.ok(textOf(routines).includes("No routines yet"));
 });
+
+test("disconnected sidebar shows main agent as Not connected, keeps New task enabled, and offers Sign in when auth_required", () => {
+  let signIns = 0;
+  const pages = [];
+  const tree = renderSidebar({
+    agent: null,
+    status: null,
+    rememberedAgentName: "Mi",
+    serverConnection: { state: "disconnected", retry() {}, openSignIn() { signIns += 1; } },
+    onPage: name => pages.push(name),
+  });
+  const nodes = elements(tree);
+  const nav = nodes.find(node => node.type === "nav");
+  const navButtons = elements(nav).filter(node => node.type === "button");
+  assert.equal(textOf(navButtons[0]), "MiNot connected");
+  assert.equal(navButtons[0].props.disabled, false);
+  navButtons[0].props.onClick();
+  assert.deepEqual(pages, ["chat"]);
+
+  const newTask = nodes.find(node => node.type === "Button");
+  assert.ok(textOf(newTask).includes("New task"));
+  assert.equal(newTask.props.disabled, false);
+
+  const footer = nodes.find(node => node.type === "footer");
+  const attention = elements(footer).find(node => node.props?.className === "sidebar-attention");
+  assert.equal(textOf(attention), "Not connected.Try again");
+
+  // Routines tab disables New routine when no agent is connected.
+  const routinesTree = renderSidebar({
+    agent: null,
+    status: null,
+    sidebarMode: "routines",
+    routinesLoaded: false,
+    serverConnection: { state: "auth_required", retry() {}, openSignIn() { signIns += 1; } },
+  });
+  const routineNodes = elements(routinesTree);
+  const newRoutine = routineNodes.find(node => node.type === "Button");
+  assert.ok(textOf(newRoutine).includes("New routine"));
+  assert.equal(newRoutine.props.disabled, true);
+  assert.ok(textOf(routinesTree).includes("Routines need Kadan to be connected."));
+  const authAttention = routineNodes.find(node => node.props?.className === "sidebar-attention");
+  assert.equal(textOf(authAttention), "Sign in to connect.Sign in");
+  elements(authAttention).find(node => node.type === "button").props.onClick();
+  assert.equal(signIns, 1);
+});

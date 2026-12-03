@@ -298,6 +298,25 @@ test("harnessStatus words each coding tool state as the next step", () => {
   assert.equal(label({ status: "unavailable", login_method: "local" }), "AI model needed");
   assert.equal(label({ status: "error", login_method: "local" }), "Couldn't get ready");
   assert.equal(label({ status: "unavailable", login_method: "local" }, false), "Can't connect to Kadan");
+  assert.deepEqual(plain(work.harnessStatus({ status: "not_connected", login_method: "local" }, false)), {
+    kind: "offline",
+    label: "Not connected",
+    tone: "muted",
+  });
+  assert.deepEqual(plain(work.harnessStatus({ status: "not_connected", login_method: "local" }, true)), {
+    kind: "offline",
+    label: "Not connected",
+    tone: "muted",
+  });
+  assert.equal(
+    work.describeHarnessUnavailableOnMachine({
+      id: "inkling",
+      display_name: "Inkling",
+      installed: false,
+      auth: { status: "not_connected", login_method: "local", message: "AI models are stopped." },
+    }),
+    "Inkling: Not connected.",
+  );
   assert.equal(label({ status: "ready", login_method: "device_code" }), "Ready");
   assert.equal(label({ status: "sign_in_required", login_method: "device_code" }), "Sign in needed");
   assert.equal(label({ status: "waiting", login_method: "oauth_code" }), "Signing in…");

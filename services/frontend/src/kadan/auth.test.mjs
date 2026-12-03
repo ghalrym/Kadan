@@ -183,4 +183,120 @@ test("the sign-in screen says Kadan password and Change computer", async () => {
   assert.match(setup, /Check now/);
   assert.doesNotMatch(setup, /owner|Remote access/i);
   assert.match(render("connecting"), /Change computer/);
+
+  const withContinue = renderToStaticMarkup(
+    React.createElement(OwnerSignIn, {
+      mode: "signin",
+      onAuthenticated() {},
+      onRetry() {},
+      onContinueOffline() {},
+    }),
+  ).replace(/<[^>]*>/g, " ");
+  assert.match(withContinue, /Continue to Tasks/);
+});
+
+test("OwnerAuthGate enters offline Tasks mode in desktop app when disconnected, while browser stays gated", async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  function runGate({ desktopMode, connection, authStatus }) {
+    const slots = [];
+    const effects = [];
+    let cursor = 0;
+    let tree;
+    const jsx = (type, props) => ({ type, props });
+    const react = {
+      useState(initial) {
+        const idx = cursor++;
+        if (!(idx in slots)) slots[idx] = typeof initial === "function" ? initial() : initial;
+        return [slots[idx], next => {
+          slots[idx] = typeof next === "function" ? next(slots[idx]) : next;
+        }];
+      },
+      useRef(initial) {
+        const idx = cursor++;
+        return slots[idx] ??= { current: initial };
+      },
+      useCallback(fn) { return fn; },
+      useMemo(fn) { return fn(); },
+      useEffect(effect, deps) {
+        const idx = cursor++;
+        const prev = slots[idx];
+        if (!prev || deps.some((v, i) => v !== prev.deps[i])) {
+          const slot = slots[idx] = { deps };
+          effects.push(() => { prev?.cleanup?.(); slot.cleanup = effect(); });
+        }
+      },
+    };
+    const { default: OwnerAuthGate } = loadTs(
+      "./OwnerAuthGate.tsx",
+      {
+        react,
+        "react/jsx-runtime": { jsx, jsxs: jsx },
+        "./api": { ApiError: class ApiError extends Error {} },
+        "./auth": {
+          AUTH_CHANGED_EVENT: "kadan:auth-changed",
+          AUTH_REQUIRED_EVENT: "kadan:auth-required",
+          getAuthStatus: async () => {
+            if (authStatus instanceof Error) throw authStatus;
+            return authStatus;
+          },
+        },
+        "./desktop": {
+          isDesktopApp: () => desktopMode,
+          getDesktopConnection: async () => connection,
+        },
+        "./OwnerSignIn": { default: "OwnerSignIn" },
+        "./serverConnection": {
+          ServerConnectionContext: { Provider: "ServerConnectionProvider" },
+        },
+      },
+      {
+        window: { addEventListener() {}, removeEventListener() {} },
+        setTimeout: () => 0,
+        clearTimeout() {},
+        setInterval: () => 0,
+        clearInterval() {},
+      },
+    );
+    const render = () => {
+      cursor = 0;
+      tree = OwnerAuthGate({ children: { type: "App", props: {} } });
+      effects.splice(0).forEach(fn => fn());
+      return tree;
+    };
+    return { render };
+  }
+
+  // Desktop app + disconnected server -> renders App immediately with disconnected context.
+  const desktopGate = runGate({
+    desktopMode: true,
+    connection: {
+      mode: "connect",
+      active_host: "http://gpu:8000",
+      server_state: "disconnected",
+      detail: "connection refused",
+      work_local_ready: true,
+      local_active_runs: 0,
+      dirty_sync_pending: false,
+    },
+    authStatus: new Error("Failed to fetch"),
+  });
+  desktopGate.render();
+  await settle();
+  const desktopTree = desktopGate.render();
+  assert.equal(desktopTree.type, "ServerConnectionProvider");
+  assert.equal(desktopTree.props.value.state, "disconnected");
+  assert.equal(desktopTree.props.value.workLocalReady, true);
+
+  // Remote browser + unreachable server -> still gated on OwnerSignIn.
+  const browserGate = runGate({
+    desktopMode: false,
+    connection: null,
+    authStatus: new Error("Failed to fetch"),
+  });
+  browserGate.render();
+  await settle();
+  const browserTree = browserGate.render();
+  assert.equal(browserTree.type, "OwnerSignIn");
+  assert.equal(browserTree.props.mode, "connecting");
+  assert.equal(browserTree.props.onContinueOffline, undefined);
 });

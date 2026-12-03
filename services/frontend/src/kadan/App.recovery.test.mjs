@@ -52,6 +52,7 @@ const mocks = {
   "./ProblemMessage": moduleUrl("export default 'ProblemMessage'; export const ProblemDetails = 'ProblemDetails';"),
   "./ui": moduleUrl("export const Notice = 'Notice'; export const StatusPill = 'StatusPill'; export const EmptyState = 'EmptyState'; export const Loading = 'Loading'; export const Button = 'Button'; export const Choice = 'Choice';"),
   "./reloadOnReturn": moduleUrl("export const useReloadOnReturn = reload => { globalThis.__reloadOnReturn = reload; };"),
+  "./serverConnection": moduleUrl("export const useServerConnection = () => ({ state: 'connected', detail: '', mode: null, activeHost: '', workLocalReady: false, dirtySyncPending: false, retry() {}, openSignIn() {} }); export const readRememberedAgentName = () => ''; export const rememberAgentName = () => {};"),
   "./ServerSettings": moduleUrl("export default 'ServerSettings'; export const runLocationLabel = (config) => config.mode === 'connect' ? config.active_host : 'This computer';"),
 };
 const loader = registerHooks({

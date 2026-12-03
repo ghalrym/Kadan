@@ -55,6 +55,11 @@ import { describeProblem, hasProblem } from "./problem";
 import { useChatUnread, useDirectChats, useGroupChatSummary, useNavPreviews, useProfile } from "./community";
 import { saveProfile } from "./profile";
 import { useReloadOnReturn } from "./reloadOnReturn";
+import {
+  readRememberedAgentName,
+  rememberAgentName,
+  useServerConnection,
+} from "./serverConnection";
 
 /** Animate a view change, letting the agent's pet glide between layouts. */
 function transition(update: () => void) {
@@ -64,6 +69,10 @@ function transition(update: () => void) {
 }
 
 export default function App() {
+  const serverConnection = useServerConnection();
+  const serverDisconnected = serverConnection.state !== "connected";
+  const serverConnectionRef = useRef(serverConnection);
+  serverConnectionRef.current = serverConnection;
   // Kadan has a single agent: the first one the API returns.
   const [agent, setAgent] = useState<Agent | null>(null);
   const [pets, setPets] = useState<Record<string, PetJob | null>>({});
@@ -79,13 +88,14 @@ export default function App() {
     const hashThread = parseWorkHash(hash);
     if (hashThread) return { name: "work-thread", threadId: hashThread };
     const settingsLink = parseSettingsHash(hash);
-    return settingsLink ? { name: "settings", section: settingsLink.section, linked: true } : { name: "chat" };
+    if (settingsLink) return { name: "settings", section: settingsLink.section, linked: true };
+    return serverDisconnected ? { name: "work-new", mode: "work" } : { name: "chat" };
   });
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState<unknown>("");
   const [petError, setPetError] = useState<{ key: string; error: unknown } | null>(null);
   const [petRetry, setPetRetry] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !serverDisconnected);
   const [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState(false);
   const [mobile, setMobile] = useState(() => matchMedia("(max-width: 760px)").matches);
@@ -300,6 +310,7 @@ export default function App() {
     try {
       const [first] = await api<Agent[]>("/agents");
       if (revision !== refreshRevision.current) return;
+      if (first?.name) rememberAgentName(first.name);
       if (quiet) {
         // The same agent updates in place; a different one switches over as before.
         if ((first?.key ?? "") !== agentKey.current) return refreshAgent();
@@ -307,6 +318,7 @@ export default function App() {
         return;
       }
       if (agentKey.current !== (first?.key ?? "")) {
+        const hadAgent = Boolean(agentKey.current);
         setBusy(false);
         setEditingPet(false);
         setRoutines([]);
@@ -316,7 +328,7 @@ export default function App() {
         setSettledRoutineState(EMPTY_SETTLED_RUNS);
         setUnreadFailedRoutineRuns(0);
         setHeartbeatPulsing(false);
-        setPage({ name: "chat" });
+        if (hadAgent) setPage({ name: "chat" });
       }
       setAgent(first ?? null);
       setResourceRevision((revision) => revision + 1);
@@ -398,10 +410,16 @@ export default function App() {
   }, [settledRoutineState.nextCursor, loadingMoreSettledRuns]);
 
   useEffect(() => {
-    void refreshAgent();
-    void refreshStatus();
+    if (serverConnectionRef.current.state === "connected") {
+      void refreshAgent();
+      void refreshStatus();
+    }
     void refreshWorkThreads();
-    const statusTimer = setInterval(() => void refreshStatus(), 30000);
+    const statusTimer = setInterval(() => {
+      if (serverConnectionRef.current.state === "connected") {
+        void refreshStatus();
+      }
+    }, 30000);
     const workTimer = setInterval(() => void refreshWorkThreads(), 5000);
     // A Settings link is followed once; the address does not keep pointing at it.
     const clearSettingsHash = () => {
@@ -434,6 +452,25 @@ export default function App() {
       }
     };
   }, [refreshWorkThreads]);
+  const prevServerState = useRef(serverConnection.state);
+  useEffect(() => {
+    const previous = prevServerState.current;
+    if (previous === serverConnection.state) return;
+    prevServerState.current = serverConnection.state;
+    if (serverConnection.state === "connected") {
+      void refreshAgent();
+      void refreshStatus();
+      void refreshWorkThreads();
+    } else {
+      setAgent(null);
+      setSelection(null);
+      setChain(null);
+      setResourceOwner("");
+      setStatus(null);
+      setLoading(false);
+      void refreshWorkThreads();
+    }
+  }, [serverConnection.state, refreshWorkThreads]);
   useEffect(() => {
     ++petSelectionRevision.current;
     pendingPetSelection.current = 0;
@@ -673,6 +710,7 @@ export default function App() {
           closeRef={closeNavigation}
           onClose={() => setMenu(false)}
           onRetry={() => {
+            serverConnection.retry();
             void refreshAgent();
             void refreshStatus();
             void refreshWorkThreads();
@@ -759,6 +797,8 @@ export default function App() {
           onLoadMoreSettledRuns={() => void loadMoreSettledRuns()}
           desktopHost={desktopHost}
           onServerSettings={desktopMode ? () => { setMenu(false); setServerSettingsOpen(true); } : undefined}
+          serverConnection={serverDisconnected ? serverConnection : undefined}
+          rememberedAgentName={readRememberedAgentName()}
         />
       </aside>
       <main id="main" tabIndex={-1} inert={mobile && menu}>
@@ -783,7 +823,108 @@ export default function App() {
           <ProblemMessage error={petError.error} about={{ item: "pet" }}
             onRetry={() => setPetRetry((revision) => revision + 1)} />
         )}
-        {loading && !key ? (
+        {page.name === "work-thread" || (page.name === "work-new" && creationMode === "work") ? (
+          <WorkThreadView
+            key={page.name === "work-thread" ? page.threadId : "work-new"}
+            threadId={page.name === "work-thread" ? page.threadId : null}
+            newThreadHeader={page.name === "work-new" ? creationModeToggle : undefined}
+            agentName={agent?.name || key || readRememberedAgentName()}
+            participantNames={
+              groupChat.summary
+                ? Object.fromEntries(
+                    groupChat.summary.participants.map((p) => [p.id, p.display_name]),
+                  )
+                : undefined
+            }
+            onThreadCreated={(threadId) => {
+              window.history.replaceState(null, "", `#work/${threadId}`);
+              show({ name: "work-thread", threadId });
+            }}
+            onOpenSettings={(section) => {
+              if (window.location.hash.startsWith("#work/")) {
+                window.history.replaceState(null, "", window.location.pathname + window.location.search);
+              }
+              openSettings(section);
+            }}
+            onStartNew={() => {
+              if (window.location.hash.startsWith("#work/")) {
+                window.history.replaceState(null, "", window.location.pathname + window.location.search);
+              }
+              show({ name: "work-new" });
+            }}
+            onChanged={() => void refreshWorkThreads()}
+            onDeleted={() => {
+              void refreshWorkThreads();
+              if (window.location.hash.startsWith("#work/")) {
+                window.history.replaceState(null, "", window.location.pathname + window.location.search);
+              }
+              show({ name: "work-new" });
+            }}
+          />
+        ) : page.name === "settings" ? (
+          <SettingsPage
+            desktopMode={desktopMode}
+            desktopHost={desktopHost}
+            status={status}
+            section={page.section}
+            linked={page.linked}
+            onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
+            onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
+            onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
+            onChanged={() => void refreshWorkThreads()}
+          />
+        ) : serverDisconnected && !key ? (
+          <div className="center-stage">
+            <Pet sheet={agentPet("kadan")} state="waiting" size={144} look grounded className="hero-pet" />
+            <h2>
+              {serverConnection.state === "auth_required"
+                ? "Sign in to connect"
+                : "Not connected"}
+            </h2>
+            <p className="center-hint">
+              Your coding tools on this computer still work while Kadan isn't connected.
+            </p>
+            <div className="center-stage-actions">
+              {serverConnection.state === "auth_required" ? (
+                <button className="primary" onClick={() => serverConnection.openSignIn()}>
+                  Sign in
+                </button>
+              ) : (
+                <button
+                  className="primary"
+                  onClick={() => {
+                    serverConnection.retry();
+                    void refreshAgent();
+                    void refreshStatus();
+                  }}
+                >
+                  Try again
+                </button>
+              )}
+              <button
+                type="button"
+                className="button"
+                onClick={() => show({ name: "work-new", mode: "work" })}
+              >
+                Open Tasks
+              </button>
+            </div>
+            {desktopMode && (
+              <button
+                type="button"
+                className="text-link"
+                onClick={() =>
+                  serverConnection.mode === "host"
+                    ? openSettings("advanced")
+                    : setServerSettingsOpen(true)
+                }
+              >
+                {serverConnection.mode === "host" ? "Open Advanced settings" : "Change computer"}
+              </button>
+            )}
+            <ProblemDetails detail={serverConnection.detail} />
+          </div>
+        ) : loading && !key ? (
           <Loading fill>Loading agent…</Loading>
         ) : !key ? (
           <div className="center-stage">
@@ -870,56 +1011,6 @@ export default function App() {
               void refreshRoutines(key);
               show({ name: "routine", routineId: created.id });
             }}
-          />
-        ) : page.name === "work-thread" || page.name === "work-new" ? (
-          <WorkThreadView
-            key={page.name === "work-thread" ? page.threadId : "work-new"}
-            threadId={page.name === "work-thread" ? page.threadId : null}
-            newThreadHeader={page.name === "work-new" ? creationModeToggle : undefined}
-            agentName={agent?.name || key}
-            participantNames={
-              groupChat.summary
-                ? Object.fromEntries(
-                    groupChat.summary.participants.map((p) => [p.id, p.display_name]),
-                  )
-                : undefined
-            }
-            onThreadCreated={(threadId) => {
-              window.history.replaceState(null, "", `#work/${threadId}`);
-              show({ name: "work-thread", threadId });
-            }}
-            onOpenSettings={(section) => {
-              if (window.location.hash.startsWith("#work/")) {
-                window.history.replaceState(null, "", window.location.pathname + window.location.search);
-              }
-              openSettings(section);
-            }}
-            onStartNew={() => {
-              if (window.location.hash.startsWith("#work/")) {
-                window.history.replaceState(null, "", window.location.pathname + window.location.search);
-              }
-              show({ name: "work-new" });
-            }}
-            onChanged={() => void refreshWorkThreads()}
-            onDeleted={() => {
-              void refreshWorkThreads();
-              if (window.location.hash.startsWith("#work/")) {
-                window.history.replaceState(null, "", window.location.pathname + window.location.search);
-              }
-              show({ name: "work-new" });
-            }}
-          />
-        ) : page.name === "settings" ? (
-          <SettingsPage
-            desktopMode={desktopMode}
-            desktopHost={desktopHost}
-            status={status}
-            section={page.section}
-            linked={page.linked}
-            onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
-            onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
-            onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
-            onChanged={() => void refreshWorkThreads()}
           />
         ) : page.name === "plugins" ? (
           <Plugins agentName={agent?.name || key} onOpenSettings={openSettings} />
