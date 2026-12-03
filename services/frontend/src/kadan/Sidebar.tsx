@@ -39,6 +39,7 @@ import {
   type RoutineView,
 } from "./routines";
 import { aroundLabel, backInLabel, failedRunsLabel } from "./sidebarLabels";
+import type { DesktopServerState } from "./desktop";
 import type { Agent, Status } from "./types";
 import { Button } from "./ui";
 import ProblemMessage from "./ProblemMessage";
@@ -238,12 +239,21 @@ interface Props {
   onOpenRoutine?: (routineId: string) => void;
   onOpenRoutineRun?: (runId: string) => void;
   onLoadMoreSettledRuns?: () => void;
+  serverConnection?: {
+    state: DesktopServerState;
+    retry: () => void;
+    openSignIn: () => void;
+  };
+  rememberedAgentName?: string;
 }
 
 export default function Sidebar(props: Props) {
   const { agent, page, status } = props;
   const sheet = useAgentPet(agent?.key ?? "");
   const key = agent?.key ?? "";
+  const serverDisconnected = Boolean(
+    props.serverConnection && props.serverConnection.state !== "connected",
+  );
   const { recentSpace, plugins } = props.navPreviews;
   const pluginTrouble = plugins.some((server) => server.enabled && server.status === "error");
   // Until Group Chat answers, the agent is the only other member worth showing.
@@ -268,7 +278,7 @@ export default function Sidebar(props: Props) {
   // points at a project we have not seen yet.
   const unknownProject = workThreads.some((t) => !projects.some((p) => p.id === t.project_id));
   useEffect(() => {
-    if (!key || !unknownProject) return;
+    if (!unknownProject) return;
     let cancelled = false;
     void listWorkProjects()
       .then((list) => {
@@ -658,18 +668,36 @@ export default function Sidebar(props: Props) {
             </button>
           );
         })}
-        {agent && (
-          <button className={`agent-link ${page.name === "chat" ? "selected" : ""}`} disabled={!key}
-            aria-current={page.name === "chat" ? "page" : undefined} onClick={() => props.onPage("chat")}>
+        {(agent || serverDisconnected) && (
+          <button
+            className={`agent-link ${page.name === "chat" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
+            disabled={!key && !serverDisconnected}
+            aria-current={page.name === "chat" ? "page" : undefined}
+            onClick={() => props.onPage("chat")}
+          >
             <span className="agent-link-pet" aria-hidden="true">
-              <Pet sheet={sheet} state={props.heartbeatPulsing ? "waiting" : "idle"} size={28} />
+              <Pet
+                sheet={sheet}
+                state={serverDisconnected || props.heartbeatPulsing ? "waiting" : "idle"}
+                size={28}
+              />
             </span>
-            <span className="agent-link-name">{agent.name}</span>
-            {props.chatUnread && <span className="unread-dot" role="status" aria-label="New messages" />}
+            <span className="agent-link-name">
+              {agent?.name || props.rememberedAgentName || "Kadan"}
+            </span>
+            {serverDisconnected ? (
+              <span className="agent-link-hint">Not connected</span>
+            ) : (
+              props.chatUnread && <span className="unread-dot" role="status" aria-label="New messages" />
+            )}
           </button>
         )}
-        <button className={`rich-nav-link group-chat-link ${page.name === "group-chat" ? "selected" : ""}`} disabled={!key}
-          aria-current={page.name === "group-chat" ? "page" : undefined} onClick={() => props.onPage("group-chat")}>
+        <button
+          className={`rich-nav-link group-chat-link ${page.name === "group-chat" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
+          disabled={!key && !serverDisconnected}
+          aria-current={page.name === "group-chat" ? "page" : undefined}
+          onClick={() => props.onPage("group-chat")}
+        >
           <span className="member-stack" aria-hidden="true">
             <UserAvatar profile={props.profile} size={22} />
             {groupMembers.slice(0, STACK - 1).map((member) => (
@@ -684,8 +712,12 @@ export default function Sidebar(props: Props) {
           )}
           {props.groupChatUnread && <span className="unread-dot" role="status" aria-label="New messages" />}
         </button>
-        <button className={`rich-nav-link ${page.name === "space" ? "selected" : ""}`} disabled={!key}
-          aria-current={page.name === "space" ? "page" : undefined} onClick={() => props.onPage("space")}>
+        <button
+          className={`rich-nav-link ${page.name === "space" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
+          disabled={!key && !serverDisconnected}
+          aria-current={page.name === "space" ? "page" : undefined}
+          onClick={() => props.onPage("space")}
+        >
           <span className="member-stack" aria-hidden="true">
             {recentSpace.length ? recentSpace.map((item) => (
               <SpaceItemTile key={item.id} agentKey={key} item={item} size={stackSize(recentSpace.length)} />
@@ -695,8 +727,12 @@ export default function Sidebar(props: Props) {
           </span>
           <span className="rich-nav-name">Space</span>
         </button>
-        <button className={`rich-nav-link ${page.name === "plugins" ? "selected" : ""}`} disabled={!key}
-          aria-current={page.name === "plugins" ? "page" : undefined} onClick={() => props.onPage("plugins")}>
+        <button
+          className={`rich-nav-link ${page.name === "plugins" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
+          disabled={!key && !serverDisconnected}
+          aria-current={page.name === "plugins" ? "page" : undefined}
+          onClick={() => props.onPage("plugins")}
+        >
           <span className="member-stack" aria-hidden="true">
             {plugins.length ? plugins.slice(0, STACK).map((server) => (
               <PluginIcon key={server.id} preset={server.preset} name={server.name} size={stackSize(plugins.length)} />
@@ -743,7 +779,7 @@ export default function Sidebar(props: Props) {
         </div>
         <Button
           className={`sidebar-new-btn ${page.name === "work-new" ? "selected" : ""}`}
-          disabled={!key}
+          disabled={activeMode === "routines" && !key}
           onClick={() => props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work")}
         >
           <Plus size={15} aria-hidden="true" />
@@ -786,7 +822,11 @@ export default function Sidebar(props: Props) {
         </section>
       ) : (
         <section className="panel-scroll work-sidebar routine-sidebar" aria-label="Routines">
-          {props.routinesLoaded === false ? (
+          {serverDisconnected && !props.routinesLoaded ? (
+            <p className="panel-hint work-empty-hint">
+              Routines need Kadan to be connected.
+            </p>
+          ) : props.routinesLoaded === false ? (
             <ProblemMessage error={props.routinesProblem} onRetry={props.onRetry} />
           ) : (
             <>
@@ -838,7 +878,28 @@ export default function Sidebar(props: Props) {
             <Settings size={15} />
             <span>Settings</span>
           </button>
-          {attention && (
+          {serverDisconnected ? (
+            <div className="sidebar-attention" role="status">
+              <span>
+                {props.serverConnection?.state === "auth_required"
+                  ? "Sign in to connect."
+                  : "Not connected."}
+              </span>
+              {props.serverConnection?.state === "auth_required" ? (
+                <button
+                  type="button"
+                  className="button"
+                  onClick={props.serverConnection.openSignIn}
+                >
+                  Sign in
+                </button>
+              ) : (
+                <button type="button" className="button" onClick={props.onRetry}>
+                  Try again
+                </button>
+              )}
+            </div>
+          ) : attention && (
             <div className="sidebar-attention" role="status">
               <span>{attention.message}</span>
               {attention.action && (

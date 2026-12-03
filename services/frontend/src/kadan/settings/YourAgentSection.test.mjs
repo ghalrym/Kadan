@@ -69,7 +69,10 @@ function open(overrides = {}) {
     "../problem": { retryable: (cause, retry) => ({ cause, retry }) },
     "../profile": { USER_SEED: "user" },
     "../RenameAgent": { default: "RenameAgent" },
-    "../ui": { Button: "Button", Loading: "Loading" },
+    "../serverConnection": {
+      useServerConnection: () => overrides.serverConnection ?? { state: "connected", retry() {}, openSignIn() {} },
+    },
+    "../ui": { Button: "Button", Loading: "Loading", Notice: "Notice" },
     "./SleepDreamingCard": { default: "SleepDreamingCard" },
   };
   const exports = {};
@@ -161,4 +164,15 @@ test("your own name saves from the You card", async () => {
   await settle();
   assert.equal(JSON.stringify(view.saves), JSON.stringify([[1, { display_name: "Alex" }]]));
   assert.deepEqual(view.log, [["profile", "Alex"]]);
+});
+
+test("Your agent shows a calm Not connected notice instead of spinning when disconnected", () => {
+  const view = open({
+    agent: null,
+    serverConnection: { state: "disconnected", retry() {}, openSignIn() {} },
+  });
+  const notice = view.find(node => node.type === "Notice");
+  assert.ok(notice);
+  assert.match(view.text(notice), /isn't connected/);
+  assert.equal(view.find(node => node.type === "Loading"), undefined);
 });

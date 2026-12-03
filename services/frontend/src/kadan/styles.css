@@ -699,6 +699,10 @@ svg {
   white-space: nowrap;
   color: var(--text);
 }
+.agent-link.is-disconnected,
+.rich-nav-link.is-disconnected {
+  opacity: 0.72;
+}
 .agent-link-hint {
   color: var(--faint);
   font-size: 11px;
@@ -914,6 +918,13 @@ main:focus {
 }
 .center-hint {
   color: var(--muted);
+}
+.center-stage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 .loader {
   display: inline-flex;

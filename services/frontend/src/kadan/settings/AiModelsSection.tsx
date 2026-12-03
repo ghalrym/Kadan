@@ -16,7 +16,8 @@ import { modelName, modelSize, modelsSummary, STATE_LABEL, STATE_TONE, toAbility
 import { formatBytes } from "../../server/api";
 import { useModels } from "../../server/useModels";
 import ProblemMessage from "../ProblemMessage";
-import { Button, Choice, Loading, StatusPill } from "../ui";
+import { useServerConnection } from "../serverConnection";
+import { Button, Choice, Loading, Notice, StatusPill } from "../ui";
 import type { SettingsSectionProps } from "./types";
 
 type Filter = "standard" | "unfiltered";
@@ -88,10 +89,34 @@ export function DownloadDialog({ pending, submitting, blocked, problem, onDownlo
 }
 
 /** AI models: what the agent can do, the downloads behind it, and the chat model's size and filter. */
-export default function AiModelsSection({ onOpenSection }: SettingsSectionProps) {
+export default function AiModelsSection({ desktopMode, onOpenSection }: SettingsSectionProps) {
+  const serverConnection = useServerConnection();
   const models = useModels();
   const [confirm, setConfirm] = useState<CapabilityModel[] | null>(null);
   const rows = models.rows;
+
+  if (!rows && serverConnection.state !== "connected") {
+    return (
+      <Notice
+        actions={
+          <>
+            {serverConnection.state === "auth_required" ? (
+              <Button variant="primary" onClick={serverConnection.openSignIn}>
+                Sign in
+              </Button>
+            ) : (
+              <Button onClick={serverConnection.retry}>Try again</Button>
+            )}
+            {desktopMode && serverConnection.mode === "host" && (
+              <Button onClick={() => onOpenSection("advanced")}>Open Advanced</Button>
+            )}
+          </>
+        }
+      >
+        AI models aren't connected right now.
+      </Notice>
+    );
+  }
   const abilities = rows?.map(toAbility) ?? [];
   const summary = rows ? modelsSummary(abilities) : null;
   const downloading = !!rows && modelsDownloading(rows);

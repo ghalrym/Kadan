@@ -61,7 +61,7 @@ const rows = [
   { capability: { id: "flux.2-klein-4b", label: "Image" }, model: model("flux.2-klein-4b", "not_downloaded") },
 ];
 
-function section(modelsState) {
+function section(modelsState, serverConnection = { state: "connected", mode: null, retry() {}, openSignIn() {} }) {
   const runtime = hooks();
   const module = load("./AiModelsSection.tsx", {
     react: runtime.react,
@@ -71,10 +71,12 @@ function section(modelsState) {
     "../../server/api": { formatBytes: (bytes) => `${bytes} B` },
     "../../server/useModels": { useModels: () => modelsState },
     "../ProblemMessage": { default: "ProblemMessage" },
+    "../serverConnection": { useServerConnection: () => serverConnection },
     "../ui": {
       Button: (props) => ({ type: "button", props: { ...props, disabled: props.disabled || props.busy } }),
       Choice: "Choice",
       Loading: "Loading",
+      Notice: "Notice",
       StatusPill: "StatusPill",
     },
   });
@@ -130,4 +132,15 @@ test("a part of Kadan that isn't running points to Advanced", () => {
   all(render({ onOpenSection: (id) => opened.push(id) }))
     .find((node) => node.type === "button" && text(node) === "Open Advanced").props.onClick();
   assert.deepEqual(opened, ["advanced"]);
+});
+
+test("AI models shows a calm notice when Kadan isn't connected", () => {
+  const { render, all } = section(
+    models({ rows: null }),
+    { state: "disconnected", mode: "host", retry() {}, openSignIn() {} },
+  );
+  const view = all(render({ desktopMode: true }));
+  const notice = view.find((node) => node.type === "Notice");
+  assert.ok(notice);
+  assert.match(text(notice), /AI models aren't connected/);
 });

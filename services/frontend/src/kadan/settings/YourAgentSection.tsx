@@ -14,7 +14,8 @@ import ProblemMessage from "../ProblemMessage";
 import { retryable } from "../problem";
 import { USER_SEED } from "../profile";
 import RenameAgent from "../RenameAgent";
-import { Button, Loading } from "../ui";
+import { useServerConnection } from "../serverConnection";
+import { Button, Loading, Notice } from "../ui";
 import SleepDreamingCard from "./SleepDreamingCard";
 import type { SettingsSectionProps } from "./types";
 
@@ -28,6 +29,7 @@ const VIEW_TITLES: Record<AgentSettingsView, string> = {
 /** Settings › Your agent: the agent's name, pet, personality and saved things, and the person's own name and pet. */
 export default function YourAgentSection({ status }: SettingsSectionProps) {
   const settings = useContext(AgentSettingsContext);
+  const serverConnection = useServerConnection();
   const requested = settings?.view ?? null;
   const [view, setView] = useState<AgentSettingsView | null>(requested);
   const [seen, setSeen] = useState<AgentSettingsView | null>(requested);
@@ -41,7 +43,26 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
     if (requested) onViewShown?.();
   }, [requested, onViewShown]);
 
-  if (!settings?.agent) return <Loading>Loading…</Loading>;
+  if (!settings?.agent) {
+    if (serverConnection.state !== "connected") {
+      return (
+        <Notice
+          actions={
+            serverConnection.state === "auth_required" ? (
+              <Button variant="primary" onClick={serverConnection.openSignIn}>
+                Sign in
+              </Button>
+            ) : (
+              <Button onClick={serverConnection.retry}>Try again</Button>
+            )
+          }
+        >
+          Your agent isn't connected right now.
+        </Notice>
+      );
+    }
+    return <Loading>Loading…</Loading>;
+  }
   const agent = settings.agent;
   const ready = !status || status.tsuchi.state === "ready";
 

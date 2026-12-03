@@ -10,6 +10,7 @@ interface Props {
   detail?: string;
   onAuthenticated: (status: OwnerAuthStatus) => void;
   onRetry: () => void;
+  onContinueOffline?: () => void;
 }
 
 export default function OwnerSignIn({
@@ -17,6 +18,7 @@ export default function OwnerSignIn({
   detail,
   onAuthenticated,
   onRetry,
+  onContinueOffline,
 }: Props) {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -66,6 +68,15 @@ export default function OwnerSignIn({
                 <RefreshCw size={14} />
                 Try again
               </button>
+              {desktopMode && onContinueOffline && (
+                <button
+                  type="button"
+                  className="button"
+                  onClick={onContinueOffline}
+                >
+                  Continue to Tasks
+                </button>
+              )}
               {desktopMode && (
                 <button
                   type="button"
@@ -92,6 +103,15 @@ export default function OwnerSignIn({
                 <RefreshCw size={14} />
                 Check now
               </button>
+              {desktopMode && onContinueOffline && (
+                <button
+                  type="button"
+                  className="button"
+                  onClick={onContinueOffline}
+                >
+                  Continue to Tasks
+                </button>
+              )}
               {desktopMode && (
                 <button
                   type="button"
@@ -132,6 +152,7 @@ export default function OwnerSignIn({
                     type="button"
                     className="icon"
                     aria-label={showPassword ? "Hide password" : "Show password"}
+                    title={showPassword ? "Hide password" : "Show password"}
                     onClick={() => setShowPassword((value) => !value)}
                   >
                     {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
@@ -148,6 +169,16 @@ export default function OwnerSignIn({
                   <Lock size={14} />
                   {busy ? "Signing in…" : "Sign in"}
                 </button>
+                {desktopMode && onContinueOffline && (
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busy}
+                    onClick={onContinueOffline}
+                  >
+                    Continue to Tasks
+                  </button>
+                )}
                 {desktopMode && (
                   <button
                     type="button"

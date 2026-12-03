@@ -242,6 +242,29 @@ export interface DesktopWorkComputer {
   auth_revoked: boolean;
 }
 
+export type DesktopServerState = "connected" | "auth_required" | "disconnected";
+
+export interface DesktopConnectionStatus {
+  mode: RunMode;
+  active_host: string;
+  server_state: DesktopServerState;
+  detail: string;
+  work_local_ready: boolean;
+  local_active_runs: number;
+  dirty_sync_pending: boolean;
+}
+
+export async function getDesktopConnection(): Promise<DesktopConnectionStatus | null> {
+  if (!isDesktopApp()) return null;
+  try {
+    const response = await fetch("/__kadan_desktop__/connection", { cache: "no-store" });
+    if (!response.ok) return null;
+    return (await response.json()) as DesktopConnectionStatus;
+  } catch {
+    return null;
+  }
+}
+
 export async function getDesktopWorkComputer(): Promise<DesktopWorkComputer | null> {
   if (!isDesktopApp()) return null;
   try {
@@ -269,8 +292,10 @@ export async function updateDesktopWorkComputer(body: {
 }
 
 export const getHostStatus = () => hostRequest<HostStatus>("");
-export const startHost = () => hostRequest<HostStatus["status"]>("/start", "POST");
-export const stopHost = () => hostRequest<HostStatus["status"]>("/stop", "POST");
+export const startHost = (service?: HostService["id"]) =>
+  hostRequest<HostStatus["status"]>("/start", "POST", service ? { service } : undefined);
+export const stopHost = (service?: HostService["id"]) =>
+  hostRequest<HostStatus["status"]>("/stop", "POST", service ? { service } : undefined);
 export const restartHostService = (service: HostService["id"]) =>
   hostRequest<HostStatus["status"]>("/restart", "POST", { service });
 export const getHostLogs = (service?: string) =>

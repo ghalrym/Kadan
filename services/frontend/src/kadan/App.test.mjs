@@ -86,6 +86,20 @@ async function app(petResponses = [], agentResponses = [[agent]]) {
     "./ServerSettings": { default: "ServerSettings", runLocationLabel: (config) => config.mode === "connect" ? config.active_host : "This computer" },
     "./SettingsPage": { default: "SettingsPage" },
     "./reloadOnReturn": { useReloadOnReturn: () => {} },
+    "./serverConnection": {
+      useServerConnection: () => overrides.serverConnection ?? {
+        state: "connected",
+        detail: "",
+        mode: null,
+        activeHost: "",
+        workLocalReady: false,
+        dirtySyncPending: false,
+        retry() {},
+        openSignIn() {},
+      },
+      readRememberedAgentName: () => overrides.rememberedAgentName ?? "",
+      rememberAgentName: () => {},
+    },
     "./settings/sections": { parseSettingsHash: () => null },
     "./WorkThreadView": { default: "WorkThreadView" },
     "./NewRoutineView": { default: "NewRoutineView" },
@@ -546,4 +560,80 @@ test("the startup screen says Kadan can't be reached in plain words with one Try
   assert.deepEqual(buttons.map(node => node.props.children), ["Try again"]);
   assert.equal(view.findAll(node => node.type === "ProblemDetails")[0].props.detail, "Failed to fetch");
   assert.equal(view.findAll(node => node.props?.role === "alert").length, 0);
+});
+
+test("launching disconnected opens Tasks directly, keeps Settings working, and shows Not connected for agent views", async () => {
+  const calls = [];
+  const view = await app({
+    serverConnection: {
+      state: "disconnected",
+      detail: "connection refused",
+      mode: "connect",
+      activeHost: "http://gpu-box:8000",
+      workLocalReady: true,
+      dirtySyncPending: false,
+      retry() { calls.push("retry"); },
+      openSignIn() { calls.push("signin"); },
+    },
+    rememberedAgentName: "Mi",
+    api(path) {
+      calls.push(path);
+      return null;
+    },
+  });
+  // Initial page is work-new and server endpoints were not called while disconnected.
+  assert.equal(view.findAll(node => node.type === "WorkThreadView").length, 1);
+  assert.equal(calls.filter(c => c === "/agents" || c === "/status").length, 0);
+  const sidebar = () => view.findAll(node => node.type === "Sidebar")[0];
+  assert.equal(sidebar().props.rememberedAgentName, "Mi");
+  assert.equal(sidebar().props.serverConnection.state, "disconnected");
+
+  // Settings opens normally without an agent.
+  sidebar().props.onPage("settings");
+  view.render();
+  assert.equal(view.findAll(node => node.type === "SettingsPage").length, 1);
+
+  // Opening Chat shows Not connected with Open Tasks and Try again.
+  sidebar().props.onPage("chat");
+  view.render();
+  assert.equal(view.findAll(node => node.type === "h2")[0].props.children, "Not connected");
+  const openTasks = view.findAll(node => node.type === "button" && node.props.children === "Open Tasks")[0];
+  assert.ok(openTasks);
+  openTasks.props.onClick();
+  view.render();
+  assert.equal(view.findAll(node => node.type === "WorkThreadView").length, 1);
+});
+
+test("reconnecting while in a task loads the agent without kicking the user back to chat", async () => {
+  let connState = "disconnected";
+  const serverConnection = {
+    get state() { return connState; },
+    detail: "",
+    mode: "connect",
+    activeHost: "http://gpu-box:8000",
+    workLocalReady: true,
+    dirtySyncPending: false,
+    retry() {},
+    openSignIn() {},
+  };
+  const view = await app({
+    serverConnection,
+    api: async path => {
+      if (path === "/agents") return [agent];
+      if (path === "/status" || path.endsWith("/pet")) return null;
+      if (path.includes("/resources/")) return chain;
+      assert.fail(path);
+    },
+  });
+  view.findAll(node => node.type === "Sidebar")[0].props.onOpenWorkThread("thr-local-1");
+  view.render();
+  assert.equal(view.findAll(node => node.type === "WorkThreadView")[0].props.threadId, "thr-local-1");
+
+  connState = "connected";
+  for (let i = 0; i < 4; i++) {
+    view.render();
+    await settle();
+  }
+  assert.equal(view.findAll(node => node.type === "Sidebar")[0].props.agent.key, "guide");
+  assert.equal(view.findAll(node => node.type === "WorkThreadView")[0].props.threadId, "thr-local-1");
 });

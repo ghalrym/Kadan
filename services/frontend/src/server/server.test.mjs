@@ -427,6 +427,7 @@ test("Advanced on this computer summarizes Kadan in one line", () => {
   const status = (running, ...phases) => ({ running, services: phases.map((phase) => ({ phase })) });
   assert.equal(module.hostSummary(status(true, "running", "running", "running")).label, "Kadan is running on this computer");
   assert.equal(module.hostSummary(status(true, "running", "starting", "stopped")).label, "Kadan is starting…");
+  assert.equal(module.hostSummary(status(true, "running", "running", "stopped")).label, "Kadan is running (some parts stopped)");
   assert.equal(module.hostSummary(status(false, "stopped", "stopped", "stopped")).label, "Kadan is stopped");
   assert.equal(module.hostSummary(status(true, "running", "error", "running")).tone, "problem");
 });
@@ -472,6 +473,50 @@ test("Advanced opens to one status line with Restart and keeps every control rea
   const restartPart = findNodes(partsTree, (node) => node.props?.["aria-label"] === "Restart AI models")[0];
   await restartPart.props.onClick();
   assert.equal(calls.at(-1), "restart worker");
+});
+
+test("Parts of Kadan lets host users stop and start AI models independently", async () => {
+  const calls = [];
+  const runningHost = hostStatus();
+  const { render } = thisComputer([runningHost, "", "", 0, false], {
+    startHost: async (id) => { calls.push(`start ${id ?? "all"}`); },
+    stopHost: async (id) => { calls.push(`stop ${id ?? "all"}`); },
+    restartHostService: async (id) => { calls.push(`restart ${id}`); },
+  });
+  let tree = render({ troubleshooting: null });
+  let troubleshooting = findNodes(tree, (node) => typeof node.type === "function" && node.type.name === "Troubleshooting")[0];
+  let parts = findNodes(troubleshooting.props.children, (node) => typeof node.type === "function" && node.type.name === "Parts")[0];
+  let partsTree = parts.type(parts.props);
+
+  const stopModels = findNodes(partsTree, (node) => node.props?.["aria-label"] === "Stop AI models")[0];
+  assert.ok(stopModels);
+  await stopModels.props.onClick();
+  assert.deepEqual(calls, ["stop worker"]);
+
+  // Main service has no independent Stop button (Stop Kadan handles stopping all).
+  assert.equal(findNodes(partsTree, (node) => node.props?.["aria-label"] === "Stop Main service").length, 0);
+
+  // When AI models are stopped, Parts offers Start AI models.
+  const stoppedWorkerHost = hostStatus({
+    status: {
+      ...runningHost.status,
+      services: runningHost.status.services.map((s) => (s.id === "worker" ? { ...s, phase: "stopped" } : s)),
+    },
+  });
+  const stoppedView = thisComputer([stoppedWorkerHost, "", "", 0, false], {
+    startHost: async (id) => { calls.push(`start ${id ?? "all"}`); },
+    stopHost: async (id) => { calls.push(`stop ${id ?? "all"}`); },
+    restartHostService: async (id) => { calls.push(`restart ${id}`); },
+  });
+  tree = stoppedView.render({ troubleshooting: null });
+  troubleshooting = findNodes(tree, (node) => typeof node.type === "function" && node.type.name === "Troubleshooting")[0];
+  parts = findNodes(troubleshooting.props.children, (node) => typeof node.type === "function" && node.type.name === "Parts")[0];
+  partsTree = parts.type(parts.props);
+
+  const startModels = findNodes(partsTree, (node) => node.props?.["aria-label"] === "Start AI models")[0];
+  assert.ok(startModels);
+  await startModels.props.onClick();
+  assert.deepEqual(calls, ["stop worker", "start worker"]);
 });
 
 test("Advanced explains in one sentence when Kadan runs on another computer", () => {
