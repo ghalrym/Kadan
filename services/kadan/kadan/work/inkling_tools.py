@@ -437,15 +437,31 @@ def validate_tool_arguments(
                 include_url=False, include_input=False, include_context=False
             )[:6]
         ]
+        hint = (
+            "No tool was executed. Correct the arguments using the bound tool schema; "
+            "do not repeat the unchanged call."
+        )
+        if tool_name == "run_command" and any(
+            p["field"] == "command"
+            and (
+                p["code"] == "string_too_long"
+                or "at most" in p["message"].lower()
+                or "exceed" in p["message"].lower()
+                or "too long" in p["message"].lower()
+            )
+            for p in problems
+        ):
+            hint = (
+                "The command exceeds the length limit. Write long scripts or file "
+                "contents with write_file (or edit_file) first, then execute them with "
+                "run_command."
+            )
         return None, {
             "ok": False,
             "error_type": "invalid_arguments",
             "tool": tool_name,
             "problems": problems,
-            "hint": (
-                "No tool was executed. Correct the arguments using the bound tool schema; "
-                "do not repeat the unchanged call."
-            ),
+            "hint": hint,
         }
 
 
