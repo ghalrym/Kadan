@@ -10,7 +10,7 @@ Work activity updates streaming rows in place until they are finalized. The `tai
 
 On startup, Tsuchi's `work_schema.py` upgrades existing SQLite databases in place. It rebuilds legacy tables as needed, assigns projects without a computer to a placeholder host, and derives thread and run ownership from their parent records. When the real host first registers, Tsuchi transfers the legacy rows to its ID in the same transaction and preserves the project, thread, run, and activity IDs.
 
-**Kadan Server** serves the unified `/api/work/*` API in `api/routes/work.py`. In the Combined API, the routes are mounted under `/kadan`. The desktop's `proxy.rs` forwards Work requests to the active server except for assistant sign-in helpers, which it sends to the local sidecar. Native controls stay under `/__kadan_desktop__/*`. See [Desktop application](../desktop-apps.md#connected-work-computers).
+**Kadan Server** serves the unified `/api/work/*` API in `api/routes/work.py`. In the Combined API, the routes are mounted under `/kadan`. The desktop's `proxy.rs` forwards Work requests to the active server when connected and synced, keeps assistant sign-in helpers on the local sidecar, and falls back to the local sidecar with `X-Kadan-Work-Mode: local` whenever the server is disconnected/unauthenticated or local offline work is still active or awaiting sync. Native controls stay under `/__kadan_desktop__/*`. See [Desktop application](../desktop-apps.md#connected-work-computers).
 
 **Frontend** groups projects under their computers in `ProjectPicker.tsx`. `FolderPickerDialog.tsx` browses remote folders and Windows drives, and the desktop uses its native folder picker for its own computer. `ComputersSettings.tsx` manages registration details and projects. `Sidebar.tsx` and `WorkThreadView.tsx` use server-provided computer metadata and thread attribution. Chat Markdown uses `#work/<thread_id>` links to open the shared thread.
 
@@ -33,9 +33,21 @@ On startup, Tsuchi's `work_schema.py` upgrades existing SQLite databases in plac
 
 Exiting goes through the normal shutdown path, so presence is marked offline and a turn that is still running is cancelled the same way quitting cancels it. A turn that ended with the process, without a clean shutdown, is recovered by lease expiry as described below.
 
-`GET /api/work/health` reports `instance_id`, `app_version`, `lifetime` and `active_runs`. Reading health does not renew the lease.
+`GET /api/work/health` reports `instance_id`, `app_version`, `lifetime`, `active_runs`, `local_active_runs`, `upstream_active_runs`, `local_store_enabled`, `dirty_sync_pending`, and `registered_upstream`. Reading health does not renew the lease.
 
 In Host mode, `PUT /api/work/upstream` rotates `local_auth_token` (and metadata such as `app_version`) in place on the existing `LocalServices` so a Host app restart does not cancel active runs. If a turn finishes during a brief Host API restart, `WorkRunner._finish_run` retries transient 5xx/unreachable errors before giving up (cancelled turns do not retry so shutdown stays immediate).
+
+## Offline local mirror and reconnect sync
+
+To keep external coding tools (`codex`, `claude`, `antigravity`, `grok`) fully usable on one continuous project and thread list when Kadan Server is off or unreachable, the desktop sidecar embeds an offline Work mirror backed by Tsuchi:
+
+- **Per-server local store (`work/local_store.py`):** `LocalWorkStore` initializes a per-server directory under `<local_work_dir>/<normalize_server_key(server_url)>/` containing an isolated Tsuchi SQLite database (`tsuchi.db`, mounted in-process via `httpx.ASGITransport` with zero extra ports) and an atomic `0600` `WorkSyncJournal` (`sync_journal.json`) tracking dirty project/thread IDs and machine-scoped deletions (`deleted_project_ids`, `deleted_thread_ids`). A local `WorkRunner` (`offline_mode=True`) executes external harness turns directly against this in-process store.
+- **Local-mode routing (`work/desktop_server.py`):** Middleware inspects `X-Kadan-Work-Mode: local` (or falls back locally when upstream is unregistered, dirty, or has active local runs), injects the local `LocalWorkStore` services into `request.state.work_services`, grants loopback owner scope for local UI requests, and journals mutations. `InklingHarnessAdapter.check_availability` returns `status="not_connected"` when `offline_mode=True`, when Hikari is unreachable, or when the Inkling checkpoint is `complete` with `inference_available=False` (Host AI models stopped).
+- **Tsuchi sync contract (`services/tsuchi/tsuchi/routes.py`, `repository.py`):**
+  - `GET /api/work/sync/snapshot?machine_id=...` exports the machine's canonical projects, threads, runs, and activity (proxied by Kadan at `GET /api/work/sync/snapshot`, guarded by `require_work_access(request, machine_id=...)`).
+  - `POST /api/work/sync` (`POST /api/work/sync` in Kadan, guarded by `require_work_access`) atomically merges dirty projects, threads, runs, activity, and machine-scoped deletions into Tsuchi: remapping projects by `(machine_id, root_path)`, upserting threads/runs idempotently by UUID or `client_request_id` with monotonic metadata merge, finalizing streaming activity rows, and rejecting deletions of records belonging to other machines.
+  - `POST /api/work/sync/import` atomically hydrates the local Tsuchi mirror from an upstream snapshot while preserving any locally dirty records until they have been pushed.
+- **Reconnect catch-up (`run_sync_loop` and `POST /api/work/sync/now`):** Once the sidecar registers with upstream, it pushes dirty local records and refreshes its mirror periodically and on demand. Sync never interrupts active offline runs (`local_active_runs > 0` defers upload and keeps `proxy.rs` pinned to the local sidecar until active turns finish and the journal drains).
 
 ## Scheduling and recovery
 

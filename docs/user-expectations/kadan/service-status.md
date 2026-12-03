@@ -2,6 +2,14 @@
 
 Kadan stays quiet when everything is working. A status line appears under **Settings** in the sidebar—and above the chat message box—only when something needs your attention. All controls for your agent's data and AI models live in [Settings](../settings/overview.md). Status checks run regularly, so these lines can take a few seconds to update after a change. Loading and connection failures are always shown clearly rather than looking ready or empty.
 
+## Not connected in the desktop app
+
+When the Kadan desktop app cannot reach Kadan—because another computer running Kadan is turned off, or Kadan is stopped on this computer—the app opens directly into **Tasks** instead of blocking on a connecting screen. External coding tools installed on this computer continue to work normally.
+
+- **Main agent and server-backed views:** Your agent appears in the sidebar marked **Not connected**, and opening **Chat**, **Group Chat**, **Space**, **Plugins**, **Routines**, **Settings › Your agent**, or **Settings › AI models** explains that Kadan isn't connected while local coding tools still work, with **Try again** (or **Sign in** when sign-in is required), **Open Tasks**, and **Change computer** / **Open Advanced settings**.
+- **Inkling:** Shows **Not connected** in **Settings › Coding tools** and in the AI model picker whenever Kadan or its AI models are unavailable.
+- **Reconnecting:** Kadan checks for reconnection automatically in the background and restores your agent without interrupting or leaving an open coding task.
+
 ## Storage unavailable
 
 If Kadan can't reach its storage (**Tsuchi**), it cannot reliably load agents or confirm that new messages were saved. Kadan never disguises a storage problem as an empty list or a successful save:
