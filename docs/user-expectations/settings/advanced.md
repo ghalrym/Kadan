@@ -4,7 +4,7 @@
 
 ## Kadan on this computer
 
-In the desktop app on the computer running Kadan, a status line at the top shows **Kadan is running on this computer**, **Kadan is starting…**, **Kadan is stopped**, or **Part of Kadan isn't working**, refreshing every few seconds. Next to it is one button: **Restart** (or **Start** while Kadan is stopped). If a required part of the installation is missing, the section says "Part of Kadan is missing. Reinstall Kadan."
+In the desktop app on the computer running Kadan, a status line at the top shows **Kadan is running on this computer**, **Kadan is running (some parts stopped)**, **Kadan is starting…**, **Kadan is stopped**, or **Part of Kadan isn't working**, refreshing every few seconds. Next to it is one button: **Restart** (or **Start** while Kadan is stopped). If a required part of the installation is missing, the section says "Part of Kadan is missing. Reinstall Kadan."
 
 Two startup switches save immediately when toggled:
 
@@ -25,7 +25,7 @@ When Kadan is connected to another computer, this section says "Kadan is running
 
 Collapsed by default. Kadan only starts checking these details after you expand the section.
 
-- **Parts of Kadan** *(desktop app on the computer running Kadan only)*: Lists each part (**Main service**, **AI agent**, **AI models**) with its status (**Running**, **Starting…**, **Stopped**, or **Not working**) and an individual **Restart** button. **Stop Kadan** asks first ("Chat and tasks stop working until you start Kadan again."); **Start Kadan** starts it again.
+- **Parts of Kadan** *(desktop app on the computer running Kadan only)*: Lists each part (**Main service**, **AI agent**, **AI models**) with its status (**Running**, **Starting…**, **Stopped**, or **Not working**) and an individual **Restart** button. **AI models** and **AI agent** also offer individual **Stop** and **Start** buttons so you can free memory or turn off AI models while keeping Kadan and external coding tools usable. **Stop Kadan** asks first ("Chat stops working until you start Kadan again. Your coding tools on this computer still work."); **Start Kadan** starts it again.
 - **Logs** *(collapsed)*: Shows recent messages from Kadan, filterable by part, refreshing every few seconds.
 - **This computer:** Shows the computer's name and graphics card, or warns when no graphics card was found (meaning AI models may run slowly or fail to run).
 - **Memory in use:** Shows total computer and graphics card memory currently used across all apps on the computer running Kadan—not just Kadan itself. It does not guarantee that an AI model will fit.

@@ -7,6 +7,7 @@ Kadan protects remote access with a single Kadan password while keeping local us
 **Kadan** and **Tsuchi** manage your Kadan password and remote sign-ins:
 
 - **Local use stays seamless:** Opening Kadan on the computer that runs it never asks for a password.
+- **Local coding tools when offline:** In the desktop app, if another computer running Kadan is offline—or if you choose **Continue to Tasks** on the sign-in screen—you can still use external coding tools on this computer locally. Your Kadan agent, chats, memories, files, remote sync, and all browser access from other devices still strictly require signing in with your Kadan password.
 - **Other devices are blocked until set up:** Before you create a Kadan password, requests from any other device, browser, or network address are rejected. Their sign-in screen displays **Create a Kadan password first**, directs you to **Settings → Access from other devices** on the computer running Kadan, and refreshes automatically once the password is set (**Check now** checks right away).
 - **Creating a password:** On the computer running Kadan, create your Kadan password as the first step of **Settings → Access from other devices**. Passwords must be at least 8 characters long and cannot be only spaces.
 - **Changing your password:** Manage your password under **Manage**. Changing it from another device requires your current password; on the computer running Kadan, you can change it directly. By default, changing the password signs out other devices (**Sign out all other devices**).
