@@ -32,6 +32,10 @@ from ..api.pydantic_models.work import (
     WorkRunCreate,
     WorkSettings,
     WorkSettingsUpdate,
+    WorkSyncImportRequest,
+    WorkSyncRequest,
+    WorkSyncResponse,
+    WorkSyncSnapshot,
     WorkThread,
     WorkThreadCreate,
     WorkThreadDetail,
@@ -817,3 +821,56 @@ class WorkClient:
             "Tsuchi", "POST", "/api/work/threads/wake-snoozed"
         )
         return [WorkThread.model_validate(row) for row in rows]
+
+    async def get_sync_snapshot(
+        self,
+        machine_id: UUID,
+        *,
+        include_activity: bool = True,
+        upstream: bool = False,
+    ) -> WorkSyncSnapshot:
+        service = (
+            "Kadan"
+            if upstream and self.services.settings.kadan_server_url
+            else "Tsuchi"
+        )
+        raw = await self.services.json_request(
+            service,
+            "GET",
+            "/api/work/sync/snapshot",
+            params={
+                "machine_id": str(machine_id),
+                "include_activity": "true" if include_activity else "false",
+            },
+            timeout=30,
+        )
+        return WorkSyncSnapshot.model_validate(raw)
+
+    async def sync_machine(
+        self, body: WorkSyncRequest, *, upstream: bool = False
+    ) -> WorkSyncResponse:
+        service = (
+            "Kadan"
+            if upstream and self.services.settings.kadan_server_url
+            else "Tsuchi"
+        )
+        raw = await self.services.json_request(
+            service,
+            "POST",
+            "/api/work/sync",
+            json=body.model_dump(mode="json"),
+            timeout=30,
+        )
+        return WorkSyncResponse.model_validate(raw)
+
+    async def import_sync_snapshot(
+        self, body: WorkSyncImportRequest
+    ) -> WorkSyncSnapshot:
+        raw = await self.services.json_request(
+            "Tsuchi",
+            "POST",
+            "/api/work/sync/import",
+            json=body.model_dump(mode="json"),
+            timeout=30,
+        )
+        return WorkSyncSnapshot.model_validate(raw)

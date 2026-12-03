@@ -30,6 +30,9 @@ from ..pydantic_models.work import (
     WorkRunCreate,
     WorkSettings,
     WorkSettingsUpdate,
+    WorkSyncRequest,
+    WorkSyncResponse,
+    WorkSyncSnapshot,
     WorkThread,
     WorkThreadCreate,
     WorkThreadDetail,
@@ -41,7 +44,10 @@ router = APIRouter(prefix="/api/work", tags=["work"])
 
 
 def work_client(request: Request):
-    return request.app.state.services.work
+    services = (
+        getattr(request.state, "work_services", None) or request.app.state.services
+    )
+    return services.work
 
 
 @router.get("/machines", response_model=list[WorkMachine])
@@ -166,17 +172,17 @@ async def list_projects(request: Request, machine_id: UUID | None = None):
 async def create_project(request: Request, body: WorkProjectCreate):
     if body.machine_id is not None:
         await require_owner_auth(request)
-    return await request.app.state.services.work.create_project(body)
+    return await work_client(request).create_project(body)
 
 
 @router.put("/projects/{project_id}", response_model=WorkProject)
 async def update_project(request: Request, project_id: UUID, body: WorkProjectPatch):
-    return await request.app.state.services.work.update_project(project_id, body)
+    return await work_client(request).update_project(project_id, body)
 
 
 @router.delete("/projects/{project_id}", status_code=204)
 async def delete_project(request: Request, project_id: UUID, force: bool = False):
-    await request.app.state.services.work.delete_project(project_id, force=force)
+    await work_client(request).delete_project(project_id, force=force)
 
 
 # ── Harnesses ────────────────────────────────────────────────────────────────
@@ -189,12 +195,12 @@ async def list_harnesses(request: Request, machine_id: UUID | None = None):
 
 @router.post("/harnesses/{harness}/sign-in", response_model=WorkHarnessAuthPublic)
 async def start_harness_sign_in(request: Request, harness: str):
-    return await request.app.state.services.work.start_harness_sign_in(harness)
+    return await work_client(request).start_harness_sign_in(harness)
 
 
 @router.get("/harnesses/{harness}/sign-in", response_model=WorkHarnessAuthPublic)
 async def get_harness_sign_in(request: Request, harness: str):
-    return await request.app.state.services.work.get_harness_sign_in(harness)
+    return await work_client(request).get_harness_sign_in(harness)
 
 
 @router.post(
@@ -203,12 +209,12 @@ async def get_harness_sign_in(request: Request, harness: str):
 async def submit_harness_sign_in(
     request: Request, harness: str, body: WorkHarnessSignInSubmit
 ):
-    return await request.app.state.services.work.submit_harness_sign_in(harness, body)
+    return await work_client(request).submit_harness_sign_in(harness, body)
 
 
 @router.delete("/harnesses/{harness}/sign-in", response_model=WorkHarnessAuthPublic)
 async def sign_out_harness(request: Request, harness: str):
-    return await request.app.state.services.work.sign_out_harness(harness)
+    return await work_client(request).sign_out_harness(harness)
 
 
 # ── Settings ─────────────────────────────────────────────────────────────────
@@ -216,12 +222,33 @@ async def sign_out_harness(request: Request, harness: str):
 
 @router.get("/settings", response_model=WorkSettings)
 async def get_settings(request: Request):
-    return await request.app.state.services.work.get_settings()
+    return await work_client(request).get_settings()
 
 
 @router.put("/settings", response_model=WorkSettings)
 async def update_settings(request: Request, body: WorkSettingsUpdate):
-    return await request.app.state.services.work.update_settings(body)
+    return await work_client(request).update_settings(body)
+
+
+# ── Offline mirror & reconnect sync ──────────────────────────────────────────
+
+
+@router.get("/sync/snapshot", response_model=WorkSyncSnapshot)
+async def get_sync_snapshot(
+    request: Request,
+    machine_id: UUID,
+    include_activity: bool = True,
+):
+    await require_work_access(request, machine_id=machine_id)
+    return await work_client(request).get_sync_snapshot(
+        machine_id, include_activity=include_activity
+    )
+
+
+@router.post("/sync", response_model=WorkSyncResponse)
+async def sync_machine(request: Request, body: WorkSyncRequest):
+    await require_work_access(request, machine_id=body.machine_id)
+    return await work_client(request).sync_machine(body)
 
 
 # ── Threads ──────────────────────────────────────────────────────────────────
@@ -236,47 +263,47 @@ async def list_threads(
     q: str = "",
     limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ):
-    return await request.app.state.services.work.list_threads(
+    return await work_client(request).list_threads(
         bucket=bucket, project_id=project_id, machine_id=machine_id, q=q, limit=limit
     )
 
 
 @router.post("/threads", response_model=WorkThread, status_code=201)
 async def create_thread(request: Request, body: WorkThreadCreate):
-    thread, _ = await request.app.state.services.work.create_thread(body)
+    thread, _ = await work_client(request).create_thread(body)
     return thread
 
 
 @router.get("/threads/{thread_id}", response_model=WorkThreadDetail)
 async def get_thread_detail(request: Request, thread_id: UUID):
-    return await request.app.state.services.work.get_thread_detail(thread_id)
+    return await work_client(request).get_thread_detail(thread_id)
 
 
 @router.put("/threads/{thread_id}", response_model=WorkThread)
 async def update_thread(request: Request, thread_id: UUID, body: WorkThreadPatch):
-    return await request.app.state.services.work.update_thread(thread_id, body)
+    return await work_client(request).update_thread(thread_id, body)
 
 
 @router.delete("/threads/{thread_id}", status_code=204)
 async def delete_thread(request: Request, thread_id: UUID):
-    await request.app.state.services.work.delete_thread(thread_id)
+    await work_client(request).delete_thread(thread_id)
 
 
 @router.post("/threads/{thread_id}/organize", response_model=WorkThread)
 async def organize_thread(
     request: Request, thread_id: UUID, body: WorkThreadOrganizeRequest
 ):
-    return await request.app.state.services.work.organize_thread(thread_id, body)
+    return await work_client(request).organize_thread(thread_id, body)
 
 
 @router.post("/threads/{thread_id}/runs", response_model=WorkRun, status_code=201)
 async def send_thread_message(request: Request, thread_id: UUID, body: WorkRunCreate):
-    return await request.app.state.services.work.send_message(thread_id, body)
+    return await work_client(request).send_message(thread_id, body)
 
 
 @router.post("/threads/{thread_id}/interrupt", response_model=WorkThread)
 async def interrupt_thread(request: Request, thread_id: UUID):
-    return await request.app.state.services.work.interrupt_thread(thread_id)
+    return await work_client(request).interrupt_thread(thread_id)
 
 
 @router.post(
@@ -289,7 +316,7 @@ async def respond_pending_request(
     request_id: str,
     body: WorkPendingRespondRequest,
 ):
-    return await request.app.state.services.work.respond_pending_request(
+    return await work_client(request).respond_pending_request(
         thread_id, request_id, body
     )
 
@@ -303,7 +330,7 @@ async def list_thread_activity(
     tail: bool = False,
     limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ):
-    return await request.app.state.services.work.list_activity(
+    return await work_client(request).list_activity(
         thread_id,
         after_position=after_position,
         before_position=before_position,

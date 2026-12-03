@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     local_auth_token: str | None = None
     session_cookie: str | None = None
     server_port: int | None = None
+    local_work_dir: str | None = None
+    offline_mode: bool = False
     update_repo: str = "ghalrym/Kadan"
     update_api_url: str | None = None
 

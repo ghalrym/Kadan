@@ -40,6 +40,7 @@ AuthState = Literal[
     "starting",
     "waiting",
     "verifying",
+    "not_connected",
     "unavailable",
     "error",
 ]

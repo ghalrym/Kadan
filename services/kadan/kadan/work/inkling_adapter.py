@@ -1739,6 +1739,26 @@ class InklingHarnessAdapter(HarnessAdapter):
                 default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
             )
         ]
+        if services.settings.offline_mode:
+            return HarnessAvailability(
+                harness_id=self.harness_id,
+                display_name=self.display_name,
+                description=self.description,
+                installed=False,
+                binary_path=None,
+                auth=HarnessAuthStatus(
+                    status="not_connected",
+                    login_method="local",
+                    message="Not connected to Kadan Server.",
+                ),
+                models=default_models,
+                default_model=INKLING_DEFAULT_MODEL_ID,
+                supports_steer=True,
+                supports_resume=True,
+                supports_approvals=True,
+                supports_questions=True,
+                supports_images=True,
+            )
         try:
             raw = await services.json_request("Hikari", "GET", "/v1/models")
             catalog = HikariModels.model_validate(raw)
@@ -1750,9 +1770,9 @@ class InklingHarnessAdapter(HarnessAdapter):
                 installed=False,
                 binary_path=None,
                 auth=HarnessAuthStatus(
-                    status="unavailable",
+                    status="not_connected",
                     login_method="local",
-                    message="Kadan Server is offline.",
+                    message="Not connected to Kadan Server.",
                 ),
                 models=default_models,
                 default_model=INKLING_DEFAULT_MODEL_ID,
@@ -1779,7 +1799,17 @@ class InklingHarnessAdapter(HarnessAdapter):
             )
         ]
 
-        if ckpt is None or not ckpt.inference_available:
+        if (
+            ckpt is not None
+            and ckpt.status == "complete"
+            and not ckpt.inference_available
+        ):
+            auth = HarnessAuthStatus(
+                status="not_connected",
+                login_method="local",
+                message="AI models are stopped on Kadan Server.",
+            )
+        elif ckpt is None or not ckpt.inference_available:
             auth = HarnessAuthStatus(
                 status="unavailable",
                 login_method="local",

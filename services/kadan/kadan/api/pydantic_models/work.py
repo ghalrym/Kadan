@@ -212,6 +212,7 @@ class WorkHarnessAuthPublic(BaseModel):
         "starting",
         "waiting",
         "verifying",
+        "not_connected",
         "unavailable",
         "error",
     ]
@@ -326,3 +327,98 @@ class FilesystemBrowseResponse(BaseModel):
     entries: list[FilesystemEntry] = Field(default_factory=list)
     roots: list[FilesystemRoot] = Field(default_factory=list)
     machine_id: UUID | None = None
+
+
+class WorkSyncProjectInput(BaseModel):
+    id: UUID
+    title: str
+    root_path: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkSyncThreadInput(BaseModel):
+    id: UUID
+    client_request_id: str | None = None
+    project_id: UUID
+    title: str
+    harness: WorkHarnessId
+    model: str | None = None
+    model_options: dict[str, JsonValue] = Field(default_factory=dict)
+    run_status: WorkRunStatus = "idle"
+    bucket: WorkBucket = "default"
+    snoozed_until: datetime | None = None
+    origin_agent_key: AgentKey | None = None
+    origin_conversation_id: UUID | None = None
+    origin_run_id: UUID | None = None
+    origin_participant_id: UUID | None = None
+    harness_session_id: str | None = None
+    pending_requests: list[WorkPendingRequest] = Field(default_factory=list)
+    error: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkSyncRunInput(BaseModel):
+    id: UUID
+    thread_id: UUID
+    ordinal: int = Field(ge=1)
+    client_request_id: str | None = None
+    mode: Literal["send", "steer", "queue"] = "send"
+    prompt: str
+    images: list[str] = Field(default_factory=list)
+    status: WorkRunStatus = "completed"
+    error: str | None = None
+    final_message: str | None = None
+    wakeup_delivered: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkSyncActivityInput(BaseModel):
+    id: str
+    thread_id: UUID
+    position: int | None = None
+    run_id: UUID | None = None
+    kind: WorkActivityKind
+    text: str = ""
+    data: dict[str, JsonValue] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class WorkSyncRequest(BaseModel):
+    machine_id: UUID
+    projects: list[WorkSyncProjectInput] = Field(default_factory=list)
+    threads: list[WorkSyncThreadInput] = Field(default_factory=list)
+    runs: list[WorkSyncRunInput] = Field(default_factory=list)
+    activity: list[WorkSyncActivityInput] = Field(default_factory=list)
+    deleted_thread_ids: list[UUID] = Field(default_factory=list)
+    deleted_project_ids: list[UUID] = Field(default_factory=list)
+    settings: WorkSettings | None = None
+
+
+class WorkSyncResponse(BaseModel):
+    project_id_map: dict[UUID, UUID] = Field(default_factory=dict)
+    thread_id_map: dict[UUID, UUID] = Field(default_factory=dict)
+    synced_project_ids: list[UUID] = Field(default_factory=list)
+    synced_thread_ids: list[UUID] = Field(default_factory=list)
+    synced_run_ids: list[UUID] = Field(default_factory=list)
+    synced_activity_count: int = 0
+    deleted_thread_ids: list[UUID] = Field(default_factory=list)
+    deleted_project_ids: list[UUID] = Field(default_factory=list)
+
+
+class WorkSyncSnapshot(BaseModel):
+    machine: WorkMachine | None = None
+    projects: list[WorkProject] = Field(default_factory=list)
+    threads: list[WorkThread] = Field(default_factory=list)
+    runs: list[WorkRun] = Field(default_factory=list)
+    activity: list[WorkActivityItem] = Field(default_factory=list)
+    settings: WorkSettings = Field(default_factory=WorkSettings)
+    snapshot_at: datetime
+
+
+class WorkSyncImportRequest(BaseModel):
+    snapshot: WorkSyncSnapshot
+    preserve_project_ids: list[UUID] = Field(default_factory=list)
+    preserve_thread_ids: list[UUID] = Field(default_factory=list)
