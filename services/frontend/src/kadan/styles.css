@@ -4030,6 +4030,36 @@ dialog.server-settings {
   line-height: 1;
 }
 
+.work-access-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1;
+  transition: background 140ms, border-color 140ms, color 140ms;
+}
+.work-access-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.work-access-btn.is-full-access {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 38%, transparent);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+.work-access-btn.is-full-access:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+}
+.work-access-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
 /* Model picker */
 .model-picker,
 .project-picker {

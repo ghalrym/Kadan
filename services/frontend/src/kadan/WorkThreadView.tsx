@@ -10,6 +10,8 @@ import {
   Folder,
   FolderPlus,
   Monitor,
+  Shield,
+  ShieldOff,
   Terminal,
   X,
 } from "lucide-react";
@@ -460,7 +462,6 @@ export default function WorkThreadView({
     setUnsent((current) => current ?? message),
   );
   const [taskMenuStep, setTaskMenuStep] = useState<"main" | "later" | "pick">("main");
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const feedEndRef = useRef<HTMLDivElement>(null);
   const taskMenuRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -1005,22 +1006,8 @@ export default function WorkThreadView({
           onSelect: () => imageInputRef.current?.click(),
         }]
       : []),
-    {
-      label: "Ask me before making changes",
-      checked: permissionMode === "ask",
-      title: lockedTitle ?? "Your coding tool asks before it changes files or runs commands.",
-      disabled: settingsLocked,
-      onSelect: () => void handleToggleFullAccess(),
-    },
-    ...(harnesses.length > 0
-      ? [{
-          label: "Change AI model…",
-          title: lockedTitle,
-          disabled: settingsLocked,
-          onSelect: () => setModelPickerOpen(true),
-        }]
-      : []),
   ];
+  const fullAccess = permissionMode === "full_auto";
 
   const composer = (
     <ChatComposer
@@ -1042,20 +1029,38 @@ export default function WorkThreadView({
       onStop={active ? () => void handleInterrupt() : undefined}
       stopDisabled={busy}
       more={composerMenu}
-      tools={currentHarness?.supports_images && (
-        <input
-          ref={imageInputRef}
-          type="file"
-          multiple
-          hidden
-          accept="image/png,image/jpeg"
-          aria-label="Attach pictures"
-          onChange={(event) => {
-            handleSelectImages(Array.from(event.target.files ?? []));
-            event.target.value = "";
-          }}
-        />
-      )}
+      tools={<>
+        {currentHarness?.supports_images && (
+          <input
+            ref={imageInputRef}
+            type="file"
+            multiple
+            hidden
+            accept="image/png,image/jpeg"
+            aria-label="Attach pictures"
+            onChange={(event) => {
+              handleSelectImages(Array.from(event.target.files ?? []));
+              event.target.value = "";
+            }}
+          />
+        )}
+        <button
+          type="button"
+          className={`work-access-btn ${fullAccess ? "is-full-access" : ""}`}
+          aria-pressed={!fullAccess}
+          disabled={settingsLocked}
+          title={
+            lockedTitle ??
+            (fullAccess
+              ? "Your coding tool makes changes without asking. Click to have it ask first."
+              : "Your coding tool asks before it changes files or runs commands. Click to stop it asking.")
+          }
+          onClick={() => void handleToggleFullAccess()}
+        >
+          {fullAccess ? <ShieldOff size={14} aria-hidden="true" /> : <Shield size={14} aria-hidden="true" />}
+          <span>{fullAccess ? "Not asking before changes" : "Ask me before making changes"}</span>
+        </button>
+      </>}
       actions={
         <ModelPicker
           harnesses={harnesses}
@@ -1064,8 +1069,6 @@ export default function WorkThreadView({
           options={activeOptions}
           machineName={targetMachineName}
           disabled={busy || active}
-          open={modelPickerOpen}
-          onOpenChange={setModelPickerOpen}
           onChange={(h, m, o) => void handleHarnessOrModelChange(h, m, o)}
           onOpenSettings={onOpenSettings && (() => onOpenSettings("coding-tools"))}
         />

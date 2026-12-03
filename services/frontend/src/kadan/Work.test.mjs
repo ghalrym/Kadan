@@ -149,8 +149,6 @@ test("WorkThreadView renders streamed activity, inline approval card, and active
   assert.deepEqual(plain(menu.map(item => item.label)), [
     "Send now",
     "Send after this step",
-    "Ask me before making changes",
-    "Change AI model…",
   ]);
   assert.ok(!fullText.includes("Steer"));
   assert.ok(!fullText.includes("Queue"));
@@ -1209,13 +1207,13 @@ test("WorkThreadView defaults to Full access, toggles Supervised mode, and prese
 
   // Full access by default -> clicking switches to Supervised ("ask") while preserving reasoning_effort.
   const defaultFullTree = makeView({ reasoning_effort: "high" });
-  const askItem = tree => elements(tree).find(n => n.type === "ChatComposer").props.more
-    .find(item => item.label === "Ask me before making changes");
-  const defaultFullBtn = askItem(defaultFullTree);
+  const accessBtn = tree => elements(elements(tree).find(n => n.type === "ChatComposer").props.tools)
+    .find(n => n.props?.className?.startsWith?.("work-access-btn"));
+  const defaultFullBtn = accessBtn(defaultFullTree);
   assert.ok(defaultFullBtn);
-  assert.equal(defaultFullBtn.checked, false);
-  assert.equal(defaultFullBtn.title, "Your coding tool asks before it changes files or runs commands.");
-  defaultFullBtn.onSelect();
+  assert.equal(defaultFullBtn.props["aria-pressed"], false);
+  assert.equal(textOf(defaultFullBtn), "Not asking before changes");
+  defaultFullBtn.props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(patches.length, 1);
   assert.equal(
@@ -1225,9 +1223,10 @@ test("WorkThreadView defaults to Full access, toggles Supervised mode, and prese
 
   // Supervised active -> clicking switches back to Full access ("full_auto") and model picker preserves "ask".
   const supervisedTree = makeView({ reasoning_effort: "high", permission_mode: "ask" });
-  const supervisedBtn = askItem(supervisedTree);
-  assert.equal(supervisedBtn.checked, true);
-  supervisedBtn.onSelect();
+  const supervisedBtn = accessBtn(supervisedTree);
+  assert.equal(supervisedBtn.props["aria-pressed"], true);
+  assert.equal(textOf(supervisedBtn), "Ask me before making changes");
+  supervisedBtn.props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(patches.length, 2);
   assert.equal(
@@ -1981,7 +1980,7 @@ test("Work composer shows only the text box, Send and the folder until there is 
   const composer = elements(oneComputer).find(n => n.type === "ChatComposer");
   assert.equal(composer.props.attach, undefined);
   assert.equal(composer.props.placeholder, "Ask a question or request a change…");
-  assert.deepEqual(plain(composer.props.more.map(item => item.label)), ["Ask me before making changes", "Change AI model…"]);
+  assert.deepEqual(plain(composer.props.more), []);
   const footerText = textOf(composer.props.footer);
   assert.equal(footerText, "Kadan");
   assert.ok(!textOf(oneComputer).includes("Work Laptop"));
@@ -2061,7 +2060,10 @@ test("ModelPicker opens to a short list naming the current choice, with everythi
     onOpenSettings() {},
   });
   const nodes = elements(tree);
-  assert.equal(nodes.find(n => n.props?.className?.startsWith?.("model-picker-trigger")), undefined);
+  // The button naming the current model stays next to Send even when a menu can open the picker too.
+  const trigger = nodes.find(n => n.props?.className?.startsWith?.("model-picker-trigger"));
+  assert.equal(trigger.props["aria-label"], "AI model: GPT-5.3 Codex High");
+  assert.equal(textOf(trigger), "GPT-5.3 CodexHigh");
   assert.ok(textOf(nodes.find(n => n.props?.className === "model-picker-current")).includes("Using Codex · GPT-5.3 Codex · High"));
   const options = nodes.filter(n => n.props?.role === "option");
   assert.deepEqual(options.map(n => textOf(n.props.children[1])), ["Inkling 2 Mini", "GPT-5.3 Codex", "o3"]);

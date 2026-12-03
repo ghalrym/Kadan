@@ -118,7 +118,7 @@ interface Props {
   disabled?: boolean;
   onChange: (harnessId: string, modelId: string | null, options: Record<string, unknown>) => void;
   onOpenSettings?: () => void;
-  /** Opens the picker from somewhere else, such as a menu. Leave unset to use the picker's own button. */
+  /** Lets something else, such as a menu, open the picker as well as its own button. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }
@@ -312,23 +312,22 @@ export default function ModelPicker({
 
   return (
     <div className="model-picker" ref={rootRef}>
-      {!controlled && (
-        <button
-          type="button"
-          className={`model-picker-trigger ${open ? "is-open" : ""} ${currentUnavailable ? "is-unavailable" : ""}`}
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          aria-label={`AI model: ${triggerName}${triggerEffort ? ` ${triggerEffort}` : ""}`}
-          disabled={disabled}
-          onClick={() => setOpen(!open && !disabled)}
-        >
-          {currentHarness && <ProviderIcon harness={currentHarness.id} size={16} />}
-          <span className="model-picker-trigger-name">{triggerName}</span>
-          {triggerEffort && !currentUnavailable && (
-            <span className="model-picker-trigger-effort">{triggerEffort}</span>
-          )}
-        </button>
-      )}
+      <button
+        type="button"
+        className={`model-picker-trigger ${open ? "is-open" : ""} ${currentUnavailable ? "is-unavailable" : ""}`}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label={`AI model: ${triggerName}${triggerEffort ? ` ${triggerEffort}` : ""}`}
+        title="Change AI model"
+        disabled={disabled}
+        onClick={() => setOpen(!open && !disabled)}
+      >
+        {currentHarness && <ProviderIcon harness={currentHarness.id} size={16} />}
+        <span className="model-picker-trigger-name">{triggerName}</span>
+        {triggerEffort && !currentUnavailable && (
+          <span className="model-picker-trigger-effort">{triggerEffort}</span>
+        )}
+      </button>
 
       {open && (
         <div
