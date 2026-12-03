@@ -25,6 +25,18 @@ Changing the mode through `PUT /__kadan_desktop__/config` starts or stops the lo
 
 `lib.rs` hides the window on close. In Host mode, and in Connect mode with a server selected and background availability enabled, the app stays in the tray. `tray.rs` updates the availability label based on mode, sign-in, and the preference, and offers **Open Kadan** and **Quit Kadan**. On exit, the desktop stops the sidecar before sending the offline update so a final heartbeat cannot overwrite it. A normal quit retains the device credential for the next launch.
 
+### Sidecar lifetime
+
+The sidecar's life is tied to a lease from the app instead of to the app's process, so a Connect computer's coding tools survive an app restart without being able to run unattended. Harnesses talk to the sidecar over stdio, so they live exactly as long as it does.
+
+- `work_sidecar.rs` starts the sidecar with `--owner-lease` and an instance ID, records its port, process ID, instance ID, app version and runtime identity (using the AppImage path on Linux AppImage so ephemeral `/tmp/.mount_*` paths do not look like version changes) in `work-sidecar.json` beside `servers.json`, and renews the lease through `POST /api/work/lifetime/lease` from the five-second maintenance loop.
+- On launch the app reads that record and reuses the sidecar when `GET /api/work/health` reports the same instance ID, sending it the current connection and credentials. A sidecar from another app version or runtime is sent `POST /api/work/lifetime/retire`: if idle it exits immediately; if on a step it takes no new turns, keeps its existing connection undisturbed until that step finishes, and exits, after which the app starts its own.
+- In Connect mode the sidecar is started outside the app's lifetime: `kill_on_drop` is off, `stderr` is detached (`Stdio::null()`), it gets its own process group on Unix (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` on Windows), and on Linux with a user service manager it runs in its own transient scope (`systemd-run --user --scope`), falling back to a plain process when that fails. The scope keeps it alive when the app's own service or scope is stopped and still ends it at sign-out.
+- **Quit Kadan**, a server switch, and Work sign-out stop it at once through `POST /api/work/lifetime/stop`, then wait for the process and kill it if it lingers. Quitting also stops a recorded sidecar that this run never attached to. Installing an update in Connect mode (`updater.rs`) skips that stop so the updated app picks the sidecar up again.
+- In Host mode the sidecar still stops and starts with the app, because the app restarts Kadan Server with it. It holds a lease only so that it cannot outlive a crashed app.
+
+The sidecar decides when to leave; see [Work sidecar lifetime](kadan/work.md#sidecar-lifetime). The lifetime routes are reachable only on the sidecar's loopback port; `proxy.rs` does not forward them.
+
 ## Hosting: supervising Kadan's services
 
 `supervisor.rs` manages three service groups in dependency order, with health checks, isolated restarts, teardown on quit and ring-buffered per-service logs:

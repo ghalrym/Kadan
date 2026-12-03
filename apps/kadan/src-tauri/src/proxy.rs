@@ -106,6 +106,11 @@ impl ProxyState {
         self.update_tray();
     }
 
+    /// Call before exiting to install an update, so tasks on a Connect computer keep running.
+    pub fn keep_work_through_restart(&self) {
+        self.work_sidecar.keep_through_restart();
+    }
+
     pub async fn shutdown(&self) {
         self.work_sidecar.cancel_startup_for_exit();
         self.work.lock().await.shutdown(&self.client).await;
