@@ -22,6 +22,19 @@ On startup, Tsuchi's `work_schema.py` upgrades existing SQLite databases in plac
 
 `WorkClient` rejects launch, message, and folder requests for a known offline computer with `409 computer_offline`. At launch it validates the assistant's installation, sign-in, and model availability (`422 harness_unavailable_on_machine`) and rejects a project paired with a different computer (`422 project_machine_mismatch`). Reads, organization, and deletion use durable state in Tsuchi and remain available offline.
 
+## Sidecar lifetime
+
+`SidecarLifetime` in `work/lifetime.py` bounds how long the desktop sidecar runs without the Kadan app. It is enabled by `--owner-lease`; without it the app owns the process as before. The app's side is described in [Desktop application](../desktop-apps.md#sidecar-lifetime).
+
+- **Owned:** the app renewed the lease within 30 seconds. The runner claims turns normally.
+- **Unowned:** the lease lapsed. The runner stops claiming (`WorkRunner.accepting_runs`), running turns continue, and a renewal makes the sidecar owned again. With nothing running it exits 60 seconds after the lapse was noticed; with a turn running it exits when the turn ends or after 30 minutes, whichever comes first. The wait is measured from when the lapse is noticed, so a clock that jumped while the computer slept still leaves the app time to renew.
+- **Retiring:** a newer app asked it to leave. It behaves like an unowned sidecar with no grace period and ignores renewals for the purpose of claiming.
+- **Stopping:** the person quit. It exits immediately.
+
+Exiting goes through the normal shutdown path, so presence is marked offline and a turn that is still running is cancelled the same way quitting cancels it. A turn that ended with the process, without a clean shutdown, is recovered by lease expiry as described below.
+
+`GET /api/work/health` reports `instance_id`, `app_version`, `lifetime` and `active_runs`. Reading health does not renew the lease.
+
 ## Scheduling and recovery
 
 The sidecar's `WorkRunner` claims runs for its own `machine_id` via Tsuchi's `POST /api/work/runs/claim`. Claiming is atomic and takes the eligible queued or lease-expired turn before any follow-up for that thread. The runner renews its lease during active and silent turns, runs the harness in `project.root_path`, and persists activity and pending requests.

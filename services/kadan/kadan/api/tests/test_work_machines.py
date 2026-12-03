@@ -376,6 +376,28 @@ async def test_thread_launch_validates_computer_harness_and_model(services, mach
 
 
 @pytest.mark.anyio
+async def test_runner_claims_nothing_while_winding_down(services, machine):
+    runner = WorkRunner(services, machine_id=machine.id)
+    runner.accepting_runs = False
+    services.json_request = AsyncMock(return_value=[])
+    runner._execute_run = AsyncMock()
+    await runner.reconcile_once()
+    assert runner.active_runs == 0
+    assert [call.args[1:] for call in services.json_request.await_args_list] == [
+        ("GET", "/api/work/runs")
+    ]
+
+    runner.accepting_runs = True
+    services.json_request = AsyncMock(side_effect=[[], None])
+    await runner.reconcile_once()
+    assert services.json_request.await_args.args == (
+        "Tsuchi",
+        "POST",
+        "/api/work/runs/claim",
+    )
+
+
+@pytest.mark.anyio
 async def test_runner_claims_only_its_machine_with_atomic_claim(services, machine):
     runner = WorkRunner(services, machine_id=machine.id)
     foreign_run = WorkRun(

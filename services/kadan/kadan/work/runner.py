@@ -316,6 +316,12 @@ class WorkRunner:
         self.resolve_host = resolve_host
         self._loop_task: asyncio.Task[None] | None = None
         self._active: dict[UUID, _ActiveExecution] = {}  # keyed by thread_id
+        # False while the sidecar is winding down: running turns finish, new ones wait.
+        self.accepting_runs = True
+
+    @property
+    def active_runs(self) -> int:
+        return len(self._active)
 
     def start(self) -> None:
         if self._loop_task is None:
@@ -442,6 +448,9 @@ class WorkRunner:
                                 "expected_version": run.version,
                             },
                         )
+
+        if not self.accepting_runs:
+            return
 
         if self.machine_id is not None:
             await self._claim_machine_runs()

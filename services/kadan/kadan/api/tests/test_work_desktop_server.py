@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from kadan.work.desktop_server import (  # noqa: E402
     create_desktop_work_app,
     derive_upstream_urls,
 )
+from kadan.work.lifetime import SidecarLifetime  # noqa: E402
 from tsuchi.config import Settings as TsuchiSettings  # noqa: E402
 from tsuchi.main import create_app as create_tsuchi_app  # noqa: E402
 
@@ -77,3 +79,141 @@ async def test_desktop_work_server_health_browse_and_upstream_retarget(tmp_path)
             ).json()
             assert retargeted["tsuchi_url"] == "http://10.0.0.5:8630/tsuchi"
             assert retargeted["hikari_url"] == "http://10.0.0.5:8630/hikari"
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _leased_app(tsuchi_client, lifetime, exits):
+    return create_desktop_work_app(
+        KadanSettings(
+            tsuchi_url="http://tsuchi", hikari_url="http://hikari", app_version="1.2.3"
+        ),
+        start_runner=False,
+        http_client=tsuchi_client,
+        lifetime=lifetime,
+        request_exit=lambda: exits.append(lifetime.state),
+    )
+
+
+@pytest.mark.anyio
+async def test_sidecar_without_a_lease_has_no_lifetime_controls(tmp_path):
+    tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
+    async with (
+        tsuchi_app.router.lifespan_context(tsuchi_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=tsuchi_app), base_url="http://tsuchi"
+        ) as tsuchi_client,
+    ):
+        desktop_app = create_desktop_work_app(
+            KadanSettings(tsuchi_url="http://tsuchi", hikari_url="http://hikari"),
+            start_runner=False,
+            http_client=tsuchi_client,
+        )
+        async with (
+            desktop_app.router.lifespan_context(desktop_app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=desktop_app),
+                base_url="http://desktop-work",
+            ) as api,
+        ):
+            health = (await api.get("/api/work/health")).json()
+            assert health["instance_id"] is None
+            assert health["lifetime"] is None
+            assert health["active_runs"] == 0
+            for action in ("lease", "retire", "stop"):
+                missing = await api.post(f"/api/work/lifetime/{action}")
+                assert missing.status_code in {404, 405}
+
+
+@pytest.mark.anyio
+async def test_sidecar_lease_retire_and_stop_controls(tmp_path, monkeypatch):
+    monkeypatch.setattr(SidecarLifetime, "CHECK_SECONDS", 3600.0)
+    tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
+    clock = _Clock()
+    lifetime = SidecarLifetime("sidecar-a", clock=clock)
+    exits: list[str] = []
+    async with (
+        tsuchi_app.router.lifespan_context(tsuchi_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=tsuchi_app), base_url="http://tsuchi"
+        ) as tsuchi_client,
+    ):
+        desktop_app = _leased_app(tsuchi_client, lifetime, exits)
+        async with (
+            desktop_app.router.lifespan_context(desktop_app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=desktop_app),
+                base_url="http://desktop-work",
+            ) as api,
+        ):
+            runner = desktop_app.state.work_presence.runner
+            # Let the watchdog take its first look, then it sleeps for the whole test.
+            for _ in range(5):
+                await asyncio.sleep(0)
+            health = (await api.get("/api/work/health")).json()
+            assert health["instance_id"] == "sidecar-a"
+            assert health["app_version"] == "1.2.3"
+            assert health["lifetime"] == "owned"
+
+            # Reading health is not a renewal: only the app's lease keeps it owned.
+            clock.now += SidecarLifetime.LEASE_SECONDS
+            assert lifetime.should_exit(0) is False
+            assert (await api.get("/api/work/health")).json()["lifetime"] == "unowned"
+
+            renewed = (await api.post("/api/work/lifetime/lease")).json()
+            assert renewed == {"lifetime": "owned", "active_runs": 0}
+            assert runner.accepting_runs is True
+
+            retired = (await api.post("/api/work/lifetime/retire")).json()
+            assert retired["lifetime"] == "retiring"
+            assert runner.accepting_runs is False
+            # A new connection made while retiring must not start taking turns.
+            await api.put(
+                "/api/work/upstream", json={"active_host": "http://10.0.0.5:8630/"}
+            )
+            assert desktop_app.state.work_presence.runner is not runner
+            assert desktop_app.state.work_presence.runner.accepting_runs is False
+            assert exits == []
+
+            stopped = (await api.post("/api/work/lifetime/stop")).json()
+            assert stopped["lifetime"] == "stopping"
+            assert exits == ["stopping"]
+
+
+@pytest.mark.anyio
+async def test_sidecar_asks_to_exit_when_the_app_stays_away(tmp_path, monkeypatch):
+    monkeypatch.setattr(SidecarLifetime, "CHECK_SECONDS", 0.0)
+    tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
+    clock = _Clock()
+    lifetime = SidecarLifetime("sidecar-b", clock=clock)
+    exits: list[str] = []
+    async with (
+        tsuchi_app.router.lifespan_context(tsuchi_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=tsuchi_app), base_url="http://tsuchi"
+        ) as tsuchi_client,
+    ):
+        desktop_app = _leased_app(tsuchi_client, lifetime, exits)
+        async with desktop_app.router.lifespan_context(desktop_app):
+            runner = desktop_app.state.work_presence.runner
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert exits == []
+            assert runner.accepting_runs is True
+
+            clock.now += SidecarLifetime.LEASE_SECONDS
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert exits == []
+            assert runner.accepting_runs is False
+
+            clock.now += SidecarLifetime.IDLE_GRACE_SECONDS
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert exits == ["unowned"]
