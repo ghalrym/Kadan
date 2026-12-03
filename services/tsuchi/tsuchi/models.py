@@ -1672,6 +1672,152 @@ class WorkSettingsUpdate(Model):
     default_permission_mode: WorkPermissionMode
 
 
+class WorkSyncProjectInput(Model):
+    id: UUID
+    title: Title
+    root_path: str = Field(min_length=1, max_length=4000)
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("title", "root_path")
+    @classmethod
+    def nonblank_sync_project_field(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Field cannot be blank")
+        return stripped
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def aware_project_timestamps(cls, value: datetime) -> datetime:
+        result = _require_aware(value, "Project timestamp")
+        assert result is not None
+        return result
+
+
+class WorkSyncThreadInput(Model):
+    id: UUID
+    client_request_id: str | None = Field(default=None, min_length=1, max_length=256)
+    project_id: UUID
+    title: Title
+    harness: WorkHarnessId
+    model: str | None = Field(default=None, max_length=256)
+    model_options: dict[str, JsonValue] = Field(default_factory=dict)
+    run_status: WorkRunStatus = "idle"
+    bucket: WorkBucket = "default"
+    snoozed_until: datetime | None = None
+    origin_agent_key: AgentKey | None = None
+    origin_conversation_id: UUID | None = None
+    origin_run_id: UUID | None = None
+    origin_participant_id: UUID | None = None
+    harness_session_id: str | None = Field(default=None, max_length=512)
+    pending_requests: list[WorkPendingRequest] = Field(
+        default_factory=list, max_length=100
+    )
+    error: str | None = Field(default=None, max_length=10000)
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_sync_thread_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Title cannot be blank")
+        return stripped
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def aware_thread_timestamps(cls, value: datetime) -> datetime:
+        result = _require_aware(value, "Thread timestamp")
+        assert result is not None
+        return result
+
+    @field_validator("snoozed_until")
+    @classmethod
+    def aware_sync_snoozed_until(cls, value: datetime | None) -> datetime | None:
+        return _require_aware(value, "Snooze wakeup time")
+
+    @model_validator(mode="after")
+    def valid_sync_bucket_state(self) -> Self:
+        if self.bucket == "snoozed" and self.snoozed_until is None:
+            raise ValueError("Snoozed threads require snoozed_until")
+        if self.bucket != "snoozed" and self.snoozed_until is not None:
+            raise ValueError("Only snoozed threads may set snoozed_until")
+        return self
+
+
+class WorkSyncRunInput(Model):
+    id: UUID
+    thread_id: UUID
+    ordinal: int = Field(ge=1)
+    client_request_id: str | None = Field(default=None, min_length=1, max_length=256)
+    mode: Literal["send", "steer", "queue"] = "send"
+    prompt: str = Field(min_length=1, max_length=200000)
+    images: list[str] = Field(default_factory=list, max_length=16)
+    status: WorkRunStatus = "completed"
+    error: str | None = Field(default=None, max_length=10000)
+    final_message: str | None = Field(default=None, max_length=200000)
+    wakeup_delivered: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("images")
+    @classmethod
+    def valid_sync_images(cls, value: list[str]) -> list[str]:
+        return _validate_work_images(value)
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def aware_run_timestamps(cls, value: datetime) -> datetime:
+        result = _require_aware(value, "Run timestamp")
+        assert result is not None
+        return result
+
+
+class WorkSyncActivityInput(WorkActivityInput):
+    thread_id: UUID
+    position: int | None = Field(default=None, ge=0)
+
+
+class WorkSyncRequest(Model):
+    machine_id: UUID
+    projects: list[WorkSyncProjectInput] = Field(default_factory=list)
+    threads: list[WorkSyncThreadInput] = Field(default_factory=list)
+    runs: list[WorkSyncRunInput] = Field(default_factory=list)
+    activity: list[WorkSyncActivityInput] = Field(default_factory=list)
+    deleted_thread_ids: list[UUID] = Field(default_factory=list)
+    deleted_project_ids: list[UUID] = Field(default_factory=list)
+    settings: WorkSettings | None = None
+
+
+class WorkSyncResponse(Model):
+    project_id_map: dict[UUID, UUID] = Field(default_factory=dict)
+    thread_id_map: dict[UUID, UUID] = Field(default_factory=dict)
+    synced_project_ids: list[UUID] = Field(default_factory=list)
+    synced_thread_ids: list[UUID] = Field(default_factory=list)
+    synced_run_ids: list[UUID] = Field(default_factory=list)
+    synced_activity_count: int = 0
+    deleted_thread_ids: list[UUID] = Field(default_factory=list)
+    deleted_project_ids: list[UUID] = Field(default_factory=list)
+
+
+class WorkSyncSnapshot(Model):
+    machine: WorkMachine | None = None
+    projects: list[WorkProject] = Field(default_factory=list)
+    threads: list[WorkThread] = Field(default_factory=list)
+    runs: list[WorkRun] = Field(default_factory=list)
+    activity: list[WorkActivityItem] = Field(default_factory=list)
+    settings: WorkSettings = Field(default_factory=WorkSettings)
+    snapshot_at: datetime = Field(default_factory=utc_now)
+
+
+class WorkSyncImportRequest(Model):
+    snapshot: WorkSyncSnapshot
+    preserve_project_ids: list[UUID] = Field(default_factory=list)
+    preserve_thread_ids: list[UUID] = Field(default_factory=list)
+
+
 # ── Agent Routines, Routine Runs, and Heartbeat State ────────────────────────
 
 RecurringCadence = Literal["interval", "daily", "weekdays", "weekly", "monthly"]

@@ -171,6 +171,10 @@ from .models import (
     WorkRunUpdate,
     WorkSettings,
     WorkSettingsUpdate,
+    WorkSyncImportRequest,
+    WorkSyncRequest,
+    WorkSyncResponse,
+    WorkSyncSnapshot,
     WorkThread,
     WorkThreadInput,
     WorkThreadOrganize,
@@ -1532,6 +1536,23 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
     @router.put("/work/settings", response_model=WorkSettings)
     def update_work_settings(value: WorkSettingsUpdate):
         return repository.update_work_settings(value)
+
+    @router.get("/work/sync/snapshot", response_model=WorkSyncSnapshot)
+    def get_work_sync_snapshot(
+        machine_id: UUID,
+        include_activity: bool = True,
+    ):
+        return repository.get_work_sync_snapshot(
+            machine_id, include_activity=include_activity
+        )
+
+    @router.post("/work/sync", response_model=WorkSyncResponse)
+    def sync_work_machine(value: WorkSyncRequest):
+        return repository.sync_work_machine(value)
+
+    @router.post("/work/sync/import", response_model=WorkSyncSnapshot)
+    def import_work_sync_snapshot(value: WorkSyncImportRequest):
+        return repository.import_work_sync_snapshot(value)
 
     # ── Owner Authentication & Sessions ──────────────────────────────────────
 

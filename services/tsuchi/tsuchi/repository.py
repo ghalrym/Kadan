@@ -177,6 +177,11 @@ from .models import (
     WorkRunUpdate,
     WorkSettings,
     WorkSettingsUpdate,
+    WorkSyncActivityInput,
+    WorkSyncImportRequest,
+    WorkSyncRequest,
+    WorkSyncResponse,
+    WorkSyncSnapshot,
     WorkThread,
     WorkThreadInput,
     WorkThreadOrganize,
@@ -6851,6 +6856,715 @@ class Repository:
                 (now.isoformat(), updated.model_dump_json()),
             )
             return updated
+
+    def _read_work_sync_snapshot(
+        self,
+        db: sqlite3.Connection,
+        machine_id: UUID,
+        *,
+        include_activity: bool = True,
+    ) -> WorkSyncSnapshot:
+        now = utc_now()
+        machine_row = db.execute(
+            "SELECT * FROM work_machines WHERE id = ?", (str(machine_id),)
+        ).fetchone()
+        machine = (
+            self._read_work_machine(machine_row).with_effective_status(now)
+            if machine_row
+            else None
+        )
+        projects = [
+            self._work_item_with_machine(WorkProject, row, now)
+            for row in db.execute(
+                """SELECT p.data, m.display_name, m.status, m.last_seen_at
+                FROM work_projects AS p JOIN work_machines AS m ON m.id = p.machine_id
+                WHERE p.machine_id = ? ORDER BY p.updated_at DESC, p.id""",
+                (str(machine_id),),
+            )
+        ]
+        threads = [
+            self._work_item_with_machine(WorkThread, row, now)
+            for row in db.execute(
+                """SELECT t.data, m.display_name, m.status, m.last_seen_at
+                FROM work_threads AS t JOIN work_machines AS m ON m.id = t.machine_id
+                WHERE t.machine_id = ? ORDER BY t.updated_at DESC, t.id""",
+                (str(machine_id),),
+            )
+        ]
+        runs = [
+            WorkRun.model_validate_json(row[0])
+            for row in db.execute(
+                "SELECT data FROM work_runs WHERE machine_id = ? "
+                "ORDER BY thread_id, ordinal ASC, id",
+                (str(machine_id),),
+            )
+        ]
+        activity: list[WorkActivityItem] = []
+        if include_activity and threads:
+            activity = [
+                WorkActivityItem.model_validate_json(row[0])
+                for row in db.execute(
+                    """SELECT a.data
+                    FROM work_activity AS a
+                    JOIN work_threads AS t ON t.id = a.thread_id
+                    WHERE t.machine_id = ?
+                    ORDER BY a.thread_id, a.position ASC""",
+                    (str(machine_id),),
+                )
+            ]
+        settings_row = db.execute(
+            "SELECT data FROM work_settings WHERE id = 1"
+        ).fetchone()
+        settings = (
+            WorkSettings.model_validate_json(settings_row[0])
+            if settings_row
+            else WorkSettings()
+        )
+        return WorkSyncSnapshot(
+            machine=machine,
+            projects=projects,
+            threads=threads,
+            runs=runs,
+            activity=activity,
+            settings=settings,
+            snapshot_at=now,
+        )
+
+    def get_work_sync_snapshot(
+        self, machine_id: UUID, *, include_activity: bool = True
+    ) -> WorkSyncSnapshot:
+        with self.connect() as db:
+            return self._read_work_sync_snapshot(
+                db, machine_id, include_activity=include_activity
+            )
+
+    def sync_work_machine(self, value: WorkSyncRequest) -> WorkSyncResponse:
+        active_statuses = {"queued", "preparing", "running", "waiting"}
+        terminal_statuses = {"completed", "failed", "interrupted", "cancelled"}
+        with self.connect(write=True) as db:
+            self._work_machine(db, value.machine_id)
+            project_id_map: dict[UUID, UUID] = {}
+            synced_project_ids: list[UUID] = []
+
+            for proj in value.projects:
+                existing_row = db.execute(
+                    """SELECT p.data, m.display_name, m.status, m.last_seen_at
+                    FROM work_projects AS p JOIN work_machines AS m ON m.id = p.machine_id
+                    WHERE p.id = ?""",
+                    (str(proj.id),),
+                ).fetchone()
+                if existing_row is not None:
+                    existing = self._work_item_with_machine(
+                        WorkProject, existing_row, utc_now()
+                    )
+                    if existing.machine_id != value.machine_id:
+                        raise StorageError(
+                            "Work project belongs to another computer", 409
+                        )
+                    target_id = existing.id
+                    if proj.updated_at > existing.updated_at:
+                        path_conflict = (
+                            proj.root_path != existing.root_path
+                            and db.execute(
+                                "SELECT 1 FROM work_projects "
+                                "WHERE machine_id = ? AND root_path = ? AND id != ?",
+                                (
+                                    str(value.machine_id),
+                                    proj.root_path,
+                                    str(existing.id),
+                                ),
+                            ).fetchone()
+                        )
+                        updated = existing.model_copy(
+                            update={
+                                "title": proj.title,
+                                "root_path": (
+                                    existing.root_path
+                                    if path_conflict
+                                    else proj.root_path
+                                ),
+                                "version": existing.version + 1,
+                                "updated_at": proj.updated_at,
+                            }
+                        )
+                        db.execute(
+                            "UPDATE work_projects SET root_path = ?, updated_at = ?, data = ? WHERE id = ?",
+                            (
+                                updated.root_path,
+                                updated.updated_at.isoformat(),
+                                updated.model_dump_json(
+                                    exclude={"machine_name", "machine_online"}
+                                ),
+                                str(existing.id),
+                            ),
+                        )
+                else:
+                    by_path = db.execute(
+                        """SELECT p.data, m.display_name, m.status, m.last_seen_at
+                        FROM work_projects AS p JOIN work_machines AS m ON m.id = p.machine_id
+                        WHERE p.machine_id = ? AND p.root_path = ?""",
+                        (str(value.machine_id), proj.root_path),
+                    ).fetchone()
+                    if by_path is not None:
+                        existing = self._work_item_with_machine(
+                            WorkProject, by_path, utc_now()
+                        )
+                        target_id = existing.id
+                        if proj.updated_at > existing.updated_at:
+                            updated = existing.model_copy(
+                                update={
+                                    "title": proj.title,
+                                    "version": existing.version + 1,
+                                    "updated_at": proj.updated_at,
+                                }
+                            )
+                            db.execute(
+                                "UPDATE work_projects SET updated_at = ?, data = ? WHERE id = ?",
+                                (
+                                    updated.updated_at.isoformat(),
+                                    updated.model_dump_json(
+                                        exclude={"machine_name", "machine_online"}
+                                    ),
+                                    str(existing.id),
+                                ),
+                            )
+                    else:
+                        target_id = proj.id
+                        created = WorkProject(
+                            id=proj.id,
+                            machine_id=value.machine_id,
+                            title=proj.title,
+                            root_path=proj.root_path,
+                            version=1,
+                            created_at=proj.created_at,
+                            updated_at=proj.updated_at,
+                        )
+                        db.execute(
+                            "INSERT INTO work_projects (id, machine_id, root_path, updated_at, data) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (
+                                str(created.id),
+                                str(value.machine_id),
+                                created.root_path,
+                                created.updated_at.isoformat(),
+                                created.model_dump_json(
+                                    exclude={"machine_name", "machine_online"}
+                                ),
+                            ),
+                        )
+                project_id_map[proj.id] = target_id
+                if target_id not in synced_project_ids:
+                    synced_project_ids.append(target_id)
+
+            incoming_max_ordinal: dict[UUID, int] = {}
+            for run in value.runs:
+                prev_ord = incoming_max_ordinal.get(run.thread_id, 0)
+                if run.ordinal > prev_ord:
+                    incoming_max_ordinal[run.thread_id] = run.ordinal
+
+            thread_id_map: dict[UUID, UUID] = {}
+            synced_thread_ids: list[UUID] = []
+
+            for thread in value.threads:
+                resolved_project_id = project_id_map.get(
+                    thread.project_id, thread.project_id
+                )
+                project = self._work_project(db, resolved_project_id)
+                if project.machine_id != value.machine_id:
+                    raise StorageError("Work project belongs to another computer", 409)
+                existing_row = db.execute(
+                    """SELECT t.data, m.display_name, m.status, m.last_seen_at
+                    FROM work_threads AS t JOIN work_machines AS m ON m.id = t.machine_id
+                    WHERE t.id = ?""",
+                    (str(thread.id),),
+                ).fetchone()
+                if existing_row is None and thread.client_request_id:
+                    existing_row = db.execute(
+                        """SELECT t.data, m.display_name, m.status, m.last_seen_at
+                        FROM work_threads AS t JOIN work_machines AS m ON m.id = t.machine_id
+                        WHERE t.client_request_id = ?""",
+                        (thread.client_request_id,),
+                    ).fetchone()
+                if existing_row is not None:
+                    existing = self._work_item_with_machine(
+                        WorkThread, existing_row, utc_now()
+                    )
+                    if existing.machine_id != value.machine_id:
+                        raise StorageError(
+                            "Work thread belongs to another computer", 409
+                        )
+                    target_thread_id = existing.id
+                    existing_max_ord = int(
+                        db.execute(
+                            "SELECT COALESCE(MAX(ordinal), 0) FROM work_runs WHERE thread_id = ?",
+                            (str(existing.id),),
+                        ).fetchone()[0]
+                    )
+                    has_newer_run = (
+                        incoming_max_ordinal.get(thread.id, 0) > existing_max_ord
+                    )
+                    if thread.updated_at > existing.updated_at or has_newer_run:
+                        updated = existing.model_copy(
+                            update={
+                                "project_id": resolved_project_id,
+                                "title": thread.title,
+                                "harness": thread.harness,
+                                "model": thread.model,
+                                "model_options": thread.model_options,
+                                "run_status": thread.run_status,
+                                "bucket": thread.bucket,
+                                "snoozed_until": thread.snoozed_until,
+                                "harness_session_id": (
+                                    thread.harness_session_id
+                                    if thread.harness_session_id is not None
+                                    else existing.harness_session_id
+                                ),
+                                "pending_requests": thread.pending_requests,
+                                "error": thread.error,
+                                "version": existing.version + 1,
+                                "updated_at": max(
+                                    existing.updated_at, thread.updated_at
+                                ),
+                            }
+                        )
+                        self._save_work_thread(db, updated)
+                    elif (
+                        existing.harness_session_id is None
+                        and thread.harness_session_id is not None
+                    ):
+                        updated = existing.model_copy(
+                            update={
+                                "harness_session_id": thread.harness_session_id,
+                                "version": existing.version + 1,
+                            }
+                        )
+                        self._save_work_thread(db, updated)
+                else:
+                    target_thread_id = thread.id
+                    created = WorkThread(
+                        id=thread.id,
+                        client_request_id=thread.client_request_id,
+                        project_id=resolved_project_id,
+                        machine_id=value.machine_id,
+                        title=thread.title,
+                        harness=thread.harness,
+                        model=thread.model,
+                        model_options=thread.model_options,
+                        run_status=thread.run_status,
+                        bucket=thread.bucket,
+                        snoozed_until=thread.snoozed_until,
+                        origin_agent_key=thread.origin_agent_key,
+                        origin_conversation_id=thread.origin_conversation_id,
+                        origin_run_id=thread.origin_run_id,
+                        origin_participant_id=thread.origin_participant_id,
+                        harness_session_id=thread.harness_session_id,
+                        pending_requests=thread.pending_requests,
+                        error=thread.error,
+                        version=1,
+                        created_at=thread.created_at,
+                        updated_at=thread.updated_at,
+                    )
+                    self._save_work_thread(db, created)
+                thread_id_map[thread.id] = target_thread_id
+                if target_thread_id not in synced_thread_ids:
+                    synced_thread_ids.append(target_thread_id)
+
+            synced_run_ids: list[UUID] = []
+            sorted_runs = sorted(
+                value.runs,
+                key=lambda item: (str(item.thread_id), item.ordinal, item.created_at),
+            )
+            for run in sorted_runs:
+                resolved_thread_id = thread_id_map.get(run.thread_id, run.thread_id)
+                owner_thread = self._work_thread(db, resolved_thread_id)
+                if owner_thread.machine_id != value.machine_id:
+                    raise StorageError("Work thread belongs to another computer", 409)
+                existing_run_row = db.execute(
+                    "SELECT data FROM work_runs WHERE id = ?", (str(run.id),)
+                ).fetchone()
+                if existing_run_row is None and run.client_request_id:
+                    existing_run_row = db.execute(
+                        "SELECT data FROM work_runs WHERE client_request_id = ?",
+                        (run.client_request_id,),
+                    ).fetchone()
+                if existing_run_row is not None:
+                    existing_run = WorkRun.model_validate_json(existing_run_row[0])
+                    if (
+                        existing_run.machine_id != value.machine_id
+                        or existing_run.thread_id != resolved_thread_id
+                    ):
+                        raise StorageError(
+                            "Work run belongs to another thread or computer", 409
+                        )
+                    target_run_id = existing_run.id
+                    should_update = run.updated_at > existing_run.updated_at or (
+                        existing_run.status in active_statuses
+                        and run.status in terminal_statuses
+                    )
+                    if should_update:
+                        updated_run = existing_run.model_copy(
+                            update={
+                                "status": run.status,
+                                "owner_id": None,
+                                "lease_expires_at": None,
+                                "error": run.error,
+                                "final_message": run.final_message,
+                                "wakeup_delivered": (
+                                    existing_run.wakeup_delivered
+                                    or run.wakeup_delivered
+                                ),
+                                "version": existing_run.version + 1,
+                                "updated_at": max(
+                                    existing_run.updated_at, run.updated_at
+                                ),
+                            }
+                        )
+                        self._save_work_run(db, updated_run)
+                else:
+                    target_run_id = run.id
+                    ordinal_taken = db.execute(
+                        "SELECT 1 FROM work_runs WHERE thread_id = ? AND ordinal = ?",
+                        (str(resolved_thread_id), run.ordinal),
+                    ).fetchone()
+                    if ordinal_taken:
+                        max_ord = int(
+                            db.execute(
+                                "SELECT COALESCE(MAX(ordinal), 0) FROM work_runs WHERE thread_id = ?",
+                                (str(resolved_thread_id),),
+                            ).fetchone()[0]
+                        )
+                        ordinal = max_ord + 1
+                    else:
+                        ordinal = run.ordinal
+                    created_run = WorkRun(
+                        id=run.id,
+                        thread_id=resolved_thread_id,
+                        machine_id=value.machine_id,
+                        ordinal=ordinal,
+                        client_request_id=run.client_request_id,
+                        mode=run.mode,
+                        prompt=run.prompt,
+                        images=run.images,
+                        status=run.status,
+                        owner_id=None,
+                        lease_expires_at=None,
+                        error=run.error,
+                        final_message=run.final_message,
+                        wakeup_delivered=run.wakeup_delivered,
+                        version=1,
+                        created_at=run.created_at,
+                        updated_at=run.updated_at,
+                    )
+                    self._save_work_run(db, created_run)
+                if target_run_id not in synced_run_ids:
+                    synced_run_ids.append(target_run_id)
+
+            synced_activity_count = 0
+            activity_by_thread: dict[
+                UUID, list[tuple[int, int, WorkSyncActivityInput]]
+            ] = {}
+            for idx, item in enumerate(value.activity):
+                resolved_thread_id = thread_id_map.get(item.thread_id, item.thread_id)
+                order_key = item.position if item.position is not None else idx
+                activity_by_thread.setdefault(resolved_thread_id, []).append(
+                    (order_key, idx, item)
+                )
+            for resolved_thread_id, entries in activity_by_thread.items():
+                owner_thread = self._work_thread(db, resolved_thread_id)
+                if owner_thread.machine_id != value.machine_id:
+                    raise StorageError("Work thread belongs to another computer", 409)
+                max_pos_row = db.execute(
+                    "SELECT COALESCE(MAX(position), -1) FROM work_activity WHERE thread_id = ?",
+                    (str(resolved_thread_id),),
+                ).fetchone()
+                next_pos = int(max_pos_row[0]) + 1
+                entries.sort(key=lambda entry: (entry[0], entry[1]))
+                for _, _, item in entries:
+                    existing_act = db.execute(
+                        "SELECT data FROM work_activity WHERE id = ?", (item.id,)
+                    ).fetchone()
+                    if existing_act is not None:
+                        record = WorkActivityItem.model_validate_json(existing_act[0])
+                        if record.thread_id != resolved_thread_id:
+                            raise StorageError(
+                                "Activity item ID belongs to another Work thread", 409
+                            )
+                        if record.data.get("streaming") is True and (
+                            record.text != item.text or record.data != item.data
+                        ):
+                            updated_act = record.model_copy(
+                                update={"text": item.text, "data": item.data}
+                            )
+                            db.execute(
+                                "UPDATE work_activity SET data = ? WHERE id = ?",
+                                (updated_act.model_dump_json(), updated_act.id),
+                            )
+                            synced_activity_count += 1
+                        continue
+                    record = WorkActivityItem(
+                        id=item.id,
+                        run_id=item.run_id,
+                        kind=item.kind,
+                        text=item.text,
+                        data=item.data,
+                        created_at=item.created_at,
+                        thread_id=resolved_thread_id,
+                        position=next_pos,
+                    )
+                    next_pos += 1
+                    db.execute(
+                        "INSERT INTO work_activity (id, thread_id, position, run_id, created_at, data) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            record.id,
+                            str(resolved_thread_id),
+                            record.position,
+                            str(record.run_id) if record.run_id else None,
+                            record.created_at.isoformat(),
+                            record.model_dump_json(),
+                        ),
+                    )
+                    synced_activity_count += 1
+
+            protected_threads = set(synced_thread_ids)
+            protected_projects = set(synced_project_ids)
+            deleted_thread_ids: list[UUID] = []
+            for tid in value.deleted_thread_ids:
+                resolved_tid = thread_id_map.get(tid, tid)
+                if resolved_tid in protected_threads:
+                    continue
+                row = db.execute(
+                    "SELECT machine_id FROM work_threads WHERE id = ?",
+                    (str(resolved_tid),),
+                ).fetchone()
+                if row is None:
+                    continue
+                if UUID(row[0]) != value.machine_id:
+                    raise StorageError("Work thread belongs to another computer", 409)
+                self._purge_personal_dream_dataset_work_threads(db, [str(resolved_tid)])
+                db.execute(
+                    "DELETE FROM work_threads WHERE id = ? AND machine_id = ?",
+                    (str(resolved_tid), str(value.machine_id)),
+                )
+                deleted_thread_ids.append(resolved_tid)
+
+            deleted_project_ids: list[UUID] = []
+            for pid in value.deleted_project_ids:
+                resolved_pid = project_id_map.get(pid, pid)
+                if resolved_pid in protected_projects:
+                    continue
+                row = db.execute(
+                    "SELECT machine_id FROM work_projects WHERE id = ?",
+                    (str(resolved_pid),),
+                ).fetchone()
+                if row is None:
+                    continue
+                if UUID(row[0]) != value.machine_id:
+                    raise StorageError("Work project belongs to another computer", 409)
+                thread_ids = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT id FROM work_threads WHERE project_id = ?",
+                        (str(resolved_pid),),
+                    ).fetchall()
+                ]
+                if thread_ids:
+                    self._purge_personal_dream_dataset_work_threads(db, thread_ids)
+                db.execute(
+                    "DELETE FROM work_threads WHERE project_id = ?",
+                    (str(resolved_pid),),
+                )
+                db.execute(
+                    "DELETE FROM work_projects WHERE id = ? AND machine_id = ?",
+                    (str(resolved_pid), str(value.machine_id)),
+                )
+                deleted_project_ids.append(resolved_pid)
+
+            if value.settings is not None and value.settings.updated_at is not None:
+                settings_row = db.execute(
+                    "SELECT data FROM work_settings WHERE id = 1"
+                ).fetchone()
+                current_settings = (
+                    WorkSettings.model_validate_json(settings_row[0])
+                    if settings_row
+                    else WorkSettings()
+                )
+                if (
+                    current_settings.updated_at is None
+                    or value.settings.updated_at > current_settings.updated_at
+                ):
+                    db.execute(
+                        """INSERT INTO work_settings (id, updated_at, data)
+                        VALUES (1, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            updated_at = excluded.updated_at,
+                            data = excluded.data""",
+                        (
+                            value.settings.updated_at.isoformat(),
+                            value.settings.model_dump_json(),
+                        ),
+                    )
+
+            return WorkSyncResponse(
+                project_id_map=project_id_map,
+                thread_id_map=thread_id_map,
+                synced_project_ids=synced_project_ids,
+                synced_thread_ids=synced_thread_ids,
+                synced_run_ids=synced_run_ids,
+                synced_activity_count=synced_activity_count,
+                deleted_thread_ids=deleted_thread_ids,
+                deleted_project_ids=deleted_project_ids,
+            )
+
+    def import_work_sync_snapshot(
+        self, value: WorkSyncImportRequest
+    ) -> WorkSyncSnapshot:
+        snap = value.snapshot
+        preserve_projects = {str(pid) for pid in value.preserve_project_ids}
+        preserve_threads = {str(tid) for tid in value.preserve_thread_ids}
+        with self.connect(write=True) as db:
+            if snap.machine is not None:
+                self._save_work_machine(db, snap.machine)
+                machine_id: UUID | None = snap.machine.id
+            elif snap.projects:
+                machine_id = snap.projects[0].machine_id
+            else:
+                machine_id = None
+
+            if machine_id is not None:
+                snap_project_ids = {str(p.id) for p in snap.projects}
+                snap_thread_ids = {str(t.id) for t in snap.threads}
+
+                for proj in snap.projects:
+                    if str(proj.id) in preserve_projects:
+                        continue
+                    stale = db.execute(
+                        "SELECT id FROM work_projects "
+                        "WHERE machine_id = ? AND root_path = ? AND id != ?",
+                        (str(machine_id), proj.root_path, str(proj.id)),
+                    ).fetchone()
+                    if stale is not None and stale[0] in preserve_projects:
+                        continue
+                    stale_id = stale[0] if stale is not None else None
+                    if stale_id is not None:
+                        db.execute(
+                            "UPDATE work_projects SET root_path = ? WHERE id = ?",
+                            (f"__sync_remap__:{stale_id}", stale_id),
+                        )
+                    db.execute(
+                        """INSERT INTO work_projects (id, machine_id, root_path, updated_at, data)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            root_path = excluded.root_path,
+                            updated_at = excluded.updated_at,
+                            data = excluded.data""",
+                        (
+                            str(proj.id),
+                            str(proj.machine_id),
+                            proj.root_path,
+                            proj.updated_at.isoformat(),
+                            proj.model_dump_json(
+                                exclude={"machine_name", "machine_online"}
+                            ),
+                        ),
+                    )
+                    if stale_id is not None:
+                        db.execute(
+                            "UPDATE work_threads SET project_id = ?, "
+                            "data = json_set(data, '$.project_id', ?) WHERE project_id = ?",
+                            (str(proj.id), str(proj.id), stale_id),
+                        )
+                        db.execute(
+                            "DELETE FROM work_projects WHERE id = ?", (stale_id,)
+                        )
+
+                for thread in snap.threads:
+                    if str(thread.id) in preserve_threads:
+                        continue
+                    self._save_work_thread(db, thread)
+
+                for run in snap.runs:
+                    if str(run.thread_id) in preserve_threads:
+                        continue
+                    self._save_work_run(db, run)
+
+                for item in snap.activity:
+                    if str(item.thread_id) in preserve_threads:
+                        continue
+                    db.execute(
+                        """INSERT INTO work_activity (id, thread_id, position, run_id, created_at, data)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            position = excluded.position,
+                            run_id = excluded.run_id,
+                            data = excluded.data""",
+                        (
+                            item.id,
+                            str(item.thread_id),
+                            item.position,
+                            str(item.run_id) if item.run_id else None,
+                            item.created_at.isoformat(),
+                            item.model_dump_json(),
+                        ),
+                    )
+
+                # Prune mirrored threads/projects removed on the server unless preserved.
+                local_threads = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT id FROM work_threads WHERE machine_id = ?",
+                        (str(machine_id),),
+                    ).fetchall()
+                ]
+                for tid in local_threads:
+                    if tid not in snap_thread_ids and tid not in preserve_threads:
+                        db.execute("DELETE FROM work_threads WHERE id = ?", (tid,))
+
+                local_projects = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT id FROM work_projects WHERE machine_id = ?",
+                        (str(machine_id),),
+                    ).fetchall()
+                ]
+                for pid in local_projects:
+                    if pid in snap_project_ids or pid in preserve_projects:
+                        continue
+                    still_used = db.execute(
+                        "SELECT 1 FROM work_threads WHERE project_id = ? LIMIT 1",
+                        (pid,),
+                    ).fetchone()
+                    if not still_used:
+                        db.execute("DELETE FROM work_projects WHERE id = ?", (pid,))
+
+            if snap.settings.updated_at is not None:
+                settings_row = db.execute(
+                    "SELECT data FROM work_settings WHERE id = 1"
+                ).fetchone()
+                current_settings = (
+                    WorkSettings.model_validate_json(settings_row[0])
+                    if settings_row
+                    else WorkSettings()
+                )
+                if (
+                    current_settings.updated_at is None
+                    or snap.settings.updated_at >= current_settings.updated_at
+                ):
+                    db.execute(
+                        """INSERT INTO work_settings (id, updated_at, data)
+                        VALUES (1, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            updated_at = excluded.updated_at,
+                            data = excluded.data""",
+                        (
+                            snap.settings.updated_at.isoformat(),
+                            snap.settings.model_dump_json(),
+                        ),
+                    )
+
+            if machine_id is None:
+                return snap
+            return self._read_work_sync_snapshot(db, machine_id, include_activity=True)
 
     def get_user_profile(self) -> UserProfile:
         with self.connect() as db:
