@@ -16,6 +16,7 @@ import logging
 import os
 import platform
 import socket
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -40,9 +41,22 @@ from ..api.routes import work as work_routes
 from ..api.services import LocalServices
 from .client import LEGACY_HOST_MACHINE_ID
 from .filesystem import browse_directory, inspect_directory
+from .lifetime import SidecarLifetime
 from .runner import WorkRunner
 
 logger = logging.getLogger(__name__)
+
+
+_RECONNECT_FIELDS = (
+    "tsuchi_url",
+    "hikari_url",
+    "kadan_server_url",
+    "machine_id",
+    "machine_role",
+    "local_auth_token",
+    "session_cookie",
+    "device_token",
+)
 
 
 class UpstreamUpdateRequest(BaseModel):
@@ -253,7 +267,14 @@ def create_desktop_work_app(
     *,
     start_runner: bool = True,
     http_client: httpx.AsyncClient | None = None,
+    lifetime: SidecarLifetime | None = None,
+    request_exit: Callable[[], None] | None = None,
 ) -> FastAPI:
+    """Create the sidecar app.
+
+    With `lifetime`, the sidecar outlives the Kadan app for a bounded time and
+    calls `request_exit` when it should stop. Without it, the app owns the process.
+    """
     config = settings or Settings()
     if (
         config.machine_id is None
@@ -278,13 +299,34 @@ def create_desktop_work_app(
         app.state.work_presence = presence
         services.work.on_harness_change = presence.refresh.set
         presence.start()
+        watchdog = (
+            asyncio.create_task(watch_lifetime(app), name="kadan-work-lifetime")
+            if lifetime is not None
+            else None
+        )
         try:
             yield
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
+                await asyncio.gather(watchdog, return_exceptions=True)
             async with app.state.upstream_lock:
                 await app.state.work_presence.close()
             if owns_client:
                 await client.aclose()
+
+    async def watch_lifetime(app: FastAPI) -> None:
+        assert lifetime is not None
+        while True:
+            runner = app.state.work_presence.runner
+            leaving = lifetime.should_exit(runner.active_runs)
+            runner.accepting_runs = lifetime.accepting_runs
+            if leaving:
+                logger.info("Kadan Work is stopping (%s).", lifetime.state)
+                if request_exit is not None:
+                    request_exit()
+                return
+            await asyncio.sleep(lifetime.CHECK_SECONDS)
 
     app = FastAPI(title="Kadan Work", version="0.1.0", lifespan=lifespan)
 
@@ -304,7 +346,39 @@ def create_desktop_work_app(
             "tsuchi_url": services.settings.tsuchi_url,
             "hikari_url": services.settings.hikari_url,
             "auth_revoked": request.app.state.work_presence.auth_revoked,
+            "app_version": services.settings.app_version,
+            "instance_id": lifetime.instance_id if lifetime else None,
+            "lifetime": lifetime.state if lifetime else None,
+            "active_runs": request.app.state.work_presence.runner.active_runs,
         }
+
+    if lifetime is not None:
+
+        def lifetime_status(request: Request) -> dict:
+            runner = request.app.state.work_presence.runner
+            runner.accepting_runs = lifetime.accepting_runs
+            return {"lifetime": lifetime.state, "active_runs": runner.active_runs}
+
+        @app.post("/api/work/lifetime/lease")
+        async def renew_lease(request: Request):
+            lifetime.renew()
+            return lifetime_status(request)
+
+        @app.post("/api/work/lifetime/retire")
+        async def retire(request: Request):
+            lifetime.retire()
+            status = lifetime_status(request)
+            if lifetime.should_exit(status["active_runs"]) and request_exit is not None:
+                request_exit()
+            return status
+
+        @app.post("/api/work/lifetime/stop")
+        async def stop(request: Request):
+            lifetime.stop()
+            status = lifetime_status(request)
+            if request_exit is not None:
+                request_exit()
+            return status
 
     @app.put("/api/work/upstream")
     async def update_upstream(request: Request, body: UpstreamUpdateRequest):
@@ -340,14 +414,22 @@ def create_desktop_work_app(
                     "kadan_server_url": server_url,
                 }
             )
-            if updated != old:
+            if any(
+                getattr(updated, field) != getattr(old, field)
+                for field in _RECONNECT_FIELDS
+            ):
                 await previous.close()
                 services = LocalServices(services.client, updated)
                 presence = DesktopWorkPresence(services, start_runner=start_runner)
                 services.work.on_harness_change = presence.refresh.set
+                if lifetime is not None:
+                    presence.runner.accepting_runs = lifetime.accepting_runs
                 request.app.state.services = services
                 request.app.state.work_presence = presence
                 presence.start()
+            elif updated != old:
+                # Metadata updates (such as app_version) must not cancel active runs.
+                services.settings = updated
         return {
             "status": "ok",
             "tsuchi_url": tsuchi_url,
@@ -380,6 +462,12 @@ def main() -> None:
     parser.add_argument(
         "--device-token", default=os.environ.get("KADAN_WORK_DEVICE_TOKEN")
     )
+    parser.add_argument(
+        "--owner-lease",
+        action="store_true",
+        help="Stop when the Kadan app stops renewing its lease.",
+    )
+    parser.add_argument("--instance-id", default="")
     args = parser.parse_args()
 
     kwargs = {
@@ -393,8 +481,22 @@ def main() -> None:
         kwargs["hikari_url"] = hikari_url
         kwargs["kadan_server_url"] = tsuchi_url.removesuffix("/tsuchi") + "/kadan"
     settings = Settings(**kwargs)
-    app = create_desktop_work_app(settings, start_runner=True)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    server: uvicorn.Server | None = None
+
+    def request_exit() -> None:
+        if server is not None:
+            server.should_exit = True
+
+    app = create_desktop_work_app(
+        settings,
+        start_runner=True,
+        lifetime=SidecarLifetime(args.instance_id) if args.owner_lease else None,
+        request_exit=request_exit,
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
+    )
+    server.run()
 
 
 if __name__ == "__main__":
