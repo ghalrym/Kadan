@@ -669,7 +669,7 @@ const pickerHarnesses = [
 ];
 
 test("ModelPicker shows the provider rail, models, reasoning levels and keeps effort on selection", () => {
-  // State order: open, rail, query, highlight, favorites, indicatorTop, showAll
+  // State order: open, rail, query, highlight, favorites, indicatorTop
   const ModelPicker = loadModelPicker([true, "codex", "", 0, new Set(), 40, true]).default;
   const changes = [];
   const tree = ModelPicker({
@@ -2046,30 +2046,33 @@ test("runsOnLabel names the computer only when there is more than one", () => {
   assert.equal(work.runsOnLabel(twoMachines, local, "Work Laptop"), "On Desk PC");
 });
 
-test("ModelPicker opens to a short list naming the current choice, with everything else under More choices", () => {
-  // State order: open, rail, query, highlight, favorites, indicatorTop, showAll
-  const changes = [];
-  const tree = loadModelPicker([false, "codex", "", 0, new Set(["inkling::inkling-2-mini-iq4-nl"]), null, false]).default({
+test("ModelPicker opens straight to every choice, with no shorter list in between", () => {
+  // State order: open, rail, query, highlight, favorites, indicatorTop
+  const states = [false, "codex", "", 0, new Set(["inkling::inkling-2-mini-iq4-nl"]), null];
+  const props = {
     harnesses: pickerHarnesses,
     harnessId: "codex",
     modelId: "gpt-5.3-codex",
     options: { effort: "high" },
-    open: true,
-    onOpenChange() {},
-    onChange: (...args) => changes.push(args),
+    onChange() {},
     onOpenSettings() {},
-  });
+  };
+  const tree = loadModelPicker(states).default({ ...props, open: true, onOpenChange() {} });
   const nodes = elements(tree);
-  // The button naming the current model stays next to Send even when a menu can open the picker too.
   const trigger = nodes.find(n => n.props?.className?.startsWith?.("model-picker-trigger"));
   assert.equal(trigger.props["aria-label"], "AI model: GPT-5.3 Codex High");
   assert.equal(textOf(trigger), "GPT-5.3 CodexHigh");
-  assert.ok(textOf(nodes.find(n => n.props?.className === "model-picker-current")).includes("Using Codex · GPT-5.3 Codex · High"));
+  assert.equal(nodes.filter(n => n.props?.className?.startsWith?.("model-picker-rail-btn")).length, 4);
   const options = nodes.filter(n => n.props?.role === "option");
-  assert.deepEqual(options.map(n => textOf(n.props.children[1])), ["Inkling 2 Mini", "GPT-5.3 Codex", "o3"]);
-  assert.equal(nodes.filter(n => n.props?.className?.startsWith?.("model-picker-rail-btn")).length, 0);
-  assert.ok(!textOf(tree).includes("Thinking"));
-  assert.ok(nodes.some(n => n.type === "button" && textOf(n) === "Show all choices"));
-  options[1].props.onClick();
-  assert.equal(JSON.stringify(changes.at(-1)), JSON.stringify(["codex", "gpt-5.3-codex", { effort: "high" }]));
+  assert.deepEqual(options.map(n => textOf(n).replace(/Ctrl\+\d/, "")), ["GPT-5.3 Codex", "o3"]);
+  assert.ok(textOf(tree).includes("Thinking level"));
+  for (const gone of ["Show all choices", "Show fewer choices", "Using Codex"]) {
+    assert.ok(!textOf(tree).includes(gone), gone);
+  }
+
+  // One click on the button opens it.
+  const opened = [];
+  const closed = loadModelPicker(states).default({ ...props, open: false, onOpenChange: next => opened.push(next) });
+  elements(closed).find(n => n.props?.className?.startsWith?.("model-picker-trigger")).props.onClick();
+  assert.deepEqual(opened, [true]);
 });

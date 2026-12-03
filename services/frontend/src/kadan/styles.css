@@ -4116,54 +4116,6 @@ dialog.server-settings {
   top: calc(100% + 10px);
   transform-origin: top right;
 }
-.model-picker-pop.is-short {
-  width: min(360px, calc(100vw - 24px));
-}
-.model-picker-short {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px;
-}
-.model-picker-current {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 2px 4px 6px;
-  color: var(--muted);
-  font-size: 13px;
-}
-.model-picker-current span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.model-picker-short-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.model-picker-short-list .model-picker-item {
-  width: 100%;
-  text-align: left;
-}
-.model-picker-short-list .model-picker-item:hover,
-.model-picker-short-list .model-picker-item:focus-visible {
-  background: var(--hover);
-}
-.model-picker-more {
-  justify-content: flex-start;
-  min-height: 34px;
-  margin-top: 4px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  color: var(--accent);
-  font-size: 13px;
-}
-.model-picker-more:hover {
-  background: var(--hover);
-}
 .model-picker-body {
   display: flex;
   height: 346px;

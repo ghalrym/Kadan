@@ -36,9 +36,7 @@ The folder list below the message box groups saved folders by computer and shows
 
 ### Choosing an AI model
 
-The message box shows the AI model you're using, with its thinking level, next to **Send**. Click it to see a compact list naming your current selection (for example, "Using Codex · GPT-5.3 Codex · High"), along with your favorites, the current coding tool's models, and other ready coding tools.
-
-Choose **Show all choices** for the full picker (**Show fewer choices** switches back):
+The message box shows the AI model you're using, with its thinking level, next to **Send**. Click it to open the picker on the coding tool you're using, with your current model highlighted:
 
 - **Left column:** Coding tools, with **Favorites** at the top. Tools that aren't ready are dimmed; clicking one explains what it needs and offers **Open Coding tools**.
 - **Middle list:** Searchable models reported by each coding tool on the chosen computer (search spans all tools). Star any model to add it to **Favorites** (remembered per browser). You can pick the first nine with **Ctrl+1**–**Ctrl+9**, or navigate with arrow keys and **Enter**.
