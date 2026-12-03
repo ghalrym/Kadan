@@ -398,6 +398,58 @@ async def test_runner_claims_nothing_while_winding_down(services, machine):
 
 
 @pytest.mark.anyio
+async def test_finish_run_retries_transient_server_outage(
+    services, machine, monkeypatch
+):
+    from kadan.work import runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "FINISH_RETRY_DELAYS", (0.0, 0.0))
+    runner = WorkRunner(services, machine_id=machine.id)
+    run = WorkRun(
+        id=uuid4(),
+        thread_id=uuid4(),
+        machine_id=machine.id,
+        ordinal=1,
+        prompt="Finish work",
+        status="running",
+        owner_id=runner.owner_id,
+        version=2,
+        created_at=machine.created_at,
+        updated_at=machine.updated_at,
+        lease_expires_at=datetime.now(UTC) + timedelta(seconds=90),
+    )
+    completed = run.model_copy(
+        update={
+            "status": "completed",
+            "owner_id": None,
+            "lease_expires_at": None,
+            "final_message": "Done",
+            "version": 3,
+        }
+    )
+    active = runner_mod._ActiveExecution(run, run.thread_id)
+    services.json_request = AsyncMock(
+        side_effect=[
+            ServiceError("Host API restarting", 503),
+            run.model_dump(),
+            run.model_dump(),
+            completed.model_dump(),
+        ]
+    )
+
+    await runner._finish_run(active, None, "completed", "Done", None)
+    assert active.run.status == "completed"
+    assert services.json_request.await_count == 4
+
+    # Cancelled runs do not stall retrying on a dead server.
+    cancelled_active = runner_mod._ActiveExecution(run, run.thread_id)
+    cancelled_active.cancelled = True
+    services.json_request = AsyncMock(side_effect=ServiceError("Host API stopped", 503))
+    await runner._finish_run(cancelled_active, None, "cancelled", "", None)
+    assert services.json_request.await_count == 1
+
+
+@pytest.mark.anyio
 async def test_runner_claims_only_its_machine_with_atomic_claim(services, machine):
     runner = WorkRunner(services, machine_id=machine.id)
     foreign_run = WorkRun(

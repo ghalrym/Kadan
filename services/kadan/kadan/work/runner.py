@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 RECONCILE_SECONDS = 1.0
 LEASE_SECONDS = 90
 LEASE_HEARTBEAT_SECONDS = 30.0
+FINISH_RETRY_DELAYS = (1.0, 2.0, 3.0, 4.0, 5.0)
 PENDING_POLL_SECONDS = 0.5
 DELTA_FLUSH_CHARS = 240
 REASONING_FLUSH_CHARS = 120
@@ -970,19 +971,41 @@ class WorkRunner:
         final_text: str,
         error_msg: str | None,
     ) -> None:
-        run = active.run
-        if self.machine_id is not None:
+        # Retry transient 5xx/unreachable errors when a turn finishes naturally
+        # (for example while the local Host API is bouncing during an app restart),
+        # but do not stall cancellation/shutdown.
+        delays = () if active.cancelled else FINISH_RETRY_DELAYS
+        for attempt in range(len(delays) + 1):
             try:
-                latest_run = WorkRun.model_validate(
-                    await self.services.json_request(
-                        "Tsuchi", "GET", f"/api/work/runs/{run.id}"
-                    )
-                )
-            except ServiceError:
-                logger.warning(
-                    "Could not verify ownership before finishing Work run %s", run.id
+                await self._finish_run_once(
+                    active, thread, final_status, final_text, error_msg
                 )
                 return
+            except ServiceError as exc:
+                if exc.status < 500 or attempt >= len(delays):
+                    logger.warning(
+                        "Could not persist terminal state for Work run %s: %s",
+                        active.run.id,
+                        exc,
+                    )
+                    return
+                await asyncio.sleep(delays[attempt])
+
+    async def _finish_run_once(
+        self,
+        active: _ActiveExecution,
+        thread: WorkThread | None,
+        final_status: str,
+        final_text: str,
+        error_msg: str | None,
+    ) -> None:
+        run = active.run
+        if self.machine_id is not None:
+            latest_run = WorkRun.model_validate(
+                await self.services.json_request(
+                    "Tsuchi", "GET", f"/api/work/runs/{run.id}"
+                )
+            )
             if (
                 latest_run.owner_id != self.owner_id
                 and latest_run.status != "cancelled"
@@ -1004,37 +1027,36 @@ class WorkRunner:
                 },
             )
 
-        with suppress(ServiceError):
-            async with active.run_lock:
-                latest_run = WorkRun.model_validate(
-                    await self.services.json_request(
-                        "Tsuchi", "GET", f"/api/work/runs/{run.id}"
-                    )
+        async with active.run_lock:
+            latest_run = WorkRun.model_validate(
+                await self.services.json_request(
+                    "Tsuchi", "GET", f"/api/work/runs/{run.id}"
                 )
-                active.run = latest_run
-            if (
-                self.machine_id is not None
-                and latest_run.owner_id != self.owner_id
-                and latest_run.status != "cancelled"
-            ):
-                return
-            if latest_run.status in {"queued", "preparing", "running", "waiting"}:
-                await self._update_run(
-                    active,
-                    status=final_status,
-                    keep_lease=False,
-                    error=error_msg,
-                    final_message=final_text[:MAX_WAKEUP_SUMMARY_CHARS] or None,
-                    wakeup_delivered=(
-                        True if wakeup_delivered else latest_run.wakeup_delivered
-                    ),
-                )
-            elif wakeup_delivered and not latest_run.wakeup_delivered:
-                await self._update_run(
-                    active,
-                    status=latest_run.status,
-                    keep_lease=False,
-                    error=latest_run.error,
-                    final_message=latest_run.final_message,
-                    wakeup_delivered=True,
-                )
+            )
+            active.run = latest_run
+        if (
+            self.machine_id is not None
+            and latest_run.owner_id != self.owner_id
+            and latest_run.status != "cancelled"
+        ):
+            return
+        if latest_run.status in {"queued", "preparing", "running", "waiting"}:
+            await self._update_run(
+                active,
+                status=final_status,
+                keep_lease=False,
+                error=error_msg,
+                final_message=final_text[:MAX_WAKEUP_SUMMARY_CHARS] or None,
+                wakeup_delivered=(
+                    True if wakeup_delivered else latest_run.wakeup_delivered
+                ),
+            )
+        elif wakeup_delivered and not latest_run.wakeup_delivered:
+            await self._update_run(
+                active,
+                status=latest_run.status,
+                keep_lease=False,
+                error=latest_run.error,
+                final_message=latest_run.final_message,
+                wakeup_delivered=True,
+            )

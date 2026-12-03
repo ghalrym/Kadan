@@ -238,3 +238,65 @@ async def test_sidecar_asks_to_exit_when_the_app_stays_away(tmp_path, monkeypatc
             for _ in range(5):
                 await asyncio.sleep(0)
             assert exits == ["unowned"]
+
+
+@pytest.mark.anyio
+async def test_host_local_token_rotation_preserves_active_runner(tmp_path):
+    tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
+    machine_id = str(uuid4())
+    async with (
+        tsuchi_app.router.lifespan_context(tsuchi_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=tsuchi_app), base_url="http://tsuchi"
+        ) as tsuchi_client,
+    ):
+        desktop_app = create_desktop_work_app(
+            KadanSettings(
+                tsuchi_url="http://127.0.0.1:8000/tsuchi",
+                hikari_url="http://127.0.0.1:8000/hikari",
+                kadan_server_url="http://127.0.0.1:8000/kadan",
+                machine_id=machine_id,
+                machine_role="host",
+                local_auth_token="token-1",
+                app_version="1.2.3",
+            ),
+            start_runner=False,
+            http_client=tsuchi_client,
+        )
+        async with (
+            desktop_app.router.lifespan_context(desktop_app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=desktop_app),
+                base_url="http://desktop-work",
+            ) as api,
+        ):
+            runner = desktop_app.state.work_presence.runner
+
+            # Rotating the per-launch local token on the same Host server keeps the runner alive.
+            resp = await api.put(
+                "/api/work/upstream",
+                json={
+                    "active_host": "http://127.0.0.1:8000",
+                    "machine_id": machine_id,
+                    "machine_role": "host",
+                    "local_auth_token": "token-2",
+                    "app_version": "1.2.3",
+                },
+            )
+            assert resp.status_code == 200
+            assert desktop_app.state.work_presence.runner is runner
+            assert desktop_app.state.services.settings.local_auth_token == "token-2"
+
+            # Clearing local_auth_token (e.g. switching modes or disconnecting) still reconnects.
+            resp = await api.put(
+                "/api/work/upstream",
+                json={
+                    "active_host": "http://127.0.0.1:8000",
+                    "machine_id": machine_id,
+                    "machine_role": "host",
+                    "local_auth_token": None,
+                    "app_version": "1.2.3",
+                },
+            )
+            assert resp.status_code == 200
+            assert desktop_app.state.work_presence.runner is not runner

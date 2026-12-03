@@ -59,6 +59,21 @@ _RECONNECT_FIELDS = (
 )
 
 
+def _needs_reconnect(old: Settings, updated: Settings, *, auth_revoked: bool) -> bool:
+    for field in _RECONNECT_FIELDS:
+        old_value = getattr(old, field)
+        new_value = getattr(updated, field)
+        if old_value == new_value:
+            continue
+        if field == "local_auth_token" and not auth_revoked and old_value and new_value:
+            # Host mode rotates its per-launch local token on app restart.
+            # LocalServices.auth_headers reads settings dynamically, so rotating
+            # in place preserves active harness turns on the same Host server.
+            continue
+        return True
+    return False
+
+
 class UpstreamUpdateRequest(BaseModel):
     active_host: str
     session_cookie: str | None = None
@@ -414,10 +429,7 @@ def create_desktop_work_app(
                     "kadan_server_url": server_url,
                 }
             )
-            if any(
-                getattr(updated, field) != getattr(old, field)
-                for field in _RECONNECT_FIELDS
-            ):
+            if _needs_reconnect(old, updated, auth_revoked=previous.auth_revoked):
                 await previous.close()
                 services = LocalServices(services.client, updated)
                 presence = DesktopWorkPresence(services, start_runner=start_runner)
@@ -428,7 +440,8 @@ def create_desktop_work_app(
                 request.app.state.work_presence = presence
                 presence.start()
             elif updated != old:
-                # Metadata updates (such as app_version) must not cancel active runs.
+                # Metadata updates (app_version) and Host local_auth_token rotation
+                # must not cancel active runs.
                 services.settings = updated
         return {
             "status": "ok",

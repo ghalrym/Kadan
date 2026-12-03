@@ -35,6 +35,8 @@ Exiting goes through the normal shutdown path, so presence is marked offline and
 
 `GET /api/work/health` reports `instance_id`, `app_version`, `lifetime` and `active_runs`. Reading health does not renew the lease.
 
+In Host mode, `PUT /api/work/upstream` rotates `local_auth_token` (and metadata such as `app_version`) in place on the existing `LocalServices` so a Host app restart does not cancel active runs. If a turn finishes during a brief Host API restart, `WorkRunner._finish_run` retries transient 5xx/unreachable errors before giving up (cancelled turns do not retry so shutdown stays immediate).
+
 ## Scheduling and recovery
 
 The sidecar's `WorkRunner` claims runs for its own `machine_id` via Tsuchi's `POST /api/work/runs/claim`. Claiming is atomic and takes the eligible queued or lease-expired turn before any follow-up for that thread. The runner renews its lease during active and silent turns, runs the harness in `project.root_path`, and persists activity and pending requests.
