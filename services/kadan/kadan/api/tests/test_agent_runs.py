@@ -18,6 +18,7 @@ from kadan.api.config import ServiceError
 from kadan.api.pydantic_models.agent_runs import (
     AgentRun,
     ImageJob,
+    PluginJob,
     RunCall,
     RunEvent,
     RunMessage,
@@ -53,6 +54,13 @@ class Boundary:
             hikari_url="http://unused", agent_instruction_file=str(instruction_file)
         )
         self.images = SimpleNamespace(wakeup=asyncio.Event())
+        self.plugin_jobs = SimpleNamespace(wakeup=asyncio.Event())
+        self.enabled_builtin_plugin_slugs = {"images"}
+
+        async def _enabled_slugs():
+            return set(self.enabled_builtin_plugin_slugs)
+
+        self.builtin_plugins = SimpleNamespace(enabled_slugs=_enabled_slugs)
         user = Message(role="user", content="Hello")
         self.conversation = Resource(
             id=uuid4(),
@@ -217,6 +225,38 @@ class Boundary:
                     updated_at=datetime.now(UTC),
                 )
             return self.jobs[job_id].model_dump(mode="json")
+        if path == base + "/plugin-jobs" and method == "POST":
+            self.check_owned(body)
+            job_id = UUID(body["id"])
+            if job_id not in self.jobs:
+                self.jobs[job_id] = PluginJob(
+                    id=job_id,
+                    plugin_slug=body["plugin_slug"],
+                    job_kind=body["job_kind"],
+                    label=body["label"],
+                    agent_key="test",
+                    run_id=self.current.id,
+                    conversation_id=self.conversation.id,
+                    prompt=body["prompt"],
+                    input_payload=body.get("input_payload", {}),
+                    expects_asset=body.get("expects_asset", True),
+                    hide_tools_on_wake=body.get("hide_tools_on_wake", []),
+                    silent_on_cancel=body.get("silent_on_cancel", True),
+                    request_id=UUID(body["request_id"]),
+                    event_run_id=uuid5(job_id, "plugin-event"),
+                    version=1,
+                    created_at=datetime.now(UTC),
+                    updated_at=datetime.now(UTC),
+                )
+            return self.jobs[job_id].model_dump(mode="json")
+        if path.endswith("/plugin-jobs") and method == "GET":
+            return [
+                job.model_dump(mode="json")
+                for job in self.jobs.values()
+                if isinstance(job, PluginJob)
+            ]
+        if "/plugin-jobs/" in path and method == "GET":
+            return self.jobs[UUID(path.rsplit("/", 1)[1])].model_dump(mode="json")
         if path.endswith("/image-jobs") and method == "GET":
             return [job.model_dump(mode="json") for job in self.jobs.values()]
         if "/image-jobs/" in path and method == "GET":
@@ -344,11 +384,12 @@ def test_image_submission_returns_queued_job_without_waiting_or_delivery(boundar
     assert len(boundary.controller.inference.calls) == 1
     image = next(iter(boundary.jobs.values()))
     assert image.status == "queued"
-    assert boundary.images.wakeup.is_set()
+    assert boundary.plugin_jobs.wakeup.is_set()
     assert boundary.deliveries == []
     result = boundary.current.transcript[-1].data
     assert result == {
         "tool": "generate_image",
+        "plugin": "images",
         "job_id": str(image.id),
         "status": "queued",
         "delivered": False,
@@ -667,7 +708,7 @@ def test_crash_after_image_submission_replays_job_without_inference(boundary):
     async def crash_after_job(service, method, path, **kwargs):
         nonlocal interrupted
         result = await original(service, method, path, **kwargs)
-        if method == "POST" and path.endswith("/image-jobs") and not interrupted:
+        if method == "POST" and path.endswith("/plugin-jobs") and not interrupted:
             interrupted = True
             raise asyncio.CancelledError()
         return result
@@ -687,7 +728,7 @@ def test_crash_after_image_submission_replays_job_without_inference(boundary):
     asyncio.run(check())
     assert boundary.current.status == "completed"
     assert len(boundary.jobs) == 1
-    assert boundary.images.wakeup.is_set()
+    assert boundary.plugin_jobs.wakeup.is_set()
 
 
 def test_pending_images_do_not_change_an_ordinary_message(boundary):
@@ -1017,11 +1058,16 @@ def tool_result(boundary, index=-1):
 
 
 def test_every_conversation_tool_is_bound(boundary):
+    from kadan.runner.tools import BUILTIN_PLUGIN_TOOLS
+
     boundary.controller.inference = Commands(finish())
     asyncio.run(boundary.controller.process(boundary.current))
-    assert boundary.controller.inference.tools == [
-        [tool.name for tool in ALL_TOOLS if tool.name != "read_request_references"]
+    expected_with_images = [
+        tool.name
+        for tool in [*ALL_TOOLS, *BUILTIN_PLUGIN_TOOLS["images"]]
+        if tool.name != "read_request_references"
     ]
+    assert boundary.controller.inference.tools == [expected_with_images]
 
 
 def test_task_status_is_read_only_on_request_in_the_current_conversation(boundary):
@@ -2208,13 +2254,26 @@ def test_image_event_runs_exclude_generate_image_tool(boundary, status):
     event_run = boundary.current.model_copy(
         update={"trigger_job_id": job_id, "trigger_message_id": None}
     )
-    tool_names = {tool.name for tool in boundary.controller.bound_tools(event_run)}
+    tool_names = {
+        tool.name
+        for tool in boundary.controller.bound_tools(
+            event_run, enabled_builtin_plugins={"images"}
+        )
+    }
     assert "generate_image" not in tool_names
     assert "send_message" in tool_names
     normal_tool_names = {
-        tool.name for tool in boundary.controller.bound_tools(boundary.current)
+        tool.name
+        for tool in boundary.controller.bound_tools(
+            boundary.current, enabled_builtin_plugins={"images"}
+        )
     }
     assert "generate_image" in normal_tool_names
+    disabled_tool_names = {
+        tool.name for tool in boundary.controller.bound_tools(boundary.current)
+    }
+    assert "generate_image" not in disabled_tool_names
+    assert "read_task_status" not in disabled_tool_names
 
 
 def test_recent_run_errors_excludes_pre_compaction_event_run_errors(boundary):

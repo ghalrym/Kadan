@@ -7,13 +7,22 @@ import binascii
 import hashlib
 import hmac
 import json
+import secrets
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
 WEBHOOK_SECRET_PREFIX = "whsec_"
 MIN_SECRET_BYTES = 16
 MAX_WEBHOOK_PAYLOAD_BYTES = 128 * 1024  # Well under the 256 KiB MCP Events limit.
+WEBHOOK_TOLERANCE_SECONDS = 300
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def generate_whsec_secret(num_bytes: int = 32) -> str:
+    """Generate a random Standard Webhooks `whsec_...` signing secret."""
+    raw = secrets.token_bytes(max(MIN_SECRET_BYTES, num_bytes))
+    return WEBHOOK_SECRET_PREFIX + base64.b64encode(raw).decode("ascii")
 
 
 def decode_whsec_secret(signing_secret: str) -> bytes:
@@ -75,9 +84,44 @@ def sign_standard_webhook(
 ) -> str:
     """Compute a Standard Webhooks `v1,<base64>` HMAC-SHA256 signature."""
     key = decode_whsec_secret(signing_secret)
-    signed_content = f"{webhook_id}.{timestamp}.".encode("utf-8") + payload_bytes
+    signed_content = f"{webhook_id}.{timestamp}.".encode() + payload_bytes
     digest = hmac.new(key, signed_content, hashlib.sha256).digest()
     return "v1," + base64.b64encode(digest).decode("ascii")
+
+
+def verify_standard_webhook(
+    *,
+    signing_secret: str,
+    webhook_id: str,
+    timestamp_header: str,
+    signature_header: str,
+    payload_bytes: bytes,
+    now_timestamp: int | None = None,
+    tolerance_seconds: int = WEBHOOK_TOLERANCE_SECONDS,
+) -> int:
+    """Verify Standard Webhooks HMAC-SHA256 headers and replay window; returns timestamp."""
+    if not webhook_id or not webhook_id.strip():
+        raise ValueError("Missing webhook-id header.")
+    try:
+        timestamp = int(timestamp_header.strip())
+    except (AttributeError, ValueError) as error:
+        raise ValueError("Invalid webhook-timestamp header.") from error
+    current = int(time.time()) if now_timestamp is None else now_timestamp
+    if abs(current - timestamp) > tolerance_seconds:
+        raise ValueError("Webhook timestamp is outside the allowed replay window.")
+    expected = sign_standard_webhook(
+        signing_secret, webhook_id.strip(), timestamp, payload_bytes
+    )
+    candidates = [
+        token.strip()
+        for token in (signature_header or "").split()
+        if token.strip().startswith("v1,")
+    ]
+    if not candidates or not any(
+        hmac.compare_digest(candidate, expected) for candidate in candidates
+    ):
+        raise ValueError("Invalid webhook signature.")
+    return timestamp
 
 
 def build_webhook_headers(

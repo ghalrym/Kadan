@@ -5,12 +5,16 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
+from ..builtin_plugins import BuiltinPluginPatch, BuiltinPluginPublic
 from ..config import ServiceError
 from ..mcp_presets import T3_CODE_TOOL_GROUPS
+from ..owner_auth import PublicEndpointRateLimiter
 from ..pydantic_models.mcp import (
     McpConnectResponse,
+    McpEventSubscribeRequest,
+    McpEventSubscriptionPublic,
     McpOAuthCompleteRequest,
     McpServerCreate,
     McpServerPatch,
@@ -18,6 +22,11 @@ from ..pydantic_models.mcp import (
 )
 
 router = APIRouter(prefix="/api/mcp")
+_WEBHOOK_RATE_LIMITER = PublicEndpointRateLimiter(
+    per_client_limit=120,
+    global_limit=600,
+    window_seconds=60.0,
+)
 
 
 def _first_header_value(value: str | None) -> str | None:
@@ -46,15 +55,49 @@ def _callback_url(request: Request) -> str:
     return str(request.url_for("mcp_oauth_callback"))
 
 
+def _webhook_base_url(request: Request) -> str:
+    """Resolve the public or request-origin base URL for inbound MCP Events webhooks."""
+    path = request.scope.get("root_path", "") + "/api/mcp/events"
+    fwd_proto = _first_header_value(request.headers.get("x-forwarded-proto"))
+    fwd_host = _first_header_value(request.headers.get("x-forwarded-host"))
+    proto = fwd_proto or request.url.scheme
+    host = fwd_host or _first_header_value(request.headers.get("host"))
+    if host:
+        return f"{proto}://{host}{path}"
+    return str(request.base_url).rstrip("/") + path
+
+
 @router.get("/presets")
 async def mcp_presets() -> dict:
     return {"t3_code": {"tool_groups": T3_CODE_TOOL_GROUPS}}
 
 
+@router.get("/builtin", response_model=list[BuiltinPluginPublic])
+async def list_builtin_plugins(request: Request) -> list[BuiltinPluginPublic]:
+    return await request.app.state.services.builtin_plugins.list_plugins(
+        include_readiness=True
+    )
+
+
+@router.put("/builtin/{slug}", response_model=BuiltinPluginPublic)
+async def update_builtin_plugin(
+    request: Request, slug: str, payload: BuiltinPluginPatch
+) -> BuiltinPluginPublic:
+    return await request.app.state.services.builtin_plugins.update_plugin(slug, payload)
+
+
 @router.get("/servers", response_model=list[McpServerPublic])
 async def list_mcp_servers(request: Request) -> list[McpServerPublic]:
-    servers = await request.app.state.services.mcp.list_servers()
-    return [server.to_public() for server in servers]
+    mcp = request.app.state.services.mcp
+    servers = await mcp.list_servers()
+    subs_by_server: dict[UUID, list[McpEventSubscriptionPublic]] = {}
+    try:
+        subs = await mcp.list_event_subscriptions()
+    except ServiceError:
+        subs = []
+    for sub in subs:
+        subs_by_server.setdefault(sub.server_id, []).append(sub.to_public())
+    return [server.to_public(subs_by_server.get(server.id)) for server in servers]
 
 
 @router.post("/servers", response_model=McpServerPublic, status_code=201)
@@ -95,6 +138,64 @@ async def refresh_mcp_server(request: Request, server_id: UUID) -> McpServerPubl
 async def disconnect_mcp_server(request: Request, server_id: UUID) -> McpServerPublic:
     cleared = await request.app.state.services.mcp.disconnect(server_id)
     return cleared.to_public()
+
+
+@router.post(
+    "/servers/{server_id}/events/subscribe",
+    response_model=McpEventSubscriptionPublic,
+    status_code=201,
+)
+async def subscribe_mcp_event(
+    request: Request, server_id: UUID, payload: McpEventSubscribeRequest
+) -> McpEventSubscriptionPublic:
+    callback_base = _webhook_base_url(request)
+    # Prefer configured Tailscale Funnel public URL when available so remote HTTPS servers can reach Kadan.
+    remote_access = getattr(request.app.state.services, "remote_access", None)
+    if remote_access is not None and hasattr(remote_access, "get_settings"):
+        try:
+            ra = await remote_access.get_settings()
+            if getattr(ra, "public_url", None):
+                root = request.scope.get("root_path", "")
+                callback_base = f"{str(ra.public_url).rstrip('/')}{root}/api/mcp/events"
+        except ServiceError:
+            pass
+    sub = await request.app.state.services.mcp.subscribe_event(
+        server_id,
+        payload.event_name,
+        callback_base_url=callback_base,
+        filters=payload.filters,
+        ttl_seconds=payload.ttl_seconds,
+    )
+    return sub.to_public()
+
+
+@router.delete(
+    "/servers/{server_id}/events/{subscription_id}",
+    status_code=204,
+)
+async def unsubscribe_mcp_event(
+    request: Request, server_id: UUID, subscription_id: UUID
+) -> None:
+    await request.app.state.services.mcp.unsubscribe_event(server_id, subscription_id)
+
+
+@router.post("/events/{subscription_id}")
+async def receive_mcp_event_webhook(request: Request, subscription_id: UUID):
+    client_host = request.client.host if request.client else "unknown"
+    allowed, retry_after = _WEBHOOK_RATE_LIMITER.allow(
+        f"{client_host}:{subscription_id}"
+    )
+    if not allowed:
+        return JSONResponse(
+            {"detail": "Too many webhook requests."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    body_bytes = await request.body()
+    headers = {k: v for k, v in request.headers.items()}
+    return await request.app.state.services.mcp.handle_inbound_webhook(
+        subscription_id, headers, body_bytes
+    )
 
 
 @router.post("/oauth/complete", response_model=McpServerPublic)

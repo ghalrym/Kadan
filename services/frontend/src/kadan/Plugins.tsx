@@ -6,7 +6,10 @@ import PluginIcon from "./PluginIcon";
 import { isRetryable, retryable } from "./problem";
 import ProblemMessage from "./ProblemMessage";
 import { Button, EmptyState, Loading, Notice, StatusPill } from "./ui";
+import type { SettingsSectionId } from "./settings/sections";
 import {
+  builtinStatusLabel,
+  builtinStatusTone,
   connectProblem,
   mainAction,
   recommendedPinned,
@@ -18,20 +21,56 @@ import {
   toolCount,
   toolSummary,
   usesRecommended,
+  type BuiltinPlugin,
   type McpConnectResponse,
+  type McpEventSubscription,
   type McpServer,
 } from "./integrations";
 
 interface Props {
   agentName: string;
+  onOpenSettings?: (section: SettingsSectionId) => void;
 }
 
-/** What the plugin page has open: the catalog, an installed plugin, or a setup form. */
-type Selection = { name: "catalog" } | { name: "server"; id: string } | { name: "setup"; preset: "t3_code" | "custom" };
+/** What the plugin page has open: the catalog, an installed plugin, a built-in plugin, or a setup form. */
+type Selection =
+  | { name: "catalog" }
+  | { name: "server"; id: string }
+  | { name: "builtin"; slug: string }
+  | { name: "setup"; preset: "t3_code" | "custom" };
 
 const T3_DESCRIPTION = "Give T3 Code tasks, follow their progress, and answer its questions in chat.";
 const CUSTOM_DESCRIPTION = "Connect any app that gives you a link.";
 const LINK_PLACEHOLDER = "Paste the link the app gave you";
+const FALLBACK_BUILTIN_PLUGINS: BuiltinPlugin[] = [
+  {
+    slug: "images",
+    name: "Images",
+    description: "Let your agent create images in chat and routines. Images run in the background and wake your agent automatically when ready.",
+    model_requirement: "You must have the Images model downloaded in Settings › AI models to use this plugin.",
+    enabled: false,
+    supports_wake: true,
+    model_state: "unavailable",
+    model_download_state: null,
+    model_message: null,
+    tools: [
+      {
+        name: "generate_image",
+        description: "Start background image generation and wake the agent on completion.",
+        read_only: false,
+        idempotent: false,
+      },
+      {
+        name: "read_task_status",
+        description: "Check status of recorded background generation work in this conversation.",
+        read_only: true,
+        idempotent: true,
+      },
+    ],
+    version: null,
+    updated_at: null,
+  },
+];
 
 /** Close a popover on an outside click or Escape. */
 function useDismiss(open: boolean, ref: React.RefObject<HTMLElement | null>, close: () => void) {
@@ -86,9 +125,10 @@ function PluginMenu({ server, busy, showOpen, onRefresh, onSignOut, onRemove }: 
   );
 }
 
-export default function Plugins({ agentName }: Props) {
+export default function Plugins({ agentName, onOpenSettings }: Props) {
   const active = useRef(true);
   const [servers, setServers] = useState<McpServer[]>([]);
+  const [builtins, setBuiltins] = useState<BuiltinPlugin[]>(FALLBACK_BUILTIN_PLUGINS);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>("");
@@ -141,17 +181,25 @@ export default function Plugins({ agentName }: Props) {
 
   const t3Server = servers.find((s) => s.preset === "t3_code") ?? null;
   const selected = selection.name === "server" ? servers.find((s) => s.id === selection.id) ?? null : null;
+  const selectedBuiltin = selection.name === "builtin" ? builtins.find((b) => b.slug === selection.slug) ?? null : null;
 
   async function refresh() {
     setLoading(true);
     try {
-      const list = await api<McpServer[]>("/mcp/servers");
+      const [list, builtinList] = await Promise.all([
+        api<McpServer[]>("/mcp/servers"),
+        api<BuiltinPlugin[]>("/mcp/builtin").catch(() => FALLBACK_BUILTIN_PLUGINS),
+      ]);
       if (active.current) {
         setServers(list);
+        setBuiltins(builtinList.length > 0 ? builtinList : FALLBACK_BUILTIN_PLUGINS);
         setError("");
       }
     } catch (e) {
-      if (active.current) setError(e);
+      if (active.current) {
+        setBuiltins((prev) => (prev.length > 0 ? prev : FALLBACK_BUILTIN_PLUGINS));
+        setError(e);
+      }
     } finally {
       if (active.current) setLoading(false);
     }
@@ -332,6 +380,13 @@ export default function Plugins({ agentName }: Props) {
   const update = (server: McpServer, change: Record<string, unknown>) =>
     api<McpServer>(`/mcp/servers/${server.id}`, { expected_version: server.version, ...change }, "PUT");
 
+  const updateBuiltin = (plugin: BuiltinPlugin, enabled: boolean) =>
+    api<BuiltinPlugin>(
+      `/mcp/builtin/${encodeURIComponent(plugin.slug)}`,
+      { enabled, ...(plugin.version !== null ? { expected_version: plugin.version } : {}) },
+      "PUT",
+    );
+
   const messages = (
     <>
       <ProblemMessage error={error} onRetry={isRetryable(error) ? undefined : () => void refresh()} retrying={busy || loading} />
@@ -449,6 +504,91 @@ export default function Plugins({ agentName }: Props) {
     );
   }
 
+  if (selection.name === "builtin") {
+    if (!selectedBuiltin) {
+      return (
+        <section className="page plugins-page" aria-label="Plugin">
+          <div className="page-inner narrow">
+            {back}
+            {messages}
+            {loading ? <Loading>Loading plugin…</Loading> : <EmptyState>This plugin is unavailable.</EmptyState>}
+          </div>
+        </section>
+      );
+    }
+    const plugin = selectedBuiltin;
+    return (
+      <section className="page plugins-page" aria-labelledby="plugin-title">
+        <div className="page-inner narrow">
+          {back}
+          <header className="plugin-hero">
+            <PluginIcon preset="builtin" slug={plugin.slug} name={plugin.name} size={56} />
+            <div>
+              <h1 id="plugin-title">{plugin.name}</h1>
+              <p>{plugin.description}</p>
+              <StatusPill tone={builtinStatusTone(plugin)}>{builtinStatusLabel(plugin)}</StatusPill>
+            </div>
+          </header>
+          {messages}
+          {plugin.model_requirement && (
+            <Notice tone={plugin.model_state === "ready" ? "success" : "warning"}>
+              {plugin.model_requirement}
+              {plugin.model_state !== "ready" && plugin.model_message ? ` ${plugin.model_message}` : ""}
+            </Notice>
+          )}
+          <div className="plugin-actions">
+            <Button
+              variant={plugin.enabled ? undefined : "primary"}
+              disabled={busy}
+              onClick={() => void run(async () => {
+                await updateBuiltin(plugin, !plugin.enabled);
+                return plugin.enabled
+                  ? `${plugin.name} is off.`
+                  : `${plugin.name} is on for ${agentName}.`;
+              })}
+            >
+              {plugin.enabled ? "Turn off" : "Turn on"}
+            </Button>
+            {plugin.model_requirement && (
+              onOpenSettings ? (
+                <Button onClick={() => onOpenSettings("ai-models")}>Open AI models</Button>
+              ) : (
+                <a className="button" href="/server/models">
+                  Open AI models <ArrowUpRight size={14} />
+                </a>
+              )
+            )}
+          </div>
+          {plugin.supports_wake && (
+            <section className="plugin-section" aria-labelledby="plugin-wakes">
+              <h2 id="plugin-wakes">Background wakes</h2>
+              <p className="field-hint">
+                When {agentName} starts work with {plugin.name}, Kadan runs it in the background and wakes {agentName} automatically to deliver the result.
+              </p>
+            </section>
+          )}
+          <details className="plugin-section plugin-disclosure">
+            <summary>What it can do <span className="count">{toolCount(plugin.tools.length)}</span></summary>
+            <ul className="tool-list">
+              {plugin.tools.map((tool) => (
+                <li key={tool.name}><span>{toolSummary(tool)}</span></li>
+              ))}
+            </ul>
+          </details>
+          {plugin.tools.length > 0 && (
+            <details className="plugin-section plugin-disclosure plugin-details">
+              <summary>Details</summary>
+              <dl>
+                <dt>Tool IDs</dt>
+                <dd>{plugin.tools.map((tool) => <code key={tool.name}>{tool.name}</code>)}</dd>
+              </dl>
+            </details>
+          )}
+        </div>
+      </section>
+    );
+  }
+
   if (selection.name === "server") {
     if (!selected) {
       return (
@@ -551,6 +691,53 @@ export default function Plugins({ agentName }: Props) {
               </ul>
             </details>
           )}
+          {server.supports_events && (server.events?.length ?? 0) > 0 && (
+            <section className="plugin-section" aria-labelledby="event-wakes">
+              <h2 id="event-wakes">Background wakes</h2>
+              <p className="field-hint">
+                This plugin can push updates to Kadan so {agentName} wakes automatically when background tasks finish.
+              </p>
+              <div className="plugin-toggles">
+                {(server.events ?? []).map((ev) => {
+                  const activeSub = (server.event_subscriptions ?? []).find(
+                    (s) => s.event_name === ev.name && s.status === "active",
+                  );
+                  return (
+                    <label key={ev.name} className="switch-row">
+                      <span>
+                        <code>{ev.name}</code>
+                        {ev.description ? ` — ${ev.description}` : ""}
+                      </span>
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        checked={Boolean(activeSub)}
+                        disabled={busy || !server.enabled || server.status !== "connected"}
+                        onChange={(e) => void run(async () => {
+                          if (e.target.checked) {
+                            await api<McpEventSubscription>(
+                              `/mcp/servers/${server.id}/events/subscribe`,
+                              { event_name: ev.name },
+                              "POST",
+                            );
+                            return `Enabled background wakes for ${ev.name}.`;
+                          }
+                          if (activeSub) {
+                            await api<void>(
+                              `/mcp/servers/${server.id}/events/${activeSub.id}`,
+                              undefined,
+                              "DELETE",
+                            );
+                            return `Disabled background wakes for ${ev.name}.`;
+                          }
+                        })}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            </section>
+          )}
           {t3 && groups.length > 0 && (
             <details className="plugin-section plugin-disclosure">
               <summary>Advanced</summary>
@@ -595,6 +782,8 @@ export default function Plugins({ agentName }: Props) {
 
   const needle = query.trim().toLowerCase();
   const matches = (text: string) => !needle || text.toLowerCase().includes(needle);
+  const installedBuiltins = builtins.filter((plugin) => plugin.enabled && matches(`${plugin.name} ${plugin.description}`));
+  const availableBuiltins = builtins.filter((plugin) => !plugin.enabled && matches(`${plugin.name} ${plugin.description}`));
   const installed = servers.filter((server) => matches(`${server.name} ${server.url}`));
   const allCatalog = [
     ...(!t3Server ? [{ preset: "t3_code" as const, name: "T3 Code", description: T3_DESCRIPTION }] : []),
@@ -602,15 +791,17 @@ export default function Plugins({ agentName }: Props) {
   ];
   const catalogSize = allCatalog.length;
   const catalog = allCatalog.filter((entry) => matches(`${entry.name} ${entry.description}`));
+  const hasInstalled = installed.length > 0 || installedBuiltins.length > 0;
+  const hasAvailable = availableBuiltins.length > 0 || catalog.length > 0;
 
   return (
     <section className="page plugins-page" aria-labelledby="plugins-title">
       <div className="page-inner">
         <header className="page-head stacked">
           <h1 id="plugins-title">Plugins</h1>
-          <p>Connect apps so {agentName} can use them in text chats.</p>
+          <p>Turn on built-in capabilities or connect apps so {agentName} can use them in text chats.</p>
         </header>
-        {showSearch(servers.length + catalogSize, query) && (
+        {showSearch(servers.length + builtins.length + catalogSize, query) && (
           <label className="search-field plugin-search">
             <Search size={16} />
             <span className="sr-only">Search plugins</span>
@@ -618,11 +809,25 @@ export default function Plugins({ agentName }: Props) {
           </label>
         )}
         {messages}
-        {(installed.length > 0 || (loading && !servers.length)) && (
+        {(hasInstalled || (loading && !servers.length && !builtins.length)) && (
           <>
             <h2 className="page-section-title">Installed</h2>
-            {loading && !servers.length ? <Loading>Loading plugins…</Loading> : (
+            {loading && !servers.length && !builtins.length ? <Loading>Loading plugins…</Loading> : (
               <div className="plugin-grid">
+                {installedBuiltins.map((plugin) => (
+                  <button key={`builtin:${plugin.slug}`} className="plugin-card" onClick={() => open({ name: "builtin", slug: plugin.slug })}>
+                    <PluginIcon preset="builtin" slug={plugin.slug} name={plugin.name} />
+                    <span className="plugin-card-text">
+                      <strong>{plugin.name}</strong>
+                      <span>
+                        {plugin.model_state === "ready" || plugin.model_state === "not_applicable"
+                          ? plugin.description
+                          : (plugin.model_requirement || plugin.description)}
+                      </span>
+                    </span>
+                    <StatusPill tone={builtinStatusTone(plugin)}>{builtinStatusLabel(plugin)}</StatusPill>
+                  </button>
+                ))}
                 {installed.map((server) => (
                   <button key={server.id} className="plugin-card" onClick={() => open({ name: "server", id: server.id })}>
                     <PluginIcon preset={server.preset} name={server.name} />
@@ -638,8 +843,18 @@ export default function Plugins({ agentName }: Props) {
           </>
         )}
         <h2 className="page-section-title">Available</h2>
-        {catalog.length === 0 ? <EmptyState>No plugins match “{query}”.</EmptyState> : (
+        {!hasAvailable ? <EmptyState>No plugins match “{query}”.</EmptyState> : (
           <div className="plugin-grid">
+            {availableBuiltins.map((plugin) => (
+              <button key={`builtin:${plugin.slug}`} className="plugin-card" onClick={() => open({ name: "builtin", slug: plugin.slug })}>
+                <PluginIcon preset="builtin" slug={plugin.slug} name={plugin.name} />
+                <span className="plugin-card-text">
+                  <strong>{plugin.name}</strong>
+                  <span>{plugin.model_requirement || plugin.description}</span>
+                </span>
+                <span className="plugin-add" aria-hidden="true"><Plus size={16} /></span>
+              </button>
+            ))}
             {catalog.map((entry) => (
               <button key={entry.preset} className="plugin-card" onClick={() => open({ name: "setup", preset: entry.preset })}>
                 <PluginIcon preset={entry.preset} name={entry.name} />

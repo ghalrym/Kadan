@@ -194,6 +194,10 @@ class _MockHeartbeatTsuchi:
 
         if path == "/api/image-jobs" and method == "GET":
             return httpx.Response(200, json=list(self.active_image_jobs))
+        if path == "/api/plugin-jobs" and method == "GET":
+            return httpx.Response(
+                200, json=list(getattr(self, "active_plugin_jobs", []))
+            )
 
         if path == "/api/work/threads" and method == "GET":
             return httpx.Response(

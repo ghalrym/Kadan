@@ -18,6 +18,7 @@ The Combined API (`services/api/combined/owner_auth.py`) wraps all mounted servi
      - `/kadan/mcp/group-chat` (`GET`, `POST`, `DELETE`, `OPTIONS`).
      - `/kadan/api/group-chat/oauth/register` (`POST`), `/kadan/api/group-chat/oauth/token` (`POST`), `/kadan/api/group-chat/oauth/authorize` (`GET`, `POST`).
      - `/kadan/api/auth/login-form` (`POST` only, where `routes/auth.py` additionally enforces CSRF and restricts `next` strictly to `/kadan/api/group-chat/oauth/authorize`).
+     - `/kadan/api/mcp/events/{subscription_id}` (`POST` only, strict UUID segment; authenticated strictly via Standard Webhooks HMAC-SHA256 signature against the stored subscription signing secret).
    - All other HTTP routes (including `/`, `/server`, `/assets/*`, health probes, `/kadan/api/auth/login`, `/kadan/api/auth/work-device-token`, `/kadan/api/work/*`, `/kadan/api/agents*`, `/tsuchi/*`, `/hikari/*`) return HTTP `404` (`Cache-Control: no-store`), and all WebSocket upgrades (including `/hikari/v1/workers`) are closed with `4403`, even if an owner session cookie or local token is presented. External agents invoke Work tools through their authenticated Group Chat MCP connection.
    - Path normalization collapses repeated slashes (`//`) before prefix matching and rejects `..`, `\`, and NUL bytes with `400` (`4400` on WebSockets) to prevent traversal or double-slash bypasses.
 3. **Remote requests (Tailnet / LAN)** must present a valid opaque owner session token (`kdn_own_...`) via either the `kadan_session` cookie or `Authorization: Bearer kdn_own_...`.
@@ -26,7 +27,7 @@ The Combined API (`services/api/combined/owner_auth.py`) wraps all mounted servi
 4. **Exempt machine/discovery/public paths (non-Funnel remote traffic):**
    - Health probes: `/kadan/api/health`, `/tsuchi/api/health`, `/hikari/health`.
    - Owner auth entrypoints: `/kadan/api/auth/status`, `/kadan/api/auth/login`, `/kadan/api/auth/login-form`, `/kadan/api/auth/logout`.
-   - External MCP & OAuth endpoints (authenticated by their own OAuth/Bearer tokens): `/.well-known/oauth-*`, `/.well-known/openid-configuration`, `/kadan/.well-known/*`, `/kadan/api/group-chat/oauth/register`, `/kadan/api/group-chat/oauth/token`, and exact `/kadan/mcp/group-chat`.
+   - External MCP & OAuth endpoints (authenticated by their own OAuth/Bearer tokens or Standard Webhooks HMAC signatures): `/.well-known/oauth-*`, `/.well-known/openid-configuration`, `/kadan/.well-known/*`, `/kadan/api/group-chat/oauth/register`, `/kadan/api/group-chat/oauth/token`, exact `/kadan/mcp/group-chat`, and `/kadan/api/mcp/events/{subscription_id}`.
    - Hikari worker WebSocket: `/hikari/v1/workers` (authenticated by `HIKARI_WORKER_TOKEN` inside Hikari).
    - Static frontend shell (`/`, `/server`, `/assets/*`) so the sign-in screen can render; all user data lives behind protected API routes.
 5. **Group Chat OAuth consent (`/kadan/api/group-chat/oauth/authorize`):**

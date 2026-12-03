@@ -298,6 +298,8 @@ class HybridBoundary:
             return [run.model_dump(mode="json") for run in self.active_runs]
         if path == "/api/image-jobs" and method == "GET":
             return list(getattr(self, "active_image_jobs", []))
+        if path == "/api/plugin-jobs" and method == "GET":
+            return list(getattr(self, "active_plugin_jobs", []))
         if (
             path == f"/api/agents/alpha/resources/{self.conversation.id}/runs"
             and method == "GET"

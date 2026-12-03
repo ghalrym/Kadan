@@ -12,21 +12,34 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
-from uuid import UUID
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from uuid import UUID, uuid4, uuid5
 
 import httpx
 
 from .config import ServiceError
+from .group_chat_webhooks import (
+    MAX_WEBHOOK_PAYLOAD_BYTES,
+    generate_whsec_secret,
+    validate_webhook_callback_url,
+    verify_standard_webhook,
+)
 from .mcp_presets import default_pinned_tools, derive_app_url, derive_slug
 from .pydantic_models.mcp import (
     McpAuthState,
     McpConnectResponse,
+    McpEventInfo,
+    McpEventSubscriptionRecord,
     McpOAuthStateRecord,
     McpServerCreate,
     McpServerPatch,
     McpServerRecord,
     McpToolInfo,
+    PluginWatch,
+)
+from .pydantic_models.routines import (
+    ROUTINE_RUN_ORIGIN_CONVERSATION_ID,
+    serialize_routine_event_content,
 )
 
 if TYPE_CHECKING:
@@ -188,6 +201,70 @@ def _tool_from_mcp(raw: dict[str, Any]) -> McpToolInfo | None:
         idempotent=bool(annotations.get("idempotentHint", False)),
         accepts_client_request_id=accepts_client_req,
     )
+
+
+def _event_from_mcp(raw: dict[str, Any]) -> McpEventInfo | None:
+    name = raw.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    description = raw.get("description")
+    if not isinstance(description, str):
+        description = ""
+    input_schema = raw.get("inputSchema")
+    if not isinstance(input_schema, dict):
+        input_schema = {}
+    payload_schema = raw.get("payloadSchema")
+    if not isinstance(payload_schema, dict):
+        payload_schema = {}
+    raw_delivery = raw.get("delivery")
+    delivery = (
+        [str(item) for item in raw_delivery if isinstance(item, str) and item.strip()]
+        if isinstance(raw_delivery, list)
+        else ["webhook"]
+    )
+    if not delivery:
+        delivery = ["webhook"]
+    return McpEventInfo(
+        name=name.strip()[:200],
+        description=description[:4000],
+        input_schema=input_schema,
+        payload_schema=payload_schema,
+        delivery=delivery[:16],
+    )
+
+
+_TERMINAL_EVENT_STATUSES = frozenset(
+    {
+        "completed",
+        "succeeded",
+        "done",
+        "failed",
+        "error",
+        "cancelled",
+        "canceled",
+        "interrupted",
+    }
+)
+
+
+def _extract_event_ref(data: dict[str, Any]) -> str | None:
+    for key in (
+        "job_id",
+        "jobId",
+        "task_id",
+        "taskId",
+        "thread_id",
+        "threadId",
+        "request_id",
+        "requestId",
+        "run_id",
+        "runId",
+        "id",
+    ):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 class McpClient:
@@ -764,17 +841,19 @@ class McpClient:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
-    async def _rpc_session(
+    async def _rpc_session_with_init(
         self,
         server: McpServerRecord,
         method: str,
         params: dict[str, Any] | None = None,
         *,
         timeout: float = MCP_TIMEOUT_SECONDS,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         server = await self._maybe_refresh_token(server)
         try:
-            return await self._rpc_once(server, method, params, timeout=timeout)
+            return await self._rpc_once_with_init(
+                server, method, params, timeout=timeout
+            )
         except ServiceError as error:
             if (
                 error.code == "mcp_unauthorized"
@@ -783,10 +862,23 @@ class McpClient:
             ):
                 refreshed = await self._maybe_refresh_token(server, force=True)
                 if refreshed.auth_state.access_token != server.auth_state.access_token:
-                    return await self._rpc_once(
+                    return await self._rpc_once_with_init(
                         refreshed, method, params, timeout=timeout
                     )
             raise
+
+    async def _rpc_session(
+        self,
+        server: McpServerRecord,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = MCP_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        result, _ = await self._rpc_session_with_init(
+            server, method, params, timeout=timeout
+        )
+        return result
 
     async def _rpc_once(
         self,
@@ -796,6 +888,19 @@ class McpClient:
         *,
         timeout: float,
     ) -> dict[str, Any]:
+        result, _ = await self._rpc_once_with_init(
+            server, method, params, timeout=timeout
+        )
+        return result
+
+    async def _rpc_once_with_init(
+        self,
+        server: McpServerRecord,
+        method: str,
+        params: dict[str, Any] | None,
+        *,
+        timeout: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         url = transport_url(server.url)
         headers = self._auth_headers(server)
 
@@ -923,7 +1028,16 @@ class McpClient:
             )
             raise ServiceError(f"MCP tool error: {detail}", 502, "mcp_error")
         result = msg.get("result")
-        return result if isinstance(result, dict) else {"value": result}
+        init_caps = (
+            init_result.get("capabilities")
+            if isinstance(init_result, dict)
+            and isinstance(init_result.get("capabilities"), dict)
+            else {}
+        )
+        return (
+            result if isinstance(result, dict) else {"value": result},
+            init_caps,
+        )
 
     # ------------------------------------------------------------------
     # High-level MCP operations
@@ -932,7 +1046,9 @@ class McpClient:
     async def refresh_tools(self, server_id: UUID) -> McpServerRecord:
         server = await self.get_server(server_id)
         try:
-            result = await self._rpc_session(server, "tools/list", {})
+            result, init_caps = await self._rpc_session_with_init(
+                server, "tools/list", {}
+            )
         except ServiceError as error:
             failed = server.model_copy(
                 update={
@@ -953,6 +1069,24 @@ class McpClient:
                     parsed = _tool_from_mcp(entry)
                     if parsed is not None:
                         tools.append(parsed)
+
+        supports_events = isinstance(init_caps.get("events"), dict)
+        events: list[McpEventInfo] = []
+        if supports_events:
+            try:
+                ev_res = await self._rpc_session(server, "events/list", {})
+                raw_events = ev_res.get("events", [])
+                if isinstance(raw_events, list):
+                    for entry in raw_events:
+                        if isinstance(entry, dict):
+                            parsed_ev = _event_from_mcp(entry)
+                            if parsed_ev is not None:
+                                events.append(parsed_ev)
+            except ServiceError as error:
+                logger.warning(
+                    "Could not list MCP events for '%s': %s", server.name, error
+                )
+
         names = [tool.name for tool in tools]
         # Preserve existing pinned choices (filtering out removed tools); on first sync
         # apply the preset defaults.
@@ -968,9 +1102,446 @@ class McpClient:
                 "tools": tools,
                 "pinned_tools": pinned,
                 "tools_synced_at": datetime.now(UTC),
+                "supports_events": supports_events,
+                "events": events,
             }
         )
         return await self._save_server(updated)
+
+    # ------------------------------------------------------------------
+    # SEP-3415 MCP Events client subscriptions & inbound webhook delivery
+    # ------------------------------------------------------------------
+
+    async def list_event_subscriptions(
+        self,
+        *,
+        server_id: UUID | None = None,
+        status: str | None = None,
+    ) -> list[McpEventSubscriptionRecord]:
+        params: dict[str, str] = {}
+        if server_id is not None:
+            params["server_id"] = str(server_id)
+        if status is not None:
+            params["status"] = status
+        raw = await self.services.json_request(
+            "Tsuchi", "GET", "/api/mcp-event-subscriptions", params=params or None
+        )
+        return [McpEventSubscriptionRecord.model_validate(item) for item in raw]
+
+    async def get_event_subscription(
+        self, subscription_id: UUID
+    ) -> McpEventSubscriptionRecord:
+        raw = await self.services.json_request(
+            "Tsuchi", "GET", f"/api/mcp-event-subscriptions/{subscription_id}"
+        )
+        return McpEventSubscriptionRecord.model_validate(raw)
+
+    async def subscribe_event(
+        self,
+        server_id: UUID,
+        event_name: str,
+        *,
+        callback_base_url: str,
+        filters: dict[str, Any] | None = None,
+        ttl_seconds: int = 3600,
+    ) -> McpEventSubscriptionRecord:
+        server = await self.get_server(server_id)
+        if not server.enabled or server.status != "connected":
+            raise ServiceError(
+                f"Connect '{server.name}' before enabling background wakes.",
+                409,
+                "mcp_not_connected",
+            )
+        if not server.supports_events:
+            raise ServiceError(
+                f"'{server.name}' does not advertise MCP Events support.",
+                400,
+                "mcp_events_unsupported",
+            )
+        subscription_id = uuid4()
+        callback_url = validate_webhook_callback_url(
+            f"{callback_base_url.rstrip('/')}/{subscription_id}"
+        )
+        signing_secret = generate_whsec_secret()
+        now = datetime.now(UTC)
+        clamped_ttl = max(60, min(86400, int(ttl_seconds)))
+        expires_at = now + timedelta(seconds=clamped_ttl)
+        refresh_before = now + timedelta(seconds=max(30, int(clamped_ttl * 0.8)))
+
+        # Persist pending subscription first so SEP-3415 verification challenge can validate HMAC.
+        created_raw = await self.services.json_request(
+            "Tsuchi",
+            "POST",
+            "/api/mcp-event-subscriptions",
+            json={
+                "id": str(subscription_id),
+                "server_id": str(server.id),
+                "event_name": event_name,
+                "remote_subscription_id": None,
+                "callback_url": callback_url,
+                "signing_secret": signing_secret,
+                "filters": dict(filters or {}),
+                "expires_at": expires_at.isoformat(),
+                "refresh_before": refresh_before.isoformat(),
+                "last_cursor": None,
+            },
+        )
+        created = McpEventSubscriptionRecord.model_validate(created_raw)
+        try:
+            rpc_params: dict[str, Any] = {
+                "name": event_name,
+                "delivery": {
+                    "type": "webhook",
+                    "url": callback_url,
+                    "secret": signing_secret,
+                },
+                "ttlSeconds": clamped_ttl,
+            }
+            if filters:
+                rpc_params["arguments"] = dict(filters)
+            result = await self._rpc_session(server, "events/subscribe", rpc_params)
+        except ServiceError as error:
+            try:
+                await self.services.json_request(
+                    "Tsuchi",
+                    "DELETE",
+                    f"/api/mcp-event-subscriptions/{subscription_id}",
+                )
+            except ServiceError:
+                pass
+            raise ServiceError(
+                f"Could not subscribe to '{event_name}' on '{server.name}': {error}",
+                error.status,
+                "mcp_subscribe_failed",
+            ) from error
+
+        remote_id = (
+            result.get("id") or result.get("subscriptionId") or str(subscription_id)
+        )
+        parsed_refresh = refresh_before
+        raw_refresh = result.get("refreshBefore")
+        if isinstance(raw_refresh, str) and raw_refresh.strip():
+            try:
+                dt = datetime.fromisoformat(raw_refresh)
+                if dt.tzinfo is not None:
+                    parsed_refresh = dt.astimezone(UTC)
+            except ValueError:
+                pass
+        cursor = result.get("cursor")
+        updated_raw = await self.services.json_request(
+            "Tsuchi",
+            "PUT",
+            f"/api/mcp-event-subscriptions/{subscription_id}",
+            json={
+                "status": "active",
+                "remote_subscription_id": str(remote_id),
+                "expires_at": expires_at.isoformat(),
+                "refresh_before": parsed_refresh.isoformat(),
+                "last_cursor": str(cursor) if cursor is not None else None,
+                "last_error": None,
+                "set_last_error": True,
+                "expected_version": created.version,
+            },
+        )
+        return McpEventSubscriptionRecord.model_validate(updated_raw)
+
+    async def refresh_event_subscription(
+        self, subscription: McpEventSubscriptionRecord
+    ) -> McpEventSubscriptionRecord:
+        server = await self.get_server(subscription.server_id)
+        if not server.enabled or server.status != "connected":
+            return subscription
+        now = datetime.now(UTC)
+        ttl_seconds = 3600
+        expires_at = now + timedelta(seconds=ttl_seconds)
+        refresh_before = now + timedelta(seconds=int(ttl_seconds * 0.8))
+        rpc_params: dict[str, Any] = {
+            "name": subscription.event_name,
+            "delivery": {
+                "type": "webhook",
+                "url": subscription.callback_url,
+                "secret": subscription.signing_secret,
+            },
+            "ttlSeconds": ttl_seconds,
+        }
+        if subscription.filters:
+            rpc_params["arguments"] = dict(subscription.filters)
+        try:
+            result = await self._rpc_session(server, "events/subscribe", rpc_params)
+        except ServiceError as error:
+            updated_raw = await self.services.json_request(
+                "Tsuchi",
+                "PUT",
+                f"/api/mcp-event-subscriptions/{subscription.id}",
+                json={
+                    "status": "failed" if error.status in {401, 403, 404} else None,
+                    "last_error": str(error)[:1000],
+                    "set_last_error": True,
+                    "expected_version": subscription.version,
+                },
+            )
+            return McpEventSubscriptionRecord.model_validate(updated_raw)
+
+        remote_id = (
+            result.get("id")
+            or result.get("subscriptionId")
+            or subscription.remote_subscription_id
+        )
+        parsed_refresh = refresh_before
+        raw_refresh = result.get("refreshBefore")
+        if isinstance(raw_refresh, str) and raw_refresh.strip():
+            try:
+                dt = datetime.fromisoformat(raw_refresh)
+                if dt.tzinfo is not None:
+                    parsed_refresh = dt.astimezone(UTC)
+            except ValueError:
+                pass
+        cursor = result.get("cursor")
+        updated_raw = await self.services.json_request(
+            "Tsuchi",
+            "PUT",
+            f"/api/mcp-event-subscriptions/{subscription.id}",
+            json={
+                "status": "active",
+                "remote_subscription_id": str(remote_id)
+                if remote_id is not None
+                else None,
+                "expires_at": expires_at.isoformat(),
+                "refresh_before": parsed_refresh.isoformat(),
+                "last_cursor": str(cursor)
+                if cursor is not None
+                else subscription.last_cursor,
+                "last_error": None,
+                "set_last_error": True,
+                "expected_version": subscription.version,
+            },
+        )
+        return McpEventSubscriptionRecord.model_validate(updated_raw)
+
+    async def unsubscribe_event(self, server_id: UUID, subscription_id: UUID) -> None:
+        sub = await self.get_event_subscription(subscription_id)
+        if sub.server_id != server_id:
+            raise ServiceError("Subscription does not belong to this plugin.", 404)
+        server = await self.get_server(server_id)
+        if (
+            server.enabled
+            and server.status == "connected"
+            and sub.remote_subscription_id
+        ):
+            try:
+                await self._rpc_session(
+                    server,
+                    "events/unsubscribe",
+                    {"id": sub.remote_subscription_id},
+                )
+            except ServiceError as error:
+                logger.warning(
+                    "Best-effort events/unsubscribe failed for %s: %s",
+                    subscription_id,
+                    error,
+                )
+        await self.services.json_request(
+            "Tsuchi", "DELETE", f"/api/mcp-event-subscriptions/{subscription_id}"
+        )
+
+    async def handle_inbound_webhook(
+        self,
+        subscription_id: UUID,
+        headers: dict[str, str],
+        body_bytes: bytes,
+    ) -> dict[str, Any]:
+        if len(body_bytes) > MAX_WEBHOOK_PAYLOAD_BYTES:
+            raise ServiceError("Webhook payload too large.", 413, "payload_too_large")
+        try:
+            sub = await self.get_event_subscription(subscription_id)
+        except ServiceError as error:
+            if error.status == 404:
+                raise ServiceError(
+                    "Event subscription not found.", 404, "not_found"
+                ) from error
+            raise
+        if sub.status != "active" or sub.expires_at <= datetime.now(UTC):
+            raise ServiceError(
+                "Event subscription is not active.", 410, "subscription_inactive"
+            )
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        try:
+            payload = json.loads(body_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise ServiceError(
+                "Webhook body must be valid JSON.", 400, "invalid_json"
+            ) from error
+        if not isinstance(payload, dict):
+            raise ServiceError(
+                "Webhook body must be a JSON object.", 400, "invalid_json"
+            )
+
+        # SEP-3415 verification challenge may arrive signed or unsigned during handshake.
+        if payload.get("type") == "verification" and isinstance(
+            payload.get("challenge"), str
+        ):
+            if "webhook-signature" in lower_headers:
+                try:
+                    verify_standard_webhook(
+                        signing_secret=sub.signing_secret,
+                        webhook_id=lower_headers.get("webhook-id", ""),
+                        timestamp_header=lower_headers.get("webhook-timestamp", ""),
+                        signature_header=lower_headers.get("webhook-signature", ""),
+                        payload_bytes=body_bytes,
+                    )
+                except ValueError as error:
+                    raise ServiceError(str(error), 401, "invalid_signature") from error
+            return {"challenge": payload["challenge"]}
+
+        try:
+            verify_standard_webhook(
+                signing_secret=sub.signing_secret,
+                webhook_id=lower_headers.get("webhook-id", ""),
+                timestamp_header=lower_headers.get("webhook-timestamp", ""),
+                signature_header=lower_headers.get("webhook-signature", ""),
+                payload_bytes=body_bytes,
+            )
+        except ValueError as error:
+            raise ServiceError(str(error), 401, "invalid_signature") from error
+
+        event_id_raw = str(
+            payload.get("eventId") or lower_headers.get("webhook-id") or uuid4()
+        )
+        event_name = str(payload.get("name") or sub.event_name)
+        cursor = payload.get("cursor")
+        data = payload.get("data")
+        data_dict: dict[str, Any] = data if isinstance(data, dict) else {"value": data}
+
+        if cursor is not None:
+            try:
+                await self.services.json_request(
+                    "Tsuchi",
+                    "PUT",
+                    f"/api/mcp-event-subscriptions/{sub.id}",
+                    json={
+                        "last_cursor": str(cursor)[:512],
+                        "expected_version": sub.version,
+                    },
+                )
+            except ServiceError:
+                pass
+
+        raw_watches = await self.services.json_request(
+            "Tsuchi",
+            "GET",
+            "/api/plugin-watches",
+            params={"status": "watching", "server_id": str(sub.server_id)},
+        )
+        watches = [PluginWatch.model_validate(item) for item in raw_watches]
+        event_ref = _extract_event_ref(data_dict)
+        matched = [
+            w
+            for w in watches
+            if (w.subscription_id is None or w.subscription_id == sub.id)
+            and (w.event_name is None or w.event_name == event_name)
+            and (
+                event_ref is None
+                or w.external_ref == event_ref
+                or w.external_ref == "*"
+            )
+        ]
+
+        status_val = str(data_dict.get("status") or "").strip().lower()
+        is_terminal = status_val in _TERMINAL_EVENT_STATUSES
+        woken = 0
+        for watch in matched:
+            wake_id = uuid5(watch.id, f"mcp-event:{event_id_raw}")
+            wake_payload = {
+                "event_type": event_name,
+                "plugin_slug": watch.plugin_slug,
+                "server_id": str(watch.server_id),
+                "watch_id": str(watch.id),
+                "external_ref": watch.external_ref,
+                "event_id": event_id_raw,
+                "status": status_val or "event",
+                "data": data_dict,
+                "metadata": watch.metadata,
+            }
+            delivered = await self._queue_plugin_watch_event(
+                watch, event_id=wake_id, payload=wake_payload
+            )
+            next_status = (
+                "dropped"
+                if not delivered
+                else ("delivered" if is_terminal else "watching")
+            )
+            try:
+                await self.services.json_request(
+                    "Tsuchi",
+                    "PUT",
+                    f"/api/plugin-watches/{watch.id}",
+                    json={
+                        "status": next_status,
+                        "last_event_id": event_id_raw[:256],
+                        "cursor": str(cursor)[:512] if cursor is not None else None,
+                        "expected_version": watch.version,
+                    },
+                )
+            except ServiceError:
+                pass
+            if delivered:
+                woken += 1
+
+        return {"ok": True, "woken": woken}
+
+    async def _queue_plugin_watch_event(
+        self,
+        watch: PluginWatch,
+        *,
+        event_id: UUID,
+        payload: dict[str, Any],
+    ) -> bool:
+        if watch.origin_conversation_id == ROUTINE_RUN_ORIGIN_CONVERSATION_ID:
+            try:
+                await self.services.json_request(
+                    "Tsuchi",
+                    "POST",
+                    f"/api/agents/{watch.origin_agent_key}/routine-runs/"
+                    f"{watch.origin_run_id}/events",
+                    json={
+                        "id": str(event_id),
+                        "idempotency_key": f"plugin:{watch.id}:{event_id}",
+                        "kind": "plugin",
+                        "content": serialize_routine_event_content(payload),
+                        "data": payload,
+                    },
+                )
+                routine_runs = getattr(self.services, "routine_runs", None)
+                if routine_runs is not None and hasattr(routine_runs, "wakeup"):
+                    routine_runs.wakeup.set()
+                return True
+            except ServiceError as error:
+                if error.status in {404, 409}:
+                    return False
+                raise
+        try:
+            await self.services.json_request(
+                "Tsuchi",
+                "POST",
+                f"/api/agents/{watch.origin_agent_key}/resources/"
+                f"{watch.origin_conversation_id}/event-runs",
+                json={
+                    "id": str(event_id),
+                    "origin_run_id": str(watch.origin_run_id),
+                    "event": {
+                        "kind": "plugin",
+                        "content": json.dumps(payload, ensure_ascii=False),
+                    },
+                },
+            )
+            return True
+        except ServiceError as error:
+            if error.status == 404 or (
+                error.status == 409
+                and str(error) == "Restore this item from trash before editing it"
+            ):
+                return False
+            raise
 
     async def call_tool(
         self,

@@ -23,7 +23,7 @@ from kadan_tracing import traced
 from PIL import Image, UnidentifiedImageError
 
 from .config import StorageError
-from .models import Asset, ImageJob, Metadata, utc_now
+from .models import Asset, ImageJob, Metadata, PluginJob, utc_now
 from .repository import Repository
 
 RASTER_MEDIA_TYPES = {
@@ -142,6 +142,12 @@ class FileStorage:
                 return self.repository.get_image_job(key, job_id)
             return self.repository.fail_image_upload(key, job_id)
 
+    def resolve_plugin_upload(self, key: str, job_id: UUID) -> PluginJob:
+        with self._image_upload_lock(job_id, blocking=False) as acquired:
+            if not acquired:
+                return self.repository.get_plugin_job(key, job_id)
+            return self.repository.fail_plugin_upload(key, job_id)
+
     @traced("kadan.storage.upload")
     def upload(
         self,
@@ -151,21 +157,48 @@ class FileStorage:
         metadata: Metadata,
         asset_id: UUID | None = None,
         image_job_id: UUID | None = None,
+        plugin_job_id: UUID | None = None,
     ) -> Asset:
-        if image_job_id is None:
+        if image_job_id is not None and plugin_job_id is not None:
+            raise StorageError("Asset upload cannot reference two jobs", 409)
+        if image_job_id is None and plugin_job_id is None:
             return self._upload(key, source, filename, metadata, asset_id)
-        with self._image_upload_lock(image_job_id):
-            job = self.repository.get_image_job(key, image_job_id)
-            if job.upload_status not in {"pending", "completed"}:
-                raise StorageError("This image upload is closed", 409)
-            if asset_id != uuid5(job.id, "image"):
-                raise StorageError("Image uploads require their reserved artwork", 409)
+        if image_job_id is not None:
+            with self._image_upload_lock(image_job_id):
+                job = self.repository.get_image_job(key, image_job_id)
+                if job.upload_status not in {"pending", "completed"}:
+                    raise StorageError("This image upload is closed", 409)
+                if asset_id != uuid5(job.id, "image"):
+                    raise StorageError(
+                        "Image uploads require their reserved artwork", 409
+                    )
+                try:
+                    return self._upload(
+                        key, source, filename, metadata, asset_id, image_job_id
+                    )
+                except Exception:
+                    self.repository.fail_image_upload(key, image_job_id)
+                    raise
+        assert plugin_job_id is not None
+        with self._image_upload_lock(plugin_job_id):
+            plugin_job = self.repository.get_plugin_job(key, plugin_job_id)
+            if plugin_job.upload_status not in {"pending", "completed"}:
+                raise StorageError("This plugin upload is closed", 409)
+            if asset_id != uuid5(plugin_job.id, "asset"):
+                raise StorageError(
+                    "Plugin uploads require their reserved asset ID", 409
+                )
             try:
                 return self._upload(
-                    key, source, filename, metadata, asset_id, image_job_id
+                    key,
+                    source,
+                    filename,
+                    metadata,
+                    asset_id,
+                    plugin_job_id=plugin_job_id,
                 )
             except Exception:
-                self.repository.fail_image_upload(key, image_job_id)
+                self.repository.fail_plugin_upload(key, plugin_job_id)
                 raise
 
     def _upload(
@@ -176,6 +209,7 @@ class FileStorage:
         metadata: Metadata,
         asset_id: UUID | None = None,
         image_job_id: UUID | None = None,
+        plugin_job_id: UUID | None = None,
     ) -> Asset:
         self.repository.get_agent(key)
         asset_id = asset_id or uuid4()
@@ -234,7 +268,9 @@ class FileStorage:
             # Retain a published immutable blob if the database write fails. A
             # retry with the same ID/content can finish registration after a crash.
             if image_job_id is not None:
-                return self.repository.create_asset(asset, image_job_id)
+                return self.repository.create_asset(asset, image_job_id=image_job_id)
+            if plugin_job_id is not None:
+                return self.repository.create_asset(asset, plugin_job_id=plugin_job_id)
             return self.repository.create_asset(asset)
         finally:
             temporary.unlink(missing_ok=True)

@@ -50,6 +50,9 @@ from .models import (
     Asset,
     AssetMetadata,
     AssetUpdate,
+    BuiltinPluginSlug,
+    BuiltinPluginState,
+    BuiltinPluginStateInput,
     ChatResultInput,
     ConversationCompactionUpdate,
     ConversationMemoryStateUpdate,
@@ -86,6 +89,10 @@ from .models import (
     ImageJob,
     ImageJobState,
     MarkdownResource,
+    McpEventSubscription,
+    McpEventSubscriptionInput,
+    McpEventSubscriptionStatus,
+    McpEventSubscriptionUpdate,
     McpOAuthState,
     McpServer,
     McpServerInput,
@@ -107,6 +114,13 @@ from .models import (
     PetManifest,
     PetReferenceMode,
     PetState,
+    PluginJob,
+    PluginJobState,
+    PluginWatch,
+    PluginWatchInput,
+    PluginWatchMode,
+    PluginWatchStatus,
+    PluginWatchUpdate,
     RemoteAccessSettings,
     RemoteAccessSettingsUpdate,
     RequestReference,
@@ -248,6 +262,7 @@ class RunDelivery(Model):
     worker_id: UUID
     message: Message
     image_job_id: UUID | None = None
+    plugin_job_id: UUID | None = None
 
 
 class RunDraftUpdate(Model):
@@ -263,6 +278,25 @@ class ImageJobCreate(Model):
 
 
 class ImageJobUpdate(ImageJobState):
+    expected_version: int = Field(ge=1)
+    worker_id: UUID
+
+
+class PluginJobCreate(Model):
+    id: UUID
+    plugin_slug: BuiltinPluginSlug
+    job_kind: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=120)
+    prompt: str = Field(min_length=1, max_length=10000)
+    input_payload: dict[str, object] = Field(default_factory=dict)
+    expects_asset: bool = True
+    hide_tools_on_wake: list[str] = Field(default_factory=list, max_length=32)
+    silent_on_cancel: bool = True
+    request_id: UUID
+    worker_id: UUID
+
+
+class PluginJobUpdate(PluginJobState):
     expected_version: int = Field(ge=1)
     worker_id: UUID
 
@@ -527,7 +561,12 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
     @router.post("/agents/{key}/runs/{run_id}/messages", response_model=Resource)
     def deliver_run_message(key: AgentKey, run_id: UUID, value: RunDelivery):
         resource = repository.deliver_run_message(
-            key, run_id, value.worker_id, value.message, value.image_job_id
+            key,
+            run_id,
+            value.worker_id,
+            value.message,
+            value.image_job_id,
+            value.plugin_job_id,
         )
         clear_draft(key, run_id)
         return resource
@@ -584,6 +623,62 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
     )
     def resolve_image_upload(key: AgentKey, job_id: UUID):
         return files.resolve_image_upload(key, job_id)
+
+    @router.post(
+        "/agents/{key}/runs/{run_id}/plugin-jobs",
+        response_model=PluginJob,
+        status_code=201,
+    )
+    def create_plugin_job(key: AgentKey, run_id: UUID, value: PluginJobCreate):
+        return repository.create_plugin_job(
+            key,
+            run_id,
+            job_id=value.id,
+            plugin_slug=value.plugin_slug,
+            job_kind=value.job_kind,
+            label=value.label,
+            prompt=value.prompt,
+            input_payload=value.input_payload,
+            expects_asset=value.expects_asset,
+            hide_tools_on_wake=value.hide_tools_on_wake,
+            silent_on_cancel=value.silent_on_cancel,
+            request_id=value.request_id,
+            worker_id=value.worker_id,
+        )
+
+    @router.get("/plugin-jobs", response_model=list[PluginJob])
+    def active_plugin_jobs():
+        return repository.active_plugin_jobs()
+
+    @router.get(
+        "/agents/{key}/resources/{conversation_id}/plugin-jobs",
+        response_model=list[PluginJob],
+    )
+    def conversation_plugin_jobs(key: AgentKey, conversation_id: UUID):
+        return repository.conversation_plugin_jobs(key, conversation_id)
+
+    @router.get("/agents/{key}/plugin-jobs/{job_id}", response_model=PluginJob)
+    def get_plugin_job(key: AgentKey, job_id: UUID):
+        return repository.get_plugin_job(key, job_id)
+
+    @router.put("/agents/{key}/plugin-jobs/{job_id}", response_model=PluginJob)
+    def update_plugin_job(key: AgentKey, job_id: UUID, value: PluginJobUpdate):
+        state = PluginJobState.model_validate(
+            value.model_dump(exclude={"expected_version", "worker_id"})
+        )
+        return repository.update_plugin_job(
+            key, job_id, state, value.expected_version, value.worker_id
+        )
+
+    @router.post("/agents/{key}/plugin-jobs/{job_id}/cancel", response_model=PluginJob)
+    def cancel_plugin_job(key: AgentKey, job_id: UUID):
+        return repository.cancel_plugin_job(key, job_id)
+
+    @router.post(
+        "/agents/{key}/plugin-jobs/{job_id}/upload/resolve", response_model=PluginJob
+    )
+    def resolve_plugin_upload(key: AgentKey, job_id: UUID):
+        return files.resolve_plugin_upload(key, job_id)
 
     @router.get("/pet-jobs", response_model=list[PetJob])
     def active_pet_jobs():
@@ -819,6 +914,7 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         sources: Annotated[str, Form()] = "[]",
         asset_id: Annotated[UUID | None, Form()] = None,
         image_job_id: Annotated[UUID | None, Form()] = None,
+        plugin_job_id: Annotated[UUID | None, Form()] = None,
         folder_id: Annotated[UUID | None, Form()] = None,
     ):
         try:
@@ -833,7 +929,13 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
                 "Upload title, tags or sources are invalid", 422
             ) from error
         return files.upload(
-            key, file.file, file.filename, metadata, asset_id, image_job_id
+            key,
+            file.file,
+            file.filename,
+            metadata,
+            asset_id,
+            image_job_id,
+            plugin_job_id,
         )
 
     @router.get("/agents/{key}/assets/{asset_id}", response_model=Asset)
@@ -925,6 +1027,77 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
     @router.put("/t3-watches/{watch_id}", response_model=T3ThreadWatch)
     def update_t3_watch(watch_id: UUID, value: T3ThreadWatchUpdate):
         return repository.update_t3_watch(watch_id, value)
+
+    @router.get("/builtin-plugins", response_model=list[BuiltinPluginState])
+    def list_builtin_plugins():
+        return repository.list_builtin_plugins()
+
+    @router.get("/builtin-plugins/{slug}", response_model=BuiltinPluginState)
+    def get_builtin_plugin(slug: BuiltinPluginSlug):
+        return repository.get_builtin_plugin(slug)
+
+    @router.put("/builtin-plugins/{slug}", response_model=BuiltinPluginState)
+    def upsert_builtin_plugin(slug: BuiltinPluginSlug, value: BuiltinPluginStateInput):
+        return repository.upsert_builtin_plugin(slug, value)
+
+    @router.get("/mcp-event-subscriptions", response_model=list[McpEventSubscription])
+    def list_mcp_event_subscriptions(
+        server_id: UUID | None = None,
+        status: McpEventSubscriptionStatus | None = None,
+    ):
+        return repository.list_mcp_event_subscriptions(
+            server_id=server_id, status=status
+        )
+
+    @router.post(
+        "/mcp-event-subscriptions",
+        response_model=McpEventSubscription,
+        status_code=201,
+    )
+    def create_mcp_event_subscription(value: McpEventSubscriptionInput):
+        return repository.create_mcp_event_subscription(value)
+
+    @router.get(
+        "/mcp-event-subscriptions/{subscription_id}",
+        response_model=McpEventSubscription,
+    )
+    def get_mcp_event_subscription(subscription_id: UUID):
+        return repository.get_mcp_event_subscription(subscription_id)
+
+    @router.put(
+        "/mcp-event-subscriptions/{subscription_id}",
+        response_model=McpEventSubscription,
+    )
+    def update_mcp_event_subscription(
+        subscription_id: UUID, value: McpEventSubscriptionUpdate
+    ):
+        return repository.update_mcp_event_subscription(subscription_id, value)
+
+    @router.delete("/mcp-event-subscriptions/{subscription_id}", status_code=204)
+    def delete_mcp_event_subscription(subscription_id: UUID):
+        repository.delete_mcp_event_subscription(subscription_id)
+
+    @router.get("/plugin-watches", response_model=list[PluginWatch])
+    def list_plugin_watches(
+        status: PluginWatchStatus | None = None,
+        server_id: UUID | None = None,
+        mode: PluginWatchMode | None = None,
+        subscription_id: UUID | None = None,
+    ):
+        return repository.list_plugin_watches(
+            status=status,
+            server_id=server_id,
+            mode=mode,
+            subscription_id=subscription_id,
+        )
+
+    @router.post("/plugin-watches", response_model=PluginWatch, status_code=201)
+    def upsert_plugin_watch(value: PluginWatchInput):
+        return repository.upsert_plugin_watch(value)
+
+    @router.put("/plugin-watches/{watch_id}", response_model=PluginWatch)
+    def update_plugin_watch(watch_id: UUID, value: PluginWatchUpdate):
+        return repository.update_plugin_watch(watch_id, value)
 
     @router.get("/group-chat/rooms/default", response_model=GroupChatRoom)
     def default_group_chat_room():

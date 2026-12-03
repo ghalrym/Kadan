@@ -55,6 +55,8 @@ from .models import (
     AgentRunState,
     Asset,
     AssetMetadata,
+    BuiltinPluginState,
+    BuiltinPluginStateInput,
     ConversationCompactionUpdate,
     ConversationMemoryStateUpdate,
     ConversationTaskPage,
@@ -93,6 +95,10 @@ from .models import (
     ImageJobState,
     MarkdownContent,
     MarkdownResource,
+    McpEventSubscription,
+    McpEventSubscriptionInput,
+    McpEventSubscriptionStatus,
+    McpEventSubscriptionUpdate,
     McpOAuthState,
     McpServer,
     McpServerInput,
@@ -113,6 +119,13 @@ from .models import (
     PetReferenceMode,
     PetRejection,
     PetState,
+    PluginJob,
+    PluginJobState,
+    PluginWatch,
+    PluginWatchInput,
+    PluginWatchMode,
+    PluginWatchStatus,
+    PluginWatchUpdate,
     ReferenceSnapshot,
     RemoteAccessSettings,
     RemoteAccessSettingsUpdate,
@@ -308,6 +321,26 @@ class Repository:
                     status TEXT NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS image_jobs_status ON image_jobs(status);
+                CREATE TABLE IF NOT EXISTS builtin_plugins (
+                    slug TEXT PRIMARY KEY,
+                    updated_at TEXT NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS plugin_jobs (
+                    id TEXT PRIMARY KEY,
+                    plugin_slug TEXT NOT NULL,
+                    job_kind TEXT NOT NULL,
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    run_id TEXT NOT NULL REFERENCES agent_runs(id),
+                    conversation_id TEXT NOT NULL REFERENCES resources(id),
+                    request_id TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS plugin_jobs_status ON plugin_jobs(status);
+                CREATE INDEX IF NOT EXISTS plugin_jobs_conversation
+                    ON plugin_jobs(agent_key, conversation_id);
                 CREATE TABLE IF NOT EXISTS activity (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
                     agent_key TEXT NOT NULL REFERENCES agents(key), data TEXT NOT NULL
@@ -325,6 +358,16 @@ class Repository:
                     expires_at TEXT NOT NULL,
                     data TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
+                    id TEXT PRIMARY KEY,
+                    server_id TEXT NOT NULL,
+                    event_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS mcp_event_subscriptions_server
+                    ON mcp_event_subscriptions(server_id, status);
                 CREATE TABLE IF NOT EXISTS t3_thread_watches (
                     id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,
@@ -332,6 +375,17 @@ class Repository:
                     data TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS t3_thread_watches_status ON t3_thread_watches(status, updated_at);
+                CREATE TABLE IF NOT EXISTS plugin_watches (
+                    id TEXT PRIMARY KEY,
+                    server_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS plugin_watches_status
+                    ON plugin_watches(status, updated_at);
+                CREATE INDEX IF NOT EXISTS plugin_watches_server
+                    ON plugin_watches(server_id, status);
                 CREATE TABLE IF NOT EXISTS group_chat_rooms (
                     id TEXT PRIMARY KEY,
                     updated_at TEXT NOT NULL,
@@ -1172,13 +1226,17 @@ class Repository:
         worker_id: UUID,
         message: Message,
         image_job_id: UUID | None = None,
+        plugin_job_id: UUID | None = None,
     ) -> Resource:
         if message.role != "assistant":
             raise StorageError("The messaging tool delivers assistant messages", 409)
+        if image_job_id is not None and plugin_job_id is not None:
+            raise StorageError("Specify only one job to deliver with a message", 409)
         with self.connect(write=True) as db:
             run = self._run(db, key, run_id)
             conversation = self._conversation(db, key, run.conversation_id)
             job = None
+            plugin_job = None
             if image_job_id is not None:
                 job = self._image_job(db, key, image_job_id)
                 if (
@@ -1196,10 +1254,32 @@ class Repository:
                         )
                     }
                 )
+            elif plugin_job_id is not None:
+                plugin_job = self._plugin_job(db, key, plugin_job_id)
+                if (
+                    plugin_job.conversation_id != run.conversation_id
+                    or plugin_job.status != "completed"
+                    or plugin_job.asset_id is None
+                ):
+                    raise StorageError(
+                        "Only completed plugin assets from this conversation can be delivered",
+                        409,
+                    )
+                message = message.model_copy(
+                    update={
+                        "attachment_ids": list(
+                            dict.fromkeys(
+                                [*message.attachment_ids, plugin_job.asset_id]
+                            )
+                        )
+                    }
+                )
             if message.id in run.delivered_message_ids:
                 return self._append_run_message(db, key, conversation, message)
             self._owned_run(db, run, worker_id)
             if job is not None and job.delivered_message_id is not None:
+                return conversation
+            if plugin_job is not None and plugin_job.delivered_message_id is not None:
                 return conversation
             conversation = self._append_run_message(db, key, conversation, message)
             now = utc_now()
@@ -1223,6 +1303,17 @@ class Repository:
                         update={
                             "delivered_message_id": message.id,
                             "version": job.version + 1,
+                            "updated_at": now,
+                        }
+                    ),
+                )
+            if plugin_job is not None:
+                self._save_plugin_job(
+                    db,
+                    plugin_job.model_copy(
+                        update={
+                            "delivered_message_id": message.id,
+                            "version": plugin_job.version + 1,
                             "updated_at": now,
                         }
                     ),
@@ -1436,6 +1527,290 @@ class Repository:
                 self._image_event(db, updated)
             return updated
 
+    @staticmethod
+    def _plugin_job(db: sqlite3.Connection, key: str, job_id: UUID) -> PluginJob:
+        row = db.execute(
+            "SELECT data FROM plugin_jobs WHERE agent_key = ? AND id = ?",
+            (key, str(job_id)),
+        ).fetchone()
+        if row is None:
+            raise StorageError("Plugin job not found in this namespace", 404)
+        return PluginJob.model_validate_json(row[0])
+
+    @staticmethod
+    def _save_plugin_job(db: sqlite3.Connection, job: PluginJob) -> None:
+        db.execute(
+            """INSERT INTO plugin_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                updated_at = excluded.updated_at,
+                data = excluded.data""",
+            (
+                str(job.id),
+                job.plugin_slug,
+                job.job_kind,
+                job.agent_key,
+                str(job.run_id),
+                str(job.conversation_id),
+                str(job.request_id),
+                job.status,
+                job.updated_at.isoformat(),
+                job.model_dump_json(),
+            ),
+        )
+
+    @traced("kadan.storage.plugin_job_event")
+    def _plugin_job_event(self, db: sqlite3.Connection, job: PluginJob) -> None:
+        origin = self._run(db, job.agent_key, job.run_id)
+        if db.execute(
+            "SELECT 1 FROM agent_runs WHERE id = ?", (str(job.event_run_id),)
+        ).fetchone():
+            raise StorageError("The plugin event run ID is already in use", 409)
+        payload = {
+            "event_type": "job_settled",
+            "plugin_slug": job.plugin_slug,
+            "job_kind": job.job_kind,
+            "label": job.label,
+            "job_id": str(job.id),
+            "status": job.status,
+            "prompt": job.prompt,
+            "asset_id": str(job.asset_id) if job.asset_id is not None else None,
+            "result_metadata": job.result_metadata,
+            "error": job.error,
+            "delivered": job.delivered_message_id is not None,
+            "hide_tools": list(job.hide_tools_on_wake),
+            "silent_on_cancel": job.silent_on_cancel,
+        }
+        now = utc_now()
+        self._save_run(
+            db,
+            AgentRun(
+                id=job.event_run_id,
+                trace_parent=carrier().get("traceparent") or job.trace_parent,
+                agent_key=job.agent_key,
+                conversation_id=job.conversation_id,
+                trigger_event=RunEvent(
+                    kind="plugin",
+                    content=json.dumps(payload, ensure_ascii=False),
+                ),
+                persona_id=origin.persona_id,
+                references=origin.references,
+                version=1,
+                created_at=now,
+                updated_at=now,
+            ),
+        )
+
+    @traced("kadan.storage.create_plugin_job")
+    def create_plugin_job(
+        self,
+        key: str,
+        run_id: UUID,
+        *,
+        job_id: UUID,
+        plugin_slug: str,
+        job_kind: str,
+        label: str,
+        prompt: str,
+        input_payload: dict | None,
+        expects_asset: bool,
+        hide_tools_on_wake: list[str],
+        silent_on_cancel: bool,
+        request_id: UUID,
+        worker_id: UUID,
+    ) -> PluginJob:
+        if not prompt.strip():
+            raise StorageError(f"Describe the {label} to create", 409)
+        normalized_input = dict(input_payload or {})
+        with self.connect(write=True) as db:
+            run = self._run(db, key, run_id)
+            row = db.execute(
+                "SELECT data FROM plugin_jobs WHERE id = ?", (str(job_id),)
+            ).fetchone()
+            if row is not None:
+                current = PluginJob.model_validate_json(row[0])
+                if (
+                    current.agent_key == key
+                    and current.run_id == run_id
+                    and current.plugin_slug == plugin_slug
+                    and current.job_kind == job_kind
+                    and current.prompt == prompt
+                    and current.request_id == request_id
+                ):
+                    return current
+                raise StorageError("This plugin job ID is already in use", 409)
+            self._owned_run(db, run, worker_id)
+            self._conversation(db, key, run.conversation_id)
+            if db.execute(
+                "SELECT 1 FROM plugin_jobs WHERE request_id = ?", (str(request_id),)
+            ).fetchone():
+                raise StorageError("This inference request ID is already in use", 409)
+            now = utc_now()
+            job = PluginJob(
+                id=job_id,
+                trace_parent=carrier().get("traceparent"),
+                plugin_slug=plugin_slug,
+                job_kind=job_kind,
+                label=label,
+                agent_key=key,
+                run_id=run_id,
+                conversation_id=run.conversation_id,
+                prompt=prompt,
+                input_payload=normalized_input,
+                expects_asset=expects_asset,
+                hide_tools_on_wake=list(hide_tools_on_wake),
+                silent_on_cancel=silent_on_cancel,
+                request_id=request_id,
+                event_run_id=uuid5(job_id, "plugin-event"),
+                version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            self._save_plugin_job(db, job)
+            return job
+
+    def get_plugin_job(self, key: str, job_id: UUID) -> PluginJob:
+        with self.connect() as db:
+            return self._plugin_job(db, key, job_id)
+
+    def active_plugin_jobs(self) -> list[PluginJob]:
+        with self.connect() as db:
+            return [
+                PluginJob.model_validate_json(row[0])
+                for row in db.execute(
+                    "SELECT data FROM plugin_jobs WHERE status IN ('queued', 'running', 'cancelling') ORDER BY updated_at, id"
+                )
+            ]
+
+    def conversation_plugin_jobs(
+        self, key: str, conversation_id: UUID
+    ) -> list[PluginJob]:
+        with self.connect() as db:
+            self._conversation(db, key, conversation_id)
+            return [
+                PluginJob.model_validate_json(row[0])
+                for row in db.execute(
+                    "SELECT data FROM plugin_jobs WHERE agent_key = ? AND conversation_id = ? ORDER BY updated_at, id",
+                    (key, str(conversation_id)),
+                )
+            ]
+
+    @traced("kadan.storage.update_plugin_job")
+    def update_plugin_job(
+        self,
+        key: str,
+        job_id: UUID,
+        value: PluginJobState,
+        expected_version: int,
+        worker_id: UUID,
+    ) -> PluginJob:
+        with self.connect(write=True) as db:
+            current = self._plugin_job(db, key, job_id)
+            terminal = {"completed", "failed", "cancelled"}
+            if current.status in terminal:
+                state = PluginJobState.model_validate(
+                    current.model_dump(include=set(PluginJobState.model_fields))
+                )
+                if state == value:
+                    return current
+                raise StorageError("Completed plugin job state is immutable", 409)
+            self._check_version(current, expected_version)
+            now = utc_now()
+            claiming = current.status == "queued" or current.lease_expires_at <= now
+            if claiming:
+                target = "cancelling" if current.status == "cancelling" else "running"
+                if value.status != target:
+                    raise StorageError("Claim the plugin job before updating it", 409)
+            elif current.owner_id != worker_id:
+                raise StorageError("Plugin job lease is not owned by this worker", 409)
+            elif value.status not in (
+                {"cancelling", "cancelled", "failed"}
+                if current.status == "cancelling"
+                else {"running", "completed", "failed", "cancelled"}
+            ):
+                raise StorageError("Invalid plugin job state transition", 409)
+            if value.status in {"running", "cancelling"}:
+                if value.owner_id != worker_id:
+                    raise StorageError("A worker must own its plugin job lease", 409)
+                if not now < value.lease_expires_at <= now + timedelta(minutes=5):
+                    raise StorageError(
+                        "Plugin job lease must expire within five minutes", 409
+                    )
+            if value.upload_status != current.upload_status and not (
+                current.upload_status == "not_started"
+                and value.upload_status == "pending"
+                and current.status == value.status == "running"
+                and not claiming
+            ):
+                raise StorageError("Only storage can settle a plugin upload", 409)
+            if value.status == "completed":
+                if current.expects_asset:
+                    if value.asset_id != uuid5(job_id, "asset"):
+                        raise StorageError("Plugin asset identity cannot change", 409)
+                    asset = self._asset(db, key, value.asset_id)
+                    if asset.deleted_at is not None:
+                        raise StorageError(
+                            "Completed plugin jobs require an active saved asset",
+                            409,
+                        )
+                    if current.job_kind == "image" and not asset.is_image:
+                        raise StorageError(
+                            "Completed image jobs require an active image asset",
+                            409,
+                        )
+                elif value.asset_id is not None:
+                    asset = self._asset(db, key, value.asset_id)
+                    if asset.deleted_at is not None:
+                        raise StorageError(
+                            "Completed plugin jobs require an active saved asset", 409
+                        )
+            updated = PluginJob.model_validate(
+                {
+                    **current.model_dump(),
+                    **value.model_dump(),
+                    "version": current.version + 1,
+                    "updated_at": now,
+                }
+            )
+            self._save_plugin_job(db, updated)
+            if updated.status in terminal:
+                self._plugin_job_event(db, updated)
+            return updated
+
+    def fail_plugin_upload(self, key: str, job_id: UUID) -> PluginJob:
+        with self.connect(write=True) as db:
+            job = self._plugin_job(db, key, job_id)
+            if job.upload_status != "pending":
+                return job
+            updated = job.model_copy(
+                update={
+                    "upload_status": "failed",
+                    "version": job.version + 1,
+                    "updated_at": utc_now(),
+                }
+            )
+            self._save_plugin_job(db, updated)
+            return updated
+
+    def cancel_plugin_job(self, key: str, job_id: UUID) -> PluginJob:
+        with self.connect(write=True) as db:
+            current = self._plugin_job(db, key, job_id)
+            if current.status in {"completed", "failed", "cancelled", "cancelling"}:
+                return current
+            updated = current.model_copy(
+                update={
+                    "status": "cancelled"
+                    if current.status == "queued"
+                    else "cancelling",
+                    "version": current.version + 1,
+                    "updated_at": utc_now(),
+                }
+            )
+            self._save_plugin_job(db, updated)
+            if updated.status == "cancelled":
+                self._plugin_job_event(db, updated)
+            return updated
+
     def conversation_task_status(
         self, key: str, conversation_id: UUID, offset: int
     ) -> ConversationTaskPage:
@@ -1444,10 +1819,18 @@ class Repository:
             self._conversation(db, key, conversation_id)
             rows = db.execute(
                 """
-                SELECT id, 'image' AS kind, status, updated_at,
-                       substr(json_extract(data, '$.prompt'), 1, 500) AS request_excerpt,
-                       substr(json_extract(data, '$.error'), 1, 1000) AS outcome_excerpt
-                FROM image_jobs WHERE agent_key = :key AND conversation_id = :conversation
+                SELECT id, kind, status, updated_at, request_excerpt, outcome_excerpt
+                FROM (
+                    SELECT id, job_kind AS kind, status, updated_at,
+                           substr(json_extract(data, '$.prompt'), 1, 500) AS request_excerpt,
+                           substr(json_extract(data, '$.error'), 1, 1000) AS outcome_excerpt
+                    FROM plugin_jobs WHERE agent_key = :key AND conversation_id = :conversation
+                    UNION ALL
+                    SELECT id, 'image' AS kind, status, updated_at,
+                           substr(json_extract(data, '$.prompt'), 1, 500) AS request_excerpt,
+                           substr(json_extract(data, '$.error'), 1, 1000) AS outcome_excerpt
+                    FROM image_jobs WHERE agent_key = :key AND conversation_id = :conversation
+                )
                 ORDER BY updated_at DESC, id DESC
                 LIMIT :limit OFFSET :offset
                 """,
@@ -1588,6 +1971,7 @@ class Repository:
                 (key,),
             )
             db.execute("DELETE FROM image_jobs WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM plugin_jobs WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agent_runs WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agent_routine_runs WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agent_routines WHERE agent_key = ?", (key,))
@@ -1603,6 +1987,10 @@ class Repository:
             db.execute("DELETE FROM pet_jobs WHERE agent_key = ?", (key,))
             db.execute(
                 "DELETE FROM t3_thread_watches WHERE json_extract(data, '$.origin_agent_key') = ?",
+                (key,),
+            )
+            db.execute(
+                "DELETE FROM plugin_watches WHERE json_extract(data, '$.origin_agent_key') = ?",
                 (key,),
             )
             db.execute("DELETE FROM runner_assignments WHERE agent_key = ?", (key,))
@@ -2827,15 +3215,35 @@ class Repository:
             ),
         )
 
-    def create_asset(self, asset: Asset, image_job_id: UUID | None = None) -> Asset:
+    def create_asset(
+        self,
+        asset: Asset,
+        image_job_id: UUID | None = None,
+        plugin_job_id: UUID | None = None,
+    ) -> Asset:
+        if image_job_id is not None and plugin_job_id is not None:
+            raise StorageError("Asset upload cannot reference two jobs", 409)
         with self.connect(write=True) as db:
             self._agent(db, asset.agent_key)
             job = None
+            plugin_job = None
             if image_job_id is not None:
                 job = self._image_job(db, asset.agent_key, image_job_id)
                 if job.upload_status not in {"pending", "completed"}:
                     raise StorageError("This image upload is closed", 409)
                 if asset.id != uuid5(job.id, "image") or not asset.is_image:
+                    raise StorageError(
+                        "Image uploads require their reserved artwork", 409
+                    )
+            elif plugin_job_id is not None:
+                plugin_job = self._plugin_job(db, asset.agent_key, plugin_job_id)
+                if plugin_job.upload_status not in {"pending", "completed"}:
+                    raise StorageError("This plugin upload is closed", 409)
+                if asset.id != uuid5(plugin_job.id, "asset"):
+                    raise StorageError(
+                        "Plugin uploads require their reserved asset ID", 409
+                    )
+                if plugin_job.job_kind == "image" and not asset.is_image:
                     raise StorageError(
                         "Image uploads require their reserved artwork", 409
                     )
@@ -2867,6 +3275,10 @@ class Repository:
                     raise StorageError(
                         "Completed image artwork cannot be recreated", 409
                     )
+                if plugin_job is not None and plugin_job.upload_status == "completed":
+                    raise StorageError(
+                        "Completed plugin asset cannot be recreated", 409
+                    )
                 self._require_folder(db, asset.agent_key, asset.folder_id)
                 self._save_asset(db, asset)
                 self._activity(
@@ -2879,6 +3291,17 @@ class Repository:
                         update={
                             "upload_status": "completed",
                             "version": job.version + 1,
+                            "updated_at": utc_now(),
+                        }
+                    ),
+                )
+            if plugin_job is not None and plugin_job.upload_status == "pending":
+                self._save_plugin_job(
+                    db,
+                    plugin_job.model_copy(
+                        update={
+                            "upload_status": "completed",
+                            "version": plugin_job.version + 1,
                             "updated_at": utc_now(),
                         }
                     ),
@@ -3199,6 +3622,13 @@ class Repository:
             db.execute(
                 "DELETE FROM mcp_oauth_states WHERE server_id = ?", (str(server_id),)
             )
+            db.execute(
+                "DELETE FROM mcp_event_subscriptions WHERE server_id = ?",
+                (str(server_id),),
+            )
+            db.execute(
+                "DELETE FROM plugin_watches WHERE server_id = ?", (str(server_id),)
+            )
 
     def save_mcp_oauth_state(self, value: McpOAuthState) -> McpOAuthState:
         with self.connect(write=True) as db:
@@ -3300,6 +3730,290 @@ class Repository:
             )
             db.execute(
                 "UPDATE t3_thread_watches SET status = ?, updated_at = ?, data = ? WHERE id = ?",
+                (
+                    updated.status,
+                    now.isoformat(),
+                    updated.model_dump_json(),
+                    str(watch_id),
+                ),
+            )
+            return updated
+
+    def list_builtin_plugins(self) -> list[BuiltinPluginState]:
+        with self.connect() as db:
+            return [
+                BuiltinPluginState.model_validate_json(row[0])
+                for row in db.execute("SELECT data FROM builtin_plugins ORDER BY slug")
+            ]
+
+    def get_builtin_plugin(self, slug: str) -> BuiltinPluginState:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT data FROM builtin_plugins WHERE slug = ?", (slug,)
+            ).fetchone()
+            if not row:
+                raise StorageError("Built-in plugin state not found", 404)
+            return BuiltinPluginState.model_validate_json(row[0])
+
+    def upsert_builtin_plugin(
+        self, slug: str, value: BuiltinPluginStateInput
+    ) -> BuiltinPluginState:
+        with self.connect(write=True) as db:
+            row = db.execute(
+                "SELECT data FROM builtin_plugins WHERE slug = ?", (slug,)
+            ).fetchone()
+            now = utc_now()
+            if row is None:
+                if value.expected_version is not None:
+                    raise StorageError(
+                        "Built-in plugin state not found; reload before saving", 409
+                    )
+                saved = BuiltinPluginState(
+                    slug=slug,
+                    enabled=value.enabled,
+                    config=value.config,
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            else:
+                current = BuiltinPluginState.model_validate_json(row[0])
+                if (
+                    value.expected_version is not None
+                    and current.version != value.expected_version
+                ):
+                    raise StorageError(
+                        "Built-in plugin changed; reload before saving", 409
+                    )
+                saved = current.model_copy(
+                    update={
+                        "enabled": value.enabled,
+                        "config": value.config,
+                        "version": current.version + 1,
+                        "updated_at": now,
+                    }
+                )
+            db.execute(
+                """INSERT INTO builtin_plugins (slug, updated_at, data) VALUES (?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    data = excluded.data""",
+                (slug, now.isoformat(), saved.model_dump_json()),
+            )
+            return saved
+
+    def list_mcp_event_subscriptions(
+        self,
+        *,
+        server_id: UUID | None = None,
+        status: McpEventSubscriptionStatus | None = None,
+    ) -> list[McpEventSubscription]:
+        clauses: list[str] = []
+        params: list[str] = []
+        if server_id is not None:
+            clauses.append("server_id = ?")
+            params.append(str(server_id))
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT data FROM mcp_event_subscriptions{where} ORDER BY updated_at",
+                params,
+            )
+            return [McpEventSubscription.model_validate_json(row[0]) for row in rows]
+
+    def get_mcp_event_subscription(self, subscription_id: UUID) -> McpEventSubscription:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT data FROM mcp_event_subscriptions WHERE id = ?",
+                (str(subscription_id),),
+            ).fetchone()
+            if not row:
+                raise StorageError("MCP event subscription not found", 404)
+            return McpEventSubscription.model_validate_json(row[0])
+
+    def create_mcp_event_subscription(
+        self, value: McpEventSubscriptionInput
+    ) -> McpEventSubscription:
+        with self.connect(write=True) as db:
+            if not db.execute(
+                "SELECT 1 FROM mcp_servers WHERE id = ?", (str(value.server_id),)
+            ).fetchone():
+                raise StorageError("MCP server not found", 404)
+            row = db.execute(
+                "SELECT data FROM mcp_event_subscriptions WHERE id = ?",
+                (str(value.id),),
+            ).fetchone()
+            if row:
+                return McpEventSubscription.model_validate_json(row[0])
+            now = utc_now()
+            sub = McpEventSubscription(
+                **value.model_dump(),
+                status="active",
+                last_error=None,
+                version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            db.execute(
+                """INSERT INTO mcp_event_subscriptions
+                (id, server_id, event_name, status, updated_at, data)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    str(sub.id),
+                    str(sub.server_id),
+                    sub.event_name,
+                    sub.status,
+                    now.isoformat(),
+                    sub.model_dump_json(),
+                ),
+            )
+            return sub
+
+    def update_mcp_event_subscription(
+        self, subscription_id: UUID, value: McpEventSubscriptionUpdate
+    ) -> McpEventSubscription:
+        with self.connect(write=True) as db:
+            row = db.execute(
+                "SELECT data FROM mcp_event_subscriptions WHERE id = ?",
+                (str(subscription_id),),
+            ).fetchone()
+            if not row:
+                raise StorageError("MCP event subscription not found", 404)
+            current = McpEventSubscription.model_validate_json(row[0])
+            if current.version != value.expected_version:
+                raise StorageError(
+                    "MCP event subscription changed; reload before saving", 409
+                )
+            now = utc_now()
+            updates: dict[str, object] = {
+                "version": current.version + 1,
+                "updated_at": now,
+            }
+            if value.status is not None:
+                updates["status"] = value.status
+            if value.remote_subscription_id is not None:
+                updates["remote_subscription_id"] = value.remote_subscription_id
+            if value.expires_at is not None:
+                updates["expires_at"] = value.expires_at
+            if value.refresh_before is not None:
+                updates["refresh_before"] = value.refresh_before
+            if value.last_cursor is not None:
+                updates["last_cursor"] = value.last_cursor
+            if value.set_last_error:
+                updates["last_error"] = value.last_error
+            updated = current.model_copy(update=updates)
+            db.execute(
+                "UPDATE mcp_event_subscriptions SET status = ?, updated_at = ?, data = ? WHERE id = ?",
+                (
+                    updated.status,
+                    now.isoformat(),
+                    updated.model_dump_json(),
+                    str(subscription_id),
+                ),
+            )
+            return updated
+
+    def delete_mcp_event_subscription(self, subscription_id: UUID) -> None:
+        with self.connect(write=True) as db:
+            cursor = db.execute(
+                "DELETE FROM mcp_event_subscriptions WHERE id = ?",
+                (str(subscription_id),),
+            )
+            if cursor.rowcount == 0:
+                raise StorageError("MCP event subscription not found", 404)
+
+    def upsert_plugin_watch(self, value: PluginWatchInput) -> PluginWatch:
+        with self.connect(write=True) as db:
+            row = db.execute(
+                "SELECT data FROM plugin_watches WHERE id = ?", (str(value.id),)
+            ).fetchone()
+            if row:
+                return PluginWatch.model_validate_json(row[0])
+            now = utc_now()
+            watch = PluginWatch(
+                **value.model_dump(),
+                status="watching",
+                last_event_id=None,
+                cursor=None,
+                version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            db.execute(
+                "INSERT INTO plugin_watches (id, server_id, status, updated_at, data) VALUES (?, ?, ?, ?, ?)",
+                (
+                    str(watch.id),
+                    str(watch.server_id),
+                    watch.status,
+                    now.isoformat(),
+                    watch.model_dump_json(),
+                ),
+            )
+            return watch
+
+    def list_plugin_watches(
+        self,
+        *,
+        status: PluginWatchStatus | None = None,
+        server_id: UUID | None = None,
+        mode: PluginWatchMode | None = None,
+        subscription_id: UUID | None = None,
+    ) -> list[PluginWatch]:
+        clauses: list[str] = []
+        params: list[str] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if server_id is not None:
+            clauses.append("server_id = ?")
+            params.append(str(server_id))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT data FROM plugin_watches{where} ORDER BY updated_at",
+                params,
+            )
+            watches = [PluginWatch.model_validate_json(row[0]) for row in rows]
+        if mode is not None:
+            watches = [w for w in watches if w.mode == mode]
+        if subscription_id is not None:
+            watches = [w for w in watches if w.subscription_id == subscription_id]
+        return watches
+
+    def update_plugin_watch(
+        self, watch_id: UUID, value: PluginWatchUpdate
+    ) -> PluginWatch:
+        with self.connect(write=True) as db:
+            row = db.execute(
+                "SELECT data FROM plugin_watches WHERE id = ?", (str(watch_id),)
+            ).fetchone()
+            if not row:
+                raise StorageError("Plugin watch not found", 404)
+            current = PluginWatch.model_validate_json(row[0])
+            if current.version != value.expected_version:
+                raise StorageError("Plugin watch changed; reload before saving", 409)
+            now = utc_now()
+            updated = current.model_copy(
+                update={
+                    "status": value.status,
+                    "last_event_id": value.last_event_id
+                    if value.last_event_id is not None
+                    else current.last_event_id,
+                    "cursor": value.cursor
+                    if value.cursor is not None
+                    else current.cursor,
+                    "metadata": value.metadata
+                    if value.metadata is not None
+                    else current.metadata,
+                    "version": current.version + 1,
+                    "updated_at": now,
+                }
+            )
+            db.execute(
+                "UPDATE plugin_watches SET status = ?, updated_at = ?, data = ? WHERE id = ?",
                 (
                     updated.status,
                     now.isoformat(),

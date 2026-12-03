@@ -61,21 +61,37 @@ def validate_png(data: bytes) -> None:
 
 
 async def has_active_image_jobs(services: Any) -> bool:
-    """Return True if any chat or routine image job is queued, running, or cancelling."""
+    """Return True if any chat or routine image or media plugin job is queued, running, or cancelling."""
     images = getattr(services, "images", None)
     routine_tasks = getattr(images, "routine_tasks", None)
     if isinstance(routine_tasks, dict) and any(
         not task.done() for task in routine_tasks.values()
     ):
         return True
+    plugin_jobs = getattr(services, "plugin_jobs", None)
+    plugin_routine_tasks = getattr(plugin_jobs, "routine_tasks", None)
+    if isinstance(plugin_routine_tasks, dict) and any(
+        not task.done() for task in plugin_routine_tasks.values()
+    ):
+        return True
     try:
         raw_jobs = await services.json_request(
             "Tsuchi", "GET", "/api/image-jobs", params={"active": "true"}
         )
+        if isinstance(raw_jobs, list) and bool(raw_jobs):
+            return True
     except ServiceError as error:
         logger.debug("Could not check active image jobs: %s", error)
-        return False
-    return isinstance(raw_jobs, list) and bool(raw_jobs)
+    try:
+        raw_plugin_jobs = await services.json_request(
+            "Tsuchi", "GET", "/api/plugin-jobs"
+        )
+        if isinstance(raw_plugin_jobs, list) and bool(raw_plugin_jobs):
+            return True
+    except ServiceError as error:
+        if error.status != 404:
+            logger.debug("Could not check active plugin jobs: %s", error)
+    return False
 
 
 class ImageJobs:

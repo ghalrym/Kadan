@@ -6,8 +6,12 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from ....config import ServiceError
-from ....pydantic_models.agent_runs import AgentRun, ImageJob
-from ....pydantic_models.conversation_work import AgentRunSummary, ImageJobSummary
+from ....pydantic_models.agent_runs import AgentRun, ImageJob, PluginJob
+from ....pydantic_models.conversation_work import (
+    AgentRunSummary,
+    ImageJobSummary,
+    PluginJobSummary,
+)
 from ....pydantic_models.dreaming import DreamStage, SleepPhase
 from ....pydantic_models.pet_expression import PetExpressionState
 from ....pydantic_models.resources import AgentKey, Resource, ResourceKind
@@ -33,6 +37,7 @@ class RunCreated(BaseModel):
 class ConversationRuns(BaseModel):
     runs: list[AgentRunSummary]
     images: list[ImageJobSummary]
+    plugin_jobs: list[PluginJobSummary] = Field(default_factory=list)
     conversation: Resource
     agent_name: str | None = None
     heartbeat_pulsing: bool = False
@@ -125,9 +130,23 @@ async def conversation_runs(
                 stage = None
         return (sleep_state.phase, wake_at, wake_at_local, stage)
 
+    async def read_plugin_jobs() -> list:
+        try:
+            raw = await services.json_request(
+                "Tsuchi",
+                "GET",
+                f"/api/agents/{key}/resources/{conversation_id}/plugin-jobs",
+            )
+            return raw if isinstance(raw, list) else []
+        except ServiceError as error:
+            if error.status == 404:
+                return []
+            raise
+
     (
         runs,
         images,
+        plugin_jobs_raw,
         conversation,
         agent_name,
         heartbeat,
@@ -140,6 +159,7 @@ async def conversation_runs(
         services.json_request(
             "Tsuchi", "GET", f"/api/agents/{key}/resources/{conversation_id}/image-jobs"
         ),
+        read_plugin_jobs(),
         services.resource_of_kinds(key, conversation_id, (ResourceKind.CONVERSATION,)),
         read_agent_name(),
         read_heartbeat(),
@@ -152,9 +172,10 @@ async def conversation_runs(
         )
     run_records = [AgentRun.model_validate(value) for value in runs]
     image_records = [ImageJob.model_validate(value) for value in images]
+    plugin_job_records = [PluginJob.model_validate(value) for value in plugin_jobs_raw]
     if any(
         record.agent_key != key or record.conversation_id != conversation_id
-        for record in [*run_records, *image_records]
+        for record in [*run_records, *image_records, *plugin_job_records]
     ):
         raise ServiceError(
             "Tsuchi returned work outside this conversation.", 502, "invalid_response"
@@ -172,6 +193,9 @@ async def conversation_runs(
             for run in sorted(run_records, key=lambda run: (run.created_at, run.id))
         ],
         images=[ImageJobSummary.model_validate(image) for image in image_records],
+        plugin_jobs=[
+            PluginJobSummary.model_validate(job) for job in plugin_job_records
+        ],
         conversation=conversation,
         agent_name=agent_name,
         heartbeat_pulsing=heartbeat.pulsing,
@@ -197,3 +221,12 @@ async def cancel_image(key: AgentKey, job_id: UUID, request: Request) -> ImageJo
         "Tsuchi", "POST", f"/api/agents/{key}/image-jobs/{job_id}/cancel", json={}
     )
     return ImageJob.model_validate(value)
+
+
+@router.post("/api/agents/{key}/plugin-jobs/{job_id}/cancel")
+async def cancel_plugin_job(key: AgentKey, job_id: UUID, request: Request) -> PluginJob:
+    services = request.app.state.services
+    value = await services.json_request(
+        "Tsuchi", "POST", f"/api/agents/{key}/plugin-jobs/{job_id}/cancel", json={}
+    )
+    return PluginJob.model_validate(value)

@@ -126,6 +126,8 @@ class CompactionBoundary:
             return [run.model_dump(mode="json") for run in self.active_runs]
         if path == "/api/image-jobs" and method == "GET":
             return list(self.active_image_jobs)
+        if path == "/api/plugin-jobs" and method == "GET":
+            return list(getattr(self, "active_plugin_jobs", []))
         if path == "/api/agents" and method == "GET":
             return [{"key": "alpha", "name": "Alpha"}]
         if (

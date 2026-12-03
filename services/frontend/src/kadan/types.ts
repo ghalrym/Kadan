@@ -130,6 +130,20 @@ export interface ImageJob {
   created_at: string;
   updated_at: string;
 }
+export interface PluginJob {
+  id: string;
+  plugin_slug: string;
+  job_kind: string;
+  label: string;
+  conversation_id: string;
+  prompt: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelling" | "cancelled";
+  asset_id?: string | null;
+  error: string | null;
+  delivered_message_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
 export interface PetExpressionState {
   state: PetState;
   intensity: number;
@@ -153,6 +167,7 @@ export interface RunSnapshot {
   pet_expression?: PetExpressionState | null;
   runs: AgentRun[];
   images: ImageJob[];
+  plugin_jobs?: PluginJob[];
   conversation: Resource;
   agent_name?: string | null;
   heartbeat_pulsing?: boolean;

@@ -127,6 +127,10 @@ def _build_combined(repo: _FakeRepo):
     def mcp_group_chat():
         return {"jsonrpc": "2.0", "result": {}}
 
+    @kadan.post("/api/mcp/events/{subscription_id}")
+    def mcp_event_webhook(subscription_id: str):
+        return {"ok": True, "subscription_id": subscription_id}
+
     @kadan.get("/.well-known/oauth-protected-resource/{resource_path:path}")
     def prm(resource_path: str):
         return {"resource_path": resource_path}
@@ -604,3 +608,30 @@ def test_path_normalization_blocks_double_slash_and_traversal_bypasses():
         ):
             assert client.request(method, path, headers=funnel).status_code == 404
             assert client.request(method, path, headers=remote).status_code == 401
+
+        # Signed MCP Events webhook route allows POST with a strict UUID segment only.
+        valid_sub = "12345678-1234-4234-8234-1234567890ab"
+        assert (
+            client.post(
+                f"/kadan/api/mcp/events/{valid_sub}", headers=funnel
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/kadan/api/mcp/events/{valid_sub}", headers=remote
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(f"/kadan/api/mcp/events/{valid_sub}", headers=funnel).status_code
+            == 404
+        )
+        assert (
+            client.post("/kadan/api/mcp/events/not-a-uuid", headers=funnel).status_code
+            == 404
+        )
+        assert (
+            client.post("/kadan/api/mcp/events/not-a-uuid", headers=remote).status_code
+            == 401
+        )

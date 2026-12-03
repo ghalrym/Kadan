@@ -26,6 +26,7 @@ from langgraph.errors import NodeCancelledError
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ValidationError
 
+from ..api.builtin_plugins import IMAGES_PLUGIN_SPEC
 from ..api.config import ServiceError
 from ..api.group_chat_mcp import GroupChatMcpHandler
 from ..api.memory_context import (
@@ -41,6 +42,7 @@ from ..api.pydantic_models.agent_runs import (
     AgentRun,
     AgentRunState,
     ImageJob,
+    PluginJob,
     RunCall,
     RunMessage,
     RunObservation,
@@ -88,7 +90,9 @@ from .time_context import (
     resolve_agent_timezone,
 )
 from .tools import (
+    ALL_BUILTIN_PLUGIN_TOOLS,
     ALL_TOOLS,
+    BUILTIN_PLUGIN_TOOLS,
     CONVERSATION_TOOLS,
     GROUP_CHAT_TOOLS,
     GROUP_CHAT_TOOLS_BY_NAME,
@@ -385,6 +389,23 @@ class RunConversation:
                 ),
             }
         message = Message(id=self.action_id, role="assistant", content=args.content)
+        image_job_id = args.image_job_id
+        plugin_job_id = args.plugin_job_id
+        # If the model passed a plugin image job ID via image_job_id during a plugin wake,
+        # route it to plugin_job_id transparently so delivery succeeds reliably.
+        if (
+            plugin_job_id is None
+            and image_job_id is not None
+            and self.run.trigger_event is not None
+            and self.run.trigger_event.kind == "plugin"
+        ):
+            try:
+                ev = json.loads(self.run.trigger_event.content)
+            except ValueError:
+                ev = None
+            if isinstance(ev, dict) and ev.get("job_id") == str(image_job_id):
+                plugin_job_id = image_job_id
+                image_job_id = None
         async with self.runs.lock:
             await self.runs.services.json_request(
                 "Tsuchi",
@@ -393,9 +414,8 @@ class RunConversation:
                 json={
                     "worker_id": str(self.runs.owner),
                     "message": message.model_dump(mode="json"),
-                    "image_job_id": str(args.image_job_id)
-                    if args.image_job_id
-                    else None,
+                    "image_job_id": str(image_job_id) if image_job_id else None,
+                    "plugin_job_id": str(plugin_job_id) if plugin_job_id else None,
                 },
             )
         self.end_run = args.end_run
@@ -489,6 +509,17 @@ class RunConversation:
             return {"tool": "group_chat_send_message", "error": str(error)}
 
     async def generate_image(self, args: GenerateImageArguments) -> dict:
+        enabled = await self.runs.enabled_builtin_plugins()
+        if "images" not in enabled:
+            return {
+                "tool": "generate_image",
+                "available": False,
+                "status": "plugin_disabled",
+                "user_instructions": (
+                    "The Images plugin is currently turned off. Open Plugins to turn on "
+                    "Images (and make sure the Images model is downloaded in Kadan Server → AI models)."
+                ),
+            }
         image_status = await self.runs.services.image_inference_status()
         if image_status.state != "ready":
             return {
@@ -498,26 +529,38 @@ class RunConversation:
                 "download_state": image_status.download_state,
                 "user_instructions": image_status.message,
             }
-        image = ImageJob.model_validate(
+        job = PluginJob.model_validate(
             await self.runs.services.json_request(
                 "Tsuchi",
                 "POST",
-                self.runs.path(self.run.agent_key, self.run.id) + "/image-jobs",
+                self.runs.path(self.run.agent_key, self.run.id) + "/plugin-jobs",
                 json={
                     "id": str(self.action_id),
+                    "plugin_slug": IMAGES_PLUGIN_SPEC.slug,
+                    "job_kind": IMAGES_PLUGIN_SPEC.job_kind,
+                    "label": IMAGES_PLUGIN_SPEC.job_label,
                     "prompt": args.prompt,
+                    "input_payload": {"aspect": "1:1"},
+                    "expects_asset": True,
+                    "hide_tools_on_wake": list(IMAGES_PLUGIN_SPEC.submit_tools)
+                    if IMAGES_PLUGIN_SPEC.hide_during_own_wake
+                    else [],
+                    "silent_on_cancel": IMAGES_PLUGIN_SPEC.silent_on_user_cancel,
                     "request_id": str(uuid5(self.action_id, "request")),
                     "worker_id": str(self.runs.owner),
                 },
             )
         )
-        self.runs.services.images.wakeup.set()
-        self.end_run = True
+        plugin_jobs = getattr(self.runs.services, "plugin_jobs", None)
+        if plugin_jobs is not None and hasattr(plugin_jobs, "wakeup"):
+            plugin_jobs.wakeup.set()
+        self.end_run = IMAGES_PLUGIN_SPEC.ends_run_on_submit
         return {
             "tool": "generate_image",
-            "job_id": str(image.id),
-            "status": image.status,
-            "delivered": image.delivered_message_id is not None,
+            "plugin": IMAGES_PLUGIN_SPEC.slug,
+            "job_id": str(job.id),
+            "status": job.status,
+            "delivered": job.delivered_message_id is not None,
         }
 
     async def conversation_history(
@@ -1264,13 +1307,17 @@ class AgentRuns(RunClient):
                         "codex": "codex_thread_event",
                         "t3": "t3_thread_event",
                         "work": "work_thread_event",
+                        "plugin": "plugin_event",
                     }[run.trigger_event.kind],
                     data=detail if isinstance(detail, dict) else {"detail": detail},
                 )
 
         if limit is None:
             mcp_servers = await self.active_mcp_servers()
-            limit = MAX_CONTEXT - tool_characters(self.bound_tools(run, mcp_servers))
+            enabled_plugins = await self.enabled_builtin_plugins()
+            limit = MAX_CONTEXT - tool_characters(
+                self.bound_tools(run, mcp_servers, enabled_plugins)
+            )
         base_budget = (
             limit
             - entry_characters(base_system)
@@ -1638,14 +1685,29 @@ class AgentRuns(RunClient):
                 if attempt > 0:
                     run = await self.owned(run)
                 try:
-                    # User-initiated image cancellation is already reported by
-                    # the chat UI ("Image cancelled"). Settling the event run
-                    # silently avoids waking the LLM to nag or auto-retry it.
+                    # User-initiated image or plugin job cancellation is already reported
+                    # by the chat UI. Settling the event run silently avoids waking the
+                    # LLM to nag or auto-retry it.
                     trigger_image = await self._trigger_image_job(run)
+                    silent_plugin_cancel = False
+                    if (
+                        run.trigger_event is not None
+                        and run.trigger_event.kind == "plugin"
+                    ):
+                        try:
+                            ev_detail = json.loads(run.trigger_event.content)
+                        except ValueError:
+                            ev_detail = None
+                        if (
+                            isinstance(ev_detail, dict)
+                            and ev_detail.get("status") == "cancelled"
+                            and bool(ev_detail.get("silent_on_cancel", True))
+                        ):
+                            silent_plugin_cancel = True
                     if (
                         trigger_image is not None
                         and trigger_image.status == "cancelled"
-                    ):
+                    ) or silent_plugin_cancel:
                         run = await self.update(
                             run,
                             status="completed",
@@ -1654,7 +1716,11 @@ class AgentRuns(RunClient):
                         )
                         return {"run": run}
                     status = await self.services.inference_status()
-                    limit = self.transcript_limit(status, run)
+                    mcp_servers = await self.active_mcp_servers()
+                    enabled_plugins = await self.enabled_builtin_plugins()
+                    limit = self.transcript_limit(
+                        status, run, mcp_servers, enabled_plugins
+                    )
                     run = await self.update(
                         run,
                         transcript=await self.context(
@@ -1874,8 +1940,11 @@ class AgentRuns(RunClient):
                     if status.state != "ready":
                         raise ServiceError(status.message, 503)
                     mcp_servers = await self.active_mcp_servers()
-                    tools = self.bound_tools(run, mcp_servers)
-                    limit = self.transcript_limit(status, run, mcp_servers)
+                    enabled_plugins = await self.enabled_builtin_plugins()
+                    tools = self.bound_tools(run, mcp_servers, enabled_plugins)
+                    limit = self.transcript_limit(
+                        status, run, mcp_servers, enabled_plugins
+                    )
                     if sum(entry_characters(item) for item in run.transcript) > limit:
                         raise ServiceError(
                             "The agent run exceeded its context limit.", 422
@@ -1980,16 +2049,26 @@ class AgentRuns(RunClient):
             if server.enabled and server.status == "connected"
         ]
 
+    async def enabled_builtin_plugins(self) -> set[str]:
+        builtin = getattr(self.services, "builtin_plugins", None)
+        if builtin is None:
+            return set()
+        try:
+            return await builtin.enabled_slugs()
+        except ServiceError:
+            return set()
+
     def transcript_limit(
         self,
         status,
         run: AgentRun,
         mcp_servers: list[McpServerRecord] | None = None,
+        enabled_builtin_plugins: set[str] | None = None,
     ) -> int:
         """The transcript budget left after the bound tool definitions."""
         limit = context_characters(
             getattr(status, "context_limit", None)
-        ) - tool_characters(self.bound_tools(run, mcp_servers))
+        ) - tool_characters(self.bound_tools(run, mcp_servers, enabled_builtin_plugins))
         if limit <= 0:
             raise ServiceError(
                 "The model context limit leaves no room for agent instructions "
@@ -2136,7 +2215,30 @@ class AgentRuns(RunClient):
         self,
         run: AgentRun,
         mcp_servers: list[McpServerRecord] | None = None,
+        enabled_builtin_plugins: set[str] | None = None,
     ) -> list[StructuredTool]:
+        enabled_plugins = enabled_builtin_plugins or set()
+        plugin_tools: list[StructuredTool] = []
+        for slug, tools in BUILTIN_PLUGIN_TOOLS.items():
+            if slug in enabled_plugins:
+                plugin_tools.extend(tools)
+
+        hidden_on_wake: set[str] = set()
+        if run.trigger_job_id is not None:
+            # Legacy image events never allow automatic resubmission.
+            hidden_on_wake.add("generate_image")
+        elif run.trigger_event is not None and run.trigger_event.kind == "plugin":
+            try:
+                ev = json.loads(run.trigger_event.content)
+            except ValueError:
+                ev = None
+            if isinstance(ev, dict):
+                raw_hide = ev.get("hide_tools")
+                if isinstance(raw_hide, list):
+                    hidden_on_wake.update(
+                        str(name) for name in raw_hide if isinstance(name, str)
+                    )
+
         if is_group_chat_run(run):
             excluded = {
                 "send_message",
@@ -2145,15 +2247,17 @@ class AgentRuns(RunClient):
                 *WEB_TOOLS_BY_NAME,
                 *GROUP_CHAT_TOOLS_BY_NAME,
             }
-            base = [tool for tool in ALL_TOOLS if tool.name not in excluded] + list(
-                GROUP_CHAT_TOOLS
-            )
-        elif run.trigger_job_id is not None:
-            # Terminal image events deliver saved artwork or report failure;
-            # never allow them to automatically resubmit another generation.
-            base = [tool for tool in ALL_TOOLS if tool.name != "generate_image"]
+            base = [
+                tool
+                for tool in [*ALL_TOOLS, *plugin_tools]
+                if tool.name not in excluded and tool.name not in hidden_on_wake
+            ] + list(GROUP_CHAT_TOOLS)
         else:
-            base = list(ALL_TOOLS)
+            base = [
+                tool
+                for tool in [*ALL_TOOLS, *plugin_tools]
+                if tool.name not in hidden_on_wake
+            ]
         if mcp_servers:
             mcp_tools, _ = build_mcp_tools(mcp_servers, {t.name for t in base})
             return [*base, *mcp_tools]
@@ -2239,7 +2343,7 @@ class AgentRuns(RunClient):
 
         elif tool in MEMORY_TOOLS:
             result = await self.use_memory(tool, command, run, state.replayed)
-        elif tool in CONVERSATION_TOOLS:
+        elif tool in CONVERSATION_TOOLS or tool in ALL_BUILTIN_PLUGIN_TOOLS:
             result = await tool.ainvoke(
                 command.arguments,
                 config={"configurable": {"conversation": conversation}},

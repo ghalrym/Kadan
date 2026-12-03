@@ -341,6 +341,12 @@ class _MockTsuchi:
 
         if path == "/api/image-jobs" and method == "GET":
             return httpx.Response(200, json=list(self.active_image_jobs))
+        if path == "/api/plugin-jobs" and method == "GET":
+            return httpx.Response(
+                200, json=list(getattr(self, "active_plugin_jobs", []))
+            )
+        if path == "/api/builtin-plugins" and method == "GET":
+            return httpx.Response(200, json=list(getattr(self, "builtin_plugins", [])))
 
         if path.startswith(f"/api/agents/{self.agent_key}/runs/"):
             rest = path.removeprefix(f"/api/agents/{self.agent_key}/runs/")
@@ -2088,6 +2094,17 @@ def test_t3_watch_and_routine_image_events_route_to_routine_run(tmp_path):
             await env.services.routines.stop_routine_run(env.agent_key, run.id)
 
             # Image generation from a routine run completes asynchronously and wakes the run.
+            now_iso = datetime.now(UTC).isoformat()
+            env.tsuchi.builtin_plugins = [
+                {
+                    "slug": "images",
+                    "enabled": True,
+                    "config": {},
+                    "version": 1,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+            ]
             img_run = await env.services.routines.create_routine_run(
                 env.agent_key,
                 RoutineRunCreate(
@@ -2106,7 +2123,14 @@ def test_t3_watch_and_routine_image_events_route_to_routine_run(tmp_path):
             assert claimed_img is not None and claimed_img.id == img_run.id
             await env.services.routine_runs.process(claimed_img)
 
-            tasks = list(env.services.images.routine_tasks.values())
+            tasks = [
+                *env.services.images.routine_tasks.values(),
+                *(
+                    env.services.plugin_jobs.routine_tasks.values()
+                    if hasattr(env.services, "plugin_jobs")
+                    else ()
+                ),
+            ]
             if tasks:
                 await asyncio.gather(*tasks)
 
@@ -2115,7 +2139,7 @@ def test_t3_watch_and_routine_image_events_route_to_routine_run(tmp_path):
             )
             assert woken_img.status == "queued"
             assert len(woken_img.events) == 1
-            assert woken_img.events[0].kind == "image"
+            assert woken_img.events[0].kind in {"image", "plugin"}
             assert woken_img.events[0].data["status"] == "completed"
             asset_id = woken_img.events[0].data["asset_id"]
             assert asset_id

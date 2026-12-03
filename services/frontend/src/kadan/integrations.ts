@@ -6,6 +6,38 @@ export interface McpToolSummary {
   idempotent: boolean;
 }
 
+export interface McpEventSummary {
+  name: string;
+  description: string;
+  delivery: string[];
+}
+
+export interface McpEventSubscription {
+  id: string;
+  server_id: string;
+  event_name: string;
+  status: "active" | "expired" | "revoked" | "failed";
+  expires_at: string;
+  refresh_before: string | null;
+  last_error: string | null;
+  version: number;
+}
+
+export interface BuiltinPlugin {
+  slug: string;
+  name: string;
+  description: string;
+  model_requirement: string | null;
+  enabled: boolean;
+  supports_wake: boolean;
+  model_state: "ready" | "downloading" | "model_required" | "unavailable" | "not_applicable";
+  model_download_state: string | null;
+  model_message: string | null;
+  tools: McpToolSummary[];
+  version: number | null;
+  updated_at: string | null;
+}
+
 export interface McpServer {
   id: string;
   slug: string;
@@ -21,6 +53,9 @@ export interface McpServer {
   pinned_tools: string[];
   tools: McpToolSummary[];
   tools_synced_at: string | null;
+  supports_events?: boolean;
+  events?: McpEventSummary[];
+  event_subscriptions?: McpEventSubscription[];
   version: number;
   created_at: string;
   updated_at: string;
@@ -81,6 +116,21 @@ export function statusTone(server: McpServer): StatusTone {
   if (server.status === "connected") return "ok";
   if (server.status === "error") return "problem";
   return "muted";
+}
+
+export function builtinStatusLabel(plugin: BuiltinPlugin): string {
+  if (!plugin.enabled) return "Off";
+  if (plugin.model_state === "ready" || plugin.model_state === "not_applicable") return "On";
+  if (plugin.model_state === "downloading") return "Downloading model";
+  if (plugin.model_state === "model_required") return "Model needed";
+  return "Model unavailable";
+}
+
+export function builtinStatusTone(plugin: BuiltinPlugin): StatusTone {
+  if (!plugin.enabled) return "warn";
+  if (plugin.model_state === "ready" || plugin.model_state === "not_applicable") return "ok";
+  if (plugin.model_state === "downloading") return "muted";
+  return "problem";
 }
 
 export function toggleGroupTools(

@@ -13,8 +13,8 @@ import { useAgentPet } from "./PetContext";
 import { agentPath, api } from "./api";
 import { isRetryable, retryable } from "./problem";
 import type { PetState } from "./pet";
-import type { AgentRun, Asset, DreamStage, ImageJob, Message, PetExpressionState, Resource, RunSnapshot, SleepPhase, Status } from "./types";
-import { activeRun, cancellableImage, currentResponseOutcome, imageStatus, isImageAsset, latestConversation, messageReceipt, readinessStatus, REPLY_STOPPED, replyStatus, sleepStatus, visibleImageJobs } from "./agentRuns";
+import type { AgentRun, Asset, DreamStage, ImageJob, Message, PetExpressionState, PluginJob, Resource, RunSnapshot, SleepPhase, Status } from "./types";
+import { activeRun, cancellableImage, cancellablePluginJob, currentResponseOutcome, imageStatus, isImageAsset, latestConversation, messageReceipt, pluginJobStatus, readinessStatus, REPLY_STOPPED, replyStatus, sleepStatus, visibleImageJobs, visiblePluginJobs } from "./agentRuns";
 import { sleepPresenceLabel, wakeAgentEarly, wakeReactionForTransition } from "./dreaming";
 import ChatStatusLine from "./ChatStatusLine";
 import { randomUuid } from "./uuid";
@@ -142,9 +142,12 @@ export default function Chat({
   const [pollError, setPollError] = useState<unknown>("");
   const [stopping, setStopping] = useState(false);
   const generating = runs.some(activeRun);
-  const imagePending = images.some((job) => cancellableImage(job) || job.status === "cancelling" || (job.status === "completed" && !job.delivered_message_id));
   /** The message being sent, shown before Tsuchi confirms it. */
   const [outgoing, setOutgoing] = useState<Message | null>(null);
+  const [pluginJobs, setPluginJobs] = useState<PluginJob[]>([]);
+  const imagePending =
+    images.some((job) => cancellableImage(job) || job.status === "cancelling" || (job.status === "completed" && !job.delivered_message_id)) ||
+    pluginJobs.some((job) => cancellablePluginJob(job) || job.status === "cancelling" || (job.status === "completed" && !job.delivered_message_id));
   const [runsLoadedScope, setRunsLoadedScope] = useState<string | null>(null);
   const [error, setError] = useState<unknown>("");
   const [shown, setShown] = useState(PAGE);
@@ -332,6 +335,8 @@ export default function Chat({
           completedRuns = new Set(completed.map(run => run.id));
           setRunsLoadedScope(scope);
           setImages(snapshot.images);
+          const nextPluginJobs = snapshot.plugin_jobs ?? [];
+          setPluginJobs(nextPluginJobs);
           if (typeof snapshot.heartbeat_pulsing === "boolean") {
             setSnapshotHeartbeatPulsing(snapshot.heartbeat_pulsing);
             callbacks.current.onHeartbeatPulsing?.(snapshot.heartbeat_pulsing);
@@ -354,9 +359,15 @@ export default function Chat({
           setWakeAtLocal(snapshot.wake_at_local ?? null);
           setDreamingStage(snapshot.dreaming_stage ?? null);
           setPollError("");
-          active = sendLock.current || snapshot.runs.some(activeRun) || snapshot.images.some(
-            (job) => cancellableImage(job) || job.status === "cancelling" || (job.status === "completed" && !job.delivered_message_id),
-          );
+          active =
+            sendLock.current ||
+            snapshot.runs.some(activeRun) ||
+            snapshot.images.some(
+              (job) => cancellableImage(job) || job.status === "cancelling" || (job.status === "completed" && !job.delivered_message_id),
+            ) ||
+            nextPluginJobs.some(
+              (job) => cancellablePluginJob(job) || job.status === "cancelling" || (job.status === "completed" && !job.delivered_message_id),
+            );
           activePolling.current = active;
         }
       } catch (e) {
@@ -569,6 +580,16 @@ export default function Chat({
     } catch (e) { setError(retryable(e, () => void cancelImage(job))); }
     finally { setStopping(false); mutation.current++; }
   }
+  async function cancelPluginJob(job: PluginJob) {
+    if (stopping) return;
+    setStopping(true);
+    mutation.current++;
+    try {
+      const updated = await api<PluginJob>(`${agentPath(agentKey)}/plugin-jobs/${job.id}/cancel`, {});
+      setPluginJobs((previous) => previous.map((item) => item.id === updated.id ? updated : item));
+    } catch (e) { setError(retryable(e, () => void cancelPluginJob(job))); }
+    finally { setStopping(false); mutation.current++; }
+  }
   async function handleWakeEarly() {
     if (wakingEarly) return;
     setWakingEarly(true);
@@ -593,6 +614,8 @@ export default function Chat({
     }
   }
   const outcome = !sending && currentResponseOutcome(chain, conversationRuns);
+  const pluginJob = visiblePluginJobs(chain, pluginJobs).at(-1);
+  const pluginStatus = pluginJob && pluginJobStatus(pluginJob);
   const imageJob = visibleImageJobs(chain, images).at(-1);
   const pictureStatus = imageJob && imageStatus(imageJob);
   const composerField = useRef<HTMLTextAreaElement>(null);
@@ -600,7 +623,7 @@ export default function Chat({
     setDraft(text);
     composerField.current?.focus();
   }
-  const statusLine = readinessStatus(agentName, status) ?? progress ?? sleepingStatus ?? pictureStatus ?? (outcome ? REPLY_STOPPED : null);
+  const statusLine = readinessStatus(agentName, status) ?? progress ?? sleepingStatus ?? pluginStatus ?? pictureStatus ?? (outcome ? REPLY_STOPPED : null);
   const empty = items.length === 0 && !streamingDraft;
   const working = modelLoading || typing || (sleepPhase !== "sleeping" && generating) || imagePending;
   const sleepPresence = sleepPresenceLabel(sleepPhase, wakeAtLocal, dreamingStage);
@@ -810,6 +833,10 @@ export default function Chat({
           action={statusLine === sleepingStatus ? (
             <button type="button" disabled={wakingEarly} onClick={() => void handleWakeEarly()}>
               {wakingEarly ? "Waking up…" : "Wake up early"}
+            </button>
+          ) : statusLine === pluginStatus && pluginJob && cancellablePluginJob(pluginJob) ? (
+            <button type="button" disabled={stopping} onClick={() => void cancelPluginJob(pluginJob)}>
+              {pluginJob.job_kind === "image" ? "Stop picture" : `Stop ${pluginJob.label || pluginJob.job_kind}`}
             </button>
           ) : statusLine === pictureStatus && imageJob && cancellableImage(imageJob) ? (
             <button type="button" disabled={stopping} onClick={() => void cancelImage(imageJob)}>Stop picture</button>

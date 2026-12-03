@@ -20,6 +20,11 @@ class SendMessageArguments(Arguments):
         description="A completed image job to deliver with the message. Only "
         "deliver images whose completion event you received.",
     )
+    plugin_job_id: UUID | None = Field(
+        default=None,
+        description="A completed built-in plugin job (such as an image or 3D asset) "
+        "to deliver with the message. Only deliver jobs whose completion event you received.",
+    )
     end_run: bool = Field(
         strict=True,
         description="True when this message completes the immediate work; the run "
@@ -95,9 +100,17 @@ async def read_task_status(
     return await conversation.read_task_status(args.offset)
 
 
-TOOLS = [
+CORE_TOOLS = [
     send_message,
-    generate_image,
     finish,
+]
+
+IMAGE_PLUGIN_TOOLS = [
+    generate_image,
     read_task_status,
+]
+
+TOOLS = [
+    *CORE_TOOLS,
+    *IMAGE_PLUGIN_TOOLS,
 ]

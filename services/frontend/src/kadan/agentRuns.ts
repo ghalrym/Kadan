@@ -1,10 +1,11 @@
-import type { AgentRun, Asset, ImageJob, Message, Resource, SleepPhase, Status } from "./types.ts";
+import type { AgentRun, Asset, ImageJob, Message, PluginJob, Resource, SleepPhase, Status } from "./types.ts";
 import type { SettingsSectionId } from "./settings/sections.ts";
 
 export type MessageReceipt = "Sending…" | "Delivered" | "Read";
 
 export const activeRun = (run: AgentRun) => run.status === "queued" || run.status === "running";
 export const cancellableImage = (job: ImageJob) => job.status === "queued" || job.status === "running";
+export const cancellablePluginJob = (job: PluginJob) => job.status === "queued" || job.status === "running";
 
 export function isModelReadyForRead(hikari: Status["hikari"] | undefined): boolean {
   return hikari?.state === "ready" && hikari.model_state === "ready";
@@ -133,6 +134,35 @@ export function imageStatus(job: ImageJob): ChatStatus | null {
 
 export const REPLY_STOPPED: ChatStatus = { text: "Reply stopped.", tone: "muted" };
 
+function capitalize(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "Task";
+  return trimmed[0].toUpperCase() + trimmed.slice(1);
+}
+
+export function pluginJobStatus(job: PluginJob): ChatStatus | null {
+  if (job.job_kind === "image") {
+    switch (job.status) {
+      case "queued":
+      case "running": return { text: "Making your picture…", tone: "busy" };
+      case "cancelling": return { text: "Stopping your picture…", tone: "busy" };
+      case "cancelled": return { text: "Picture stopped.", tone: "muted" };
+      case "failed": return { text: "Couldn't make your picture.", tone: "warn", detail: job.error || undefined };
+      case "completed": return job.delivered_message_id ? null : { text: "Adding your picture to the chat…", tone: "busy" };
+    }
+  }
+  const rawLabel = (job.label || job.job_kind || "task").trim();
+  const titled = capitalize(rawLabel);
+  switch (job.status) {
+    case "queued":
+    case "running": return { text: `Making your ${rawLabel}…`, tone: "busy" };
+    case "cancelling": return { text: `Stopping your ${rawLabel}…`, tone: "busy" };
+    case "cancelled": return { text: `${titled} stopped.`, tone: "muted" };
+    case "failed": return { text: `Couldn't make your ${rawLabel}.`, tone: "warn", detail: job.error || undefined };
+    case "completed": return job.delivered_message_id ? null : { text: `Adding your ${rawLabel} to the chat…`, tone: "busy" };
+  }
+}
+
 function isAfter(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false;
   const ta = Date.parse(a);
@@ -150,6 +180,26 @@ export function visibleImageJobs(conversation: Resource, images: ImageJob[]): Im
     const supersededByJob = scoped.some(
       (other, otherIndex) =>
         other.id !== job.id &&
+        (isAfter(other.created_at, job.created_at) ||
+          (other.created_at === job.created_at && otherIndex > index)),
+    );
+    if (supersededByJob) return false;
+    const settledAt = job.updated_at || job.created_at;
+    if (lastUser && isAfter(lastUser.created_at, settledAt)) return false;
+    return true;
+  });
+}
+
+export function visiblePluginJobs(conversation: Resource, jobs: PluginJob[]): PluginJob[] {
+  const scoped = jobs.filter((job) => job.conversation_id === conversation.id);
+  const lastUser = conversation.messages.filter((message) => message.role === "user").at(-1);
+  return scoped.filter((job, index) => {
+    if (!pluginJobStatus(job)) return false;
+    if (job.status !== "failed" && job.status !== "cancelled") return true;
+    const supersededByJob = scoped.some(
+      (other, otherIndex) =>
+        other.id !== job.id &&
+        other.plugin_slug === job.plugin_slug &&
         (isAfter(other.created_at, job.created_at) ||
           (other.created_at === job.created_at && otherIndex > index)),
     );

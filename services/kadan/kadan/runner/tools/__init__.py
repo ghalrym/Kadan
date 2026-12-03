@@ -24,7 +24,7 @@ TIME_TOOLS_BY_NAME = {tool.name: tool for tool in TIME_TOOLS}
 WEB_TOOLS: list[StructuredTool] = web.TOOLS
 WEB_TOOLS_BY_NAME = {tool.name: tool for tool in WEB_TOOLS}
 CONVERSATION_TOOLS: list[StructuredTool] = [
-    *conversation.TOOLS,
+    *conversation.CORE_TOOLS,
     *workspace.TOOLS,
     *history.TOOLS,
     *updates.TOOLS,
@@ -33,6 +33,12 @@ CONVERSATION_TOOLS: list[StructuredTool] = [
     *SLEEP_TOOLS,
     *TIME_TOOLS,
     *WEB_TOOLS,
+]
+BUILTIN_PLUGIN_TOOLS: dict[str, list[StructuredTool]] = {
+    "images": list(conversation.IMAGE_PLUGIN_TOOLS),
+}
+ALL_BUILTIN_PLUGIN_TOOLS: list[StructuredTool] = [
+    tool for tools in BUILTIN_PLUGIN_TOOLS.values() for tool in tools
 ]
 ROUTINE_SHARED_TOOLS: list[StructuredTool] = routines.SHARED_TOOLS
 ROUTINE_SHARED_TOOLS_BY_NAME = {tool.name: tool for tool in ROUTINE_SHARED_TOOLS}
@@ -47,4 +53,4 @@ ALL_TOOLS = [
     *MEMORY_TOOLS,
     *PERSONA_TOOLS,
 ]
-TOOLS_BY_NAME = {tool.name: tool for tool in ALL_TOOLS}
+TOOLS_BY_NAME = {tool.name: tool for tool in [*ALL_TOOLS, *ALL_BUILTIN_PLUGIN_TOOLS]}

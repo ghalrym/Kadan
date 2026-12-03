@@ -36,3 +36,22 @@ class ImageJobSummary(BaseModel):
     delivered_message_id: UUID | None
     created_at: datetime
     updated_at: datetime
+
+
+class PluginJobSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    plugin_slug: str
+    job_kind: str
+    label: str
+    conversation_id: UUID
+    prompt: str
+    status: Literal[
+        "queued", "running", "completed", "failed", "cancelling", "cancelled"
+    ]
+    asset_id: UUID | None = None
+    error: str | None
+    delivered_message_id: UUID | None
+    created_at: datetime
+    updated_at: datetime

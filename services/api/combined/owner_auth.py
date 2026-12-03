@@ -95,6 +95,9 @@ _FUNNEL_DISCOVERY_METHODS = frozenset({"GET", "HEAD"})
 # Group Chat OAuth authorize route enforces owner auth itself so browsers receive
 # a friendly HTML sign-in page instead of a raw JSON 401.
 _DELEGATED_OWNER_AUTH_PATH = "/kadan/api/group-chat/oauth/authorize"
+_MCP_EVENT_WEBHOOK_RE = re.compile(
+    r"^/kadan/api/mcp/events/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 _MULTI_SLASH_RE = re.compile(r"/+")
 
 
@@ -340,10 +343,12 @@ def _normalize_path(path: str) -> str:
 def _is_funnel_allowed_request(
     normalized_path: str, *, scope_type: str, method: str
 ) -> bool:
-    """Allow only Group Chat MCP, OAuth 2.1, discovery, and OAuth owner login-form on Funnel."""
+    """Allow only Group Chat MCP, OAuth 2.1, discovery, OAuth owner login-form, and signed MCP event webhooks on Funnel."""
     if scope_type != "http":
         return False
     upper_method = method.upper()
+    if upper_method == "POST" and _MCP_EVENT_WEBHOOK_RE.match(normalized_path):
+        return True
     allowed_methods = _FUNNEL_EXACT_METHODS.get(normalized_path)
     if allowed_methods is not None:
         return upper_method in allowed_methods
@@ -358,6 +363,8 @@ def _is_funnel_allowed_request(
 def _is_exempt_path(path: str, *, scope_type: str) -> bool:
     normalized = _normalize_path(path)
     if normalized in _EXEMPT_EXACT_PATHS:
+        return True
+    if scope_type == "http" and _MCP_EVENT_WEBHOOK_RE.match(normalized):
         return True
     if any(_matches_prefix(normalized, prefix) for prefix in _EXEMPT_PREFIXES):
         return True

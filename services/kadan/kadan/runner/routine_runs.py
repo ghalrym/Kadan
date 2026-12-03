@@ -19,6 +19,7 @@ from langgraph.errors import NodeCancelledError
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ValidationError
 
+from ..api.builtin_plugins import IMAGES_PLUGIN_SPEC
 from ..api.config import ServiceError
 from ..api.conversation_client import DEFAULT_CONVERSATION_TITLE, WRITE_ATTEMPTS
 from ..api.memory_context import (
@@ -84,7 +85,9 @@ from .mcp_runtime import (
 from .memories import AgentMemories
 from .pet_expressions import PetExpressions
 from .tools import (
+    ALL_BUILTIN_PLUGIN_TOOLS,
     ALL_TOOLS,
+    BUILTIN_PLUGIN_TOOLS,
     CONVERSATION_TOOLS,
     MEMORY_TOOLS,
     PERSONA_TOOLS,
@@ -300,6 +303,17 @@ class RoutineRunConversation:
 
     async def generate_image(self, args: GenerateImageArguments) -> dict:
         await self.runs.owned(self.run)
+        enabled = await self.runs.enabled_builtin_plugins()
+        if "images" not in enabled:
+            return {
+                "tool": "generate_image",
+                "available": False,
+                "status": "plugin_disabled",
+                "user_instructions": (
+                    "The Images plugin is currently turned off. Open Plugins to turn on "
+                    "Images (and make sure the Images model is downloaded in Kadan Server → AI models)."
+                ),
+            }
         image_status = await self.runs.services.image_inference_status()
         if image_status.state != "ready":
             return {
@@ -309,7 +323,11 @@ class RoutineRunConversation:
                 "download_state": image_status.download_state,
                 "user_instructions": image_status.message,
             }
-        asset_id = uuid5(self.action_id, "image")
+        plugin_jobs = getattr(self.runs.services, "plugin_jobs", None)
+        use_plugin_jobs = plugin_jobs is not None and hasattr(
+            plugin_jobs, "submit_routine_job"
+        )
+        asset_id = uuid5(self.action_id, "asset" if use_plugin_jobs else "image")
         if self.replayed:
             try:
                 await self.runs.services.json_request(
@@ -328,22 +346,35 @@ class RoutineRunConversation:
                 if error.status != 404:
                     return {"tool": "generate_image", "error": str(error)}
 
-        images = getattr(self.runs.services, "images", None)
-        if images is None or not hasattr(images, "submit_routine_image"):
-            return {
-                "tool": "generate_image",
-                "available": False,
-                "error": "Image generation runner is unavailable.",
-            }
-        images.submit_routine_image(
-            agent_key=self.run.agent_key,
-            routine_run_id=self.run.id,
-            job_id=self.action_id,
-            prompt=args.prompt,
-        )
-        self.end_run = True
+        if use_plugin_jobs:
+            plugin_jobs.submit_routine_job(
+                plugin_slug=IMAGES_PLUGIN_SPEC.slug,
+                job_kind=IMAGES_PLUGIN_SPEC.job_kind,
+                label=IMAGES_PLUGIN_SPEC.job_label,
+                agent_key=self.run.agent_key,
+                routine_run_id=self.run.id,
+                job_id=self.action_id,
+                prompt=args.prompt,
+                input_payload={"aspect": "1:1"},
+            )
+        else:
+            images = getattr(self.runs.services, "images", None)
+            if images is None or not hasattr(images, "submit_routine_image"):
+                return {
+                    "tool": "generate_image",
+                    "available": False,
+                    "error": "Image generation runner is unavailable.",
+                }
+            images.submit_routine_image(
+                agent_key=self.run.agent_key,
+                routine_run_id=self.run.id,
+                job_id=self.action_id,
+                prompt=args.prompt,
+            )
+        self.end_run = IMAGES_PLUGIN_SPEC.ends_run_on_submit
         return {
             "tool": "generate_image",
+            "plugin": IMAGES_PLUGIN_SPEC.slug,
             "job_id": str(self.action_id),
             "asset_id": str(asset_id),
             "status": "queued",
@@ -973,12 +1004,29 @@ class RoutineRuns:
             if server.enabled and server.status == "connected"
         ]
 
+    async def enabled_builtin_plugins(self) -> set[str]:
+        builtin = getattr(self.services, "builtin_plugins", None)
+        if builtin is None:
+            return set()
+        try:
+            return await builtin.enabled_slugs()
+        except ServiceError:
+            return set()
+
     def bound_tools(
         self,
         mcp_servers: list[McpServerRecord] | None = None,
+        enabled_builtin_plugins: set[str] | None = None,
     ) -> list[StructuredTool]:
+        enabled_plugins = enabled_builtin_plugins or set()
+        plugin_tools: list[StructuredTool] = []
+        for slug, tools in BUILTIN_PLUGIN_TOOLS.items():
+            if slug in enabled_plugins:
+                plugin_tools.extend(tools)
         base = [
-            tool for tool in ALL_TOOLS if tool.name not in EXCLUDED_ROUTINE_TOOL_NAMES
+            tool
+            for tool in [*ALL_TOOLS, *plugin_tools]
+            if tool.name not in EXCLUDED_ROUTINE_TOOL_NAMES
         ] + list(ROUTINE_ONLY_TOOLS)
         if mcp_servers:
             mcp_tools, _ = build_mcp_tools(mcp_servers, {t.name for t in base})
@@ -989,10 +1037,11 @@ class RoutineRuns:
         self,
         status,
         mcp_servers: list[McpServerRecord] | None = None,
+        enabled_builtin_plugins: set[str] | None = None,
     ) -> int:
         limit = context_characters(
             getattr(status, "context_limit", None)
-        ) - tool_characters(self.bound_tools(mcp_servers))
+        ) - tool_characters(self.bound_tools(mcp_servers, enabled_builtin_plugins))
         if limit <= 0:
             raise ServiceError(
                 "The model context limit leaves no room for routine instructions "
@@ -1106,7 +1155,10 @@ class RoutineRuns:
 
         if limit is None:
             mcp_servers = await self.active_mcp_servers()
-            limit = MAX_CONTEXT - tool_characters(self.bound_tools(mcp_servers))
+            enabled_plugins = await self.enabled_builtin_plugins()
+            limit = MAX_CONTEXT - tool_characters(
+                self.bound_tools(mcp_servers, enabled_plugins)
+            )
 
         task_prompt = _format_routine_task_prompt(run, now=datetime.now(UTC))
         task_entry = RoutineMessageEntry(role="user", content=task_prompt)
@@ -1207,7 +1259,8 @@ class RoutineRuns:
                 try:
                     status = await self.services.inference_status()
                     mcp_servers = await self.active_mcp_servers()
-                    limit = self.transcript_limit(status, mcp_servers)
+                    enabled_plugins = await self.enabled_builtin_plugins()
+                    limit = self.transcript_limit(status, mcp_servers, enabled_plugins)
                     initial = await self.context(run, limit)
                     run = await self.update(
                         run,
@@ -1377,8 +1430,9 @@ class RoutineRuns:
                 if status.state != "ready":
                     raise ServiceError(status.message, 503)
                 mcp_servers = await self.active_mcp_servers()
-                tools = self.bound_tools(mcp_servers)
-                limit = self.transcript_limit(status, mcp_servers)
+                enabled_plugins = await self.enabled_builtin_plugins()
+                tools = self.bound_tools(mcp_servers, enabled_plugins)
+                limit = self.transcript_limit(status, mcp_servers, enabled_plugins)
                 if sum(entry_characters(item) for item in run.transcript) > limit:
                     raise ServiceError(
                         "The routine run exceeded its context limit.", 422
@@ -1550,9 +1604,8 @@ class RoutineRuns:
         elif tool in MEMORY_TOOLS:
             result = await self.use_memory(tool, command, run, state.replayed)
         elif (
-            tool in CONVERSATION_TOOLS
-            and command.tool not in EXCLUDED_ROUTINE_TOOL_NAMES
-        ):
+            tool in CONVERSATION_TOOLS or tool in ALL_BUILTIN_PLUGIN_TOOLS
+        ) and command.tool not in EXCLUDED_ROUTINE_TOOL_NAMES:
             result = await tool.ainvoke(
                 command.arguments,
                 config={"configurable": {"conversation": conversation}},

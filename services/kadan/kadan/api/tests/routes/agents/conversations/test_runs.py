@@ -103,6 +103,11 @@ def polling_boundary():
             return [item.model_dump(mode="json") for item in services.run_records]
         if path.endswith("/image-jobs"):
             return [item.model_dump(mode="json") for item in services.image_records]
+        if path.endswith("/plugin-jobs"):
+            return [
+                item.model_dump(mode="json")
+                for item in getattr(services, "plugin_job_records", [])
+            ]
         if path.endswith("/cancel"):
             return image.model_dump(mode="json")
         raise AssertionError(path)

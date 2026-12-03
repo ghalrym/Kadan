@@ -27,6 +27,91 @@ class McpToolInfo(BaseModel):
     accepts_client_request_id: bool = False
 
 
+class McpEventInfo(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=4000)
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    payload_schema: dict[str, Any] = Field(default_factory=dict)
+    delivery: list[str] = Field(default_factory=lambda: ["webhook"], max_length=16)
+
+
+class McpEventSummary(BaseModel):
+    name: str
+    description: str = ""
+    delivery: list[str] = Field(default_factory=lambda: ["webhook"])
+
+
+class McpEventSubscriptionRecord(BaseModel):
+    id: UUID
+    server_id: UUID
+    event_name: str
+    remote_subscription_id: str | None = None
+    callback_url: str
+    signing_secret: str
+    filters: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["active", "expired", "revoked", "failed"] = "active"
+    expires_at: datetime
+    refresh_before: datetime | None = None
+    last_cursor: str | None = None
+    last_error: str | None = None
+    version: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+    def to_public(self) -> "McpEventSubscriptionPublic":
+        return McpEventSubscriptionPublic(
+            id=self.id,
+            server_id=self.server_id,
+            event_name=self.event_name,
+            status=self.status,
+            expires_at=self.expires_at,
+            refresh_before=self.refresh_before,
+            last_error=self.last_error,
+            version=self.version,
+        )
+
+
+class McpEventSubscriptionPublic(BaseModel):
+    id: UUID
+    server_id: UUID
+    event_name: str
+    status: Literal["active", "expired", "revoked", "failed"]
+    expires_at: datetime
+    refresh_before: datetime | None = None
+    last_error: str | None = None
+    version: int
+
+
+class McpEventSubscribeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_name: str = Field(min_length=1, max_length=200)
+    filters: dict[str, Any] = Field(default_factory=dict)
+    ttl_seconds: int = Field(default=3600, ge=60, le=86400)
+
+
+class PluginWatch(BaseModel):
+    id: UUID
+    server_id: UUID
+    plugin_slug: str
+    mode: Literal["webhook", "poll"] = "webhook"
+    event_name: str | None = None
+    subscription_id: UUID | None = None
+    external_ref: str
+    poll_tool: str | None = None
+    poll_args: dict[str, Any] = Field(default_factory=dict)
+    origin_agent_key: str
+    origin_conversation_id: UUID
+    origin_run_id: UUID
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["watching", "delivered", "dropped"] = "watching"
+    last_event_id: str | None = None
+    cursor: str | None = None
+    version: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+
 class McpAuthState(BaseModel):
     bearer_token: str | None = Field(default=None, max_length=16000)
     client_id: str | None = Field(default=None, max_length=2000)
@@ -59,11 +144,16 @@ class McpServerRecord(BaseModel):
     pinned_tools: list[str] = Field(default_factory=list, max_length=200)
     tools: list[McpToolInfo] = Field(default_factory=list, max_length=500)
     tools_synced_at: datetime | None = None
+    supports_events: bool = False
+    events: list[McpEventInfo] = Field(default_factory=list, max_length=200)
     version: int = Field(ge=1)
     created_at: datetime
     updated_at: datetime
 
-    def to_public(self) -> "McpServerPublic":
+    def to_public(
+        self,
+        subscriptions: list[McpEventSubscriptionPublic] | None = None,
+    ) -> "McpServerPublic":
         return McpServerPublic(
             id=self.id,
             slug=self.slug,
@@ -89,6 +179,16 @@ class McpServerRecord(BaseModel):
                 for tool in self.tools
             ],
             tools_synced_at=self.tools_synced_at,
+            supports_events=self.supports_events,
+            events=[
+                McpEventSummary(
+                    name=ev.name,
+                    description=ev.description,
+                    delivery=list(ev.delivery),
+                )
+                for ev in self.events
+            ],
+            event_subscriptions=list(subscriptions or []),
             version=self.version,
             created_at=self.created_at,
             updated_at=self.updated_at,
@@ -119,6 +219,9 @@ class McpServerPublic(BaseModel):
     pinned_tools: list[str]
     tools: list[McpToolSummary]
     tools_synced_at: datetime | None
+    supports_events: bool = False
+    events: list[McpEventSummary] = Field(default_factory=list)
+    event_subscriptions: list[McpEventSubscriptionPublic] = Field(default_factory=list)
     version: int
     created_at: datetime
     updated_at: datetime

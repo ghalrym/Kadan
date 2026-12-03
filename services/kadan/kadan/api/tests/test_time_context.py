@@ -153,6 +153,8 @@ class _TimeBoundary:
             return []
         if path == "/api/image-jobs" and method == "GET":
             return []
+        if path == "/api/plugin-jobs" and method == "GET":
+            return []
         if (
             path == f"/api/agents/alpha/resources/{self.conversation.id}/runs"
             and method == "GET"

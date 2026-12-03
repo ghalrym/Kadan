@@ -11,9 +11,9 @@ While your agent is working, click **Stop** beside **Send** to cancel queued and
 - **Stop** in chat does not stop tasks your agent already handed to [T3 Code](plugins.md). Ask your agent to stop that task, or stop it directly in T3 Code.
 - Once cancellation is recorded, the canceled run will not post another message or run another saved command. Because stopping GPU inference can wait until the runner's next check, Kadan does not imply that hardware work stops instantaneously.
 
-## Stopping a picture
+## Stopping background plugin work
 
-Creating a picture has its own **Stop picture** button on the status line:
+Built-in background generation plugins (such as **Images**) have their own stop button on the status line (for example **Stop picture**):
 
 - Stopping a chat reply does not cancel a picture already in progress—that picture may finish later and wake your agent to post it in chat. To cancel both, stop the reply and the picture separately.
 - While canceling, the status line reads "Stopping your picture…", then "Picture stopped." when finished. If picture generation fails, it shows "Couldn't make your picture." so failures stay clearly distinct from stops.

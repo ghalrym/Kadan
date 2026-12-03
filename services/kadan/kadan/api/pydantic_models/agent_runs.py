@@ -107,7 +107,7 @@ class AgentRunState(BaseModel):
 
 class RunEvent(BaseModel):
     # "computer" remains readable for events saved before the computer was removed.
-    kind: Literal["codex", "computer", "t3", "work", "group_chat"]
+    kind: Literal["codex", "computer", "t3", "work", "group_chat", "plugin"]
     content: str = Field(min_length=1, max_length=20000)
 
 
@@ -176,6 +176,68 @@ class ImageJob(ImageJobState):
     run_id: UUID
     conversation_id: UUID
     prompt: str = Field(min_length=1, max_length=10000)
+    request_id: UUID
+    event_run_id: UUID
+    delivered_message_id: UUID | None = None
+    version: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+
+class PluginJobState(BaseModel):
+    status: Literal[
+        "queued", "running", "completed", "failed", "cancelling", "cancelled"
+    ] = "queued"
+    upload_status: Literal["not_started", "pending", "completed", "failed"] = (
+        "not_started"
+    )
+    owner_id: UUID | None = None
+    lease_expires_at: datetime | None = None
+    asset_id: UUID | None = None
+    result_metadata: dict[str, object] = Field(default_factory=dict)
+    error: str | None = Field(default=None, max_length=10000)
+
+    @model_validator(mode="after")
+    def valid_result_and_lease(self) -> Self:
+        if self.status in {"running", "cancelling"}:
+            if self.owner_id is None or self.lease_expires_at is None:
+                raise ValueError("Active plugin jobs require an owner and lease")
+        elif self.owner_id is not None or self.lease_expires_at is not None:
+            raise ValueError("Only active plugin jobs can retain an owner or lease")
+        if (
+            self.lease_expires_at is not None
+            and self.lease_expires_at.utcoffset() is None
+        ):
+            raise ValueError("Lease timestamps require a timezone")
+        if self.status != "completed" and self.asset_id is not None:
+            raise ValueError("Only completed plugin jobs may hold an asset")
+        if self.upload_status == "pending" and self.status in {
+            "completed",
+            "failed",
+            "cancelled",
+        }:
+            raise ValueError("An unresolved upload must remain recoverable")
+        if self.status == "completed" and self.upload_status == "failed":
+            raise ValueError("A failed upload cannot complete a plugin job")
+        return self
+
+
+class PluginJob(PluginJobState):
+    trace_parent: str | None = Field(
+        default=None, pattern=r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+    )
+    id: UUID
+    plugin_slug: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,47}$")
+    job_kind: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=120)
+    agent_key: AgentKey
+    run_id: UUID
+    conversation_id: UUID
+    prompt: str = Field(min_length=1, max_length=10000)
+    input_payload: dict[str, object] = Field(default_factory=dict)
+    expects_asset: bool = True
+    hide_tools_on_wake: list[str] = Field(default_factory=list, max_length=32)
+    silent_on_cancel: bool = True
     request_id: UUID
     event_run_id: UUID
     delivered_message_id: UUID | None = None

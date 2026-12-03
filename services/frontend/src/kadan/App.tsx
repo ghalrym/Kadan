@@ -922,7 +922,7 @@ export default function App() {
             onChanged={() => void refreshWorkThreads()}
           />
         ) : page.name === "plugins" ? (
-          <Plugins agentName={agent?.name || key} />
+          <Plugins agentName={agent?.name || key} onOpenSettings={openSettings} />
         ) : page.name === "space" ? (
           <SpaceLibrary key={`${key}:${page.itemId ?? ""}`} agentKey={key} openId={page.itemId} />
         ) : chain && resourceOwner === key && chain.id === selectedId ? (

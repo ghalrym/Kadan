@@ -89,7 +89,7 @@ RecurringCadence = Literal["interval", "daily", "weekdays", "weekly", "monthly"]
 RoutineRunSource = Literal["routine", "heartbeat"]
 RoutineRunStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 RoutineRunBucket = Literal["running", "settled"]
-RoutineRunEventKind = Literal["work", "t3", "image", "group_chat", "system"]
+RoutineRunEventKind = Literal["work", "t3", "image", "group_chat", "system", "plugin"]
 
 Title = Annotated[str, Field(min_length=1, max_length=500)]
 

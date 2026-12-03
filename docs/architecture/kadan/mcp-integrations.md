@@ -4,13 +4,33 @@ The [plugin expectations](../../user-expectations/kadan/plugins.md) describe the
 
 ## Data ownership (`tsuchi`)
 
-Tsuchi stores all integration configuration and durable watch state in three global SQLite tables (Kadan is single-agent, so connections are not scoped per agent):
+Tsuchi stores all plugin configuration, built-in toggle state, and durable wake/job state in global SQLite tables (Kadan is single-agent, so connections are not scoped per agent):
 
-- `mcp_servers`: server identity (`id`, `slug`, `name`, `preset`), `url`, optional `app_url`, `auth_type` (`oauth` | `bearer` | `none`), `auth_state` JSON (OAuth client credentials, tokens, expiry, metadata, or bearer token), `enabled`, `status` (`disconnected` | `authorizing` | `connected` | `error`), `status_error`, `pinned_tools` JSON array, cached `tools` metadata JSON array, `tools_synced_at`, and optimistic-locking `version`.
+- `builtin_plugins`: persisted toggle and config state (`slug`, `enabled`, `config`, `version`) for built-in Hikari/local plugins (starting with `images`, defaulting to `enabled=False`).
+- `plugin_jobs`: durable async job queue (`id`, `plugin_slug`, `job_kind`, `label`, `agent_key`, `run_id`, `conversation_id`, `request_id`, `status`, `upload_status`, `owner_id`, `lease_expires_at`, `asset_id`, `result_metadata`, `delivered_message_id`, `hide_tools_on_wake`, `silent_on_cancel`, `event_run_id`, `version`) backing built-in Hikari generation plugins (such as `images` and future 3D asset generation). Terminal updates atomically enqueue an idempotent `RunEvent(kind="plugin")` event run in the same SQLite transaction. Legacy `image_jobs` rows remain readable and recoverable across upgrades.
+- `mcp_servers`: server identity (`id`, `slug`, `name`, `preset`), `url`, optional `app_url`, `auth_type` (`oauth` | `bearer` | `none`), `auth_state` JSON (OAuth client credentials, tokens, expiry, metadata, or bearer token), `enabled`, `status` (`disconnected` | `authorizing` | `connected` | `error`), `status_error`, `pinned_tools` JSON array, cached `tools` metadata JSON array, `tools_synced_at`, `supports_events`, cached SEP-3415 `events` metadata JSON array, and optimistic-locking `version`.
 - `mcp_oauth_states`: short-lived single-use OAuth PKCE state rows (`state`, `server_id`, `code_verifier`, `redirect_uri`, `expires_at`, `consumed_at`), atomically consumed via `POST /api/mcp-oauth-states/{state}/consume`.
+- `mcp_event_subscriptions`: client-side SEP-3415 webhook subscriptions (`id`, `server_id`, `event_name`, `remote_subscription_id`, `callback_url`, `signing_secret` redacted from all browser projections, `filters`, `status`, `expires_at`, `refresh_before`, `last_cursor`, `last_error`, `version`).
+- `plugin_watches`: durable remote plugin watches (`id`, `server_id`, `plugin_slug`, `mode` (`webhook` | `poll`), `event_name`, `subscription_id`, `external_ref`, `poll_tool`, `poll_args`, `origin_agent_key`, `origin_conversation_id`, `origin_run_id`, `status` (`watching` | `delivered` | `dropped`), `last_event_id`, `cursor`, `metadata`, `version`) correlating incoming push webhooks or poll responses to originating conversations or routine runs.
 - `t3_thread_watches`: durable watch rows (`id`, `server_id`, `thread_id`, `run_id`, `environment_id`, `thread_link`, `thread_title`, `origin_agent_key`, `origin_conversation_id`, `origin_run_id`, `status` (`watching` | `delivered` | `dropped`), `last_pending_request_id`, `version`) so background T3 Code threads survive runner restarts.
 
-Tsuchi's `RunEvent.kind` accepts `"t3"` for T3 Code background event runs (while retaining `"codex"` for historical stored transcripts).
+Tsuchi's `RunEvent.kind` and `RoutineRunEventKind` accept `"plugin"` (alongside `"t3"`, `"work"`, `"group_chat"`, and legacy `"codex"`/`"image"`).
+
+## Built-in plugins & `PluginJobs` (`kadan/api/builtin_plugins.py`, `kadan/runner/plugin_jobs.py`)
+
+Built-in plugins are declared in `BUILTIN_PLUGINS` (starting with `IMAGES_PLUGIN_SPEC`, `default_enabled=False`) and managed through `GET /api/mcp/builtin` and `PUT /api/mcp/builtin/{slug}` (surfacing live Hikari model readiness alongside persisted `enabled` state).
+
+- **Tool gating:** `BUILTIN_PLUGIN_TOOLS` holds each built-in plugin's tools (for `"images"`, `generate_image` and `read_task_status`). `AgentRuns.bound_tools` and `RoutineRuns.bound_tools` bind a built-in plugin's tools only when its slug is enabled.
+- **Declarative wake policy:** Submitting a built-in async job records `hide_tools_on_wake` and `silent_on_cancel` on the `plugin_jobs` row. On wake, `AgentRuns` hides listed tools (preventing automatic re-submission loops), settles user-cancelled jobs silently without invoking the LLM, and injects `RunObservation(name="plugin_event", data=...)`. `send_message` accepts `plugin_job_id` (with transparent fallback when a plugin image wake passes `image_job_id`) so Tsuchi attaches the confirmed `asset_id` to `message.attachment_ids` atomically.
+- **Pluggable Hikari handlers:** `PluginJobs` runs one lease-protected durable queue with `PluginJobHandler` adapters per `job_kind` (`ImagePluginJobHandler` for `"image"`, ready for future `"3d_asset"` handlers). It reuses the same VRAM preemption (`has_active_image_jobs` checks both `plugin_jobs` and legacy `image_jobs`), Hikari cancel fencing, and cross-platform upload-lock recovery (`upload/resolve`) as `ImageJobs`.
+
+## Remote MCP push wakes (SEP-3415) & `PluginEvents` (`kadan/api/mcp_client.py`, `kadan/runner/plugin_events.py`)
+
+During `refresh_tools`, `McpClient` inspects `initialize` `capabilities.events` and calls `events/list` when supported. Users can toggle push wake subscriptions via `POST /api/mcp/servers/{server_id}/events/subscribe` and `DELETE /api/mcp/servers/{server_id}/events/{subscription_id}`:
+
+- Kadan persists a pending subscription with a random `whsec_...` secret before sending `events/subscribe`, so the remote server's SEP-3415 `{"type": "verification", "challenge": ...}` probe to `POST /api/mcp/events/{subscription_id}` validates immediately.
+- `POST /api/mcp/events/{subscription_id}` is exempted from owner cookies (and allowed on Tailscale Funnel for `POST` with a strict UUID segment), rate-limited, body-capped at 128 KiB, and authenticated strictly via Standard Webhooks HMAC-SHA256 (`verify_standard_webhook` with a ±300s timestamp window).
+- When `execute_mcp_tool` receives a pending async response (or `kadan_watch` hint) from a non-T3 server with active subscriptions or a `poll_tool`, it registers a `plugin_watch` row. Incoming webhooks or `PluginEvents` poll cycles queue idempotent `RunEvent(kind="plugin")` (or `RoutineRunEvent(kind="plugin")`) wakes and renew expiring subscriptions before `refresh_before`.
 
 ## Protocol and OAuth 2.1 client (`kadan/api/mcp_client.py`)
 

@@ -1,12 +1,21 @@
 # Plugins and T3 Code
 
-Plugins let you connect outside apps and services so your agent can use them in text chats. You set up each plugin once on the **Plugins** page and it is shared across all chats; **Tsuchi** stores saved connections and tool lists. Voice calls do not use plugins.
+Plugins let you turn on built-in capabilities (such as **Images**) and connect outside apps and services so your agent can use them in text chats and routines. You set up each plugin once on the **Plugins** page and it is shared across all chats; **Tsuchi** stores saved settings, connections, and tool lists. Voice calls do not use plugins.
 
 ## Browsing plugins
 
-Open **Plugins** in the sidebar to see your **Installed** plugins (with their status) and an **Available** catalog of plugins you can add. Once seven or more plugins are listed, a search box filters both lists by name.
+Open **Plugins** in the sidebar to see your **Installed** plugins (enabled built-in plugins and connected apps, with their status) and an **Available** catalog of plugins you can turn on or add. Once seven or more plugins are listed, a search box filters both lists by name.
 
-Select any plugin to open its page—showing its description, status, one main action button, an on/off switch, and what it can do. Choose **Back** to return to the list.
+Select any plugin to open its page—showing its description, status, primary control, background wake support, and what it can do. Choose **Back** to return to the list.
+
+## Built-in plugins
+
+Built-in plugins expose local capabilities powered by this computer's AI models (such as **Images**) as toggleable plugins so you control which tools your agent has:
+
+- Built-in plugins start **off** until you turn them on in **Plugins**. When turned off, the plugin's tools are not offered to your agent.
+- Built-in plugins that rely on a local model explain on their plugin page that you must have the required model downloaded in [Settings › AI models](../settings/ai-models.md) to use them, show whether that model is ready, and provide a direct **Open AI models** action.
+- Turning off a built-in plugin removes its tools from future turns without deleting any downloaded model or previously saved files.
+- **Background wakes:** Built-in generation plugins run work in the background and wake your agent automatically in the same conversation or routine when the result is ready or fails.
 
 ## Connecting T3 Code
 
@@ -26,8 +35,9 @@ Each installed plugin's page shows its status (**Connected**, **Needs attention*
 
 Beside the main button:
 
-- **On/off switch:** Turns the plugin off or back on without erasing its settings.
-- **More menu:** Holds **Refresh tools** (reloads the app's tool list), **Sign out** (forgets saved sign-in details), **Open {name}** (when it isn't the primary button), and **Remove** (asks first, then deletes the plugin and its stored sign-in details).
+- **On/off switch:** Turns the plugin off or back on without erasing its settings or downloaded models.
+- **More menu:** Holds **Refresh tools** (reloads the app's tool and background-wake event list), **Sign out** (forgets saved sign-in details), **Open {name}** (when it isn't the primary button), and **Remove** (asks first, then deletes the plugin and its stored sign-in details).
+- **Background wakes:** When a connected remote plugin advertises push events, you can switch individual wake events on or off on its plugin page so Kadan wakes your agent automatically when background tasks finish or need input.
 - **What it can do:** Lists the plugin's tools in plain language with a count; technical names and the plugin link stay tucked under **Details**.
 - **Connection problems:** Shown with **Sign in again** or **Try again**, with the underlying reason under **Details**.
 

@@ -8,6 +8,7 @@ from pydantic_core import from_json
 
 from ..work.client import WorkClient
 from ..work.command_broker import WorkCommandBroker
+from .builtin_plugins import BuiltinPluginClient
 from .config import ServiceError, Settings
 from .conversation_client import DEFAULT_CONVERSATION_TITLE, ConversationClient
 from .dreaming_client import DreamingClient
@@ -97,6 +98,7 @@ class LocalServices:
         self.pets = PetClient(self)
         self.runs = RunClient(self)
         self.mcp = McpClient(self)
+        self.builtin_plugins = BuiltinPluginClient(self)
         self.group_chat = GroupChatClient(self)
         self.owner_auth = OwnerAuthClient(self)
         self.remote_access = RemoteAccessClient(self)

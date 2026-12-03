@@ -879,7 +879,7 @@ TranscriptEntry = Annotated[
 class RunEvent(Model):
     """An external event that wakes the agent; Kadan owns its content."""
 
-    kind: Literal["codex", "computer", "t3", "work", "group_chat"]
+    kind: Literal["codex", "computer", "t3", "work", "group_chat", "plugin"]
     content: str = Field(min_length=1, max_length=20000)
 
 
@@ -983,7 +983,7 @@ class ImageJob(ImageJobState):
 
 class ConversationTaskStatus(Model):
     id: UUID
-    kind: Literal["image"]
+    kind: str = Field(min_length=1, max_length=64)
     status: Literal[
         "queued", "running", "cancelling", "completed", "failed", "cancelled"
     ]
@@ -997,7 +997,95 @@ class ConversationTaskPage(Model):
     next_offset: int | None
 
 
+BuiltinPluginSlug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,47}$")]
+
+
+class BuiltinPluginStateInput(Model):
+    enabled: bool = False
+    config: dict[str, JsonValue] = Field(default_factory=dict)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class BuiltinPluginState(Model):
+    slug: BuiltinPluginSlug
+    enabled: bool = False
+    config: dict[str, JsonValue] = Field(default_factory=dict)
+    version: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+
+class PluginJobState(Model):
+    status: Literal[
+        "queued", "running", "completed", "failed", "cancelling", "cancelled"
+    ] = "queued"
+    upload_status: Literal["not_started", "pending", "completed", "failed"] = (
+        "not_started"
+    )
+    owner_id: UUID | None = None
+    lease_expires_at: datetime | None = None
+    asset_id: UUID | None = None
+    result_metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    error: str | None = Field(default=None, max_length=10000)
+
+    @model_validator(mode="after")
+    def valid_result_and_lease(self) -> Self:
+        if self.status in {"running", "cancelling"}:
+            if self.owner_id is None or self.lease_expires_at is None:
+                raise ValueError("Active plugin jobs require an owner and lease")
+        elif self.owner_id is not None or self.lease_expires_at is not None:
+            raise ValueError("Only active plugin jobs can retain an owner or lease")
+        if (
+            self.lease_expires_at is not None
+            and self.lease_expires_at.utcoffset() is None
+        ):
+            raise ValueError("Lease timestamps require a timezone")
+        if self.status != "completed" and self.asset_id is not None:
+            raise ValueError("Only completed plugin jobs may hold an asset")
+        if self.upload_status == "pending" and self.status in {
+            "completed",
+            "failed",
+            "cancelled",
+        }:
+            raise ValueError("An unresolved upload must remain recoverable")
+        if self.status == "completed" and self.upload_status == "failed":
+            raise ValueError("A failed upload cannot complete a plugin job")
+        return self
+
+
+class PluginJob(PluginJobState):
+    trace_parent: str | None = Field(
+        default=None, pattern=r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+    )
+    id: UUID
+    plugin_slug: BuiltinPluginSlug
+    job_kind: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=120)
+    agent_key: AgentKey
+    run_id: UUID
+    conversation_id: UUID
+    prompt: str = Field(min_length=1, max_length=10000)
+    input_payload: dict[str, JsonValue] = Field(default_factory=dict)
+    expects_asset: bool = True
+    hide_tools_on_wake: list[str] = Field(default_factory=list, max_length=32)
+    silent_on_cancel: bool = True
+    request_id: UUID
+    event_run_id: UUID
+    delivered_message_id: UUID | None = None
+    version: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+
 McpSlug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,47}$")]
+
+
+class McpEventInfo(Model):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=4000)
+    input_schema: dict[str, JsonValue] = Field(default_factory=dict)
+    payload_schema: dict[str, JsonValue] = Field(default_factory=dict)
+    delivery: list[str] = Field(default_factory=lambda: ["webhook"], max_length=16)
 
 
 class McpToolInfo(Model):
@@ -1038,6 +1126,8 @@ class McpServerInput(Model):
     pinned_tools: list[str] = Field(default_factory=list, max_length=200)
     tools: list[McpToolInfo] = Field(default_factory=list, max_length=500)
     tools_synced_at: datetime | None = None
+    supports_events: bool = False
+    events: list[McpEventInfo] = Field(default_factory=list, max_length=200)
 
     @field_validator("name")
     @classmethod
@@ -1095,6 +1185,100 @@ class T3ThreadWatchUpdate(Model):
 class T3ThreadWatch(T3ThreadWatchInput):
     status: Literal["watching", "delivered", "dropped"] = "watching"
     last_pending_request_id: str | None = Field(default=None, max_length=256)
+    version: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+
+McpEventSubscriptionStatus = Literal["active", "expired", "revoked", "failed"]
+
+
+class McpEventSubscriptionInput(Model):
+    id: UUID
+    server_id: UUID
+    event_name: str = Field(min_length=1, max_length=200)
+    remote_subscription_id: str | None = Field(default=None, max_length=256)
+    callback_url: str = Field(min_length=1, max_length=2000)
+    signing_secret: str = Field(min_length=1, max_length=512)
+    filters: dict[str, JsonValue] = Field(default_factory=dict)
+    expires_at: datetime
+    refresh_before: datetime | None = None
+    last_cursor: str | None = Field(default=None, max_length=512)
+
+    @field_validator("expires_at")
+    @classmethod
+    def aware_expires_at(cls, value: datetime) -> datetime:
+        result = _require_aware(value, "Subscription expiry")
+        assert result is not None
+        return result
+
+    @field_validator("refresh_before")
+    @classmethod
+    def aware_refresh_before(cls, value: datetime | None) -> datetime | None:
+        return _require_aware(value, "Subscription refresh time")
+
+
+class McpEventSubscriptionUpdate(Model):
+    status: McpEventSubscriptionStatus | None = None
+    remote_subscription_id: str | None = Field(default=None, max_length=256)
+    expires_at: datetime | None = None
+    refresh_before: datetime | None = None
+    last_cursor: str | None = Field(default=None, max_length=512)
+    last_error: str | None = Field(default=None, max_length=4000)
+    set_last_error: bool = False
+    expected_version: int = Field(ge=1)
+
+    @field_validator("expires_at")
+    @classmethod
+    def aware_expires_at(cls, value: datetime | None) -> datetime | None:
+        return _require_aware(value, "Subscription expiry")
+
+    @field_validator("refresh_before")
+    @classmethod
+    def aware_refresh_before(cls, value: datetime | None) -> datetime | None:
+        return _require_aware(value, "Subscription refresh time")
+
+
+class McpEventSubscription(McpEventSubscriptionInput):
+    status: McpEventSubscriptionStatus = "active"
+    last_error: str | None = Field(default=None, max_length=4000)
+    version: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+
+PluginWatchMode = Literal["webhook", "poll"]
+PluginWatchStatus = Literal["watching", "delivered", "dropped"]
+
+
+class PluginWatchInput(Model):
+    id: UUID
+    server_id: UUID
+    plugin_slug: McpSlug
+    mode: PluginWatchMode = "webhook"
+    event_name: str | None = Field(default=None, max_length=200)
+    subscription_id: UUID | None = None
+    external_ref: str = Field(min_length=1, max_length=256)
+    poll_tool: str | None = Field(default=None, max_length=200)
+    poll_args: dict[str, JsonValue] = Field(default_factory=dict)
+    origin_agent_key: AgentKey
+    origin_conversation_id: UUID
+    origin_run_id: UUID
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class PluginWatchUpdate(Model):
+    status: PluginWatchStatus
+    last_event_id: str | None = Field(default=None, max_length=256)
+    cursor: str | None = Field(default=None, max_length=512)
+    metadata: dict[str, JsonValue] | None = None
+    expected_version: int = Field(ge=1)
+
+
+class PluginWatch(PluginWatchInput):
+    status: PluginWatchStatus = "watching"
+    last_event_id: str | None = Field(default=None, max_length=256)
+    cursor: str | None = Field(default=None, max_length=512)
     version: int = Field(ge=1)
     created_at: datetime
     updated_at: datetime
@@ -1494,7 +1678,7 @@ RecurringCadence = Literal["interval", "daily", "weekdays", "weekly", "monthly"]
 RoutineRunSource = Literal["routine", "heartbeat"]
 RoutineRunStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 RoutineRunBucket = Literal["running", "settled"]
-RoutineRunEventKind = Literal["work", "t3", "image", "group_chat", "system"]
+RoutineRunEventKind = Literal["work", "t3", "image", "group_chat", "system", "plugin"]
 
 
 class OnceExactSchedule(Model):
