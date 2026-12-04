@@ -1198,6 +1198,7 @@ void Engine::close() {
     auto owner = resources();
     impl_->active = false;
     impl_->vision.reset();
+    impl_->model.reset();
     impl_->execution.park();
     impl_.reset();
     for (auto bytes : owner->snapshot().used)

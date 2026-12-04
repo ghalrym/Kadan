@@ -228,6 +228,23 @@ struct Qwen4GpuModelDesc {
     )>
         host_read_expert;
 
+    // Optional raw parallel reader for populating a spilled layer's pinned
+    // zero-copy host slab (`[256, gate + up + down]`) directly from the GGUF
+    // checkpoint without duplicating bytes in GgufWeights's LRU cache.
+    std::function<void(
+        std::size_t layer,
+        std::span<std::byte> dst_all_experts,
+        std::size_t gate_bytes,
+        std::size_t up_bytes,
+        std::size_t down_bytes,
+        const std::atomic_bool& cancel
+    )>
+        host_read_layer_experts_raw;
+
+    // Host RAM budget (bytes) allowed for pinned zero-copy mapped spilled expert
+    // slabs (`cudaHostAllocMapped`). 0 disables zero-copy mapping.
+    std::size_t host_pinned_moe_budget = 0;
+
     // Optional host-side CPU MoE decode callback for uncached spilled experts during
     // small-batch decode (`m <= 4`) when running off host RAM is faster than PCIe DMA.
     // Returns false if unsupported so the GPU streams the expert via pinned staging.
@@ -320,8 +337,24 @@ inline Qwen4HybridPlan plan_qwen4_hybrid_experts(
     }
 
     std::size_t remaining = available_expert_bytes;
-    // Phase A: Pin full 256-expert layers in descending routing-entropy order.
-    for (const std::size_t il : G::kLayerEntropyOrder) {
+    // Compute a balanced per-spilled-layer hot-cache target so skewed layers
+    // receive generous GPU hot caches (up to 96-128 slots, ~95-99% hit rate)
+    // instead of leaving 9-10 skewed layers with 0 slots.
+    std::size_t sum_exp_bytes = 0;
+    for (std::size_t il = 0; il < G::n_main_layers; ++il)
+        sum_exp_bytes += layer_expert_triple_bytes[il];
+    const std::size_t target_hot_slots =
+        sum_exp_bytes > 0 ? std::clamp<std::size_t>(
+                                (available_expert_bytes / sum_exp_bytes) / 2,
+                                Qwen4HybridPlan::kMinHotCacheExpertsPerLayer,
+                                96
+                            )
+                          : 0;
+
+    // Phase A: Pin full 256-expert layers in descending routing-entropy order
+    // while keeping enough VRAM to hot-cache the remaining skewed layers.
+    for (std::size_t idx = 0; idx < G::n_main_layers; ++idx) {
+        const std::size_t il = G::kLayerEntropyOrder[idx];
         const std::size_t exp_bytes = layer_expert_triple_bytes[il];
         if (exp_bytes == 0) {
             plan.layer_resident_experts[il] = G::n_experts;
@@ -331,36 +364,78 @@ inline Qwen4HybridPlan plan_qwen4_hybrid_experts(
         }
         if (exp_bytes <= std::numeric_limits<std::size_t>::max() / G::n_experts) {
             const std::size_t full_layer_bytes = exp_bytes * G::n_experts;
-            if (remaining >= full_layer_bytes) {
+            std::size_t reserve_for_spilled = 0;
+            for (std::size_t j = idx + 1; j < G::n_main_layers; ++j) {
+                reserve_for_spilled +=
+                    layer_expert_triple_bytes[G::kLayerEntropyOrder[j]]
+                    * target_hot_slots;
+            }
+            if (remaining >= full_layer_bytes
+                && (idx == 0 || remaining - full_layer_bytes >= reserve_for_spilled)) {
                 plan.layer_resident_experts[il] = G::n_experts;
                 plan.resident_expert_bytes += full_layer_bytes;
                 plan.total_resident_experts += G::n_experts;
                 ++plan.full_resident_layers;
                 remaining -= full_layer_bytes;
+            } else {
+                // Stop pinning full layers once the remaining VRAM is needed to give
+                // every remaining skewed layer its hot-cache reserve.
+                break;
             }
         }
     }
 
-    // Phase B: Spend remaining VRAM slack on per-expert GPU hot caches for the
-    // most-skewed spilled layers first (reverse entropy order: blk.19, 24, 6, ...).
+    // Phase B: Water-fill GPU hot-cache slots across all spilled layers, then
+    // give leftover slack up to `kMaxHotCacheExpertsPerLayer` (128) to the most
+    // skewed layers first (reverse entropy order: blk.19, 24, 6, 20, ...).
+    std::size_t spilled_unit_bytes = 0;
+    for (std::size_t il = 0; il < G::n_main_layers; ++il) {
+        if (plan.layer_resident_experts[il] < G::n_experts)
+            spilled_unit_bytes += layer_expert_triple_bytes[il];
+    }
+    if (spilled_unit_bytes > 0) {
+        const std::size_t base_slots = std::min<std::size_t>(
+            remaining / spilled_unit_bytes, Qwen4HybridPlan::kMaxHotCacheExpertsPerLayer
+        );
+        if (base_slots >= Qwen4HybridPlan::kMinHotCacheExpertsPerLayer) {
+            for (std::size_t rev = G::n_main_layers; rev > 0; --rev) {
+                const std::size_t il = G::kLayerEntropyOrder[rev - 1];
+                if (plan.layer_resident_experts[il] == G::n_experts)
+                    continue;
+                const std::size_t exp_bytes = layer_expert_triple_bytes[il];
+                if (exp_bytes == 0)
+                    continue;
+                plan.layer_resident_experts[il] = base_slots;
+                plan.resident_expert_bytes += base_slots * exp_bytes;
+                plan.total_resident_experts += base_slots;
+                ++plan.hot_cached_layers;
+                remaining -= base_slots * exp_bytes;
+            }
+        }
+    }
     for (std::size_t rev = G::n_main_layers; rev > 0; --rev) {
         const std::size_t il = G::kLayerEntropyOrder[rev - 1];
-        if (plan.layer_resident_experts[il] == G::n_experts)
+        const std::size_t cur = plan.layer_resident_experts[il];
+        if (cur == G::n_experts
+            || cur >= Qwen4HybridPlan::kMaxHotCacheExpertsPerLayer) {
             continue;
+        }
         const std::size_t exp_bytes = layer_expert_triple_bytes[il];
         if (exp_bytes == 0)
             continue;
-        const std::size_t can_fit = remaining / exp_bytes;
-        if (can_fit < Qwen4HybridPlan::kMinHotCacheExpertsPerLayer)
+        const std::size_t can_add = remaining / exp_bytes;
+        const std::size_t want_add = Qwen4HybridPlan::kMaxHotCacheExpertsPerLayer - cur;
+        const std::size_t add = std::min(can_add, want_add);
+        if (cur == 0 && add < Qwen4HybridPlan::kMinHotCacheExpertsPerLayer)
             continue;
-        const std::size_t slots = std::min<std::size_t>(
-            can_fit, Qwen4HybridPlan::kMaxHotCacheExpertsPerLayer
-        );
-        plan.layer_resident_experts[il] = slots;
-        plan.resident_expert_bytes += slots * exp_bytes;
-        plan.total_resident_experts += slots;
-        ++plan.hot_cached_layers;
-        remaining -= slots * exp_bytes;
+        if (add == 0)
+            continue;
+        if (cur == 0)
+            ++plan.hot_cached_layers;
+        plan.layer_resident_experts[il] = cur + add;
+        plan.resident_expert_bytes += add * exp_bytes;
+        plan.total_resident_experts += add;
+        remaining -= add * exp_bytes;
     }
 
     return plan;

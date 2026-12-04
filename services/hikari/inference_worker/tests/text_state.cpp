@@ -636,13 +636,20 @@ void qwen4_state_memory_and_compact() {
     const std::size_t expected_host =
         expected_deltanet + 10ULL * expected_qsa_layer + sizeof(Qwen4TokenHistoryState);
     check(qwen4exp_state_bytes(ctx) == expected_host, "qwen4_state_bytes");
+    const std::size_t expected_dev_qsa_layer =
+        (2ULL * ctx * 512 + 2ULL * ctx * 128) * sizeof(std::uint16_t);
+    const std::size_t expected_dev_qsa_extra =
+        (10ULL * ctx * 128 * 3 / 4) * sizeof(std::uint16_t) + expected_dev_qsa_layer;
     const std::size_t dev_with_mtp = qwen4exp_device_state_bytes(ctx, true);
     const std::size_t dev_no_mtp = qwen4exp_device_state_bytes(ctx, false);
     check(
-        dev_with_mtp == dev_no_mtp + expected_qsa_layer + 2ULL * expected_deltanet,
+        dev_with_mtp == dev_no_mtp + expected_dev_qsa_layer + 2ULL * expected_deltanet,
         "qwen4_device_state_mtp"
     );
-    check(dev_no_mtp == expected_host + 32ULL * 1024 * 1024, "qwen4_device_state_base");
+    check(
+        dev_no_mtp == expected_host + expected_dev_qsa_extra + 32ULL * 1024 * 1024,
+        "qwen4_device_state_base"
+    );
 
     // Verify compact_state + restore_compact_state round-trip for Qwen4 state variants.
     using HalfVec = std::vector<std::uint16_t>;
@@ -783,8 +790,8 @@ void qwen4_hybrid_strata_planner() {
     }
 
     // 3. 24 GB RTX 4090 with UD-Q4_K_XL (~19.5 GiB weight bank):
-    //    ~30 highest-entropy layers fully resident, ~10 most-skewed layers spilled
-    //    with GPU hot-cache slots prioritized on blk.19, 24, 6, 20.
+    //    pins highest-entropy layers fully resident while reserving balanced GPU
+    //    hot-cache slots across all remaining skewed layers (blk.19, 24, 6, 20, ...).
     {
         const std::size_t non_exp = 4050ULL << 20;  // ~4.05 GiB dense + output + blk.40
         std::array<std::size_t, G::n_main_layers> triples{};
@@ -793,8 +800,12 @@ void qwen4_hybrid_strata_planner() {
         const auto plan = kadan::plan_qwen4_hybrid_experts(bank, non_exp, triples);
         check(plan.feasible && !plan.full_resident, "qwen4_plan_24gb_hybrid");
         check(
-            plan.full_resident_layers >= 28 && plan.full_resident_layers <= 31,
+            plan.full_resident_layers >= 20 && plan.full_resident_layers <= 28,
             "qwen4_plan_24gb_resident_layers"
+        );
+        check(
+            plan.hot_cached_layers == G::n_main_layers - plan.full_resident_layers,
+            "qwen4_plan_24gb_all_spilled_hot_cached"
         );
         // Top thrashers must be 256/256 resident.
         check(
@@ -804,11 +815,11 @@ void qwen4_hybrid_strata_planner() {
                 && plan.layer_resident_experts[39] == G::n_experts,
             "qwen4_plan_24gb_thrashers_pinned"
         );
-        // Most skewed layer (blk.19) must spill first and get hot-cache slots if slack
-        // permits.
+        // Most skewed layer (blk.19) must spill first and get a generous hot cache.
         check(
-            plan.layer_resident_experts[19] < G::n_experts,
-            "qwen4_plan_24gb_skewed_spills_first"
+            plan.layer_resident_experts[19] >= 64
+                && plan.layer_resident_experts[19] < G::n_experts,
+            "qwen4_plan_24gb_skewed_spills_with_hot_cache"
         );
         check(
             plan.non_expert_bytes + plan.resident_expert_bytes <= bank,
@@ -817,7 +828,8 @@ void qwen4_hybrid_strata_planner() {
     }
 
     // 4. 8 GB GPU with UD-IQ2_S (~6.5 GiB weight bank, ~3.4 GiB non-expert + MTP,
-    //    ~260 MiB/layer MoE): pins top ~11 thrashers and hot-caches skewed layers.
+    //    ~260 MiB/layer MoE): pins top thrashers and distributes hot-cache slots across
+    //    all spilled layers.
     {
         const std::size_t non_exp = 3400ULL << 20;
         std::array<std::size_t, G::n_main_layers> triples{};
@@ -826,8 +838,12 @@ void qwen4_hybrid_strata_planner() {
         const auto plan = kadan::plan_qwen4_hybrid_experts(bank, non_exp, triples);
         check(plan.feasible && !plan.full_resident, "qwen4_plan_8gb_hybrid");
         check(
-            plan.full_resident_layers >= 10 && plan.full_resident_layers <= 13,
+            plan.full_resident_layers >= 4 && plan.full_resident_layers <= 12,
             "qwen4_plan_8gb_resident_layers"
+        );
+        check(
+            plan.hot_cached_layers == G::n_main_layers - plan.full_resident_layers,
+            "qwen4_plan_8gb_all_spilled_hot_cached"
         );
         check(
             plan.layer_resident_experts[14] == G::n_experts
@@ -835,7 +851,9 @@ void qwen4_hybrid_strata_planner() {
             "qwen4_plan_8gb_top_thrashers"
         );
         check(
-            plan.layer_resident_experts[19] < G::n_experts,
+            plan.layer_resident_experts[19]
+                    >= kadan::Qwen4HybridPlan::kMinHotCacheExpertsPerLayer
+                && plan.layer_resident_experts[19] < G::n_experts,
             "qwen4_plan_8gb_skewed_spills"
         );
         check(

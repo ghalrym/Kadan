@@ -1468,6 +1468,46 @@ private:
                                 ) {
             read_host_expert(il, expert, which, dst, cancel);
         };
+        desc.host_read_layer_experts_raw = [this](
+                                               std::size_t il,
+                                               std::span<std::byte> dst_all,
+                                               std::size_t gate_bytes,
+                                               std::size_t up_bytes,
+                                               std::size_t down_bytes,
+                                               const std::atomic_bool& cancel
+                                           ) {
+            need(il < n_main_layers, "qwen4exp_host_expert_range");
+            const auto& lp = layers_[il];
+            const std::size_t triple = gate_bytes + up_bytes + down_bytes;
+            need(dst_all.size() == n_experts * triple, "qwen4exp_host_expert_range");
+            const std::string g_name = lp.merged_gate_up_exps
+                                           ? blk(il, "ffn_gate_up_exps.weight")
+                                           : blk(il, "ffn_gate_exps.weight");
+            const std::string u_name = blk(il, "ffn_up_exps.weight");
+            const std::string d_name = blk(il, "ffn_down_exps.weight");
+            weights_.parallel(n_experts, [&](std::size_t e) {
+                if (cancel.load())
+                    return;
+                auto* base = dst_all.data() + e * triple;
+                weights_.read_host_slice_raw(
+                    g_name, e, std::span(base, gate_bytes), cancel
+                );
+                if (!lp.merged_gate_up_exps && up_bytes > 0) {
+                    weights_.read_host_slice_raw(
+                        u_name, e, std::span(base + gate_bytes, up_bytes), cancel
+                    );
+                }
+                weights_.read_host_slice_raw(
+                    d_name,
+                    e,
+                    std::span(base + gate_bytes + up_bytes, down_bytes),
+                    cancel
+                );
+            });
+            need(!cancel.load(), "gguf_text_cancelled");
+        };
+        desc.host_pinned_moe_budget =
+            std::min<Bytes>(weights_.ram_budget() / 2, 24ULL << 30);
         desc.host_moe_decode = [this](
                                    std::size_t il,
                                    std::span<const unsigned> experts,
@@ -2520,9 +2560,13 @@ std::size_t qwen4exp_device_state_bytes(std::size_t context, bool include_mtp) {
                + ssm_v_heads * ssm_state_size * ssm_state_size)
             * sizeof(float)
         + ple_conv_hist * hc_dim * sizeof(float);
-    const std::size_t qsa_layer_bytes = (2 * context * n_embd_kv + context * idx_dim
-                                         + (context / idx_compress_ratio) * idx_dim)
-                                        * sizeof(std::uint16_t);
+    // Device mirrors store K/V as 2 * context * n_embd_kv FP16 and idx_k raw/pooled
+    // inside a 2 * context * idx_dim FP16 mirror; add 1-layer resize headroom so
+    // growing a mirror in place never trips VRAM admission.
+    const std::size_t qsa_layer_bytes =
+        (2 * context * n_embd_kv + 2 * context * idx_dim) * sizeof(std::uint16_t);
+    const std::size_t device_qsa_extra =
+        (10 * context * idx_dim * 3 / 4) * sizeof(std::uint16_t) + qsa_layer_bytes;
     // Small F32 norm/SSM/conv parameters + pointer tables + activation reserve on
     // device.
     constexpr std::size_t resident_param_bytes = 32ULL * 1024 * 1024;
@@ -2530,7 +2574,7 @@ std::size_t qwen4exp_device_state_bytes(std::size_t context, bool include_mtp) {
     // snapshots.
     const std::size_t mtp_extra =
         include_mtp ? (qsa_layer_bytes + 2 * deltanet_bytes) : 0;
-    return base + mtp_extra + resident_param_bytes;
+    return base + device_qsa_extra + mtp_extra + resident_param_bytes;
 }
 
 std::unique_ptr<Model> qwen4exp_model(

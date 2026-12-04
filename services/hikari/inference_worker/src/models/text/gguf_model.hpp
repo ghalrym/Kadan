@@ -224,6 +224,12 @@ public:
         std::span<std::byte> dst,
         const std::atomic_bool& cancel
     ) const;
+    void read_host_slice_raw(
+        const std::string& name,
+        std::size_t expert,
+        std::span<std::byte> dst,
+        const std::atomic_bool& cancel
+    ) const;
 
     // Opaque pre-resolved handle for a bound matrix to avoid per-layer map and
     // tensor metadata lookups on the hot hybrid CPU MoE path.

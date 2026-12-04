@@ -1286,6 +1286,23 @@ void GgufWeights::read_host_slice_into(
     std::memcpy(dst.data(), slice->data(), dst.size());
 }
 
+void GgufWeights::read_host_slice_raw(
+    const std::string& name,
+    std::size_t expert,
+    std::span<std::byte> dst,
+    const std::atomic_bool& cancel
+) const {
+    const auto mit = matrices_.find(name);
+    need(mit != matrices_.end(), "gguf_text_missing_matrix");
+    const Matrix& m = mit->second;
+    need(expert < m.experts, "gguf_text_projection_shape");
+    const auto& source_gguf = tensor_checkpoint(name);
+    const auto& tensor = source_gguf.tensor(name);
+    const Bytes bytes = tensor.bytes / m.experts;
+    need(bytes == dst.size(), "gguf_text_projection_shape");
+    source_gguf.read_packed_rows(name, expert, 0, dst, cancel);
+}
+
 void GgufWeights::clear_hybrid_host_cache() const {
     std::lock_guard lock(hybrid_cache_mutex_);
     for (const auto& [name, m] : matrices_) {
