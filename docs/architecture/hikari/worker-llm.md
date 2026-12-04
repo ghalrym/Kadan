@@ -1,16 +1,18 @@
 # Language worker (`llm`)
 
-Serves public chat, agent tool-calling turns, and multimodal screenshot vision using Thinking Machines Lab's Inkling 2 Mini (`ggml-org/Inkling-2-Mini-GGUF`) on Hikari's native C++ Strata engine. This is the only local language model in Hikari; Qwen LLM checkpoints and the separate LFM3 text/vision Python workers have been removed.
+Serves public chat, agent tool-calling turns, multimodal screenshot vision, and single-pass decisions on Hikari's native C++ Strata engine, supporting **Inkling 2 Mini** (`inkling2_loop`, default) and **Qwen 4 35B** (`qwen4exp`, optional switch under **Settings › AI models › More options**), with one active language model at a time. Legacy Qwen 2/3 LLM checkpoints and the separate LFM3 text/vision Python workers remain removed.
 
 ## Program
 
 - Built into the unified `kadan-worker` binary (`--workload=llm`) and also
   available standalone as `kadan-worker-llm` from
   `services/hikari/inference_worker/workers/llm/`.
-- Configured via `llm-selection.json` (saved from **AI models**) or fallback
+- Configured via `llm-selection.json` (saved from **AI models**, accepting all 10 language model IDs) or fallback
   environment variables:
-  - `HIKARI_LLM_QUANT`: `IQ4_NL` (default) or `Q8_0`.
+  - `HIKARI_LLM_MODEL`: explicit language model ID override (`inkling-2-mini-*` or `qwen4-35b-{q2,q4,q8}-engram-{q4,q8}`).
+  - `HIKARI_LLM_QUANT`: `IQ4_NL` (default) or `Q8_0` (Inkling 2 Mini fallback when `HIKARI_LLM_MODEL` is unset).
   - `HIKARI_LLM_ABLITERATED`: `false` (default, standard `ggml-org/Inkling-2-Mini-GGUF` checkpoints `inkling-2-mini-iq4-nl` / `inkling-2-mini-q8-0`) or `true` (abliterated `mrfakename/Inkling-2-Mini-abliterated-GGUF` checkpoints `inkling-2-mini-abliterated-iq4-nl` / `inkling-2-mini-abliterated-q8-0`).
+  - `HIKARI_LLM_PATH`: optional explicit local GGUF path override for development/benchmarking.
   - `HIKARI_LLM_CONTEXT_LIMIT`: effective context window in tokens (default `65536`, range `[4096, 1048576]`).
 - Connects to `/hikari/v1/workers` and takes memory only as the API grants it.
   Workers on one computer share its RAM and GPUs in the API's ledger.
@@ -55,6 +57,18 @@ Serves public chat, agent tool-calling turns, and multimodal screenshot vision u
   - Supports assistant-only masked cross-entropy weighted by per-example scalar advantage `w_i`, plus a zero-extra-VRAM `scale=0` reference-pass hook for KL regularization or contrastive preference pairs (`short_verified` vs `bloated`).
   - Writes atomic `"KADN_TRN"` v1 staging checkpoints (weights + AdamW moments + exact step) and polls cancellation at every step boundary so `WorkerHub` preemption, scheduled Routines, or **Wake up early** reclaim the GPU cleanly within a second.
 - Reports separate timing telemetry for weight hot-swap (`weight_swap_ms`), cache restore, image encoding, prompt prefill, reasoning, first visible token, and decode throughput.
+
+### Qwen 4 35B (`qwen4exp`) engine
+
+- **Architecture (`qwen4exp.cpp` / `qwen4exp.hpp`):** Native GGUF `qwen4exp` 40-layer hybrid MoE transformer (`n_embd = 2048`, 4-stream mHC residual manifold, 30 Gated DeltaNet recurrent layers + 10 Sparse QSA full-attention layers with Lightning Indexer top-K selection, 256 routed experts top-8 + shared expert, CPU-resident Engram `per_layer_token_embd.weight` companion shard `engram-Q4_K`/`Q8_0`, and built-in `blk.40` MTP speculative head). Uses Qwen 4's `<|im_start|>`/`<|im_end|>` chat template, `<think>...</think>` reasoning blocks, `<tool_call>`/`<tool_response>` formatting, and 5-tier `reasoning_effort` (`none`, `low`, `high`, `xhigh`, with API clamping `minimal -> low`, `medium -> high`, `max -> xhigh`).
+- **Single-GPU CUDA fast path & entropy-prioritized hybrid Strata (`qwen4_gpu.cuh`):**
+  - Supports every GGUF quantization used across `UD-IQ2_S`, `UD-Q4_K_XL`, and `UD-Q8_K_XL` (`IQ2_S`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `F16`, `BF16`, `F32`) directly in-kernel with zero F32 weight expansion on decode.
+  - Decode (`m <= 4`) runs Q8 quantized activations + warp-level `__dp4a` packed matvec kernels; prefill (`m >= 16`) runs FP16 Tensor Core `cublasGemmEx` for dense projections and GPU-sorted CSR grouped expert dispatch for MoE, with fused CUDA kernels for 4-stream mHC (`mhc_read`/`mhc_write`), 30× Gated DeltaNet (`conv`, L2 norm, recurrence, gated RMSNorm), and 10× Sparse QSA + Lightning Indexer.
+  - **Hybrid VRAM/RAM/disk placement:** Non-expert matrices, DeltaNet states, QSA KV + Lightning Indexer K cache, and `blk.40` MTP stay pinned in VRAM; Engram `per_layer_token_embd.weight` stays in CPU RAM (excluded from GPU VRAM admission in `worker_requirement.cpp`); remaining VRAM holds whole-layer routed experts plus a dynamically sized hot-expert VRAM cache, while spilled layers stay pinned in host RAM with zero-copy mapped RAM slabs and dual-buffer async H2D streaming so both 8 GB GPUs (e.g. `qwen4-35b-q2-engram-q4`) and 24 GB+ GPUs run cleanly without OOM.
+  - **Hybrid CUDA Graphs & built-in `blk.40` MTP speculative decoding:** Full-trunk decode plus 2-step greedy MTP drafting (`blk.40`) and target verification execute inside captured CUDA Graphs with in-place hot-cache promotion (no graph recapture), deterministic bit-exact rollback of KV, DeltaNet, and Lightning Indexer state on draft rejection, and exact greedy parity against non-speculative decoding.
+- **Native `mmproj-BF16` vision (`qwen4_vision.{hpp,cpp}`, `qwen4_vision_gpu.cuh`):** Implements Qwen 4's BF16 ViT + 2D spatial patch merger, 3D M-RoPE `(t, h, w)` + `rope_delta` position encoding, and `ple_image_token_id` masking on both GPU and host CPU. Automatically falls back to zero-extra-VRAM CPU execution when remaining GPU VRAM cannot accommodate the vision projector.
+- **Phase 2 Inkling-only gating:** While a Qwen 4 35B checkpoint is active, `weight_variant="abliterated"`, daytime adapter slot selection, and Deep Dreaming adapter training (`POST /v1/adapters/train`) are rejected cleanly with HTTP `422` (no silent fallback).
+
 ## Memory
 
 - **Minimum:** model weights + vision projector + FP16 KV mirror, F32 short-conv/parameter and GPU boundary snapshot device state + VRAM headroom, plus host RAM for staging and prefix checkpoint state.

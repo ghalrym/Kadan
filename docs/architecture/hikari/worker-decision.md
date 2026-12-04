@@ -2,10 +2,11 @@
 
 Hikari routes Decisions (`POST /v1/decisions`) directly to the native `llm`
 worker (`ChatEngine` / `kadan::text::Engine`) running the active resident
-Inkling 2 Mini checkpoint (`inkling-2-mini-*`). The public request has no model
-selector or feature flag; `DecisionTask` targets `FEATURE_WORKERS["decisions"] = "llm"`
-without requiring a separate checkpoint download or separate worker process. The
-earlier `d1-2b-cpu-f32` checkpoint and `lfm3_decision` worker are retired. See
+language checkpoint (`inkling-2-mini-*` or `qwen4-35b-*`). The public request
+has no model selector or feature flag; `DecisionTask` targets
+`FEATURE_WORKERS["decisions"] = "llm"` without requiring a separate checkpoint
+download or separate worker process. The earlier `d1-2b-cpu-f32` checkpoint and
+`lfm3_decision` worker are retired. See
 [Decisions](../../user-expectations/hikari/decisions.md).
 
 ## Single-forward-pass logit softmax
@@ -13,10 +14,11 @@ earlier `d1-2b-cpu-f32` checkpoint and `lfm3_decision` worker are retired. See
 Decisions execute with zero autoregressive token generation:
 
 1. Each question in a `DecisionRequest` (1 to 8 questions sharing `state`) is
-   rendered with Inkling 2 Mini's native chat template using thinking effort
-   `0` and ending directly at `<|message_model|><|content_text|>` (no thinking
-   block). User-supplied `state`, instructions, options and rubric levels are
-   passed as literal tokenizer ranges so control tokens cannot be injected.
+   rendered with the active model's native chat template with thinking disabled
+   (Inkling 2 Mini effort `0` ending at `<|message_model|><|content_text|>`, or
+   Qwen 4 35B `<|im_start|>assistant\n<think>\n\n</think>\n\n`). User-supplied
+   `state`, instructions, options and rubric levels are passed as literal
+   tokenizer ranges so control tokens cannot be injected.
 2. `kadan::text::Engine::prefill_logits` runs the bounded prefill pass and
    returns the final token's full vocabulary logit vector without altering
    normal decode behavior or Strata MoE placement rules.

@@ -115,25 +115,25 @@ From the repository root, generate the API schema, then the frontend client:
 
 # Models and native inference
 
-Hikari has no hardware tiers. It runs one fixed model per capability, and users do not choose models:
+Hikari has no hardware tiers. It runs one fixed model per media capability and one active local language model at a time (defaulting to Inkling 2 Mini, with an explicit opt-in switch to Qwen 4 35B under **Settings › AI models › More options**):
 
 | Capability | Checkpoint |
 | --- | --- |
-| Language, Vision & Decisions | Inkling 2 Mini (`inkling-2-mini-iq4-nl` / `inkling-2-mini-q8-0` / `inkling-2-mini-abliterated-iq4-nl` / `inkling-2-mini-abliterated-q8-0` via `HIKARI_LLM_QUANT` and `HIKARI_LLM_ABLITERATED`, Apache 2.0) |
+| Language, Vision & Decisions | Inkling 2 Mini (`inkling-2-mini-iq4-nl` [default] / `inkling-2-mini-q8-0` / `inkling-2-mini-abliterated-iq4-nl` / `inkling-2-mini-abliterated-q8-0` via `llm-selection.json` or `HIKARI_LLM_QUANT` / `HIKARI_LLM_ABLITERATED`, Apache 2.0) **or** Qwen 4 35B (`qwen4-35b-{q2,q4,q8}-engram-{q4,q8}` via `llm-selection.json` or `HIKARI_LLM_MODEL`, Apache 2.0) |
 | Image | FLUX.2 Klein 4B (`flux.2-klein-4b`, Apache 2.0) |
 | Text to speech | Qwen3-TTS 1.7B CustomVoice (`qwen-tts-1.7b-custom`, Apache 2.0) |
 | Speech to text | Qwen3-ASR 1.7B (`qwen3-asr-1.7b`, Apache 2.0) |
 
-- Every local model in Hikari is Apache 2.0 licensed. Do not reintroduce hardware tiers, per-machine model choices, `d1-2b-cpu-f32`, `qwen-image-2.1-turbo`, MiniMax H3 video generation (`h3-fl2va-int8-turbo`), LFM3 Audio (`lfm3-audio-2b-bf16`), Whisper (`whisper-medium`), S1-mini (`superwhisper-s1-mini`), or Qwen LLM checkpoints.
-- Inkling 2 Mini (text + built-in `mmproj` vision encoder + single-forward-pass logit-softmax Decisions) runs natively in Hikari's C++ Strata MoE engine (`kadan-worker --workload=llm` / standalone target `kadan-worker-llm`) and is the sole local language/vision/decisions model. Downloads require explicit license acknowledgement; enabling a worker does not acquire a model.
+- Every local model in Hikari is Apache 2.0 licensed. Do not reintroduce hardware tiers, arbitrary per-machine model choices, `d1-2b-cpu-f32`, `qwen-image-2.1-turbo`, MiniMax H3 video generation (`h3-fl2va-int8-turbo`), LFM3 Audio (`lfm3-audio-2b-bf16`), Whisper (`whisper-medium`), S1-mini (`superwhisper-s1-mini`), or earlier Qwen 2/3 LLM checkpoints.
+- Inkling 2 Mini (`inkling2_loop`) and Qwen 4 35B (`qwen4exp`) both include native text generation, built-in `mmproj` vision encoding, and single-forward-pass logit-softmax Decisions on Hikari's C++ Strata MoE engine (`kadan-worker --workload=llm` / standalone target `kadan-worker-llm`), with only one language model active at a time. Inkling-only features (`weight_variant="abliterated"`, stacked daytime adapters, and Deep Dreaming adapter training) return `422` and stay hidden in the UI when Qwen 4 35B is active. Downloads require explicit license acknowledgement; enabling a worker does not acquire a model.
 - Preserve FLUX.2 Klein 4B (`flux.2-klein-4b`), Qwen3-TTS (`qwen-tts-1.7b-custom`), Qwen3-ASR 1.7B (`qwen3-asr-1.7b`), their required encoders/tokenizers and the native runtimes.
 - Preserve physical RAM/VRAM admission, cancellation, ownership and confirmed cleanup. Requests that cannot fit fail without silent truncation, quantization or another model.
 
 The native Strata MoE language path places routed experts across VRAM, RAM and disk. Its execution rules remain:
 
-- Only routed experts move between VRAM, RAM and disk; every non-expert matrix (including Inkling 2 Mini's `mmproj` vision encoder) stays pinned in VRAM.
-- Decode-time projections go through the batched `GgufWeights::project` / `dense_gguf_batch` path with packed weights decoded in-kernel; do not reintroduce per-matrix blocking device calls or F32 weight expansion on the decode path.
-- Routed experts held in host RAM run on the host (ggml-cpu kernels) concurrently with the device batch, split against PCIe streaming by measured rates; do not route them over PCIe by default.
+- Only routed experts move between VRAM, RAM and disk; every non-expert matrix stays pinned in VRAM, with two explicit Qwen 4 35B architectural exceptions: (1) Qwen 4's Engram `per_layer_token_embd.weight` lookup tables are always CPU-resident in host RAM by design, and (2) Qwen 4's `mmproj-BF16` vision encoder stays GPU-resident when VRAM permits and automatically falls back to host CPU execution (0 extra VRAM) when remaining VRAM is constrained (e.g. 8 GB GPUs).
+- Decode-time projections go through batched packed quantized kernels (`GgufWeights::project` / `dense_gguf_batch` and the specialized single-GPU CUDA `__dp4a` / hybrid CUDA Graph runners) with packed weights decoded in-kernel; do not reintroduce per-matrix blocking device calls or F32 weight expansion on the decode path.
+- Routed experts held in host RAM run on the host (`ggml-cpu` kernels) concurrently with the device batch or via zero-copy/double-buffered pinned streaming as split by measured rates; do not route them over PCIe by default when CPU overlap is faster.
 - Placement admission must stay independent of the total number of slices.
 
 # Agentic Communication
