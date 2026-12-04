@@ -93,6 +93,10 @@ async def offline_machine(request: Request, machine_id: UUID):
         machine_id,
         f"{machine.display_name} is offline. Open Kadan there to browse folders.",
     )
+    request.app.state.services.network_agent_broker.disconnect(
+        machine_id,
+        f"{machine.display_name} is offline.",
+    )
     return machine
 
 

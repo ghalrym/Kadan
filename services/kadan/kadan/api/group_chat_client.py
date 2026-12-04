@@ -51,14 +51,24 @@ def summarize_participant_status(
     subscriptions: list[GroupChatEventSubscription],
     *,
     now: datetime | None = None,
+    computer_name: str | None = None,
+    online: bool | None = None,
 ) -> GroupChatParticipantPublic:
     """Project a participant and its subscriptions into a secret-free browser view."""
     current = now or datetime.now(UTC)
     if participant.kind == "kadan_agent":
+        if online is False and computer_name:
+            detail = f"{computer_name} is offline. Tagged messages wait until it comes back online."
+        elif computer_name:
+            detail = f"Wakes automatically on {computer_name} when tagged or handed the turn."
+        else:
+            detail = "Wakes automatically when tagged or handed the turn."
         return GroupChatParticipantPublic(
             **participant.model_dump(),
+            computer_name=computer_name,
+            online=online,
             push_status="built_in",
-            push_status_detail="Wakes automatically when tagged or handed the turn.",
+            push_status_detail=detail,
             active_subscriptions=0,
         )
 
@@ -214,7 +224,14 @@ class GroupChatClient:
     async def ensure_kadan_participant(
         self, room_id: UUID, *, agent_key: str | None = None
     ) -> GroupChatParticipant | None:
-        """Ensure Kadan's built-in agent is registered as a room participant and synced."""
+        """Ensure Kadan's built-in host agent is registered as a room participant when enabled."""
+        host_network_agent = None
+        network_agents_client = getattr(self.services, "network_agents", None)
+        if network_agents_client is not None:
+            host_network_agent = await network_agents_client.find_host_agent()
+            if host_network_agent is not None and not host_network_agent.agent_enabled:
+                return None
+
         resolved_key = agent_key
         resolved_name: str | None = None
         if resolved_key is None:
@@ -235,16 +252,19 @@ class GroupChatClient:
         if not resolved_key:
             return None
         display_name = (resolved_name or resolved_key).strip() or resolved_key
+        payload: dict[str, Any] = {
+            "display_name": display_name,
+            "kind": "kadan_agent",
+            "agent_key": resolved_key,
+            "description": DEFAULT_AGENT_DESCRIPTION,
+        }
+        if host_network_agent is not None:
+            payload["machine_id"] = str(host_network_agent.machine_id)
         data = await self.services.json_request(
             "Tsuchi",
             "POST",
             f"/api/group-chat/rooms/{room_id}/participants",
-            json={
-                "display_name": display_name,
-                "kind": "kadan_agent",
-                "agent_key": resolved_key,
-                "description": DEFAULT_AGENT_DESCRIPTION,
-            },
+            json=payload,
         )
         return GroupChatParticipant.model_validate(data)
 
@@ -256,15 +276,41 @@ class GroupChatClient:
         subs_by_participant: dict[UUID, list[GroupChatEventSubscription]] = {}
         for sub in subscriptions:
             subs_by_participant.setdefault(sub.participant_id, []).append(sub)
+        network_by_machine: dict[UUID, Any] = {}
+        network_agents_client = getattr(self.services, "network_agents", None)
+        has_machine_bound = any(
+            p.kind == "kadan_agent" and p.machine_id is not None for p in participants
+        )
+        if network_agents_client is not None and has_machine_bound:
+            try:
+                for net_agent in await network_agents_client.list_agents(
+                    include_disabled=True
+                ):
+                    network_by_machine[net_agent.machine_id] = net_agent
+            except ServiceError:
+                network_by_machine = {}
         now = datetime.now(UTC)
-        return [
-            summarize_participant_status(
-                participant,
-                subs_by_participant.get(participant.id, []),
-                now=now,
+        public: list[GroupChatParticipantPublic] = []
+        for participant in participants:
+            if participant.kind == "kadan_agent" and not participant.enabled:
+                continue
+            net_agent = (
+                network_by_machine.get(participant.machine_id)
+                if participant.machine_id is not None
+                else None
             )
-            for participant in participants
-        ]
+            public.append(
+                summarize_participant_status(
+                    participant,
+                    subs_by_participant.get(participant.id, []),
+                    now=now,
+                    computer_name=(
+                        net_agent.computer_name if net_agent is not None else None
+                    ),
+                    online=net_agent.online if net_agent is not None else None,
+                )
+            )
+        return public
 
     async def create_external_participant(
         self,
@@ -454,6 +500,20 @@ class GroupChatClient:
             else await self.list_participants(room_id)
         )
         by_id = {item.id: item for item in roster}
+        network_by_machine: dict[UUID, Any] = {}
+        network_agents_client = getattr(self.services, "network_agents", None)
+        has_machine_bound = any(
+            p.kind == "kadan_agent" and p.machine_id is not None for p in roster
+        )
+        if network_agents_client is not None and has_machine_bound:
+            try:
+                for net_agent in await network_agents_client.list_agents(
+                    include_disabled=True
+                ):
+                    network_by_machine[net_agent.machine_id] = net_agent
+            except ServiceError:
+                network_by_machine = {}
+        broker = getattr(self.services, "network_agent_broker", None)
         queued: list[AgentRun] = []
         for target_id in dict.fromkeys(target_participant_ids):
             if sender_participant_id is not None and target_id == sender_participant_id:
@@ -462,10 +522,20 @@ class GroupChatClient:
             if (
                 target is None
                 or target.kind != "kadan_agent"
-                or not target.agent_key
                 or not target.enabled
                 or target.revoked_at is not None
             ):
+                continue
+            if target.machine_id is not None:
+                net_agent = network_by_machine.get(target.machine_id)
+                if net_agent is not None:
+                    if not net_agent.agent_enabled:
+                        continue
+                    if net_agent.role == "remote":
+                        if broker is not None:
+                            broker.notify(target.machine_id)
+                        continue
+            if not target.agent_key:
                 continue
             conversation_id = await self._ensure_agent_conversation_id(target.agent_key)
             if conversation_id is None:

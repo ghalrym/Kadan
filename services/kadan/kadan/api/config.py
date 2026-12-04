@@ -21,7 +21,9 @@ class Settings(BaseSettings):
     machine_role: Literal["host", "remote"] = "host"
     machine_hostname: str | None = None
     machine_os: Literal["linux", "windows", "macos"] | None = None
+    computer_name: str | None = None
     kadan_server_url: str | None = None
+    local_api_url: str | None = None
     device_token: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -62,7 +64,9 @@ class Settings(BaseSettings):
             raise ValueError("A service port must be between 1 and 65535")
         return value.rstrip("/")
 
-    @field_validator("server_control_url", "update_api_url", "kadan_server_url")
+    @field_validator(
+        "server_control_url", "update_api_url", "kadan_server_url", "local_api_url"
+    )
     @classmethod
     def optional_http_url(cls, value: str | None) -> str | None:
         if value is None or not value.strip():

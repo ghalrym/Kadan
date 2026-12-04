@@ -61,6 +61,7 @@ class GroupChatParticipant(BaseModel):
     display_name: str
     kind: GroupChatParticipantKind
     agent_key: str | None = None
+    machine_id: UUID | None = None
     description: str = ""
     enabled: bool = True
     revoked_at: datetime | None = None
@@ -149,6 +150,9 @@ class GroupChatParticipantPublic(BaseModel):
     display_name: str
     kind: GroupChatParticipantKind
     agent_key: str | None = None
+    machine_id: UUID | None = None
+    computer_name: str | None = None
+    online: bool | None = None
     description: str = ""
     enabled: bool = True
     revoked_at: datetime | None = None

@@ -15,6 +15,8 @@ from .dreaming_client import DreamingClient
 from .group_chat_client import GroupChatClient
 from .mcp_client import McpClient
 from .memory_context import CORE_MEMORIES_MAX_CHARS, format_core_memories
+from .network_agent_broker import NetworkAgentBroker
+from .network_agent_client import NetworkAgentClient
 from .owner_auth import LOCAL_AUTH_TOKEN_HEADER, OWNER_SESSION_COOKIE
 from .owner_auth_client import OwnerAuthClient
 from .pet_client import PetClient
@@ -107,6 +109,8 @@ class LocalServices:
         self.updates = UpdateClient(self)
         self.work_commands = WorkCommandBroker()
         self.work = WorkClient(self)
+        self.network_agent_broker = NetworkAgentBroker()
+        self.network_agents = NetworkAgentClient(self)
         self.routines = RoutinesClient(self)
         self.dreaming = DreamingClient(self)
         self._bootstrap_lock = asyncio.Lock()
