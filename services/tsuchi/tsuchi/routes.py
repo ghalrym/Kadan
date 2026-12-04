@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, Query, UploadFile
+from fastapi import APIRouter, File, Form, Query, Response, UploadFile
 from pydantic import Field, ValidationError, field_validator
 from starlette.responses import FileResponse
 
@@ -100,6 +100,17 @@ from .models import (
     Message,
     MessageAppend,
     Model,
+    NetworkAgent,
+    NetworkAgentChatSnapshot,
+    NetworkAgentChatSyncRequest,
+    NetworkAgentChatSyncResult,
+    NetworkAgentPetRecord,
+    NetworkAgentPetUpload,
+    NetworkAgentQueuedMessage,
+    NetworkAgentQueuedMessageAck,
+    NetworkAgentQueuedMessageInput,
+    NetworkAgentQueuedStatus,
+    NetworkAgentUpsert,
     OwnedPersonaUpdate,
     OwnerAuthRecord,
     OwnerPasswordUpdate,
@@ -1946,5 +1957,96 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
     )
     def clear_adapter_staging(key: AgentKey, domain: DreamDomain):
         repository.clear_adapter_staging(key, domain)
+
+    # ── Network Kadan Agents ──────────────────────────────────────────────────
+
+    @router.get("/network-agents", response_model=list[NetworkAgent])
+    def list_network_agents(include_disabled: bool = False):
+        return repository.list_network_agents(include_disabled=include_disabled)
+
+    @router.get("/network-agents/{machine_id}", response_model=NetworkAgent)
+    def get_network_agent(machine_id: UUID):
+        return repository.get_network_agent(machine_id)
+
+    @router.put("/network-agents/{machine_id}", response_model=NetworkAgent)
+    def upsert_network_agent(machine_id: UUID, value: NetworkAgentUpsert):
+        return repository.upsert_network_agent(machine_id, value)
+
+    @router.post("/network-agents/{machine_id}/offline", response_model=NetworkAgent)
+    def mark_network_agent_offline(machine_id: UUID):
+        return repository.mark_network_agent_offline(machine_id)
+
+    @router.put("/network-agents/{machine_id}/pet", response_model=NetworkAgentPetRecord)
+    def put_network_agent_pet(machine_id: UUID, value: NetworkAgentPetUpload):
+        return repository.put_network_agent_pet(machine_id, value)
+
+    @router.get("/network-agents/{machine_id}/pet", response_model=NetworkAgentPetRecord)
+    def get_network_agent_pet(machine_id: UUID):
+        record, _ = repository.get_network_agent_pet(machine_id)
+        return record
+
+    @router.get("/network-agents/{machine_id}/pet/sprite.png")
+    def get_network_agent_pet_sprite(machine_id: UUID):
+        _, sprite = repository.get_network_agent_pet(machine_id)
+        if sprite is None:
+            raise StorageError("Cached pet sprite not found", 404)
+        return Response(content=sprite, media_type="image/png")
+
+    @router.get(
+        "/network-agents/{machine_id}/chat",
+        response_model=NetworkAgentChatSnapshot,
+    )
+    def list_network_agent_chat(
+        machine_id: UUID,
+        after_seq: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    ):
+        return repository.list_network_agent_chat(
+            machine_id, after_seq=after_seq, limit=limit
+        )
+
+    @router.post(
+        "/network-agents/{machine_id}/chat/sync",
+        response_model=NetworkAgentChatSyncResult,
+    )
+    def sync_network_agent_chat(
+        machine_id: UUID, value: NetworkAgentChatSyncRequest
+    ):
+        return repository.sync_network_agent_chat_messages(machine_id, value)
+
+    @router.post(
+        "/network-agents/{machine_id}/queue",
+        response_model=NetworkAgentQueuedMessage,
+        status_code=201,
+    )
+    def enqueue_network_agent_message(
+        machine_id: UUID, value: NetworkAgentQueuedMessageInput
+    ):
+        return repository.enqueue_network_agent_message(machine_id, value)
+
+    @router.get(
+        "/network-agents/{machine_id}/queue",
+        response_model=list[NetworkAgentQueuedMessage],
+    )
+    def list_network_agent_queued_messages(
+        machine_id: UUID,
+        status: NetworkAgentQueuedStatus | None = "queued",
+    ):
+        return repository.list_network_agent_queued_messages(
+            machine_id, status=status
+        )
+
+    @router.post(
+        "/network-agents/{machine_id}/queue/{queued_id}/ack",
+        response_model=NetworkAgentQueuedMessage,
+    )
+    def ack_network_agent_queued_message(
+        machine_id: UUID,
+        queued_id: UUID,
+        value: NetworkAgentQueuedMessageAck,
+    ):
+        return repository.ack_network_agent_queued_message(
+            machine_id, queued_id, value
+        )
 
     return router

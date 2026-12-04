@@ -104,6 +104,18 @@ from .models import (
     McpServerInput,
     McpServerUpdate,
     Message,
+    NetworkAgent,
+    NetworkAgentChatMessage,
+    NetworkAgentChatSnapshot,
+    NetworkAgentChatSyncRequest,
+    NetworkAgentChatSyncResult,
+    NetworkAgentPetRecord,
+    NetworkAgentPetUpload,
+    NetworkAgentQueuedMessage,
+    NetworkAgentQueuedMessageAck,
+    NetworkAgentQueuedMessageInput,
+    NetworkAgentQueuedStatus,
+    NetworkAgentUpsert,
     OnceTimerSchedule,
     OwnedPersonaUpdate,
     OwnerAuthRecord,
@@ -619,6 +631,46 @@ class Repository:
                     data TEXT NOT NULL,
                     PRIMARY KEY (agent_key, domain)
                 );
+                CREATE TABLE IF NOT EXISTS network_agents (
+                    machine_id TEXT PRIMARY KEY,
+                    agent_enabled INTEGER NOT NULL DEFAULT 0,
+                    online INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS network_agents_enabled
+                    ON network_agents(agent_enabled, updated_at);
+                CREATE TABLE IF NOT EXISTS network_agent_pets (
+                    machine_id TEXT PRIMARY KEY REFERENCES network_agents(machine_id) ON DELETE CASCADE,
+                    pet_hash TEXT NOT NULL,
+                    manifest TEXT NOT NULL,
+                    sprite_png BLOB,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS network_agent_chat_messages (
+                    machine_id TEXT NOT NULL REFERENCES network_agents(machine_id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL,
+                    agent_seq INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    PRIMARY KEY (machine_id, message_id),
+                    UNIQUE (machine_id, agent_seq)
+                );
+                CREATE INDEX IF NOT EXISTS network_agent_chat_messages_seq
+                    ON network_agent_chat_messages(machine_id, agent_seq);
+                CREATE TABLE IF NOT EXISTS network_agent_queued_messages (
+                    id TEXT PRIMARY KEY,
+                    machine_id TEXT NOT NULL REFERENCES network_agents(machine_id) ON DELETE CASCADE,
+                    client_request_id TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('queued', 'delivered', 'failed', 'cancelled')),
+                    sent_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    UNIQUE (machine_id, client_request_id)
+                );
+                CREATE INDEX IF NOT EXISTS network_agent_queued_messages_pending
+                    ON network_agent_queued_messages(machine_id, status, sent_at, id);
             """)
             # Serialize migrations for existing storage volumes.
             db.execute("BEGIN IMMEDIATE")
@@ -4306,19 +4358,31 @@ class Repository:
                 ).fetchall()
                 for row in existing_rows:
                     existing = GroupChatParticipant.model_validate_json(row[0])
-                    if (
-                        existing.agent_key == value.agent_key
-                        and existing.revoked_at is None
-                    ):
-                        if existing.display_name != value.display_name or (
-                            value.description
-                            and existing.description != value.description
+                    if existing.revoked_at is not None:
+                        continue
+                    matched = (
+                        existing.machine_id == value.machine_id
+                        if value.machine_id is not None
+                        else (
+                            existing.machine_id is None
+                            and existing.agent_key == value.agent_key
+                        )
+                    )
+                    if matched:
+                        if (
+                            existing.display_name != value.display_name
+                            or existing.enabled != value.enabled
+                            or (
+                                value.description
+                                and existing.description != value.description
+                            )
                         ):
                             updated = existing.model_copy(
                                 update={
                                     "display_name": value.display_name,
                                     "description": value.description
                                     or existing.description,
+                                    "enabled": value.enabled,
                                     "version": existing.version + 1,
                                     "updated_at": now,
                                 }
@@ -4362,6 +4426,7 @@ class Repository:
                 display_name=value.display_name,
                 kind=value.kind,
                 agent_key=value.agent_key,
+                machine_id=value.machine_id,
                 description=value.description,
                 enabled=value.enabled,
                 revoked_at=None,
@@ -5837,6 +5902,7 @@ class Repository:
                 }
             )
             self._save_work_machine(db, updated)
+            self._mark_network_agent_offline_tx(db, machine_id, now)
             return updated.with_effective_status(now)
 
     def update_work_machine(
@@ -5877,6 +5943,7 @@ class Repository:
             ]
             if thread_ids:
                 self._purge_personal_dream_dataset_work_threads(db, thread_ids)
+            self._delete_network_agent_tx(db, machine_id, now)
             db.execute("DELETE FROM work_machines WHERE id = ?", (str(machine_id),))
 
     @staticmethod
@@ -10239,3 +10306,672 @@ class Repository:
                 (key, domain),
             )
             return cur.rowcount > 0
+
+    # ── Network Kadan Agents ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _ensure_default_group_chat_room_tx(
+        db: sqlite3.Connection, now: datetime
+    ) -> GroupChatRoom:
+        row = db.execute(
+            "SELECT data FROM group_chat_rooms WHERE id = ?",
+            (str(DEFAULT_GROUP_CHAT_ROOM_ID),),
+        ).fetchone()
+        if row:
+            return GroupChatRoom.model_validate_json(row[0])
+        room = GroupChatRoom(
+            id=DEFAULT_GROUP_CHAT_ROOM_ID,
+            title="Group Chat",
+            consecutive_agent_turns=0,
+            version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        Repository._save_group_chat_room(db, room)
+        return room
+
+    @staticmethod
+    def _network_agent_row(db: sqlite3.Connection, machine_id: UUID) -> NetworkAgent:
+        row = db.execute(
+            "SELECT data FROM network_agents WHERE machine_id = ?",
+            (str(machine_id),),
+        ).fetchone()
+        if row is None:
+            raise StorageError("Network agent not found", 404)
+        return NetworkAgent.model_validate_json(row[0])
+
+    @staticmethod
+    def _save_network_agent_tx(
+        db: sqlite3.Connection, agent: NetworkAgent
+    ) -> None:
+        db.execute(
+            """INSERT INTO network_agents (
+                machine_id, agent_enabled, online, last_seen_at, updated_at, data
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(machine_id) DO UPDATE SET
+                agent_enabled = excluded.agent_enabled,
+                online = excluded.online,
+                last_seen_at = excluded.last_seen_at,
+                updated_at = excluded.updated_at,
+                data = excluded.data""",
+            (
+                str(agent.machine_id),
+                1 if agent.agent_enabled else 0,
+                1 if agent.online else 0,
+                iso_utc(agent.last_seen_at) if agent.last_seen_at is not None else None,
+                iso_utc(agent.updated_at),
+                agent.model_dump_json(),
+            ),
+        )
+
+    @staticmethod
+    def _enrich_network_agent_tx(
+        db: sqlite3.Connection, agent: NetworkAgent, now: datetime
+    ) -> NetworkAgent:
+        mid = str(agent.machine_id)
+        has_pet = (
+            db.execute(
+                "SELECT 1 FROM network_agent_pets WHERE machine_id = ?", (mid,)
+            ).fetchone()
+            is not None
+        )
+        message_count = int(
+            db.execute(
+                "SELECT COUNT(*) FROM network_agent_chat_messages WHERE machine_id = ?",
+                (mid,),
+            ).fetchone()[0]
+        )
+        queued_count = int(
+            db.execute(
+                "SELECT COUNT(*) FROM network_agent_queued_messages WHERE machine_id = ? AND status = 'queued'",
+                (mid,),
+            ).fetchone()[0]
+        )
+        return agent.with_effective_status(
+            now,
+            has_cached_pet=has_pet,
+            message_count=message_count,
+            queued_count=queued_count,
+        )
+
+    def _sync_network_agent_group_chat_participant_tx(
+        self,
+        db: sqlite3.Connection,
+        agent: NetworkAgent,
+        now: datetime,
+    ) -> UUID | None:
+        room = self._ensure_default_group_chat_room_tx(db, now)
+        rows = db.execute(
+            "SELECT data FROM group_chat_participants WHERE room_id = ? AND kind = 'kadan_agent'",
+            (str(room.id),),
+        ).fetchall()
+        kadan_participants = [
+            GroupChatParticipant.model_validate_json(row[0]) for row in rows
+        ]
+        existing: GroupChatParticipant | None = None
+        for participant in kadan_participants:
+            if participant.revoked_at is not None:
+                continue
+            if participant.machine_id == agent.machine_id:
+                existing = participant
+                break
+        if existing is None and agent.role == "host":
+            for participant in kadan_participants:
+                if (
+                    participant.revoked_at is None
+                    and participant.machine_id is None
+                    and participant.agent_key == "kadan"
+                ):
+                    existing = participant
+                    break
+
+        if existing is not None:
+            next_last_seen = now if agent.online else existing.last_seen_at
+            needs_update = (
+                existing.machine_id != agent.machine_id
+                or existing.display_name != agent.display_name
+                or existing.enabled != agent.agent_enabled
+                or (agent.online and existing.last_seen_at is None)
+            )
+            if needs_update:
+                updated = existing.model_copy(
+                    update={
+                        "machine_id": agent.machine_id,
+                        "display_name": agent.display_name,
+                        "enabled": agent.agent_enabled,
+                        "last_seen_at": next_last_seen,
+                        "version": existing.version + 1,
+                        "updated_at": now,
+                    }
+                )
+                db.execute(
+                    "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
+                    (now.isoformat(), updated.model_dump_json(), str(updated.id)),
+                )
+                return updated.id
+            if agent.online:
+                touched = existing.model_copy(
+                    update={"last_seen_at": now, "updated_at": now}
+                )
+                db.execute(
+                    "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
+                    (now.isoformat(), touched.model_dump_json(), str(touched.id)),
+                )
+            return existing.id
+
+        if not agent.agent_enabled:
+            return None
+
+        # Derive a friendly unique handle; incorporate computer name if display name collides.
+        same_name_exists = any(
+            p.revoked_at is None
+            and p.display_name.strip().lower() == agent.display_name.strip().lower()
+            for p in kadan_participants
+        )
+        handle_seed = (
+            f"{agent.display_name} {agent.computer_name}"
+            if same_name_exists
+            else agent.display_name
+        )
+        handle = self._derive_group_chat_handle(db, room.id, handle_seed)
+        participant = GroupChatParticipant(
+            id=uuid5(room.id, f"kadan-network-agent:{agent.machine_id}"),
+            room_id=room.id,
+            handle=handle,
+            display_name=agent.display_name,
+            kind="kadan_agent",
+            agent_key="kadan",
+            machine_id=agent.machine_id,
+            description=f"Kadan agent on {agent.computer_name}",
+            enabled=True,
+            revoked_at=None,
+            last_seen_at=now if agent.online else None,
+            cursor_seq=0,
+            version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        db.execute(
+            """INSERT INTO group_chat_participants
+            (id, room_id, handle, kind, token_hash, updated_at, data)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                str(participant.id),
+                str(room.id),
+                participant.handle,
+                participant.kind,
+                None,
+                now.isoformat(),
+                participant.model_dump_json(),
+            ),
+        )
+        return participant.id
+
+    def _mark_network_agent_offline_tx(
+        self, db: sqlite3.Connection, machine_id: UUID, now: datetime
+    ) -> NetworkAgent | None:
+        row = db.execute(
+            "SELECT data FROM network_agents WHERE machine_id = ?",
+            (str(machine_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        current = NetworkAgent.model_validate_json(row[0])
+        updated = current.model_copy(
+            update={
+                "online": False,
+                "updated_at": now,
+                "version": current.version + 1,
+            }
+        )
+        self._save_network_agent_tx(db, updated)
+        return updated
+
+    def _delete_network_agent_tx(
+        self, db: sqlite3.Connection, machine_id: UUID, now: datetime
+    ) -> None:
+        row = db.execute(
+            "SELECT data FROM network_agents WHERE machine_id = ?",
+            (str(machine_id),),
+        ).fetchone()
+        if row is None:
+            return
+        current = NetworkAgent.model_validate_json(row[0])
+        if current.group_chat_participant_id is not None:
+            p_row = db.execute(
+                "SELECT data FROM group_chat_participants WHERE id = ?",
+                (str(current.group_chat_participant_id),),
+            ).fetchone()
+            if p_row is not None:
+                participant = GroupChatParticipant.model_validate_json(p_row[0])
+                if participant.enabled:
+                    disabled = participant.model_copy(
+                        update={
+                            "enabled": False,
+                            "version": participant.version + 1,
+                            "updated_at": now,
+                        }
+                    )
+                    db.execute(
+                        "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
+                        (now.isoformat(), disabled.model_dump_json(), str(disabled.id)),
+                    )
+        db.execute(
+            "DELETE FROM network_agents WHERE machine_id = ?", (str(machine_id),)
+        )
+
+    def upsert_network_agent(
+        self, machine_id: UUID, value: NetworkAgentUpsert
+    ) -> NetworkAgent:
+        with self.connect(write=True) as db:
+            now = utc_now()
+            row = db.execute(
+                "SELECT data FROM network_agents WHERE machine_id = ?",
+                (str(machine_id),),
+            ).fetchone()
+            existing = (
+                NetworkAgent.model_validate_json(row[0]) if row is not None else None
+            )
+            seen_at = value.last_seen_at or (
+                now if value.online else (existing.last_seen_at if existing else None)
+            )
+            candidate = NetworkAgent(
+                machine_id=machine_id,
+                computer_name=value.computer_name,
+                role=value.role,
+                agent_enabled=value.agent_enabled,
+                display_name=value.display_name,
+                online=value.online,
+                last_seen_at=seen_at,
+                model_readiness=value.model_readiness,
+                pet_id=value.pet_id,
+                pet_name=value.pet_name,
+                pet_hash=value.pet_hash,
+                has_cached_pet=existing.has_cached_pet if existing else False,
+                last_agent_seq=existing.last_agent_seq if existing else 0,
+                message_count=existing.message_count if existing else 0,
+                queued_count=existing.queued_count if existing else 0,
+                group_chat_participant_id=(
+                    existing.group_chat_participant_id if existing else None
+                ),
+                version=(existing.version + 1) if existing else 1,
+                created_at=existing.created_at if existing else now,
+                updated_at=now,
+            )
+            participant_id = self._sync_network_agent_group_chat_participant_tx(
+                db, candidate, now
+            )
+            saved = candidate.model_copy(
+                update={"group_chat_participant_id": participant_id}
+            )
+            self._save_network_agent_tx(db, saved)
+            return self._enrich_network_agent_tx(db, saved, now)
+
+    def list_network_agents(
+        self, *, include_disabled: bool = False
+    ) -> list[NetworkAgent]:
+        with self.connect() as db:
+            now = utc_now()
+            if include_disabled:
+                rows = db.execute(
+                    "SELECT data FROM network_agents ORDER BY updated_at DESC, machine_id ASC"
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT data FROM network_agents WHERE agent_enabled = 1 ORDER BY updated_at DESC, machine_id ASC"
+                ).fetchall()
+            agents = [
+                self._enrich_network_agent_tx(
+                    db, NetworkAgent.model_validate_json(row[0]), now
+                )
+                for row in rows
+            ]
+            # Host first, then alphabetically by computer_name
+            agents.sort(
+                key=lambda item: (
+                    0 if item.role == "host" else 1,
+                    item.computer_name.lower(),
+                    str(item.machine_id),
+                )
+            )
+            return agents
+
+    def get_network_agent(self, machine_id: UUID) -> NetworkAgent:
+        with self.connect() as db:
+            now = utc_now()
+            agent = self._network_agent_row(db, machine_id)
+            return self._enrich_network_agent_tx(db, agent, now)
+
+    def mark_network_agent_offline(self, machine_id: UUID) -> NetworkAgent:
+        with self.connect(write=True) as db:
+            now = utc_now()
+            updated = self._mark_network_agent_offline_tx(db, machine_id, now)
+            if updated is None:
+                raise StorageError("Network agent not found", 404)
+            return self._enrich_network_agent_tx(db, updated, now)
+
+    def put_network_agent_pet(
+        self, machine_id: UUID, value: NetworkAgentPetUpload
+    ) -> NetworkAgentPetRecord:
+        sprite_bytes: bytes | None = None
+        if value.sprite_png_base64 is not None:
+            try:
+                sprite_bytes = base64.b64decode(value.sprite_png_base64, validate=True)
+            except Exception as error:
+                raise StorageError("Invalid pet sprite base64 data", 422) from error
+        with self.connect(write=True) as db:
+            agent = self._network_agent_row(db, machine_id)
+            now = utc_now()
+            db.execute(
+                """INSERT INTO network_agent_pets (
+                    machine_id, pet_hash, manifest, sprite_png, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(machine_id) DO UPDATE SET
+                    pet_hash = excluded.pet_hash,
+                    manifest = excluded.manifest,
+                    sprite_png = excluded.sprite_png,
+                    updated_at = excluded.updated_at""",
+                (
+                    str(machine_id),
+                    value.pet_hash,
+                    json.dumps(value.manifest),
+                    sprite_bytes,
+                    iso_utc(now),
+                ),
+            )
+            updated_agent = agent.model_copy(
+                update={
+                    "pet_hash": value.pet_hash,
+                    "has_cached_pet": True,
+                    "updated_at": now,
+                    "version": agent.version + 1,
+                }
+            )
+            self._save_network_agent_tx(db, updated_agent)
+            return NetworkAgentPetRecord(
+                machine_id=machine_id,
+                pet_hash=value.pet_hash,
+                manifest=value.manifest,
+                has_sprite=sprite_bytes is not None,
+                updated_at=now,
+            )
+
+    def get_network_agent_pet(
+        self, machine_id: UUID
+    ) -> tuple[NetworkAgentPetRecord, bytes | None]:
+        with self.connect() as db:
+            self._network_agent_row(db, machine_id)
+            row = db.execute(
+                "SELECT pet_hash, manifest, sprite_png, updated_at FROM network_agent_pets WHERE machine_id = ?",
+                (str(machine_id),),
+            ).fetchone()
+            if row is None:
+                raise StorageError("Cached pet not found", 404)
+            sprite = bytes(row["sprite_png"]) if row["sprite_png"] is not None else None
+            record = NetworkAgentPetRecord(
+                machine_id=machine_id,
+                pet_hash=row["pet_hash"],
+                manifest=json.loads(row["manifest"]),
+                has_sprite=sprite is not None,
+                updated_at=datetime.fromisoformat(row["updated_at"]),
+            )
+            return record, sprite
+
+    def sync_network_agent_chat_messages(
+        self, machine_id: UUID, request: NetworkAgentChatSyncRequest
+    ) -> NetworkAgentChatSyncResult:
+        with self.connect(write=True) as db:
+            agent = self._network_agent_row(db, machine_id)
+            now = utc_now()
+            synced = 0
+            max_seq = agent.last_agent_seq
+            delivered_queued_ids: list[UUID] = []
+
+            for item in sorted(request.messages, key=lambda m: m.agent_seq):
+                mid = str(machine_id)
+                msg_id = str(item.message_id)
+                existing_by_id = db.execute(
+                    "SELECT agent_seq FROM network_agent_chat_messages WHERE machine_id = ? AND message_id = ?",
+                    (mid, msg_id),
+                ).fetchone()
+                if existing_by_id is not None:
+                    max_seq = max(max_seq, int(existing_by_id[0]))
+                else:
+                    existing_by_seq = db.execute(
+                        "SELECT message_id FROM network_agent_chat_messages WHERE machine_id = ? AND agent_seq = ?",
+                        (mid, item.agent_seq),
+                    ).fetchone()
+                    if existing_by_seq is not None and existing_by_seq[0] != msg_id:
+                        raise StorageError(
+                            f"Message arrival sequence {item.agent_seq} already belongs to another message",
+                            409,
+                        )
+                    record = NetworkAgentChatMessage(
+                        machine_id=machine_id,
+                        message_id=item.message_id,
+                        agent_seq=item.agent_seq,
+                        role=item.role,
+                        content=item.content,
+                        client_request_id=item.client_request_id,
+                        sent_at=item.sent_at,
+                        received_at=item.received_at,
+                        created_at=item.created_at,
+                        attachments=item.attachments,
+                    )
+                    db.execute(
+                        """INSERT INTO network_agent_chat_messages (
+                            machine_id, message_id, agent_seq, created_at, data
+                        ) VALUES (?, ?, ?, ?, ?)""",
+                        (
+                            mid,
+                            msg_id,
+                            item.agent_seq,
+                            iso_utc(item.created_at),
+                            record.model_dump_json(),
+                        ),
+                    )
+                    synced += 1
+                    max_seq = max(max_seq, item.agent_seq)
+
+                if item.client_request_id:
+                    q_row = db.execute(
+                        "SELECT data FROM network_agent_queued_messages WHERE machine_id = ? AND client_request_id = ?",
+                        (mid, item.client_request_id),
+                    ).fetchone()
+                    if q_row is not None:
+                        queued = NetworkAgentQueuedMessage.model_validate_json(q_row[0])
+                        if queued.status == "queued":
+                            delivered = queued.model_copy(
+                                update={
+                                    "status": "delivered",
+                                    "delivered_at": item.received_at,
+                                    "delivered_message_id": item.message_id,
+                                    "updated_at": now,
+                                }
+                            )
+                            db.execute(
+                                "UPDATE network_agent_queued_messages SET status = ?, updated_at = ?, data = ? WHERE id = ?",
+                                (
+                                    delivered.status,
+                                    iso_utc(now),
+                                    delivered.model_dump_json(),
+                                    str(delivered.id),
+                                ),
+                            )
+                            delivered_queued_ids.append(delivered.id)
+
+            if max_seq != agent.last_agent_seq or synced > 0:
+                updated = agent.model_copy(
+                    update={
+                        "last_agent_seq": max_seq,
+                        "updated_at": now,
+                        "version": agent.version + 1,
+                    }
+                )
+                self._save_network_agent_tx(db, updated)
+
+            return NetworkAgentChatSyncResult(
+                machine_id=machine_id,
+                synced=synced,
+                last_agent_seq=max_seq,
+                delivered_queued_ids=delivered_queued_ids,
+            )
+
+    def list_network_agent_chat(
+        self, machine_id: UUID, *, after_seq: int = 0, limit: int = 200
+    ) -> NetworkAgentChatSnapshot:
+        with self.connect() as db:
+            agent = self._network_agent_row(db, machine_id)
+            mid = str(machine_id)
+            rows = db.execute(
+                """SELECT data FROM network_agent_chat_messages
+                WHERE machine_id = ? AND agent_seq > ?
+                ORDER BY agent_seq ASC LIMIT ?""",
+                (mid, after_seq, limit),
+            ).fetchall()
+            messages = [
+                NetworkAgentChatMessage.model_validate_json(row[0]) for row in rows
+            ]
+            q_rows = db.execute(
+                """SELECT data FROM network_agent_queued_messages
+                WHERE machine_id = ? AND status = 'queued'
+                ORDER BY sent_at ASC, id ASC""",
+                (mid,),
+            ).fetchall()
+            queued_messages = [
+                NetworkAgentQueuedMessage.model_validate_json(row[0]) for row in q_rows
+            ]
+            return NetworkAgentChatSnapshot(
+                machine_id=machine_id,
+                last_agent_seq=agent.last_agent_seq,
+                messages=messages,
+                queued_messages=queued_messages,
+            )
+
+    def enqueue_network_agent_message(
+        self, machine_id: UUID, value: NetworkAgentQueuedMessageInput
+    ) -> NetworkAgentQueuedMessage:
+        with self.connect(write=True) as db:
+            agent = self._network_agent_row(db, machine_id)
+            if not agent.agent_enabled:
+                raise StorageError(
+                    "This computer's Kadan agent is currently turned off", 409
+                )
+            mid = str(machine_id)
+            existing_row = db.execute(
+                "SELECT data FROM network_agent_queued_messages WHERE machine_id = ? AND client_request_id = ?",
+                (mid, value.client_request_id),
+            ).fetchone()
+            if existing_row is not None:
+                existing = NetworkAgentQueuedMessage.model_validate_json(
+                    existing_row[0]
+                )
+                if (
+                    existing.content != value.content
+                    or existing.attachments != value.attachments
+                ):
+                    raise StorageError(
+                        "Message request ID already used with different content", 409
+                    )
+                return existing
+
+            now = utc_now()
+            sent_at = value.sent_at or now
+            record = NetworkAgentQueuedMessage(
+                id=uuid4(),
+                machine_id=machine_id,
+                client_request_id=value.client_request_id,
+                content=value.content,
+                attachments=value.attachments,
+                status="queued",
+                sent_at=sent_at,
+                created_at=now,
+                updated_at=now,
+            )
+            db.execute(
+                """INSERT INTO network_agent_queued_messages (
+                    id, machine_id, client_request_id, status, sent_at, updated_at, data
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(record.id),
+                    mid,
+                    record.client_request_id,
+                    record.status,
+                    iso_utc(record.sent_at),
+                    iso_utc(record.updated_at),
+                    record.model_dump_json(),
+                ),
+            )
+            return record
+
+    def list_network_agent_queued_messages(
+        self,
+        machine_id: UUID,
+        *,
+        status: NetworkAgentQueuedStatus | None = "queued",
+    ) -> list[NetworkAgentQueuedMessage]:
+        with self.connect() as db:
+            self._network_agent_row(db, machine_id)
+            mid = str(machine_id)
+            if status is None:
+                rows = db.execute(
+                    """SELECT data FROM network_agent_queued_messages
+                    WHERE machine_id = ?
+                    ORDER BY sent_at ASC, id ASC""",
+                    (mid,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT data FROM network_agent_queued_messages
+                    WHERE machine_id = ? AND status = ?
+                    ORDER BY sent_at ASC, id ASC""",
+                    (mid, status),
+                ).fetchall()
+            return [
+                NetworkAgentQueuedMessage.model_validate_json(row[0]) for row in rows
+            ]
+
+    def ack_network_agent_queued_message(
+        self,
+        machine_id: UUID,
+        queued_id: UUID,
+        value: NetworkAgentQueuedMessageAck,
+    ) -> NetworkAgentQueuedMessage:
+        with self.connect(write=True) as db:
+            self._network_agent_row(db, machine_id)
+            row = db.execute(
+                "SELECT data FROM network_agent_queued_messages WHERE machine_id = ? AND id = ?",
+                (str(machine_id), str(queued_id)),
+            ).fetchone()
+            if row is None:
+                raise StorageError("Queued message not found", 404)
+            current = NetworkAgentQueuedMessage.model_validate_json(row[0])
+            if current.status == value.status:
+                return current
+            now = utc_now()
+            updated = current.model_copy(
+                update={
+                    "status": value.status,
+                    "delivered_message_id": (
+                        value.delivered_message_id
+                        if value.delivered_message_id is not None
+                        else current.delivered_message_id
+                    ),
+                    "delivered_at": (
+                        value.delivered_at
+                        or (now if value.status == "delivered" else current.delivered_at)
+                    ),
+                    "error": value.error,
+                    "updated_at": now,
+                }
+            )
+            db.execute(
+                "UPDATE network_agent_queued_messages SET status = ?, updated_at = ?, data = ? WHERE id = ?",
+                (
+                    updated.status,
+                    iso_utc(now),
+                    updated.model_dump_json(),
+                    str(updated.id),
+                ),
+            )
+            return updated

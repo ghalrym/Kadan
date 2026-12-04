@@ -3220,6 +3220,7 @@ class GroupChatParticipant(Model):
     display_name: Title
     kind: GroupChatParticipantKind
     agent_key: AgentKey | None = None
+    machine_id: UUID | None = None
     description: str = Field(default="", max_length=500)
     enabled: bool = True
     revoked_at: datetime | None = None
@@ -3237,6 +3238,7 @@ class GroupChatParticipantInput(Model):
     display_name: Title
     kind: GroupChatParticipantKind
     agent_key: AgentKey | None = None
+    machine_id: UUID | None = None
     description: str = Field(default="", max_length=500)
     token_hash: str | None = Field(default=None, min_length=32, max_length=128)
     enabled: bool = True
@@ -3258,11 +3260,11 @@ class GroupChatParticipantInput(Model):
         if self.kind == "external_agent":
             if not self.token_hash:
                 raise ValueError("External agents require a token hash")
-            if self.agent_key is not None:
-                raise ValueError("External agents cannot set agent_key")
+            if self.agent_key is not None or self.machine_id is not None:
+                raise ValueError("External agents cannot set agent_key or machine_id")
         else:
-            if not self.agent_key:
-                raise ValueError("Kadan agents require an agent_key")
+            if not self.agent_key and self.machine_id is None:
+                raise ValueError("Kadan agents require an agent_key or machine_id")
             if self.token_hash is not None:
                 raise ValueError("Kadan agents do not use external bearer tokens")
         return self
@@ -3714,3 +3716,188 @@ class RemoteAccessSettingsUpdate(Model):
         if self.provider is not None and self.clear_provider:
             raise ValueError("Set provider or clear_provider, not both")
         return self
+
+
+# ── Network Kadan Agents ──────────────────────────────────────────────────────
+
+NetworkAgentRole = Literal["host", "remote"]
+NetworkAgentModelReadiness = Literal[
+    "ready", "downloading", "needs_download", "stopped", "unknown"
+]
+NetworkAgentQueuedStatus = Literal["queued", "delivered", "failed", "cancelled"]
+NETWORK_AGENT_OFFLINE_AFTER = timedelta(seconds=35)
+
+
+def network_agent_online(
+    online_flag: bool,
+    last_seen_at: datetime | None,
+    now: datetime,
+    *,
+    role: NetworkAgentRole = "remote",
+) -> bool:
+    if not online_flag:
+        return False
+    if role == "host":
+        return True
+    if last_seen_at is None:
+        return False
+    return now - last_seen_at <= NETWORK_AGENT_OFFLINE_AFTER
+
+
+class NetworkAgent(Model):
+    """Network-visible Kadan agent registered on the Server hub, keyed by machine_id."""
+
+    machine_id: UUID
+    computer_name: Title
+    role: NetworkAgentRole = "remote"
+    agent_enabled: bool = False
+    display_name: Title = "Kadan Agent"
+    online: bool = False
+    last_seen_at: datetime | None = None
+    model_readiness: NetworkAgentModelReadiness = "unknown"
+    pet_id: UUID | None = None
+    pet_name: str | None = Field(default=None, max_length=200)
+    pet_hash: str | None = Field(default=None, max_length=128)
+    has_cached_pet: bool = False
+    last_agent_seq: int = Field(default=0, ge=0)
+    message_count: int = Field(default=0, ge=0)
+    queued_count: int = Field(default=0, ge=0)
+    group_chat_participant_id: UUID | None = None
+    version: int = Field(default=1, ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+    def with_effective_status(
+        self,
+        now: datetime,
+        *,
+        has_cached_pet: bool | None = None,
+        message_count: int | None = None,
+        queued_count: int | None = None,
+    ) -> Self:
+        updates: dict[str, Any] = {
+            "online": network_agent_online(
+                self.online, self.last_seen_at, now, role=self.role
+            )
+        }
+        if has_cached_pet is not None:
+            updates["has_cached_pet"] = has_cached_pet
+        if message_count is not None:
+            updates["message_count"] = message_count
+        if queued_count is not None:
+            updates["queued_count"] = queued_count
+        return self.model_copy(update=updates)
+
+
+class NetworkAgentUpsert(Model):
+    computer_name: Title
+    role: NetworkAgentRole = "remote"
+    agent_enabled: bool
+    display_name: Title = "Kadan Agent"
+    online: bool = True
+    model_readiness: NetworkAgentModelReadiness = "unknown"
+    pet_id: UUID | None = None
+    pet_name: str | None = Field(default=None, max_length=200)
+    pet_hash: str | None = Field(default=None, max_length=128)
+    last_seen_at: AwareDatetime | None = None
+
+    @field_validator("computer_name", "display_name")
+    @classmethod
+    def nonblank_network_agent_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Name cannot be blank")
+        return stripped
+
+
+class NetworkAgentPetUpload(Model):
+    pet_hash: str = Field(min_length=8, max_length=128)
+    manifest: dict[str, Any] = Field(default_factory=dict)
+    sprite_png_base64: str | None = Field(default=None, max_length=8_000_000)
+
+
+class NetworkAgentPetRecord(Model):
+    machine_id: UUID
+    pet_hash: str
+    manifest: dict[str, Any]
+    has_sprite: bool = False
+    updated_at: datetime
+
+
+class NetworkAgentChatMessage(Model):
+    machine_id: UUID
+    message_id: UUID
+    agent_seq: int = Field(ge=1)
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=200_000)
+    client_request_id: str | None = Field(default=None, max_length=200)
+    sent_at: datetime | None = None
+    received_at: datetime
+    created_at: datetime
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class NetworkAgentChatSyncItem(Model):
+    message_id: UUID
+    agent_seq: int = Field(ge=1)
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=200_000)
+    client_request_id: str | None = Field(default=None, max_length=200)
+    sent_at: AwareDatetime | None = None
+    received_at: AwareDatetime
+    created_at: AwareDatetime
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class NetworkAgentChatSyncRequest(Model):
+    messages: list[NetworkAgentChatSyncItem] = Field(default_factory=list, max_length=500)
+
+
+class NetworkAgentChatSyncResult(Model):
+    machine_id: UUID
+    synced: int = Field(ge=0)
+    last_agent_seq: int = Field(ge=0)
+    delivered_queued_ids: list[UUID] = Field(default_factory=list)
+
+
+class NetworkAgentQueuedMessage(Model):
+    id: UUID
+    machine_id: UUID
+    client_request_id: str = Field(min_length=1, max_length=200)
+    content: str = Field(max_length=200_000)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    status: NetworkAgentQueuedStatus = "queued"
+    sent_at: datetime
+    delivered_at: datetime | None = None
+    delivered_message_id: UUID | None = None
+    error: str | None = Field(default=None, max_length=2000)
+    created_at: datetime
+    updated_at: datetime
+
+
+class NetworkAgentQueuedMessageInput(Model):
+    client_request_id: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=200_000)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    sent_at: AwareDatetime | None = None
+
+    @field_validator("content")
+    @classmethod
+    def nonblank_queued_content(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Message cannot be blank")
+        return value
+
+
+class NetworkAgentQueuedMessageAck(Model):
+    status: Literal["delivered", "failed", "cancelled"]
+    delivered_message_id: UUID | None = None
+    delivered_at: AwareDatetime | None = None
+    error: str | None = Field(default=None, max_length=2000)
+
+
+class NetworkAgentChatSnapshot(Model):
+    machine_id: UUID
+    last_agent_seq: int = Field(ge=0)
+    messages: list[NetworkAgentChatMessage] = Field(default_factory=list)
+    queued_messages: list[NetworkAgentQueuedMessage] = Field(default_factory=list)
