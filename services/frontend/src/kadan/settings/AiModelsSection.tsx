@@ -2,15 +2,23 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   downloadModels,
   licenseNotices,
+  llmFamily,
   llmModelId,
   llmVariantParts,
   modelsCanDownload,
   modelsComplete,
   modelsDownloading,
   modelsProgress,
+  qwen4ModelId,
+  qwen4Parts,
+  remainingDownloadBytes,
   updateLlmModel,
   type CapabilityModel,
+  type LlmFamily,
+  type LlmModelId,
   type LlmQuant,
+  type Qwen4MemoryDetail,
+  type Qwen4Size,
 } from "../../hikari/api/settings";
 import { modelName, modelSize, modelsSummary, STATE_LABEL, STATE_TONE, toAbility } from "../../server/abilities";
 import { formatBytes } from "../../server/api";
@@ -22,9 +30,25 @@ import type { SettingsSectionProps } from "./types";
 
 type Filter = "standard" | "unfiltered";
 
+const FAMILY_HINT: Record<LlmFamily, string> = {
+  "inkling-2-mini": "Fast everyday model with overnight learning and custom filter options.",
+  "qwen4-35b": "Larger reasoning and vision model for deeper answers. Only one chat model is active at a time.",
+};
+
 const SIZE_HINT: Record<LlmQuant, string> = {
   q4: "Replies faster and needs less memory and disk space.",
   q8: "Slightly better replies. Needs more memory and disk space.",
+};
+
+const QWEN4_SIZE_HINT: Record<Qwen4Size, string> = {
+  q2: "Fits 8 GB graphics cards and uses the least memory.",
+  q4: "Balanced speed and quality for most computers.",
+  q8: "Best detail, needs more memory and disk space.",
+};
+
+const QWEN4_MEMORY_HINT: Record<Qwen4MemoryDetail, string> = {
+  q4: "Uses less disk space and memory while keeping strong recall.",
+  q8: "Higher built-in knowledge accuracy. Needs more disk space and memory.",
 };
 
 const FILTER_HINT: Record<Filter, string> = {
@@ -45,7 +69,14 @@ export function DownloadDialog({ pending, submitting, blocked, problem, onDownlo
   const titleId = useId();
   const [accepted, setAccepted] = useState(false);
   const notices = licenseNotices(pending);
-  const bytes = pending.reduce((sum, row) => sum + modelSize(row.model), 0);
+  const totalBytes = pending.reduce((sum, row) => sum + modelSize(row.model), 0);
+  const downloadBytes = pending.reduce((sum, row) => sum + remainingDownloadBytes(row.model), 0);
+  const reusesShared = downloadBytes > 0 && downloadBytes < totalBytes;
+  const linkedLicenses = pending
+    .map((row) => row.model)
+    .filter((model): model is NonNullable<CapabilityModel["model"]> =>
+      Boolean(model && model.license_url && !model.license_notice),
+    );
 
   useEffect(() => {
     const element = dialog.current;
@@ -59,13 +90,20 @@ export function DownloadDialog({ pending, submitting, blocked, problem, onDownlo
       <form onSubmit={(event) => { event.preventDefault(); onDownload(); }}>
         <h2 id={titleId}>{pending.length === 1 ? `Download ${toAbility(pending[0]).name}?` : "Download AI models?"}</h2>
         <p className="field-hint">
-          This downloads {pending.length} {pending.length === 1 ? "AI model" : "AI models"} and uses about{" "}
-          {formatBytes(bytes)} of disk space. You can keep using Kadan.
+          {reusesShared
+            ? `Shared files already on this computer will be reused, so this only downloads about ${formatBytes(downloadBytes)} (instead of ${formatBytes(totalBytes)}). You can keep using Kadan.`
+            : `This downloads ${pending.length} ${pending.length === 1 ? "AI model" : "AI models"} and uses about ${formatBytes(downloadBytes || totalBytes)} of disk space. You can keep using Kadan.`}
         </p>
         {notices.map((model) => (
           <p key={model.id} className="models-license">
             <strong>{modelName(model)}:</strong> {model.license_notice}{" "}
             {model.license_url && <a href={model.license_url} target="_blank" rel="noreferrer">Read the license</a>}
+          </p>
+        ))}
+        {linkedLicenses.map((model) => (
+          <p key={model.id} className="models-license">
+            <strong>{modelName(model)}:</strong> Apache 2.0 license.{" "}
+            <a href={model.license_url!} target="_blank" rel="noreferrer">Read the license</a>
           </p>
         ))}
         {notices.length > 0 && (
@@ -130,13 +168,24 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
   }
 
   const language = rows?.find((row) => row.capability.id === "inkling-2-mini")?.model ?? null;
-  const variant = language ? llmVariantParts(language.id) : null;
+  const family = language ? llmFamily(language.id) : null;
+  const inklingVariant = language && family === "inkling-2-mini" ? llmVariantParts(language.id) : null;
+  const qwen4Variant = language && family === "qwen4-35b" ? qwen4Parts(language.id) : null;
   const languageAbility = abilities.find((ability) => ability.id === "inkling-2-mini");
   const languageBusy = languageAbility?.state === "downloading" || languageAbility?.state === "waiting";
-  function switchLanguage(quant: LlmQuant, abliterated: boolean) {
-    const next = llmModelId(quant, abliterated);
+  function selectLanguageModel(next: LlmModelId) {
     if (!language || next === language.id) return;
     void models.run((signal) => updateLlmModel(next, signal), "Couldn't change the chat AI model.");
+  }
+  function switchFamily(nextFamily: LlmFamily) {
+    if (nextFamily === family) return;
+    selectLanguageModel(nextFamily === "qwen4-35b" ? qwen4ModelId("q4", "q4") : llmModelId("q4", false));
+  }
+  function switchInkling(quant: LlmQuant, abliterated: boolean) {
+    selectLanguageModel(llmModelId(quant, abliterated));
+  }
+  function switchQwen4(size: Qwen4Size, memoryDetail: Qwen4MemoryDetail) {
+    selectLanguageModel(qwen4ModelId(size, memoryDetail));
   }
 
   const failure = models.actionError || models.error;
@@ -184,7 +233,9 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                       {ability.modelName && (
                         <small className="models-name"
                           title={ability.model?.license ? `License: ${ability.model.license}` : undefined}>
-                          {ability.modelName} · {formatBytes(ability.sizeBytes)}
+                          {ability.state === "needs_download" && ability.remainingBytes > 0 && ability.remainingBytes < ability.sizeBytes
+                            ? `${ability.modelName} · ${formatBytes(ability.remainingBytes)} to download (shared files reused)`
+                            : `${ability.modelName} · ${formatBytes(ability.sizeBytes)}`}
                         </small>
                       )}
                     </div>
@@ -220,36 +271,97 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
         </section>
       )}
 
-      {variant && (
+      {family && (
         <details className="page-card settings-card models-more">
           <summary>More options</summary>
           <div className="settings-row models-option">
             <div className="settings-setting-text">
-              <strong>Chat AI model size</strong>
-              <span className="field-hint">{SIZE_HINT[variant.quant]}</span>
+              <strong>Chat AI model</strong>
+              <span className="field-hint">{FAMILY_HINT[family]}</span>
             </div>
-            <Choice<LlmQuant>
-              label="Chat AI model size"
-              value={variant.quant}
+            <Choice<LlmFamily>
+              label="Chat AI model"
+              value={family}
               disabled={blocked || languageBusy}
-              options={[{ value: "q4", label: "Smaller" }, { value: "q8", label: "Higher quality" }]}
-              onChange={(quant) => switchLanguage(quant, variant.abliterated)}
+              options={[
+                { value: "inkling-2-mini", label: "Inkling 2 Mini" },
+                { value: "qwen4-35b", label: "Qwen 4 35B" },
+              ]}
+              onChange={switchFamily}
             />
           </div>
-          <div className="settings-row models-option">
-            <div className="settings-setting-text">
-              <strong>Content filter</strong>
-              <span className="field-hint">{FILTER_HINT[variant.abliterated ? "unfiltered" : "standard"]}</span>
-            </div>
-            <Choice<Filter>
-              label="Content filter"
-              value={variant.abliterated ? "unfiltered" : "standard"}
-              disabled={blocked || languageBusy}
-              options={[{ value: "standard", label: "Standard" }, { value: "unfiltered", label: "Unfiltered" }]}
-              onChange={(filter) => switchLanguage(variant.quant, filter === "unfiltered")}
-            />
-          </div>
-          <p className="field-hint settings-row-note">You may need another download if you change these settings.</p>
+          {inklingVariant && (
+            <>
+              <div className="settings-row models-option">
+                <div className="settings-setting-text">
+                  <strong>Chat AI model size</strong>
+                  <span className="field-hint">{SIZE_HINT[inklingVariant.quant]}</span>
+                </div>
+                <Choice<LlmQuant>
+                  label="Chat AI model size"
+                  value={inklingVariant.quant}
+                  disabled={blocked || languageBusy}
+                  options={[{ value: "q4", label: "Smaller" }, { value: "q8", label: "Higher quality" }]}
+                  onChange={(quant) => switchInkling(quant, inklingVariant.abliterated)}
+                />
+              </div>
+              <div className="settings-row models-option">
+                <div className="settings-setting-text">
+                  <strong>Content filter</strong>
+                  <span className="field-hint">{FILTER_HINT[inklingVariant.abliterated ? "unfiltered" : "standard"]}</span>
+                </div>
+                <Choice<Filter>
+                  label="Content filter"
+                  value={inklingVariant.abliterated ? "unfiltered" : "standard"}
+                  disabled={blocked || languageBusy}
+                  options={[{ value: "standard", label: "Standard" }, { value: "unfiltered", label: "Unfiltered" }]}
+                  onChange={(filter) => switchInkling(inklingVariant.quant, filter === "unfiltered")}
+                />
+              </div>
+            </>
+          )}
+          {qwen4Variant && (
+            <>
+              <div className="settings-row models-option">
+                <div className="settings-setting-text">
+                  <strong>Size &amp; quality</strong>
+                  <span className="field-hint">{QWEN4_SIZE_HINT[qwen4Variant.size]}</span>
+                </div>
+                <Choice<Qwen4Size>
+                  label="Size & quality"
+                  value={qwen4Variant.size}
+                  disabled={blocked || languageBusy}
+                  options={[
+                    { value: "q2", label: "Compact" },
+                    { value: "q4", label: "Standard" },
+                    { value: "q8", label: "Higher quality" },
+                  ]}
+                  onChange={(size) => switchQwen4(size, qwen4Variant.memoryDetail)}
+                />
+              </div>
+              <div className="settings-row models-option">
+                <div className="settings-setting-text">
+                  <strong>Memory detail</strong>
+                  <span className="field-hint">{QWEN4_MEMORY_HINT[qwen4Variant.memoryDetail]}</span>
+                </div>
+                <Choice<Qwen4MemoryDetail>
+                  label="Memory detail"
+                  value={qwen4Variant.memoryDetail}
+                  disabled={blocked || languageBusy}
+                  options={[
+                    { value: "q4", label: "Balanced" },
+                    { value: "q8", label: "Higher accuracy" },
+                  ]}
+                  onChange={(detail) => switchQwen4(qwen4Variant.size, detail)}
+                />
+              </div>
+            </>
+          )}
+          <p className="field-hint settings-row-note">
+            {family === "qwen4-35b"
+              ? "Shared files are reused automatically when you switch options, so you only download what changed."
+              : "You may need another download if you change these settings."}
+          </p>
         </details>
       )}
 

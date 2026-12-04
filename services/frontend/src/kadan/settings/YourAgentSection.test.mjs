@@ -73,13 +73,17 @@ function open(overrides = {}) {
       useServerConnection: () => overrides.serverConnection ?? { state: "connected", retry() {}, openSignIn() {} },
     },
     "../ui": { Button: "Button", Loading: "Loading", Notice: "Notice" },
+    "../../hikari/api/settings": {
+      isQwen4ModelId: id => typeof id === "string" && id.startsWith("qwen4-35b-"),
+    },
     "./SleepDreamingCard": { default: "SleepDreamingCard" },
   };
   const exports = {};
   runInNewContext(source, { exports, require: name => { assert.ok(name in modules, name); return modules[name]; } });
+  const sectionStatus = overrides.status ?? { tsuchi: { state: "ready" }, hikari: { state: "ready", model_id: "inkling-2-mini-iq4-nl" } };
   function render() {
     cursor = 0;
-    tree = exports.default({ status: { tsuchi: { state: "ready" }, hikari: { state: "ready" } } });
+    tree = exports.default({ status: sectionStatus });
     effects.splice(0).forEach(effect => effect());
   }
   function elements(node = tree) {
@@ -175,4 +179,16 @@ test("Your agent shows a calm Not connected notice instead of spinning when disc
   assert.ok(notice);
   assert.match(view.text(notice), /isn't connected/);
   assert.equal(view.find(node => node.type === "Loading"), undefined);
+});
+
+test("SleepDreamingCard enables Deep Dreaming for Inkling and hides it for Qwen 4", () => {
+  const inklingView = open({
+    status: { tsuchi: { state: "ready" }, hikari: { state: "ready", model_id: "inkling-2-mini-iq4-nl" } },
+  });
+  assert.equal(inklingView.find(node => node.type === "SleepDreamingCard").props.supportsDeepDreaming, true);
+
+  const qwen4View = open({
+    status: { tsuchi: { state: "ready" }, hikari: { state: "ready", model_id: "qwen4-35b-q4-engram-q8" } },
+  });
+  assert.equal(qwen4View.find(node => node.type === "SleepDreamingCard").props.supportsDeepDreaming, false);
 });

@@ -16,6 +16,7 @@ import { USER_SEED } from "../profile";
 import RenameAgent from "../RenameAgent";
 import { useServerConnection } from "../serverConnection";
 import { Button, Loading, Notice } from "../ui";
+import { isQwen4ModelId } from "../../hikari/api/settings";
 import SleepDreamingCard from "./SleepDreamingCard";
 import type { SettingsSectionProps } from "./types";
 
@@ -93,6 +94,7 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
         agentKey={agent.key}
         agentName={agent.name}
         disabled={!ready}
+        supportsDeepDreaming={!isQwen4ModelId(status?.hikari?.model_id)}
         onOpenJournal={() => setView("dream-journal")}
       />
       <section className="page-card settings-card" aria-label={`What ${agent.name} has saved`}>

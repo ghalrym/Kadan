@@ -144,3 +144,78 @@ test("AI models shows a calm notice when Kadan isn't connected", () => {
   assert.ok(notice);
   assert.match(text(notice), /AI models aren't connected/);
 });
+
+test("Qwen 4 35B controls use plain language, map all 6 variants, hide Inkling-only options, and explain shared downloads", () => {
+  const qwenRows = [
+    {
+      capability: { id: "inkling-2-mini", label: "Language" },
+      model: model("qwen4-35b-q4-engram-q8", "not_downloaded", {
+        display_name: "Qwen 4 35B (UD-Q4_K_XL, Engram Q8_0)",
+        total_bytes: 25_000_000_000,
+        estimated_bytes: 25_000_000_000,
+        remaining_download_bytes: 4_800_000_000,
+        license: "Apache-2.0",
+        license_notice: "Qwen 4 35B is released under the Apache 2.0 License.",
+        license_url: "https://www.apache.org/licenses/LICENSE-2.0",
+      }),
+    },
+    rows[1],
+  ];
+  const ran = [];
+  const { render, all, module } = section(models({
+    rows: qwenRows,
+    run: async (fn) => {
+      ran.push(fn);
+      return true;
+    },
+  }));
+  const view = all(render());
+  const fullText = text(view);
+
+  // Plain-language Qwen 4 name & shared download note, with zero technical jargon.
+  assert.match(fullText, /Qwen 4 35B \(Standard, Higher accuracy memory\)/);
+  assert.match(fullText, /4800000000 B to download \(shared files reused\)/);
+  for (const jargon of ["UD-IQ2_S", "UD-Q4_K_XL", "UD-Q8_K_XL", "IQ4_NL", "Q8_0", "GGUF", "Engram", "Docker"]) {
+    assert.equal(fullText.includes(jargon), false, `Visible text must not include ${jargon}`);
+  }
+
+  // Inkling-only controls (Content filter / Unfiltered / Chat AI model size) are hidden while Qwen 4 is active.
+  const choices = view.filter((node) => node.type === "Choice");
+  const choiceLabels = choices.map((choice) => choice.props.label);
+  assert.deepEqual(choiceLabels, ["Chat AI model", "Size & quality", "Memory detail"]);
+  assert.equal(fullText.includes("Content filter"), false);
+  assert.equal(fullText.includes("Unfiltered"), false);
+
+  const sizeChoice = choices.find((c) => c.props.label === "Size & quality");
+  assert.equal(sizeChoice.props.value, "q4");
+  assert.deepEqual(Array.from(sizeChoice.props.options, (o) => o.label), ["Compact", "Standard", "Higher quality"]);
+
+  const memoryChoice = choices.find((c) => c.props.label === "Memory detail");
+  assert.equal(memoryChoice.props.value, "q8");
+  assert.deepEqual(Array.from(memoryChoice.props.options, (o) => o.label), ["Balanced", "Higher accuracy"]);
+
+  // Changing size or memory detail triggers a settings update.
+  sizeChoice.props.onChange("q2");
+  memoryChoice.props.onChange("q4");
+  assert.equal(ran.length, 2);
+
+  // Download dialog shows exact remaining download bytes, shared-file reuse, and Apache 2.0 license link.
+  const dialogHost = section(models({ rows: qwenRows }));
+  dialogHost.runtime.reset();
+  const dialogView = dialogHost.all(module.DownloadDialog({
+    pending: [qwenRows[0]],
+    submitting: false,
+    blocked: false,
+    problem: null,
+    onDownload: () => {},
+    onClose: () => {},
+  }));
+  const dialogText = text(dialogView);
+  assert.match(dialogText, /Shared files already on this computer will be reused/);
+  assert.match(dialogText, /4800000000 B/);
+  assert.match(dialogText, /25000000000 B/);
+  assert.ok(dialogView.some((node) => node.type === "a" && node.props.href === "https://www.apache.org/licenses/LICENSE-2.0"));
+  for (const jargon of ["UD-Q4_K_XL", "Q8_0", "GGUF", "Engram"]) {
+    assert.equal(dialogText.includes(jargon), false, `Download dialog must not include ${jargon}`);
+  }
+});

@@ -14,7 +14,24 @@ export type LlmModelId =
   | 'inkling-2-mini-q8-0'
   | 'inkling-2-mini-abliterated-iq4-nl'
   | 'inkling-2-mini-abliterated-q8-0'
+  | 'qwen4-35b-q2-engram-q4'
+  | 'qwen4-35b-q2-engram-q8'
+  | 'qwen4-35b-q4-engram-q4'
+  | 'qwen4-35b-q4-engram-q8'
+  | 'qwen4-35b-q8-engram-q4'
+  | 'qwen4-35b-q8-engram-q8'
+export type LlmFamily = 'inkling-2-mini' | 'qwen4-35b'
 export type LlmQuant = 'q4' | 'q8'
+export type Qwen4Size = 'q2' | 'q4' | 'q8'
+export type Qwen4MemoryDetail = 'q4' | 'q8'
+
+export function isQwen4ModelId(modelId: string | null | undefined): boolean {
+  return typeof modelId === 'string' && modelId.startsWith('qwen4-35b-')
+}
+
+export function llmFamily(modelId: string | null | undefined): LlmFamily {
+  return isQwen4ModelId(modelId) ? 'qwen4-35b' : 'inkling-2-mini'
+}
 
 export function llmVariantParts(modelId: string): { quant: LlmQuant; abliterated: boolean } {
   return {
@@ -28,6 +45,26 @@ export function llmModelId(quant: LlmQuant, abliterated: boolean): LlmModelId {
     return abliterated ? 'inkling-2-mini-abliterated-q8-0' : 'inkling-2-mini-q8-0'
   }
   return abliterated ? 'inkling-2-mini-abliterated-iq4-nl' : 'inkling-2-mini-iq4-nl'
+}
+
+export function qwen4Parts(modelId: string): { size: Qwen4Size; memoryDetail: Qwen4MemoryDetail } {
+  const size: Qwen4Size = modelId.includes('-q2-')
+    ? 'q2'
+    : modelId.includes('-q8-')
+      ? 'q8'
+      : 'q4'
+  const memoryDetail: Qwen4MemoryDetail = modelId.endsWith('-engram-q8') ? 'q8' : 'q4'
+  return { size, memoryDetail }
+}
+
+export function qwen4ModelId(size: Qwen4Size, memoryDetail: Qwen4MemoryDetail): LlmModelId {
+  return `qwen4-35b-${size}-engram-${memoryDetail}`
+}
+
+export function remainingDownloadBytes(model: CheckpointStatus | null): number {
+  if (!model || model.status === 'complete') return 0
+  if (typeof model.remaining_download_bytes === 'number') return model.remaining_download_bytes
+  return model.total_bytes || model.estimated_bytes
 }
 export type DownloadState =
   | 'unavailable'
@@ -80,7 +117,7 @@ export async function fetchModels(signal: AbortSignal): Promise<CapabilityModel[
   return capabilityModels(result.data.models, result.data.selected_model_id)
 }
 
-/** Switch the active local Inkling 2 Mini precision (Q4/Q8) and variant (Standard/Abliterated). */
+/** Switch the active local language model (Inkling 2 Mini or Qwen 4 35B variant). */
 export async function updateLlmModel(
   modelId: LlmModelId,
   signal: AbortSignal,

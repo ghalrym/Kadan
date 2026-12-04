@@ -207,3 +207,43 @@ test('every Hikari settings request targets /hikari and rejects non-JSON fallbac
     error => error.name === 'ApiError' && error.status === 200 && /Unexpected response/.test(error.message),
   )
 })
+
+test('Qwen 4 35B helpers map all 6 variants, report remaining download bytes, and switch cleanly', async () => {
+  const { api, calls } = await settingsApi({ ok: true }, {
+    selected_model_id: 'qwen4-35b-q4-engram-q8',
+    defaults: { llm: 'qwen4-35b-q4-engram-q8' },
+    models: [
+      checkpoint('inkling-2-mini-iq4-nl'),
+      checkpoint('qwen4-35b-q4-engram-q8', {
+        kind: 'llm',
+        total_bytes: 25_000_000_000,
+        remaining_download_bytes: 4_800_000_000,
+      }),
+    ],
+  })
+
+  assert.equal(api.isQwen4ModelId('qwen4-35b-q2-engram-q4'), true)
+  assert.equal(api.isQwen4ModelId('inkling-2-mini-iq4-nl'), false)
+  assert.equal(api.isQwen4ModelId(null), false)
+  assert.equal(api.llmFamily('qwen4-35b-q8-engram-q8'), 'qwen4-35b')
+  assert.equal(api.llmFamily('inkling-2-mini-q8-0'), 'inkling-2-mini')
+
+  for (const size of ['q2', 'q4', 'q8']) {
+    for (const memoryDetail of ['q4', 'q8']) {
+      const id = api.qwen4ModelId(size, memoryDetail)
+      assert.equal(id, `qwen4-35b-${size}-engram-${memoryDetail}`)
+      assert.deepEqual(api.qwen4Parts(id), { size, memoryDetail })
+    }
+  }
+
+  assert.equal(api.remainingDownloadBytes(null), 0)
+  assert.equal(api.remainingDownloadBytes(checkpoint('qwen4-35b-q4-engram-q8', { status: 'complete', remaining_download_bytes: 999 })), 0)
+  assert.equal(api.remainingDownloadBytes(checkpoint('qwen4-35b-q4-engram-q8', { total_bytes: 25_000, remaining_download_bytes: 4_800 })), 4_800)
+  assert.equal(api.remainingDownloadBytes(checkpoint('qwen4-35b-q4-engram-q8', { total_bytes: 25_000 })), 25_000)
+
+  const signal = new AbortController().signal
+  const next = await api.updateLlmModel('qwen4-35b-q4-engram-q8', signal)
+  assert.equal(calls[0].name, 'updateSettings')
+  assert.deepEqual(calls[0].args.body, { llm_model: 'qwen4-35b-q4-engram-q8' })
+  assert.equal(next[0].model.id, 'qwen4-35b-q4-engram-q8')
+})

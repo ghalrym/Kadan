@@ -25,6 +25,7 @@ interface Props {
   agentKey: string;
   agentName: string;
   disabled?: boolean;
+  supportsDeepDreaming?: boolean;
   onOpenJournal?: () => void;
 }
 
@@ -51,7 +52,13 @@ const RECOVERY_DOMAINS: { domain: DreamDomain; title: string; hint: string }[] =
 ];
 
 /** Settings › Your agent › Sleep & Dreaming: plain-language overnight sleep schedule, Deep Dreaming, and tucked-away Recovery. */
-export default function SleepDreamingCard({ agentKey, agentName, disabled = false, onOpenJournal }: Props) {
+export default function SleepDreamingCard({
+  agentKey,
+  agentName,
+  disabled = false,
+  supportsDeepDreaming = true,
+  onOpenJournal,
+}: Props) {
   const [settings, setSettings] = useState<DreamingSettings | null>(null);
   const [status, setStatus] = useState<DreamingStatus | null>(null);
   const [enabled, setEnabled] = useState(false);
@@ -269,7 +276,7 @@ export default function SleepDreamingCard({ agentKey, agentName, disabled = fals
               </label>
             )}
 
-            {enabled && (
+            {enabled && supportsDeepDreaming && (
               <label className="switch-row">
                 <span className="settings-setting-text">
                   <strong>Deep Dreaming — adapt overnight to how you chat and work</strong>
@@ -291,7 +298,7 @@ export default function SleepDreamingCard({ agentKey, agentName, disabled = fals
               </label>
             )}
 
-            {enabled && deepDreaming && (
+            {enabled && supportsDeepDreaming && deepDreaming && (
               <label className="switch-row">
                 <span className="settings-setting-text">
                   <strong>Only run while computer is idle and plugged in</strong>
@@ -314,14 +321,14 @@ export default function SleepDreamingCard({ agentKey, agentName, disabled = fals
             )}
           </div>
 
-          {enabled && showLightRecommendation && (
+          {enabled && supportsDeepDreaming && showLightRecommendation && (
             <Notice tone="info">
               {suitability?.summary?.trim() ||
                 "Light Dreaming is recommended on this computer's graphics card. Your memories and morning summaries work great with Light Dreaming."}
             </Notice>
           )}
 
-          {deepProgressNote && (
+          {supportsDeepDreaming && deepProgressNote && (
             <p className="field-hint sleep-deep-status">{deepProgressNote}</p>
           )}
 
@@ -402,7 +409,8 @@ export default function SleepDreamingCard({ agentKey, agentName, disabled = fals
             )}
           </div>
 
-          <div className="sleep-recovery">
+          {supportsDeepDreaming && (
+            <div className="sleep-recovery">
             <button
               type="button"
               className="sleep-recovery-toggle"
@@ -524,7 +532,8 @@ export default function SleepDreamingCard({ agentKey, agentName, disabled = fals
                 )}
               </div>
             )}
-          </div>
+            </div>
+          )}
         </form>
       )}
     </section>

@@ -52,6 +52,7 @@ function mountCard({
     web_curiosity_enabled: true,
   },
   onOpenJournal,
+  supportsDeepDreaming = true,
 } = {}) {
   const slots = [];
   const effects = [];
@@ -176,7 +177,7 @@ function mountCard({
 
   function render() {
     cursor = 0;
-    tree = exports.default({ agentKey: "mi", agentName: "Mi", onOpenJournal });
+    tree = exports.default({ agentKey: "mi", agentName: "Mi", supportsDeepDreaming, onOpenJournal });
     effects.splice(0).forEach((effect) => effect());
   }
 
@@ -573,4 +574,38 @@ test("tucked-away Recovery section stays collapsed by default and supports rollb
   await settle();
   view.render();
   assert.deepEqual(view.resets, ["chat", "harness", "all"]);
+});
+
+test("supportsDeepDreaming=false hides Deep Dreaming toggles and Recovery while keeping Light Dreaming intact", async () => {
+  const view = mountCard({
+    supportsDeepDreaming: false,
+    onOpenJournal: () => {},
+    initialSettings: {
+      agent_key: "mi",
+      enabled: true,
+      sleep_time: "23:00",
+      wake_time: "07:00",
+      timezone: null,
+      effective_timezone: "America/New_York",
+      web_curiosity_enabled: true,
+      deep_dreaming_enabled: true,
+      only_when_idle_and_plugged_in: true,
+      deferred_until: null,
+      woken_early_until: null,
+      version: 1,
+      created_at: "2026-11-30T00:00:00Z",
+      updated_at: "2026-11-30T00:00:00Z",
+    },
+  });
+  await view.init();
+
+  // Only main sleep toggle + overnight web reading toggle show (no Deep Dreaming or idle/plugged-in switches).
+  assert.equal(view.switches().length, 2);
+  assert.equal(view.timeInputs().length, 2);
+  const fullText = view.textOf(view.elements()[0]);
+  assert.ok(fullText.includes("Let your agent sleep and dream"));
+  assert.ok(fullText.includes("Overnight web reading"));
+  assert.equal(fullText.includes("Deep Dreaming"), false);
+  assert.equal(view.button("Recovery"), undefined);
+  assert.ok(view.button("Dream journal"));
 });

@@ -1,6 +1,17 @@
 import type { CapabilityModel, CheckpointStatus } from "../hikari/api/settings";
-import { downloadState } from "../hikari/api/settings";
+import { downloadState, isQwen4ModelId, qwen4Parts, remainingDownloadBytes } from "../hikari/api/settings";
 import type { StatusTone } from "../kadan/ui";
+
+const QWEN4_SIZE_LABEL = {
+  q2: "Compact",
+  q4: "Standard",
+  q8: "Higher quality",
+} as const;
+
+const QWEN4_MEMORY_LABEL = {
+  q4: "Balanced memory",
+  q8: "Higher accuracy memory",
+} as const;
 
 /** What each AI model lets Kadan do, in the words a person would use. */
 export const ABILITY_TEXT: Record<string, { name: string; description: string }> = {
@@ -22,13 +33,20 @@ export interface Ability {
   /** The model's own name, shown small for people who want to know. */
   modelName: string;
   sizeBytes: number;
+  remainingBytes: number;
   error: string | null;
   model: CheckpointStatus | null;
 }
 
 /** The catalog marks some checkpoints experimental; here they are the defaults. */
-export const modelName = (model: CheckpointStatus | null) =>
-  model ? (model.display_name ?? model.id).replace(/ \(experimental\)$/, "") : "";
+export const modelName = (model: CheckpointStatus | null) => {
+  if (!model) return "";
+  if (isQwen4ModelId(model.id)) {
+    const { size, memoryDetail } = qwen4Parts(model.id);
+    return `Qwen 4 35B (${QWEN4_SIZE_LABEL[size]}, ${QWEN4_MEMORY_LABEL[memoryDetail]})`;
+  }
+  return (model.display_name ?? model.id).replace(/ \(experimental\)$/, "");
+};
 
 export const modelSize = (model: CheckpointStatus | null) => (model ? model.total_bytes || model.estimated_bytes : 0);
 
@@ -50,6 +68,7 @@ export function toAbility({ capability, model }: CapabilityModel): Ability {
     progress: model && size && download === "downloading" ? Math.min(100, Math.floor((model.downloaded_bytes / size) * 100)) : 0,
     modelName: modelName(model),
     sizeBytes: size,
+    remainingBytes: remainingDownloadBytes(model),
     error: model?.error ?? null,
     model,
   };
