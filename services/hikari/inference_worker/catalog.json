@@ -157,6 +157,288 @@
       ]
     },
     {
+      "id": "qwen4-35b-q2-engram-q4",
+      "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519",
+      "license": "apache-2.0",
+      "estimated_bytes": 26443156000,
+      "kind": "llm",
+      "display_name": "Qwen 4 35B (UD-IQ2_S, Engram IQ4_NL)",
+      "short_name": "Qwen 4 35B",
+      "layout": "gguf",
+      "subfolder": "",
+      "component_paths": [],
+      "required_files": [
+        "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+        "mmproj-BF16.gguf"
+      ],
+      "weight_paths": [],
+      "license_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3ef64303abd0e81681d257437fc35d1ab0d49519/LICENSE",
+      "license_notice": null,
+      "inference_available": true,
+      "asset_url": null,
+      "asset_name": "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+      "manifest": [
+        {
+          "name": "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+          "size": 14020075616,
+          "digest": "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf"
+        },
+        {
+          "name": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+          "size": 11520258240,
+          "digest": "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+        },
+        {
+          "name": "mmproj-BF16.gguf",
+          "size": 902822144,
+          "digest": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/mmproj-BF16.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-q2-engram-q8",
+      "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519",
+      "license": "apache-2.0",
+      "estimated_bytes": 36683385376,
+      "kind": "llm",
+      "display_name": "Qwen 4 35B (UD-IQ2_S, Engram Q8_0)",
+      "short_name": "Qwen 4 35B",
+      "layout": "gguf",
+      "subfolder": "",
+      "component_paths": [],
+      "required_files": [
+        "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+        "mmproj-BF16.gguf"
+      ],
+      "weight_paths": [],
+      "license_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3ef64303abd0e81681d257437fc35d1ab0d49519/LICENSE",
+      "license_notice": null,
+      "inference_available": true,
+      "asset_url": null,
+      "asset_name": "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+      "manifest": [
+        {
+          "name": "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+          "size": 14020075616,
+          "digest": "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf"
+        },
+        {
+          "name": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+          "size": 21760487616,
+          "digest": "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+        },
+        {
+          "name": "mmproj-BF16.gguf",
+          "size": 902822144,
+          "digest": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/mmproj-BF16.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-q4-engram-q4",
+      "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519",
+      "license": "apache-2.0",
+      "estimated_bytes": 37142186528,
+      "kind": "llm",
+      "display_name": "Qwen 4 35B (UD-Q4_K_XL, Engram IQ4_NL)",
+      "short_name": "Qwen 4 35B",
+      "layout": "gguf",
+      "subfolder": "",
+      "component_paths": [],
+      "required_files": [
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+        "mmproj-BF16.gguf"
+      ],
+      "weight_paths": [],
+      "license_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3ef64303abd0e81681d257437fc35d1ab0d49519/LICENSE",
+      "license_notice": null,
+      "inference_available": true,
+      "asset_url": null,
+      "asset_name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "manifest": [
+        {
+          "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "size": 24719106144,
+          "digest": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        },
+        {
+          "name": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+          "size": 11520258240,
+          "digest": "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+        },
+        {
+          "name": "mmproj-BF16.gguf",
+          "size": 902822144,
+          "digest": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/mmproj-BF16.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-q4-engram-q8",
+      "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519",
+      "license": "apache-2.0",
+      "estimated_bytes": 47382415904,
+      "kind": "llm",
+      "display_name": "Qwen 4 35B (UD-Q4_K_XL, Engram Q8_0)",
+      "short_name": "Qwen 4 35B",
+      "layout": "gguf",
+      "subfolder": "",
+      "component_paths": [],
+      "required_files": [
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+        "mmproj-BF16.gguf"
+      ],
+      "weight_paths": [],
+      "license_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3ef64303abd0e81681d257437fc35d1ab0d49519/LICENSE",
+      "license_notice": null,
+      "inference_available": true,
+      "asset_url": null,
+      "asset_name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "manifest": [
+        {
+          "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "size": 24719106144,
+          "digest": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        },
+        {
+          "name": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+          "size": 21760487616,
+          "digest": "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+        },
+        {
+          "name": "mmproj-BF16.gguf",
+          "size": 902822144,
+          "digest": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/mmproj-BF16.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-q8-engram-q4",
+      "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519",
+      "license": "apache-2.0",
+      "estimated_bytes": 52953250336,
+      "kind": "llm",
+      "display_name": "Qwen 4 35B (UD-Q8_K_XL, Engram IQ4_NL)",
+      "short_name": "Qwen 4 35B",
+      "layout": "gguf",
+      "subfolder": "",
+      "component_paths": [],
+      "required_files": [
+        "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+        "mmproj-BF16.gguf"
+      ],
+      "weight_paths": [],
+      "license_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3ef64303abd0e81681d257437fc35d1ab0d49519/LICENSE",
+      "license_notice": null,
+      "inference_available": true,
+      "asset_url": null,
+      "asset_name": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "manifest": [
+        {
+          "name": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+          "size": 40530169952,
+          "digest": "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
+        },
+        {
+          "name": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+          "size": 11520258240,
+          "digest": "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+        },
+        {
+          "name": "mmproj-BF16.gguf",
+          "size": 902822144,
+          "digest": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/mmproj-BF16.gguf"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-35b-q8-engram-q8",
+      "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519",
+      "license": "apache-2.0",
+      "estimated_bytes": 63193479712,
+      "kind": "llm",
+      "display_name": "Qwen 4 35B (UD-Q8_K_XL, Engram Q8_0)",
+      "short_name": "Qwen 4 35B",
+      "layout": "gguf",
+      "subfolder": "",
+      "component_paths": [],
+      "required_files": [
+        "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+        "mmproj-BF16.gguf"
+      ],
+      "weight_paths": [],
+      "license_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3ef64303abd0e81681d257437fc35d1ab0d49519/LICENSE",
+      "license_notice": null,
+      "inference_available": true,
+      "asset_url": null,
+      "asset_name": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+      "manifest": [
+        {
+          "name": "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+          "size": 40530169952,
+          "digest": "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"
+        },
+        {
+          "name": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+          "size": 21760487616,
+          "digest": "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+        },
+        {
+          "name": "mmproj-BF16.gguf",
+          "size": 902822144,
+          "digest": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3ef64303abd0e81681d257437fc35d1ab0d49519/mmproj-BF16.gguf"
+        }
+      ]
+    },
+    {
       "id": "qwen3-asr-1.7b",
       "repo_id": "Qwen/Qwen3-ASR-1.7B",
       "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5",

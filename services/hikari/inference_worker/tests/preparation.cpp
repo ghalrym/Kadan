@@ -536,6 +536,46 @@ void checkpoint_catalog_units() {
         assert(!store.allowed("config.json", model));
         assert(!store.allowed("model.safetensors", model));
     }
+    // Qwen 4 35B-A3B: 6 pinned Apache 2.0 GGUF + Engram + mmproj manifests.
+    for (const auto& [id, expected_bytes] :
+         std::vector<std::pair<const char*, std::uint64_t>>{
+             {"qwen4-35b-q2-engram-q4", 26443156000ULL},
+             {"qwen4-35b-q2-engram-q8", 36683385376ULL},
+             {"qwen4-35b-q4-engram-q4", 37142186528ULL},
+             {"qwen4-35b-q4-engram-q8", 47382415904ULL},
+             {"qwen4-35b-q8-engram-q4", 52953250336ULL},
+             {"qwen4-35b-q8-engram-q8", 63193479712ULL}
+         }) {
+        const auto& model = store.entry(id);
+        assert(
+            model.kind == "llm" && model.layout == "gguf" && model.inference_available
+        );
+        assert(model.repo_id == "unsloth/Qwen4-35B-A3B-GGUF");
+        assert(model.revision == "3ef64303abd0e81681d257437fc35d1ab0d49519");
+        assert(model.license == "apache-2.0");
+        assert(
+            model.license_url
+            == "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/"
+                   + model.revision + "/LICENSE"
+        );
+        assert(model.manifest.size() == 3);
+        assert(model.manifest[0].name == model.asset_name);
+        assert(model.manifest[1].name.ends_with(".gguf_file"));
+        assert(model.manifest[2].name == "mmproj-BF16.gguf");
+        store.validate_files(model, model.manifest);
+        std::uint64_t bytes = 0;
+        for (const auto& file : model.manifest) {
+            bytes += file.size;
+            assert(file.algorithm == "sha256");
+            assert(file.url.starts_with(
+                "https://huggingface.co/" + model.repo_id + "/resolve/" + model.revision
+                + "/"
+            ));
+        }
+        assert(bytes == expected_bytes && bytes == model.estimated_bytes);
+        assert(store.remaining_download_bytes(id) == expected_bytes);
+        assert(!store.allowed("config.json", model));
+    }
     for (const auto* removed :
          {"small",
           "gpt-oss-20b",
@@ -2179,6 +2219,228 @@ void qwen4exp_metadata_and_assets_units() {
         assert(rejected_422);
     }
 }
+
+void qwen4_shared_file_dedup_and_selection_units() {
+    Directory tmp;
+    const auto data = tmp.path / "data";
+    const auto root = tmp.path / "models";
+    const auto upstream = tmp.path / "upstream";
+
+    // Build two synthetic 3-file Qwen4 GGUF catalog entries sharing backbone + mmproj
+    // while differing in companion engram-*.gguf_file (metadata-only, no inference).
+    const std::string backbone_bytes = qwen4exp_metadata(1);
+    const std::string engram_q4_bytes = "synthetic-engram-iq4-nl-payload-1234567890";
+    const std::string engram_q8_bytes =
+        "synthetic-engram-q8-0-payload-abcdefghijklmnopqrstuvwxyz0123456789";
+    const std::string mmproj_bytes = "synthetic-mmproj-bf16-payload-shared-across-6";
+
+    const auto m_v1 = local_manifest(
+        upstream / "v1",
+        {{"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", backbone_bytes},
+         {"Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", engram_q4_bytes},
+         {"mmproj-BF16.gguf", mmproj_bytes}}
+    );
+    const auto m_v2 = local_manifest(
+        upstream / "v2",
+        {{"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", backbone_bytes},
+         {"Qwen4-35B-A3B-engram-Q8_0.gguf_file", engram_q8_bytes},
+         {"mmproj-BF16.gguf", mmproj_bytes}}
+    );
+
+    // Ensure backbone is manifest[0] (ModelStore requires manifest.front().name ==
+    // asset_name).
+    auto make_gguf_entry = [&](const std::string& id, const Json& unsorted) {
+        Json ordered = Json::array();
+        for (const auto& f : unsorted)
+            if (f.at("name") == "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+                ordered.push_back(f);
+        for (const auto& f : unsorted)
+            if (f.at("name") != "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+                ordered.push_back(f);
+        Json req = Json::array();
+        std::uint64_t total = 0;
+        for (const auto& f : ordered) {
+            req.push_back(f.at("name"));
+            total += f.at("size").get<std::uint64_t>();
+        }
+        return Json{
+            {"id", id},
+            {"repo_id", "unsloth/Qwen4-35B-A3B-GGUF"},
+            {"revision", "3ef64303abd0e81681d257437fc35d1ab0d49519"},
+            {"license", "apache-2.0"},
+            {"estimated_bytes", total},
+            {"kind", "llm"},
+            {"layout", "gguf"},
+            {"inference_available", true},
+            {"asset_name", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"},
+            {"required_files", req},
+            {"manifest", ordered}
+        };
+    };
+
+    catalog(
+        data,
+        Json::array(
+            {make_gguf_entry("qwen4-35b-q4-engram-q4", m_v1),
+             make_gguf_entry("qwen4-35b-q4-engram-q8", m_v2)}
+        )
+    );
+
+    const std::map<std::string, std::string> payloads{
+        {"https://unit.invalid/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+         backbone_bytes},
+        {"https://unit.invalid/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", engram_q4_bytes},
+        {"https://unit.invalid/Qwen4-35B-A3B-engram-Q8_0.gguf_file", engram_q8_bytes},
+        {"https://unit.invalid/mmproj-BF16.gguf", mmproj_bytes}
+    };
+    std::vector<std::string> fetched_urls;
+    auto fetch = [&](const std::string& url,
+                     const std::function<void(std::string_view)>& sink,
+                     const std::atomic_bool&,
+                     bool,
+                     std::uint64_t offset) -> std::int64_t {
+        fetched_urls.push_back(url);
+        const auto& body = payloads.at(url);
+        assert(offset <= body.size());
+        sink(std::string_view(body).substr(offset));
+        return std::int64_t(body.size() - offset);
+    };
+
+    ModelStore store(root, data, fetch);
+    const std::uint64_t full_v1 =
+        backbone_bytes.size() + engram_q4_bytes.size() + mmproj_bytes.size();
+    const std::uint64_t full_v2 =
+        backbone_bytes.size() + engram_q8_bytes.size() + mmproj_bytes.size();
+    assert(store.remaining_download_bytes("qwen4-35b-q4-engram-q4") == full_v1);
+    assert(store.remaining_download_bytes("qwen4-35b-q4-engram-q8") == full_v2);
+
+    // 1. Acquire v1: fetches all 3 files and derives config.json + tokenizer.json.
+    const auto p_v1 = store.acquire("qwen4-35b-q4-engram-q4", running);
+    assert(fetched_urls.size() == 3);
+    assert(store.complete(store.entry("qwen4-35b-q4-engram-q4")));
+    assert(store.remaining_download_bytes("qwen4-35b-q4-engram-q4") == 0);
+    assert(fs::exists(p_v1 / "config.json") && fs::exists(p_v1 / "tokenizer.json"));
+
+    // 2. Remaining download bytes for v2 must ONLY count the unshared engram_q8 file!
+    assert(
+        store.remaining_download_bytes("qwen4-35b-q4-engram-q8")
+        == engram_q8_bytes.size()
+    );
+    store.set_selected_llm_id("qwen4-35b-q4-engram-q8");
+    const auto status_v2 = store.status();
+    assert(status_v2.at("selected_model_id") == "qwen4-35b-q4-engram-q8");
+    assert(
+        status_v2.at("models").at(0).at("remaining_download_bytes")
+        == engram_q8_bytes.size()
+    );
+
+    // 3. Acquire v2: MUST reuse backbone + mmproj via hard link (zero symlinks) and
+    //    fetch ONLY the unique engram_q8 file!
+    fetched_urls.clear();
+    const auto p_v2 = store.acquire("qwen4-35b-q4-engram-q8", running);
+    assert(fetched_urls.size() == 1);
+    assert(
+        fetched_urls[0] == "https://unit.invalid/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+    );
+    assert(store.complete(store.entry("qwen4-35b-q4-engram-q8")));
+    assert(store.remaining_download_bytes("qwen4-35b-q4-engram-q8") == 0);
+    assert(fs::exists(p_v2 / "config.json") && fs::exists(p_v2 / "tokenizer.json"));
+    for (const auto* shared_name :
+         {"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "mmproj-BF16.gguf"}) {
+        assert(!fs::is_symlink(p_v1 / shared_name));
+        assert(!fs::is_symlink(p_v2 / shared_name));
+        struct stat s1{}, s2{};
+        assert(::stat((p_v1 / shared_name).c_str(), &s1) == 0);
+        assert(::stat((p_v2 / shared_name).c_str(), &s2) == 0);
+        assert(s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino);
+    }
+
+    // 4. Safe deletion/pruning: removing v1 must NOT break hard-linked sibling v2!
+    assert(store.remove("qwen4-35b-q4-engram-q4"));
+    assert(!store.remove("qwen4-35b-q4-engram-q4"));
+    assert(!store.complete(store.entry("qwen4-35b-q4-engram-q4")));
+    assert(store.complete(store.entry("qwen4-35b-q4-engram-q8")));
+    assert(store.require_local("qwen4-35b-q4-engram-q8", running) == p_v2);
+    assert(
+        file_digest(p_v2 / "mmproj-BF16.gguf", running)
+        == file_digest(upstream / "v2" / "mmproj-BF16.gguf", running)
+    );
+    assert(
+        store.remaining_download_bytes("qwen4-35b-q4-engram-q4")
+        == engram_q4_bytes.size()
+    );
+
+    // 5. Corrupt sibling safety: if v2's mmproj is tampered with on disk, acquiring
+    //    v1 must reject the bad digest and re-download mmproj cleanly via Fetch!
+    {
+        std::string tampered = mmproj_bytes;
+        tampered[0] ^= 0x5a;
+        bytes(p_v2 / "mmproj-BF16.gguf", tampered);
+        fetched_urls.clear();
+        const auto p_v1_again = store.acquire("qwen4-35b-q4-engram-q4", running);
+        assert(
+            fetched_urls.size() == 2
+        );  // engram_q4 + re-fetched mmproj (backbone still deduped!)
+        assert(
+            file_digest(p_v1_again / "mmproj-BF16.gguf", running)
+            == file_digest(upstream / "v1" / "mmproj-BF16.gguf", running)
+        );
+    }
+
+    // 6. `llm-selection.json`, `HIKARI_LLM_MODEL`, and `HIKARI_LLM_PATH` persistence
+    //    across all 6 Qwen 4 IDs and all 4 Inkling IDs using the real catalog!
+    {
+        Directory sel_tmp;
+        unsetenv("HIKARI_LLM_MODEL");
+        unsetenv("HIKARI_LLM_PATH");
+        unsetenv("HIKARI_LLM_QUANT");
+        unsetenv("HIKARI_LLM_ABLITERATED");
+
+        ModelStore prod(sel_tmp.path / "models", worker_data_directory());
+        assert(prod.selected_llm_id() == "inkling-2-mini-iq4-nl");
+
+        // HIKARI_LLM_MODEL selects any Qwen 4 variant when llm-selection.json is
+        // absent.
+        setenv("HIKARI_LLM_MODEL", "qwen4-35b-q4-engram-q8", 1);
+        assert(prod.selected_llm_id() == "qwen4-35b-q4-engram-q8");
+        setenv("HIKARI_LLM_MODEL", "unknown-llm-id", 1);
+        rejects([&] { (void)prod.selected_llm_id(); });
+        unsetenv("HIKARI_LLM_MODEL");
+
+        // Persisting via set_selected_llm_id survives reopen for every supported LLM
+        // ID.
+        for (const auto* id :
+             {"qwen4-35b-q2-engram-q4",
+              "qwen4-35b-q2-engram-q8",
+              "qwen4-35b-q4-engram-q4",
+              "qwen4-35b-q4-engram-q8",
+              "qwen4-35b-q8-engram-q4",
+              "qwen4-35b-q8-engram-q8",
+              "inkling-2-mini-iq4-nl",
+              "inkling-2-mini-q8-0",
+              "inkling-2-mini-abliterated-iq4-nl",
+              "inkling-2-mini-abliterated-q8-0"}) {
+            prod.set_selected_llm_id(id);
+            ModelStore reopened(sel_tmp.path / "models", worker_data_directory());
+            assert(reopened.selected_llm_id() == id);
+            assert(reopened.status().at("selected_model_id") == id);
+        }
+        rejects([&] { prod.set_selected_llm_id("flux.2-klein-4b"); });
+        rejects([&] { prod.set_selected_llm_id("not-a-model"); });
+
+        // HIKARI_LLM_PATH resolves require_local to an external local GGUF directory.
+        const auto ext_dir = sel_tmp.path / "external-qwen4";
+        bytes(ext_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", backbone_bytes);
+        prod.set_selected_llm_id("qwen4-35b-q4-engram-q8");
+        setenv("HIKARI_LLM_PATH", ext_dir.c_str(), 1);
+        assert(prod.require_local("qwen4-35b-q4-engram-q8", running) == ext_dir);
+        assert(
+            fs::exists(ext_dir / "config.json")
+            && fs::exists(ext_dir / "tokenizer.json")
+        );
+        unsetenv("HIKARI_LLM_PATH");
+    }
+}
 }  // namespace
 
 int main() {
@@ -2213,5 +2475,6 @@ int main() {
     job_units();
     tokenizer_asset_units();
     qwen4exp_metadata_and_assets_units();
+    qwen4_shared_file_dedup_and_selection_units();
     std::cout << "C++ preparation units passed; no network or model execution.\n";
 }

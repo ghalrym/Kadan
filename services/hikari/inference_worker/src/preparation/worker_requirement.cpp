@@ -151,7 +151,10 @@ Json worker_requirement(
         const auto& tensor = gguf.tensor_at(i);
         if (tensor.rank == 3 && tensor.shape[2] > 1)
             experts += tensor.bytes;
-        else if (tensor.name == "token_embd.weight")
+        else if (
+            tensor.name == "token_embd.weight"
+            || tensor.name == "per_layer_token_embd.weight"
+        )
             cpu_only_tables += tensor.bytes;
     }
     Bytes vision_bytes = 0;

@@ -290,6 +290,102 @@ void atomic_document(const fs::path& destination, const Json& value) {
     write_document(temporary, value);
     fs::rename(temporary, destination);
 }
+
+bool has_no_symlink_ancestors(const fs::path& path, const fs::path& stop_root) {
+    std::error_code ec;
+    for (auto cur = path; cur != stop_root && !cur.empty(); cur = cur.parent_path()) {
+        if (fs::is_symlink(cur, ec) || ec)
+            return false;
+    }
+    return true;
+}
+
+bool is_supported_llm_variant(std::string_view model) {
+    return model == "inkling-2-mini-iq4-nl" || model == "inkling-2-mini-q8-0"
+           || model == "inkling-2-mini-abliterated-iq4-nl"
+           || model == "inkling-2-mini-abliterated-q8-0"
+           || model == "qwen4-35b-q2-engram-q4" || model == "qwen4-35b-q2-engram-q8"
+           || model == "qwen4-35b-q4-engram-q4" || model == "qwen4-35b-q4-engram-q8"
+           || model == "qwen4-35b-q8-engram-q4" || model == "qwen4-35b-q8-engram-q8";
+}
+
+std::optional<fs::path> configured_llm_path_override() {
+    const char* raw = std::getenv("HIKARI_LLM_PATH");
+    if (!raw || !*raw)
+        return std::nullopt;
+    const fs::path path(raw);
+    preparation_check(
+        !fs::is_symlink(path) && fs::is_directory(path),
+        "HIKARI_LLM_PATH must point to an existing checkpoint directory.",
+        422
+    );
+    return path;
+}
+
+std::string first_gguf_in_directory(const fs::path& directory) {
+    std::vector<std::string> names;
+    for (const auto& item : fs::directory_iterator(directory)) {
+        if (item.is_symlink() || !item.is_regular_file())
+            continue;
+        const auto name = item.path().filename().string();
+        if (name.ends_with(".gguf") && !name.starts_with("mmproj-"))
+            names.push_back(name);
+    }
+    std::sort(names.begin(), names.end());
+    preparation_check(
+        !names.empty(), "HIKARI_LLM_PATH contains no primary .gguf checkpoint.", 422
+    );
+    return names.front();
+}
+
+// Reuses a verified SHA-256 sibling artifact via hard link (Windows NTFS + Linux
+// parity, zero symlinks, zero extra disk space) with a safe atomic copy fallback
+// when hard linking is unavailable (e.g. cross-device link).
+bool materialize_shared_file(
+    const fs::path& source,
+    const fs::path& target,
+    const ManifestFile& item,
+    const std::atomic_bool& cancel
+) {
+    if (item.algorithm != "sha256")
+        return false;
+    preparation_cancel(cancel);
+    if (file_digest(source, cancel) != item.digest)
+        return false;
+    fs::create_directories(target.parent_path());
+    std::error_code rm_ec;
+    fs::remove(target, rm_ec);
+
+    std::error_code link_ec;
+    fs::create_hard_link(source, target, link_ec);
+    if (!link_ec) {
+        std::error_code st_ec;
+        if (!fs::is_symlink(target, st_ec) && !st_ec
+            && fs::is_regular_file(target, st_ec) && !st_ec
+            && fs::file_size(target, st_ec) == item.size && !st_ec) {
+            return true;
+        }
+        fs::remove(target, rm_ec);
+        return false;
+    }
+
+    // Hard link unsupported (e.g. EXDEV across volumes): atomic copy fallback.
+    const auto temporary = fs::path(target.string() + ".copy.tmp");
+    fs::remove(temporary, rm_ec);
+    std::error_code copy_ec;
+    fs::copy_file(source, temporary, fs::copy_options::overwrite_existing, copy_ec);
+    if (copy_ec) {
+        fs::remove(temporary, rm_ec);
+        return false;
+    }
+    preparation_cancel(cancel);
+    if (file_digest(temporary, cancel) != item.digest) {
+        fs::remove(temporary, rm_ec);
+        return false;
+    }
+    fs::rename(temporary, target);
+    return true;
+}
 }  // namespace
 
 void ManifestFile::validate() const {
@@ -494,11 +590,12 @@ void ModelStore::validate_files(
             );
             std::size_t primary_files = 0;
             for (const auto& file : files)
-                if (!file.name.starts_with("mmproj-"))
+                if (!file.name.starts_with("mmproj-")
+                    && !file.name.ends_with(".gguf_file"))
                     ++primary_files;
             for (const auto& file : files)
                 preparation_check(
-                    file.name.ends_with(".gguf")
+                    (file.name.ends_with(".gguf") || file.name.ends_with(".gguf_file"))
                         && !fs::path(file.name).has_parent_path()
                         && file.url.starts_with("https://")
                         && (primary_files == 1 || file.name != model.asset_name
@@ -578,6 +675,104 @@ bool ModelStore::complete(const CatalogEntry& model) const {
     return completed_bytes(model).has_value();
 }
 
+std::optional<fs::path> ModelStore::find_shared_file(
+    const ManifestFile& item, const fs::path& exclude_dir
+) const {
+    if (item.algorithm != "sha256" || !fs::exists(root_))
+        return std::nullopt;
+    for (const auto& other : catalog_) {
+        const auto dir = root_ / (other.id + "-" + other.revision);
+        if (dir == exclude_dir || !fs::exists(dir / "complete.json"))
+            continue;
+        try {
+            if (!has_no_symlink_ancestors(dir / "complete.json", root_))
+                continue;
+            const auto marker = read_document(dir / "complete.json");
+            if (marker.value("revision", std::string{}) != other.revision)
+                continue;
+            const auto recorded = parse_manifest(marker.at("files"));
+            for (const auto& existing : recorded) {
+                if (existing.algorithm != "sha256" || existing.size != item.size
+                    || existing.digest != item.digest)
+                    continue;
+                const auto candidate = dir / existing.name;
+                std::error_code ec;
+                if (!has_no_symlink_ancestors(candidate, root_))
+                    continue;
+                if (fs::is_regular_file(candidate, ec) && !ec
+                    && fs::file_size(candidate, ec) == item.size && !ec) {
+                    return candidate;
+                }
+            }
+        } catch (const std::exception&) {
+            continue;
+        }
+    }
+    return std::nullopt;
+}
+
+std::uint64_t ModelStore::remaining_download_bytes(const CatalogEntry& model) const {
+    if (complete(model))
+        return 0;
+    if (model.manifest.empty())
+        return model.estimated_bytes;
+    const auto destination = root_ / (model.id + "-" + model.revision);
+    const auto stage = root_ / ("." + model.id + ".partial");
+    std::uint64_t remaining = 0;
+    for (const auto& file : model.manifest) {
+        std::uint64_t need_bytes = file.size;
+        const auto staged = stage / file.name;
+        std::error_code ec;
+        if (has_no_symlink_ancestors(staged, root_) && fs::is_regular_file(staged, ec)
+            && !ec) {
+            const auto sz = fs::file_size(staged, ec);
+            if (!ec && sz <= file.size) {
+                if (sz == file.size) {
+                    need_bytes = 0;
+                } else if (find_shared_file(file, destination).has_value()) {
+                    need_bytes = 0;
+                } else {
+                    need_bytes = file.size - sz;
+                }
+            }
+        } else if (find_shared_file(file, destination).has_value()) {
+            need_bytes = 0;
+        }
+        if (need_bytes > UINT64_MAX - remaining)
+            return UINT64_MAX;
+        remaining += need_bytes;
+    }
+    return remaining;
+}
+
+std::uint64_t ModelStore::remaining_download_bytes(const std::string& model) const {
+    return remaining_download_bytes(entry(model));
+}
+
+bool ModelStore::remove(const std::string& model) {
+    const auto& catalog = entry(model);
+    if (!fs::exists(root_))
+        return false;
+    StoreLock lock(root_ / ".download.lock");
+    bool removed = false;
+    const auto destination = root_ / (catalog.id + "-" + catalog.revision);
+    const auto stage = root_ / ("." + catalog.id + ".partial");
+    for (const auto& path : {destination, stage}) {
+        if (!fs::exists(path))
+            continue;
+        preparation_check(
+            !fs::is_symlink(path), "Checkpoint directory is a symlink", 503
+        );
+        fs::remove_all(path);
+        removed = true;
+    }
+    {
+        std::lock_guard guard(gguf_mutex_);
+        gguf_validations_.erase(destination.string());
+    }
+    return removed;
+}
+
 std::vector<ManifestFile>
 ModelStore::manifest(const CatalogEntry& model, const std::atomic_bool& cancel) const {
     if (model.layout == "composite" || model.layout == "gguf") {
@@ -653,6 +848,15 @@ fs::path
 ModelStore::require_local(const std::string& model, const std::atomic_bool& cancel) {
     preparation_cancel(cancel);
     const auto& catalog = entry(model);
+    if (catalog.kind == "llm" && catalog.layout == "gguf") {
+        if (const auto override_dir = configured_llm_path_override();
+            override_dir && model == selected_llm_id()) {
+            const auto first_gguf = first_gguf_in_directory(*override_dir);
+            prepare_gguf_assets(*override_dir, first_gguf, cancel);
+            validate_text_checkpoint(*override_dir);
+            return *override_dir;
+        }
+    }
     preparation_check(
         complete(catalog),
         "Download the checkpoint in Hikari Settings before inference.",
@@ -784,7 +988,7 @@ fs::path ModelStore::acquire(const std::string& model, const std::atomic_bool& c
             );
         atomic_document(stage / "resume.json", identity);
     }
-    std::uint64_t total = 1024ULL * 1024 * 1024, saved = 0;
+    std::uint64_t total = 1024ULL * 1024 * 1024, saved = 0, reusable = 0;
     for (const auto& file : files) {
         const auto path = stage / file.name;
         for (auto parent = path; parent != root_ && !parent.empty();
@@ -792,23 +996,36 @@ fs::path ModelStore::acquire(const std::string& model, const std::atomic_bool& c
             preparation_check(
                 !fs::is_symlink(parent), "Checkpoint partial is a symlink"
             );
+        std::uint64_t staged_size = 0;
         if (fs::exists(path)) {
             preparation_check(
                 fs::is_regular_file(path), "Checkpoint partial is not a file"
             );
-            const auto size = fs::file_size(path);
+            staged_size = fs::file_size(path);
             preparation_check(
-                size <= file.size, "Checkpoint partial exceeds expected size"
+                staged_size <= file.size, "Checkpoint partial exceeds expected size"
             );
-            preparation_check(size <= UINT64_MAX - saved, "Checkpoint size overflow");
-            saved += size;
+            preparation_check(
+                staged_size <= UINT64_MAX - saved, "Checkpoint size overflow"
+            );
+            saved += staged_size;
+        }
+        if (staged_size < file.size
+            && find_shared_file(file, destination).has_value()) {
+            const auto reuse_delta = file.size - staged_size;
+            preparation_check(
+                reuse_delta <= UINT64_MAX - reusable, "Checkpoint size overflow"
+            );
+            reusable += reuse_delta;
         }
         const auto size = file.size;
         preparation_check(size <= UINT64_MAX - total, "Checkpoint size overflow");
         total += size;
     }
+    const auto required_space =
+        (total - saved > reusable) ? (total - saved - reusable) : std::uint64_t(0);
     preparation_check(
-        fs::space(root_).available >= total - saved,
+        fs::space(root_).available >= required_space,
         "Insufficient space for checkpoint",
         503
     );
@@ -827,13 +1044,24 @@ fs::path ModelStore::acquire(const std::string& model, const std::atomic_bool& c
     for (const auto& file : ordered) {
         preparation_cancel(cancel);
         const auto name = file.name;
-        const auto url = (catalog.layout == "composite" || catalog.layout == "gguf")
-                             ? file.url
-                         : catalog.layout == "single_file"
-                             ? catalog.asset_url
-                             : "https://huggingface.co/" + catalog.repo_id + "/resolve/"
-                                   + revision + "/" + name;
-        download(url, stage / name, file, cancel, fetch_, progress);
+        const auto target = stage / name;
+        bool reused = false;
+        if (!fs::exists(target) || fs::file_size(target) != file.size) {
+            if (const auto shared = find_shared_file(file, destination)) {
+                reused = materialize_shared_file(*shared, target, file, cancel);
+                if (reused)
+                    progress(file.size);
+            }
+        }
+        if (!reused) {
+            const auto url = (catalog.layout == "composite" || catalog.layout == "gguf")
+                                 ? file.url
+                             : catalog.layout == "single_file"
+                                 ? catalog.asset_url
+                                 : "https://huggingface.co/" + catalog.repo_id
+                                       + "/resolve/" + revision + "/" + name;
+            download(url, target, file, cancel, fetch_, progress);
+        }
         if (catalog.layout == "gguf" && name == catalog.asset_name)
             prepare_gguf_assets(stage, name, cancel);
         if (catalog.kind == "llm" && name == "config.json")
@@ -867,9 +1095,7 @@ std::string ModelStore::selected_llm_id() const {
     if (fs::exists(selection_path)) {
         const auto saved =
             read_document(selection_path).value("model_id", std::string{});
-        if (saved == "inkling-2-mini-iq4-nl" || saved == "inkling-2-mini-q8-0"
-            || saved == "inkling-2-mini-abliterated-iq4-nl"
-            || saved == "inkling-2-mini-abliterated-q8-0") {
+        if (is_supported_llm_variant(saved)) {
             return saved;
         }
     }
@@ -881,6 +1107,15 @@ std::string ModelStore::selected_llm_id() const {
         });
         return value;
     };
+    const auto explicit_model = lowercase_env("HIKARI_LLM_MODEL");
+    if (!explicit_model.empty()) {
+        preparation_check(
+            is_supported_llm_variant(explicit_model),
+            "Unsupported HIKARI_LLM_MODEL.",
+            422
+        );
+        return explicit_model;
+    }
     const auto quant = lowercase_env("HIKARI_LLM_QUANT");
     const auto abliterated_raw = lowercase_env("HIKARI_LLM_ABLITERATED");
     bool abliterated = false;
@@ -905,11 +1140,7 @@ std::string ModelStore::selected_llm_id() const {
 
 void ModelStore::set_selected_llm_id(const std::string& model) {
     preparation_check(
-        model == "inkling-2-mini-iq4-nl" || model == "inkling-2-mini-q8-0"
-            || model == "inkling-2-mini-abliterated-iq4-nl"
-            || model == "inkling-2-mini-abliterated-q8-0",
-        "Unsupported language model variant.",
-        422
+        is_supported_llm_variant(model), "Unsupported language model variant.", 422
     );
     (void)entry(model);
     fs::create_directories(root_);
@@ -1023,6 +1254,8 @@ Json ModelStore::status() const {
         model["status"] = downloaded ? "complete" : "not_downloaded";
         model["downloaded_bytes"] = downloaded.value_or(0);
         model["total_bytes"] = downloaded.value_or(0);
+        model["remaining_download_bytes"] =
+            downloaded ? std::uint64_t(0) : remaining_download_bytes(item);
         model["error"] = nullptr;
         model["context_limit"] = nullptr;
         model["architecture_context_limit"] = nullptr;

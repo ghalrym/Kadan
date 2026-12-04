@@ -89,6 +89,9 @@ public:
     const CatalogEntry& entry(const std::string& model) const;
     fs::path acquire(const std::string& model, const std::atomic_bool& cancel);
     fs::path require_local(const std::string& model, const std::atomic_bool& cancel);
+    bool remove(const std::string& model);
+    std::uint64_t remaining_download_bytes(const std::string& model) const;
+    std::uint64_t remaining_download_bytes(const CatalogEntry& entry) const;
     std::string selected_llm_id() const;
     void set_selected_llm_id(const std::string& model);
     std::size_t default_llm_context() const;
@@ -113,6 +116,8 @@ public:
 
 private:
     std::optional<Bytes> completed_bytes(const CatalogEntry& entry) const;
+    std::optional<fs::path>
+    find_shared_file(const ManifestFile& item, const fs::path& exclude_dir) const;
     void
     prepare_gguf(const CatalogEntry&, const fs::path&, const std::atomic_bool& cancel);
     std::vector<ManifestFile>
