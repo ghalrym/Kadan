@@ -47,8 +47,8 @@ const QWEN4_SIZE_HINT: Record<Qwen4Size, string> = {
 };
 
 const QWEN4_MEMORY_HINT: Record<Qwen4MemoryDetail, string> = {
-  q4: "Uses less disk space and memory while keeping strong recall.",
-  q8: "Higher built-in knowledge accuracy. Needs more disk space and memory.",
+  q4: "Smaller built-in facts table (separate from Kadan Memories). Uses less disk space and system RAM.",
+  q8: "More accurate built-in facts table (separate from Kadan Memories). Uses more disk space and system RAM.",
 };
 
 const FILTER_HINT: Record<Filter, string> = {
@@ -341,11 +341,11 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
               </div>
               <div className="settings-row models-option">
                 <div className="settings-setting-text">
-                  <strong>Memory detail</strong>
+                  <strong>Built-in knowledge</strong>
                   <span className="field-hint">{QWEN4_MEMORY_HINT[qwen4Variant.memoryDetail]}</span>
                 </div>
                 <Choice<Qwen4MemoryDetail>
-                  label="Memory detail"
+                  label="Built-in knowledge"
                   value={qwen4Variant.memoryDetail}
                   disabled={blocked || languageBusy}
                   options={[

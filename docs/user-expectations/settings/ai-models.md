@@ -35,7 +35,7 @@ Collapsed by default, **More options** lets you adjust the **Chat & thinking** m
   - **Content filter:** **Standard** may decline some requests; **Unfiltered** replies more freely, and you are responsible for how it is used.
 - When **Qwen 4 35B** is selected:
   - **Size & quality:** **Compact** fits 8 GB graphics cards and uses the least memory; **Standard** balances speed and quality for most computers; **Higher quality** gives the best detail and uses more memory and disk space.
-  - **Memory detail:** **Balanced** uses less disk space and memory while keeping strong recall; **Higher accuracy** improves built-in knowledge accuracy and uses more disk space and memory.
+  - **Built-in knowledge:** **Balanced** uses a smaller built-in facts table (separate from Kadan Memories) that takes less disk space and system RAM; **Higher accuracy** improves built-in facts accuracy and uses more disk space and system RAM.
   - Inkling-only features (**Content filter** here and overnight **Deep Dreaming** adaptation controls under **Your agent**) are hidden while **Qwen 4 35B** is active. **Light Dreaming** schedules and the **Dream journal** remain available.
 
 Changing options may require downloading missing files. Shared files already on your computer are reused automatically, so the ability row and download dialog show only the remaining size to download. Earlier downloads stay on disk. See [Model settings and downloads](../hikari/model-settings.md) for storage and verification details.

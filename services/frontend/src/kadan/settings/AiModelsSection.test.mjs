@@ -182,7 +182,7 @@ test("Qwen 4 35B controls use plain language, map all 6 variants, hide Inkling-o
   // Inkling-only controls (Content filter / Unfiltered / Chat AI model size) are hidden while Qwen 4 is active.
   const choices = view.filter((node) => node.type === "Choice");
   const choiceLabels = choices.map((choice) => choice.props.label);
-  assert.deepEqual(choiceLabels, ["Chat AI model", "Size & quality", "Memory detail"]);
+  assert.deepEqual(choiceLabels, ["Chat AI model", "Size & quality", "Built-in knowledge"]);
   assert.equal(fullText.includes("Content filter"), false);
   assert.equal(fullText.includes("Unfiltered"), false);
 
@@ -190,11 +190,11 @@ test("Qwen 4 35B controls use plain language, map all 6 variants, hide Inkling-o
   assert.equal(sizeChoice.props.value, "q4");
   assert.deepEqual(Array.from(sizeChoice.props.options, (o) => o.label), ["Compact", "Standard", "Higher quality"]);
 
-  const memoryChoice = choices.find((c) => c.props.label === "Memory detail");
+  const memoryChoice = choices.find((c) => c.props.label === "Built-in knowledge");
   assert.equal(memoryChoice.props.value, "q8");
   assert.deepEqual(Array.from(memoryChoice.props.options, (o) => o.label), ["Balanced", "Higher accuracy"]);
 
-  // Changing size or memory detail triggers a settings update.
+  // Changing size or built-in knowledge triggers a settings update.
   sizeChoice.props.onChange("q2");
   memoryChoice.props.onChange("q4");
   assert.equal(ran.length, 2);
