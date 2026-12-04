@@ -5,11 +5,15 @@ import FolderPickerDialog from "../FolderPickerDialog";
 import ProblemMessage from "../ProblemMessage";
 import { retryable } from "../problem";
 import {
+  getDesktopLocalAgent,
   getDesktopWorkComputer,
   pickDesktopFolder,
+  updateDesktopLocalAgent,
   updateDesktopWorkComputer,
+  type DesktopLocalAgentStatus,
   type DesktopWorkComputer,
 } from "../desktop";
+import { listNetworkAgents, type NetworkAgentPublic } from "../networkAgents";
 import {
   createWorkProject,
   deleteWorkMachine,
@@ -42,17 +46,24 @@ export default function ComputersSection({
   }>({});
   /** The list has loaded once; until then a failed load shows only the problem, never "No computers yet". */
   const [loaded, setLoaded] = useState(false);
+  const [localAgent, setLocalAgent] = useState<DesktopLocalAgentStatus | null>(null);
+  const [networkAgents, setNetworkAgents] = useState<NetworkAgentPublic[]>([]);
+  const [togglingLocalAgent, setTogglingLocalAgent] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
-      const [projList, machineList, localComp] = await Promise.all([
+      const [projList, machineList, localComp, localAgentState, netAgentList] = await Promise.all([
         listWorkProjects(),
         listWorkMachines().catch(() => [] as WorkMachine[]),
         desktopMode ? getDesktopWorkComputer() : Promise.resolve(null),
+        desktopMode ? getDesktopLocalAgent() : Promise.resolve(null),
+        listNetworkAgents(true).catch(() => [] as NetworkAgentPublic[]),
       ]);
       setProjects(projList);
       setMachines(machineList);
       setDesktopComputer(localComp);
+      setLocalAgent(localAgentState);
+      setNetworkAgents(netAgentList);
       setLoaded(true);
       setError("");
     } catch (err) {
@@ -164,6 +175,21 @@ export default function ComputersSection({
     }
   }
 
+  async function handleToggleLocalAgent(enabled: boolean) {
+    setTogglingLocalAgent(true);
+    setError("");
+    try {
+      const updated = await updateDesktopLocalAgent(enabled);
+      setLocalAgent(updated);
+      await refresh();
+      onChanged();
+    } catch (err) {
+      setError(retryable(err, () => void handleToggleLocalAgent(enabled)));
+    } finally {
+      setTogglingLocalAgent(false);
+    }
+  }
+
   async function handleDeleteProject(project: WorkProject) {
     setBusy(true);
     setError("");
@@ -205,6 +231,52 @@ export default function ComputersSection({
               Change
             </button>
           </div>
+        </section>
+      )}
+
+      {desktopMode && localAgent && (
+        <section className="page-card settings-card" aria-labelledby="local-agent-toggle-title">
+          <header className="settings-section-head">
+            <h2 id="local-agent-toggle-title">Kadan agent on this computer</h2>
+          </header>
+          <label className="settings-switch-row">
+            <div className="settings-setting-text">
+              <strong>Run a Kadan agent on this computer</strong>
+              <span className="field-hint">
+                Uses the AI models downloaded on this computer and shares this agent with your other devices. Turn it off if you don’t want an agent or model downloads here.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={localAgent.local_agent_enabled}
+              disabled={togglingLocalAgent}
+              onChange={(event) => void handleToggleLocalAgent(event.target.checked)}
+            />
+          </label>
+        </section>
+      )}
+
+      {networkAgents.filter((a) => a.agent_enabled).length > 1 && (
+        <section className="page-card settings-card" aria-labelledby="network-agents-overview-title">
+          <header className="settings-section-head">
+            <h2 id="network-agents-overview-title">Kadan agents on your network</h2>
+          </header>
+          <ul className="settings-list">
+            {networkAgents
+              .filter((a) => a.agent_enabled)
+              .map((netAgent) => (
+                <li key={netAgent.machine_id} className="settings-list-item">
+                  <div className="settings-row">
+                    <div className="settings-setting-text">
+                      <strong>{netAgent.effective_display_name}</strong>
+                      <span className="field-hint">
+                        {netAgent.computer_name} · {netAgent.online ? "Online" : "Offline"}
+                      </span>
+                    </div>
+                  </div>
+                </li>
+              ))}
+          </ul>
         </section>
       )}
 

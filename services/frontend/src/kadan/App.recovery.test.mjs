@@ -30,6 +30,7 @@ const jsxUrl = moduleUrl(`
     return element;
   };
   export const jsxs = jsx;
+  export const Fragment = 'Fragment';
 `);
 const appUrl = new URL("./App.tsx", import.meta.url).href;
 const mocks = {
@@ -37,7 +38,10 @@ const mocks = {
   "react/jsx-runtime": jsxUrl,
   "react-dom": moduleUrl("export const flushSync = callback => callback();"),
   "lucide-react": moduleUrl("export const Menu='';"),
-  "./api": moduleUrl("export const agentPath = () => ''; export const api = (...args) => { if (globalThis.__appApi) return globalThis.__appApi(...args); throw Error('Unexpected request'); }; export const allResources = api;"),
+  "./api": moduleUrl("export const agentPath = () => ''; export const setAgentApiTarget = () => {}; export const api = (...args) => { if (globalThis.__appApi) return globalThis.__appApi(...args); throw Error('Unexpected request'); }; export const allResources = api;"),
+  "./networkAgents": moduleUrl("export const listNetworkAgents = async () => []; export const agentApiTargetForMachine = () => ({ kind: 'default' });"),
+  "./NetworkAgentChat": moduleUrl("export default 'NetworkAgentChat';"),
+  "./NetworkAgentSwitcher": moduleUrl("export default 'NetworkAgentSwitcher';"),
   "./desktop": moduleUrl("export const isDesktopApp = () => false; export const getDesktopServerConfig = async () => ({ active_host: '', saved_servers: [] }); export const installDesktopUpdate = async () => ({ ok: true, target_version: null, restarting: false, message: '' });"),
   "./Pet.tsx": moduleUrl("export default 'Pet'; export const agentPet = () => null; export const useMood = () => [];"),
   "./GroupChat.tsx": moduleUrl("export default 'GroupChat';"),

@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Menu } from "lucide-react";
-import { agentPath, api } from "./api";
+import { agentPath, api, setAgentApiTarget } from "./api";
 import {
   getDesktopServerConfig,
   installDesktopUpdate,
   isDesktopApp,
+  type DesktopLocalAgentStatus,
   type ServerUpdateStatus,
 } from "./desktop";
+import {
+  agentApiTargetForMachine,
+  listNetworkAgents,
+  type NetworkAgentPublic,
+} from "./networkAgents";
+import NetworkAgentChat from "./NetworkAgentChat";
+import NetworkAgentSwitcher from "./NetworkAgentSwitcher";
 import { latestConversation } from "./agentRuns";
 import { pickConversation } from "./conversations";
 import type { Agent, ConversationSummary, PetJob, Resource, Status } from "./types";
@@ -73,7 +81,7 @@ export default function App() {
   const serverDisconnected = serverConnection.state !== "connected";
   const serverConnectionRef = useRef(serverConnection);
   serverConnectionRef.current = serverConnection;
-  // Kadan has a single agent: the first one the API returns.
+  // Kadan has a single agent per computer: the first one the targeted API returns.
   const [agent, setAgent] = useState<Agent | null>(null);
   const [pets, setPets] = useState<Record<string, PetJob | null>>({});
   const [editingPet, setEditingPet] = useState(false);
@@ -89,13 +97,25 @@ export default function App() {
     if (hashThread) return { name: "work-thread", threadId: hashThread };
     const settingsLink = parseSettingsHash(hash);
     if (settingsLink) return { name: "settings", section: settingsLink.section, linked: true };
-    return serverDisconnected ? { name: "work-new", mode: "work" } : { name: "chat" };
+    const initialLocalOffline =
+      isDesktopApp() &&
+      serverConnection.mode === "connect" &&
+      Boolean(serverConnection.localAgentEnabled) &&
+      Boolean(serverConnection.localAgentReady);
+    return serverDisconnected && !initialLocalOffline ? { name: "work-new", mode: "work" } : { name: "chat" };
   });
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState<unknown>("");
   const [petError, setPetError] = useState<{ key: string; error: unknown } | null>(null);
   const [petRetry, setPetRetry] = useState(0);
-  const [loading, setLoading] = useState(() => !serverDisconnected);
+  const [loading, setLoading] = useState(() => {
+    const initialLocalOffline =
+      isDesktopApp() &&
+      serverConnection.mode === "connect" &&
+      Boolean(serverConnection.localAgentEnabled) &&
+      Boolean(serverConnection.localAgentReady);
+    return !(serverDisconnected && !initialLocalOffline);
+  });
   const [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState(false);
   const [mobile, setMobile] = useState(() => matchMedia("(max-width: 760px)").matches);
@@ -135,6 +155,18 @@ export default function App() {
   const [tasksProblem, setTasksProblem] = useState<unknown>("");
   const [routinesLoaded, setRoutinesLoaded] = useState(false);
   const [routinesProblem, setRoutinesProblem] = useState<unknown>("");
+  const [localAgentOverride, setLocalAgentOverride] = useState<boolean | undefined>(undefined);
+  const [networkAgents, setNetworkAgents] = useState<NetworkAgentPublic[]>([]);
+  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(
+    () => (serverConnection.localAgentEnabled ? (serverConnection.machineId ?? null) : null),
+  );
+  const localAgentEnabled = localAgentOverride ?? serverConnection.localAgentEnabled;
+  const localAgentAvailableOffline =
+    isDesktopApp() &&
+    serverConnection.mode === "connect" &&
+    Boolean(localAgentEnabled) &&
+    Boolean(serverConnection.localAgentReady);
+  const agentDisconnected = serverDisconnected && !localAgentAvailableOffline;
   const userPetJob = usePetRefJob(profile.pet);
   const groupChat = useGroupChatSummary(!!agent, page.name === "group-chat");
   const navPreviews = useNavPreviews(key, page.name);
@@ -154,6 +186,86 @@ export default function App() {
     page.name === "chat",
   );
   const desktopMode = isDesktopApp();
+  const activeApiTarget = agentApiTargetForMachine({
+    targetMachineId: selectedMachineId,
+    agents: networkAgents,
+    desktopMode,
+    desktopRunMode: serverConnection.mode,
+    thisMachineId: serverConnection.machineId,
+    localAgentEnabled,
+  });
+  setAgentApiTarget(activeApiTarget);
+
+  const refreshNetworkAgents = useCallback(async () => {
+    try {
+      const list = await listNetworkAgents();
+      setNetworkAgents(list);
+      setSelectedMachineId((current) => {
+        if (current && list.some((a) => a.machine_id === current)) return current;
+        if (
+          localAgentEnabled &&
+          serverConnectionRef.current.machineId &&
+          list.some((a) => a.machine_id === serverConnectionRef.current.machineId)
+        ) {
+          return serverConnectionRef.current.machineId;
+        }
+        return list[0]?.machine_id ?? current;
+      });
+    } catch {
+      // Older backend or disconnected server: keep current network roster or single-agent fallback.
+    }
+  }, [localAgentEnabled]);
+
+  useEffect(() => {
+    if (serverDisconnected) return;
+    void refreshNetworkAgents();
+    const timer = setInterval(() => void refreshNetworkAgents(), 15000);
+    return () => clearInterval(timer);
+  }, [serverDisconnected, refreshNetworkAgents]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onLocalAgentChanged = (event: Event) => {
+      const detail = (event as CustomEvent<DesktopLocalAgentStatus | undefined>).detail;
+      if (detail && typeof detail.local_agent_enabled === "boolean") {
+        setLocalAgentOverride(detail.local_agent_enabled);
+        if (detail.local_agent_enabled) {
+          setSelectedMachineId(detail.machine_id);
+        }
+      }
+      void refreshNetworkAgents();
+      serverConnectionRef.current.retry();
+    };
+    window.addEventListener("kadan:local-agent-changed", onLocalAgentChanged);
+    return () => window.removeEventListener("kadan:local-agent-changed", onLocalAgentChanged);
+  }, [refreshNetworkAgents]);
+
+  const activeNetworkAgent =
+    networkAgents.find((a) => a.machine_id === selectedMachineId) ?? null;
+  const activeRemoteOffline =
+    activeNetworkAgent !== null &&
+    !activeNetworkAgent.online &&
+    activeNetworkAgent.machine_id !== serverConnection.machineId;
+
+  const selectNetworkMachine = useCallback(
+    (machineId: string) => {
+      setSelectedMachineId(machineId);
+      const nextTarget = agentApiTargetForMachine({
+        targetMachineId: machineId,
+        agents: networkAgents,
+        desktopMode,
+        desktopRunMode: serverConnection.mode,
+        thisMachineId: serverConnection.machineId,
+        localAgentEnabled,
+      });
+      setAgentApiTarget(nextTarget);
+      const nextAgent = networkAgents.find((a) => a.machine_id === machineId);
+      if (!nextAgent || nextAgent.online || nextAgent.machine_id === serverConnection.machineId) {
+        setResourceRevision((rev) => rev + 1);
+      }
+    },
+    [networkAgents, desktopMode, serverConnection.mode, serverConnection.machineId, localAgentEnabled],
+  );
   const currentAgentKey = useRef(key);
   const agentKey = currentAgentKey;
   const refreshRevision = useRef(0);
@@ -797,8 +909,26 @@ export default function App() {
           onLoadMoreSettledRuns={() => void loadMoreSettledRuns()}
           desktopHost={desktopHost}
           onServerSettings={desktopMode ? () => { setMenu(false); setServerSettingsOpen(true); } : undefined}
-          serverConnection={serverDisconnected ? serverConnection : undefined}
+          serverConnection={agentDisconnected ? serverConnection : undefined}
           rememberedAgentName={readRememberedAgentName()}
+          networkAgents={networkAgents}
+          activeMachineId={selectedMachineId}
+          thisMachineId={serverConnection.machineId}
+          localAgentEnabled={localAgentEnabled}
+          onOpenNetworkAgent={(machineId) => {
+            selectNetworkMachine(machineId);
+            const matched = networkAgents.find((a) => a.machine_id === machineId);
+            const isOwnLocal =
+              Boolean(serverConnection.machineId && machineId === serverConnection.machineId) ||
+              (!serverConnection.machineId && matched?.role === "host");
+            if (isOwnLocal) {
+              show({ name: "chat" });
+              void refreshAgent();
+              void refreshStatus();
+            } else {
+              show({ name: "network-chat", machineId });
+            }
+          }}
         />
       </aside>
       <main id="main" tabIndex={-1} inert={mobile && menu}>
@@ -861,19 +991,61 @@ export default function App() {
               show({ name: "work-new" });
             }}
           />
+        ) : page.name === "network-chat" ? (
+          (() => {
+            const targetAgent = networkAgents.find((a) => a.machine_id === page.machineId);
+            if (!targetAgent) {
+              return <Loading fill>Loading agent…</Loading>;
+            }
+            return (
+              <NetworkAgentChat
+                key={targetAgent.machine_id}
+                agent={targetAgent}
+                onOpenSpace={() => {
+                  selectNetworkMachine(targetAgent.machine_id);
+                  show({ name: "space" });
+                }}
+                onOpenPlugins={() => {
+                  selectNetworkMachine(targetAgent.machine_id);
+                  show({ name: "plugins" });
+                }}
+                onOpenModels={() => {
+                  selectNetworkMachine(targetAgent.machine_id);
+                  openSettings("ai-models");
+                }}
+                onOpenAgentSettings={() => {
+                  selectNetworkMachine(targetAgent.machine_id);
+                  openSettings("your-agent");
+                }}
+              />
+            );
+          })()
         ) : page.name === "settings" ? (
-          <SettingsPage
-            desktopMode={desktopMode}
-            desktopHost={desktopHost}
-            status={status}
-            section={page.section}
-            linked={page.linked}
-            onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
-            onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
-            onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
-            onChanged={() => void refreshWorkThreads()}
-          />
-        ) : serverDisconnected && !key ? (
+          <>
+            {(!page.section || page.section === "your-agent") && networkAgents.length > 1 && (
+              <NetworkAgentSwitcher
+                agents={networkAgents}
+                selectedMachineId={selectedMachineId}
+                onSelect={selectNetworkMachine}
+                label="Agent"
+              />
+            )}
+            <SettingsPage
+              desktopMode={desktopMode}
+              desktopHost={desktopHost}
+              status={status}
+              section={page.section}
+              linked={page.linked}
+              onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
+              onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
+              onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
+              onChanged={() => {
+                void refreshWorkThreads();
+                void refreshNetworkAgents();
+              }}
+            />
+          </>
+        ) : agentDisconnected && !key ? (
           <div className="center-stage">
             <Pet sheet={agentPet("kadan")} state="waiting" size={144} look grounded className="hero-pet" />
             <h2>
@@ -1013,9 +1185,45 @@ export default function App() {
             }}
           />
         ) : page.name === "plugins" ? (
-          <Plugins agentName={agent?.name || key} onOpenSettings={openSettings} />
+          <>
+            <NetworkAgentSwitcher
+              agents={networkAgents}
+              selectedMachineId={selectedMachineId}
+              onSelect={selectNetworkMachine}
+              label="Plugins on"
+            />
+            {activeRemoteOffline && activeNetworkAgent ? (
+              <Notice>
+                {activeNetworkAgent.computer_name} is offline. Open Kadan there to view or edit its plugins.
+              </Notice>
+            ) : (
+              <Plugins
+                key={`plugins:${selectedMachineId ?? key}`}
+                agentName={activeNetworkAgent?.effective_display_name || agent?.name || key}
+                onOpenSettings={openSettings}
+              />
+            )}
+          </>
         ) : page.name === "space" ? (
-          <SpaceLibrary key={`${key}:${page.itemId ?? ""}`} agentKey={key} openId={page.itemId} />
+          <>
+            <NetworkAgentSwitcher
+              agents={networkAgents}
+              selectedMachineId={selectedMachineId}
+              onSelect={selectNetworkMachine}
+              label="Space on"
+            />
+            {activeRemoteOffline && activeNetworkAgent ? (
+              <Notice>
+                {activeNetworkAgent.computer_name} is offline. Open Kadan there to view its Space.
+              </Notice>
+            ) : (
+              <SpaceLibrary
+                key={`${selectedMachineId ?? key}:${key}:${page.itemId ?? ""}`}
+                agentKey={key}
+                openId={page.itemId}
+              />
+            )}
+          </>
         ) : chain && resourceOwner === key && chain.id === selectedId ? (
           <Chat
             key={`${key}:${chain.id}`}

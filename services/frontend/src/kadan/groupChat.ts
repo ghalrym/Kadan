@@ -31,6 +31,9 @@ export interface GroupChatParticipant {
   display_name: string;
   kind: GroupChatParticipantKind;
   agent_key: string | null;
+  machine_id?: string | null;
+  computer_name?: string | null;
+  online?: boolean | null;
   description: string;
   enabled: boolean;
   revoked_at: string | null;

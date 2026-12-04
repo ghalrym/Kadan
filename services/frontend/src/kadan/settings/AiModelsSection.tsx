@@ -24,6 +24,12 @@ import { modelName, modelSize, modelsSummary, STATE_LABEL, STATE_TONE, toAbility
 import { formatBytes } from "../../server/api";
 import { useModels } from "../../server/useModels";
 import ProblemMessage from "../ProblemMessage";
+import NetworkAgentSwitcher from "../NetworkAgentSwitcher";
+import {
+  hikariBaseForMachine,
+  listNetworkAgents,
+  type NetworkAgentPublic,
+} from "../networkAgents";
 import { useServerConnection } from "../serverConnection";
 import { Button, Choice, Loading, Notice, StatusPill } from "../ui";
 import type { SettingsSectionProps } from "./types";
@@ -129,11 +135,79 @@ export function DownloadDialog({ pending, submitting, blocked, problem, onDownlo
 /** AI models: what the agent can do, the downloads behind it, and the chat model's size and filter. */
 export default function AiModelsSection({ desktopMode, onOpenSection }: SettingsSectionProps) {
   const serverConnection = useServerConnection();
-  const models = useModels();
+  const [networkAgents, setNetworkAgents] = useState<NetworkAgentPublic[]>([]);
+  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(
+    () => serverConnection.localAgentEnabled ? (serverConnection.machineId ?? null) : null,
+  );
+  useEffect(() => {
+    let active = true;
+    void listNetworkAgents()
+      .then((list) => {
+        if (!active) return;
+        setNetworkAgents(list);
+        setSelectedMachineId((current) => {
+          if (current && list.some((a) => a.machine_id === current)) return current;
+          if (
+            serverConnection.localAgentEnabled &&
+            serverConnection.machineId &&
+            list.some((a) => a.machine_id === serverConnection.machineId)
+          ) {
+            return serverConnection.machineId;
+          }
+          return list[0]?.machine_id ?? current;
+        });
+      })
+      .catch(() => {
+        // Older backend or disconnected server: fall back cleanly to default/local Hikari.
+      });
+    return () => {
+      active = false;
+    };
+  }, [serverConnection.machineId, serverConnection.localAgentEnabled]);
+
+  const activeNetAgent =
+    networkAgents.find((a) => a.machine_id === selectedMachineId) ?? null;
+  const targetingOwnLocalOffline =
+    desktopMode &&
+    serverConnection.mode === "connect" &&
+    Boolean(serverConnection.localAgentEnabled) &&
+    (!selectedMachineId || selectedMachineId === serverConnection.machineId);
+  const selectedRemoteOffline =
+    activeNetAgent !== null &&
+    !activeNetAgent.online &&
+    activeNetAgent.machine_id !== serverConnection.machineId;
+  const hikariBase = hikariBaseForMachine({
+    targetMachineId: selectedMachineId,
+    agents: networkAgents,
+    desktopMode,
+    desktopRunMode: serverConnection.mode,
+    thisMachineId: serverConnection.machineId,
+    localAgentEnabled: serverConnection.localAgentEnabled,
+  });
+  const canPoll =
+    !selectedRemoteOffline &&
+    (serverConnection.state === "connected" || targetingOwnLocalOffline);
+  const models = useModels(hikariBase, canPoll);
   const [confirm, setConfirm] = useState<CapabilityModel[] | null>(null);
   const rows = models.rows;
 
-  if (!rows && serverConnection.state !== "connected") {
+  if (selectedRemoteOffline && activeNetAgent) {
+    return (
+      <>
+        <NetworkAgentSwitcher
+          agents={networkAgents}
+          selectedMachineId={selectedMachineId}
+          onSelect={setSelectedMachineId}
+          label="AI models on"
+        />
+        <Notice>
+          {activeNetAgent.computer_name} is offline. Open Kadan there to view or download its AI models.
+        </Notice>
+      </>
+    );
+  }
+
+  if (!rows && serverConnection.state !== "connected" && !targetingOwnLocalOffline) {
     return (
       <Notice
         actions={
@@ -175,7 +249,10 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
   const languageBusy = languageAbility?.state === "downloading" || languageAbility?.state === "waiting";
   function selectLanguageModel(next: LlmModelId) {
     if (!language || next === language.id) return;
-    void models.run((signal) => updateLlmModel(next, signal), "Couldn't change the chat AI model.");
+    void models.run(
+      (signal) => updateLlmModel(next, signal, hikariBase),
+      "Couldn't change the chat AI model.",
+    );
   }
   function switchFamily(nextFamily: LlmFamily) {
     if (nextFamily === family) return;
@@ -200,6 +277,12 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
 
   return (
     <>
+      <NetworkAgentSwitcher
+        agents={networkAgents}
+        selectedMachineId={selectedMachineId}
+        onSelect={setSelectedMachineId}
+        label="AI models on"
+      />
       {!confirm && problem}
       {!rows && !models.error && <Loading>Loading AI models…</Loading>}
 
@@ -372,7 +455,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
           blocked={blocked}
           problem={problem}
           onClose={() => !models.submitting && setConfirm(null)}
-          onDownload={() => void models.run((signal) => downloadModels(confirm, true, signal), "Couldn't start the download.")
+          onDownload={() => void models.run((signal) => downloadModels(confirm, true, signal, hikariBase), "Couldn't start the download.")
             .then((ok) => ok && setConfirm(null))}
         />
       )}

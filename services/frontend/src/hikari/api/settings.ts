@@ -111,8 +111,11 @@ export function capabilityModels(
 }
 
 /** Read each capability's checkpoint and download state. */
-export async function fetchModels(signal: AbortSignal): Promise<CapabilityModel[]> {
-  const result = await listModelsV1ModelsGet({ baseUrl: HIKARI_BASE_URL, signal })
+export async function fetchModels(
+  signal: AbortSignal,
+  baseUrl: string = HIKARI_BASE_URL,
+): Promise<CapabilityModel[]> {
+  const result = await listModelsV1ModelsGet({ baseUrl, signal })
   if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
   return capabilityModels(result.data.models, result.data.selected_model_id)
 }
@@ -121,8 +124,9 @@ export async function fetchModels(signal: AbortSignal): Promise<CapabilityModel[
 export async function updateLlmModel(
   modelId: LlmModelId,
   signal: AbortSignal,
+  baseUrl: string = HIKARI_BASE_URL,
 ): Promise<CapabilityModel[]> {
-  const result = await updateSettings({ baseUrl: HIKARI_BASE_URL, body: { llm_model: modelId }, signal })
+  const result = await updateSettings({ baseUrl, body: { llm_model: modelId }, signal })
   if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
   return capabilityModels(result.data.models, result.data.defaults?.llm)
 }
@@ -135,13 +139,14 @@ export async function downloadModels(
   rows: CapabilityModel[],
   acknowledged: boolean,
   signal: AbortSignal,
+  baseUrl: string = HIKARI_BASE_URL,
 ): Promise<CapabilityModel[]> {
   if (!acknowledged) throw new PlainError('Review and acknowledge the model licenses before downloading.')
   let current = rows
   for (const { model } of rows) {
     if (!model || !canDownload(model)) continue
     const result = await downloadModelV1ModelsModelIdDownloadPost({
-      baseUrl: HIKARI_BASE_URL, path: { model_id: model.id }, body: { license_acknowledged: true }, signal,
+      baseUrl, path: { model_id: model.id }, body: { license_acknowledged: true }, signal,
     })
     if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
     current = capabilityModels(result.data.models, result.data.selected_model_id)

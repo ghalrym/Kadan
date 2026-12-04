@@ -8,6 +8,9 @@ export interface ServerConnectionInfo {
   activeHost: string;
   workLocalReady: boolean;
   dirtySyncPending: boolean;
+  machineId?: string;
+  localAgentEnabled?: boolean;
+  localAgentReady?: boolean;
   retry: () => void;
   openSignIn: () => void;
 }
@@ -19,6 +22,9 @@ export const DEFAULT_SERVER_CONNECTION: ServerConnectionInfo = {
   activeHost: "",
   workLocalReady: false,
   dirtySyncPending: false,
+  machineId: undefined,
+  localAgentEnabled: undefined,
+  localAgentReady: undefined,
   retry: () => {},
   openSignIn: () => {},
 };

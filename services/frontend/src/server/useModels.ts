@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchModels, modelsDownloading, type CapabilityModel } from "../hikari/api/settings";
 
 /** AI model rows, polled quickly while a download runs and slowly otherwise. */
-export function useModels() {
+export function useModels(baseUrl = "/hikari", enabled = true) {
   const [rows, setRows] = useState<CapabilityModel[] | null>(null);
   const [error, setError] = useState<unknown>("");
   const [actionError, setActionError] = useState<unknown>("");
@@ -16,13 +16,22 @@ export function useModels() {
   useEffect(() => () => action.current?.abort(), []);
 
   useEffect(() => {
+    setRows(null);
+    setError("");
+    setActionError("");
+    setNeedsRefresh(false);
+    version.current += 1;
+  }, [baseUrl]);
+
+  useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       const reading = version.current;
       try {
         if (!action.current) {
-          const next = await fetchModels(controller.signal);
+          const next = await fetchModels(controller.signal, baseUrl);
           if (!controller.signal.aborted && !action.current && reading === version.current) {
             setRows(next);
             setError("");
@@ -40,7 +49,7 @@ export function useModels() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [downloading, refresh]);
+  }, [downloading, refresh, baseUrl, enabled]);
 
   /** Run one change; a lost response may still have started work, so ask for a refresh. */
   const run = useCallback(async (work: (signal: AbortSignal) => Promise<CapabilityModel[]>, failed: string) => {
@@ -70,8 +79,8 @@ export function useModels() {
   }, []);
 
   const reload = useCallback(() => {
-    void run(fetchModels, "Couldn’t load AI models.");
-  }, [run]);
+    void run((signal) => fetchModels(signal, baseUrl), "Couldn’t load AI models.");
+  }, [run, baseUrl]);
 
   return { rows, error, actionError, needsRefresh, submitting, run, reload };
 }

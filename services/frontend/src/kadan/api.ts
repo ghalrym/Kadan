@@ -11,6 +11,48 @@ export class ApiError extends Error {
   }
 }
 
+export type AgentApiTarget =
+  | { kind: "default" }
+  | { kind: "local" }
+  | { kind: "relay"; machineId: string };
+
+let currentAgentApiTarget: AgentApiTarget = { kind: "default" };
+
+const MACHINE_SCOPED_PREFIXES = [
+  "/agents",
+  "/mcp",
+  "/status",
+  "/runners",
+  "/transcriptions",
+];
+
+function isMachineScopedPath(path: string): boolean {
+  return MACHINE_SCOPED_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`) || path.startsWith(`${prefix}?`),
+  );
+}
+
+export function setAgentApiTarget(target: AgentApiTarget): void {
+  currentAgentApiTarget = target;
+}
+
+export function getAgentApiTarget(): AgentApiTarget {
+  return currentAgentApiTarget;
+}
+
+export function resolveKadanApiUrl(
+  path: string,
+  target: AgentApiTarget = currentAgentApiTarget,
+): string {
+  if (!isMachineScopedPath(path) || target.kind === "default") {
+    return `/kadan/api${path}`;
+  }
+  if (target.kind === "local") {
+    return `/__kadan_local__/kadan/api${path}`;
+  }
+  return `/kadan/api/network/agents/${encodeURIComponent(target.machineId)}/relay/kadan/api${path}`;
+}
+
 export async function api<T>(
   path: string,
   body?: unknown,
@@ -19,7 +61,7 @@ export async function api<T>(
   let response: Response;
   try {
     response = await fetch(
-      `/kadan/api${path}`,
+      resolveKadanApiUrl(path),
       body === undefined
         // A bodiless call is a read unless another method such as DELETE is named.
         ? method === "POST" ? {} : { method }

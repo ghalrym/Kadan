@@ -1708,6 +1708,7 @@ function renderComputersSection(slots) {
     "../ProblemMessage": { default: "ProblemMessage" },
     "../problem": { retryable: (cause, retry) => ({ cause, retry }) },
     "../desktop": {},
+    "../networkAgents": { listNetworkAgents: async () => [] },
     "../work": {},
   });
   return ComputersSection({ desktopMode: false, desktopHost: "", status: null, onChanged() {} });

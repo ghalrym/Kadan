@@ -201,6 +201,9 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
         activeHost: state.connection?.active_host ?? "",
         workLocalReady: state.connection?.work_local_ready ?? true,
         dirtySyncPending: state.connection?.dirty_sync_pending ?? false,
+        machineId: state.connection?.machine_id,
+        localAgentEnabled: state.connection?.local_agent_enabled,
+        localAgentReady: state.connection?.local_agent_ready,
         retry: () => void checkAuth(),
         openSignIn,
       };
@@ -213,6 +216,9 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
       activeHost: conn?.active_host ?? "",
       workLocalReady: conn?.work_local_ready ?? false,
       dirtySyncPending: conn?.dirty_sync_pending ?? false,
+      machineId: conn?.machine_id,
+      localAgentEnabled: conn?.local_agent_enabled,
+      localAgentReady: conn?.local_agent_ready,
       retry: () => void checkAuth(),
       openSignIn,
     };

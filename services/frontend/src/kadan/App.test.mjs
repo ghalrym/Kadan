@@ -85,6 +85,12 @@ async function app(petResponses = [], agentResponses = [[agent]]) {
     "./ConfirmDialog": { default: "ConfirmDialog" },
     "./ServerSettings": { default: "ServerSettings", runLocationLabel: (config) => config.mode === "connect" ? config.active_host : "This computer" },
     "./SettingsPage": { default: "SettingsPage" },
+    "./NetworkAgentChat": { default: "NetworkAgentChat" },
+    "./NetworkAgentSwitcher": { default: "NetworkAgentSwitcher" },
+    "./networkAgents": {
+      listNetworkAgents: async () => [],
+      agentApiTargetForMachine: () => ({ kind: "default" }),
+    },
     "./reloadOnReturn": { useReloadOnReturn: () => {} },
     "./serverConnection": {
       useServerConnection: () => overrides.serverConnection ?? {
@@ -157,6 +163,7 @@ async function app(petResponses = [], agentResponses = [[agent]]) {
     "./profile": { saveProfile: async () => ({}) },
     "./api": {
       agentPath: key => `/agents/${key}`,
+      setAgentApiTarget: () => {},
       async allResources(key, kind) {
         requests.push({ key, kind });
         return overrides.allResources ? overrides.allResources(key, kind) : [persona];

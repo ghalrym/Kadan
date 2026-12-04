@@ -264,6 +264,52 @@ export interface DesktopConnectionStatus {
   work_local_ready: boolean;
   local_active_runs: number;
   dirty_sync_pending: boolean;
+  machine_id?: string;
+  local_agent_enabled?: boolean;
+  local_agent_ready?: boolean;
+}
+
+export interface DesktopLocalAgentStatus {
+  machine_id: string;
+  computer_name: string;
+  mode: RunMode;
+  local_agent_enabled: boolean;
+  local_agent_ready: boolean;
+  local_api_url: string;
+  has_existing_local_data: boolean;
+}
+
+export async function getDesktopLocalAgent(): Promise<DesktopLocalAgentStatus | null> {
+  if (!isDesktopApp()) return null;
+  try {
+    const response = await fetch("/__kadan_desktop__/local-agent", { cache: "no-store" });
+    if (!response.ok) return null;
+    return (await response.json()) as DesktopLocalAgentStatus;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateDesktopLocalAgent(
+  enabled: boolean,
+): Promise<DesktopLocalAgentStatus> {
+  const response = await fetch("/__kadan_desktop__/local-agent", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    throw new ApiError(
+      detail?.detail || "Could not update the local agent setting.",
+      response.status,
+    );
+  }
+  const saved = (await response.json()) as DesktopLocalAgentStatus;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("kadan:local-agent-changed", { detail: saved }));
+  }
+  return saved;
 }
 
 export async function getDesktopConnection(): Promise<DesktopConnectionStatus | null> {

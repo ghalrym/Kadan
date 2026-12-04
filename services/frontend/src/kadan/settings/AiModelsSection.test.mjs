@@ -71,6 +71,11 @@ function section(modelsState, serverConnection = { state: "connected", mode: nul
     "../../server/api": { formatBytes: (bytes) => `${bytes} B` },
     "../../server/useModels": { useModels: () => modelsState },
     "../ProblemMessage": { default: "ProblemMessage" },
+    "../NetworkAgentSwitcher": { default: "NetworkAgentSwitcher" },
+    "../networkAgents": {
+      listNetworkAgents: async () => [],
+      hikariBaseForMachine: () => "/hikari",
+    },
     "../serverConnection": { useServerConnection: () => serverConnection },
     "../ui": {
       Button: (props) => ({ type: "button", props: { ...props, disabled: props.disabled || props.busy } }),
