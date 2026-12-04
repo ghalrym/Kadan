@@ -1331,6 +1331,12 @@ public:
             integer(std::uint32_t(value), 4);
     }
 
+    void int64s(std::string_view key, const std::vector<std::int64_t>& values) {
+        array(key, 11, values.size());
+        for (const auto value : values)
+            integer(std::uint64_t(value), 8);
+    }
+
     void strings(std::string_view key, const std::vector<std::string>& values) {
         array(key, 8, values.size());
         for (const auto& value : values)
@@ -2008,6 +2014,171 @@ void tokenizer_asset_units() {
     assert(tokenizer.at("model").at("merges")[0] == Json::array({"a", "b"}));
     assert(tokenizer.at("added_tokens")[0].at("id") == 3);
 }
+
+std::string qwen4exp_metadata(
+    std::uint32_t nextn_layers = 1,
+    std::uint32_t hc_count = 4,
+    std::vector<std::int32_t> rope_sections = {11, 11, 10, 0},
+    bool flip_recurrent = false,
+    bool bad_compress_ratio = false
+) {
+    const std::uint32_t block_count = 40 + nextn_layers;
+    GgufWriter w;
+    w.string("general.architecture", "qwen4exp");
+    for (const auto& [key, value] :
+         std::initializer_list<std::pair<const char*, std::uint32_t>>{
+             {"qwen4exp.block_count", block_count},
+             {"qwen4exp.nextn_predict_layers", nextn_layers},
+             {"qwen4exp.context_length", 1048576},
+             {"qwen4exp.embedding_length", 2048},
+             {"qwen4exp.attention.head_count", 16},
+             {"qwen4exp.attention.head_count_kv", 2},
+             {"qwen4exp.attention.key_length", 256},
+             {"qwen4exp.attention.value_length", 256},
+             {"qwen4exp.full_attention_interval", 4},
+             {"qwen4exp.rope.dimension_count", 64},
+             {"qwen4exp.expert_count", 256},
+             {"qwen4exp.expert_used_count", 8},
+             {"qwen4exp.expert_feed_forward_length", 512},
+             {"qwen4exp.expert_shared_feed_forward_length", 512},
+             {"qwen4exp.ssm.conv_kernel", 4},
+             {"qwen4exp.ssm.state_size", 128},
+             {"qwen4exp.ssm.group_count", 16},
+             {"qwen4exp.ssm.time_step_rank", 32},
+             {"qwen4exp.ssm.inner_size", 4096},
+             {"qwen4exp.hyper_connection.count", hc_count},
+             {"qwen4exp.hyper_connection.low_rank", 256},
+             {"qwen4exp.attention.indexer.head_count", 4},
+             {"qwen4exp.attention.indexer.key_length", 128},
+             {"qwen4exp.attention.indexer.top_k", 2048},
+             {"qwen4exp.ple.ngram_size", 3},
+             {"qwen4exp.ple.heads_per_ngram", 8},
+             {"qwen4exp.ple.conv_kernel", 4},
+             {"qwen4exp.ple.eos_token_id", 248044},
+             {"qwen4exp.ple.image_token_id", 248056},
+             {"qwen4exp.embedding_length_per_layer_input", 128},
+             {"tokenizer.ggml.eos_token_id", 248046}
+         })
+        w.u32(key, value);
+    w.f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.f32("qwen4exp.rope.freq_base", 10000000.0f);
+    w.integers("qwen4exp.rope.dimension_sections", rope_sections);
+    std::vector<bool> recr(block_count, false);
+    std::vector<std::int32_t> ratios(block_count, 0);
+    for (std::size_t il = 0; il < block_count; ++il) {
+        const bool is_recr = il < 40 && ((il + 1) % 4 != 0);
+        recr[il] = is_recr;
+        ratios[il] = is_recr ? 0 : 4;
+    }
+    if (flip_recurrent)
+        recr[3] = true;
+    if (bad_compress_ratio)
+        ratios[3] = 8;
+    w.booleans("qwen4exp.attention.recurrent_layers", recr);
+    w.integers("qwen4exp.attention.compress_ratios", ratios);
+    w.integers("qwen4exp.ple.layers", {1});
+    w.int64s(
+        "qwen4exp.ple.layer_multipliers",
+        {23703573157769LL, 20109073645365LL, 8052911324071LL}
+    );
+    w.integers(
+        "qwen4exp.ple.head_offsets",
+        {0,
+         10000019,
+         20000098,
+         30000201,
+         40000322,
+         50000461,
+         60000602,
+         70000771,
+         80000960,
+         90001183,
+         100001412,
+         110001659,
+         120001912,
+         130002173,
+         140002444,
+         150002747}
+    );
+    w.integers(
+        "qwen4exp.ple.head_vocab_sizes",
+        {10000019,
+         10000079,
+         10000103,
+         10000121,
+         10000139,
+         10000141,
+         10000169,
+         10000189,
+         10000223,
+         10000229,
+         10000247,
+         10000253,
+         10000261,
+         10000271,
+         10000303,
+         10000339}
+    );
+    w.string("tokenizer.ggml.model", "gpt2");
+    w.string("tokenizer.ggml.pre", "qwen4");
+    w.strings(
+        "tokenizer.ggml.tokens",
+        {"a",
+         "b",
+         "ab",
+         "<|endoftext|>",
+         "<|im_start|>",
+         "<|im_end|>",
+         "<think>",
+         "</think>",
+         "<tool_call>",
+         "</tool_call>",
+         "<|unused|>"}
+    );
+    w.integers("tokenizer.ggml.token_type", {1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 5});
+    w.strings("tokenizer.ggml.merges", {"a b"});
+    return w.finish();
+}
+
+void qwen4exp_metadata_and_assets_units() {
+    // Valid 41-layer (with MTP) and 40-layer (without MTP) checkpoints prepare cleanly.
+    for (const std::uint32_t nextn : {1u, 0u}) {
+        Directory tmp;
+        bytes(tmp.path / "qwen4.gguf", qwen4exp_metadata(nextn));
+        prepare_gguf_assets(tmp.path, "qwen4.gguf", running);
+        const auto cfg = read_document(tmp.path / "config.json");
+        assert(cfg.at("model_type") == "qwen4exp");
+        assert(cfg.at("kadan_checkpoint_format") == "gguf");
+        assert(cfg.at("max_position_embeddings") == 1048576);
+        const auto tok = read_document(tmp.path / "tokenizer.json");
+        assert(tok.at("model").at("ignore_merges") == true);
+        assert(tok.at("added_tokens").size() == 7);
+        assert(tok.at("added_tokens")[3].at("content") == "<think>");
+        assert(tok.at("added_tokens")[4].at("content") == "</think>");
+        assert(tok.at("added_tokens")[5].at("content") == "<tool_call>");
+        assert(tok.at("added_tokens")[6].at("content") == "</tool_call>");
+    }
+
+    // Invalid metadata contracts are rejected with HTTP 422.
+    const std::vector<std::string> invalid_cases{
+        qwen4exp_metadata(2),                            // nextn > 1
+        qwen4exp_metadata(1, 2),                         // wrong hc_count
+        qwen4exp_metadata(1, 4, {12, 10, 10, 0}),        // wrong rope sections
+        qwen4exp_metadata(1, 4, {11, 11, 10, 0}, true),  // wrong recurrent pattern
+        qwen4exp_metadata(1, 4, {11, 11, 10, 0}, false, true)  // wrong compress ratio
+    };
+    for (const auto& payload : invalid_cases) {
+        Directory tmp;
+        bytes(tmp.path / "bad.gguf", payload);
+        bool rejected_422 = false;
+        try {
+            prepare_gguf_assets(tmp.path, "bad.gguf", running);
+        } catch (const RequestError& err) {
+            rejected_422 = (err.status == 422);
+        }
+        assert(rejected_422);
+    }
+}
 }  // namespace
 
 int main() {
@@ -2041,5 +2212,6 @@ int main() {
     gguf_validation_concurrent_unit();
     job_units();
     tokenizer_asset_units();
+    qwen4exp_metadata_and_assets_units();
     std::cout << "C++ preparation units passed; no network or model execution.\n";
 }

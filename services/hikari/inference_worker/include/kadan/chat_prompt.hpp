@@ -346,4 +346,406 @@ private:
     std::string header_, tool_buffer_;
     Json calls_ = Json::array();
 };
+
+// Normalizes caller reasoning_effort to Qwen 4's native four-level set
+// (`off`, `low`, `high`, `xhigh`), clamping `none`->`off`, `minimal`->`low`,
+// `medium`->`high`, and `max`->`xhigh`.
+inline std::string
+qwen4_effort_label(const std::optional<std::string>& reasoning_effort) {
+    if (!reasoning_effort.has_value())
+        return "high";
+    const auto key = trim_chat_text(*reasoning_effort);
+    if (key == "off" || key == "none")
+        return "off";
+    if (key == "low" || key == "minimal")
+        return "low";
+    if (key == "high" || key == "medium")
+        return "high";
+    if (key == "xhigh" || key == "max")
+        return "xhigh";
+    throw std::invalid_argument("chat_reasoning_effort");
+}
+
+inline void qwen4_render_tools(RenderedChat& result, std::span<const ChatTool> tools) {
+    if (tools.empty())
+        return;
+    result.text +=
+        "\n\n# Tools\n\nYou may call one or more functions to assist with the user "
+        "query.\n\nYou are provided with function signatures within <tools></tools> "
+        "XML tags:\n<tools>\n";
+    for (const auto& tool : tools) {
+        const Json spec = {
+            {"type", tool.type.empty() ? std::string("function") : tool.type},
+            {"function",
+             {{"name", tool.name},
+              {"description", tool.description},
+              {"parameters",
+               tool.parameters.is_object() ? tool.parameters : Json::object()}}}
+        };
+        result.literal(spec.dump());
+        result.text += '\n';
+    }
+    result.text +=
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+}
+
+inline void
+qwen4_render_tool_calls(RenderedChat& result, std::span<const ChatToolCall> calls) {
+    for (const auto& tc : calls) {
+        if (tc.name.empty())
+            throw std::invalid_argument("chat_tool_call_name");
+        result.text += "<tool_call>\n<function=";
+        result.literal(tc.name);
+        result.text += ">\n";
+        if (tc.arguments.is_object()) {
+            for (const auto& [arg_name, arg_value] : tc.arguments.items()) {
+                result.text += "<parameter=";
+                result.literal(arg_name);
+                result.text += ">\n";
+                if (arg_value.is_string())
+                    result.literal(arg_value.get<std::string>());
+                else
+                    result.literal(arg_value.dump());
+                result.text += "\n</parameter>\n";
+            }
+        } else if (!tc.arguments.is_null()) {
+            throw std::invalid_argument("chat_tool_call_arguments");
+        }
+        result.text += "</function>\n</tool_call>";
+    }
+}
+
+// Renders messages in Qwen 4's exact checkpoint chat template
+// (`Qwen4-35B-A3B.jinja`). Text-only consecutive tool-result runs are reordered
+// to match the preceding assistant message's `tool_calls[].id` order whenever
+// every tool_call_id resolves; media runs preserve input order.
+inline RenderedChat qwen4_chat_messages(
+    std::span<const ChatMessage> messages,
+    std::size_t byte_limit,
+    std::span<const ChatTool> tools = {},
+    const std::optional<std::string>& reasoning_effort = std::nullopt,
+    bool add_generation_prompt = false,
+    bool preserve_thinking = true
+) {
+    const std::string effort = qwen4_effort_label(reasoning_effort);
+    RenderedChat result;
+    result.text += "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+    qwen4_render_tools(result, tools);
+    result.text += "<|im_end|>\n";
+
+    // Reorder text-only tool-result runs by preceding assistant tool_call_id.
+    std::vector<const ChatMessage*> ordered;
+    ordered.reserve(messages.size());
+    std::vector<std::string> call_ids;
+
+    struct PendingTool {
+        std::size_t pos;
+        const ChatMessage* msg;
+    };
+
+    std::vector<PendingTool> pending;
+    bool unresolved = false;
+    auto flush_pending = [&] {
+        if (!pending.empty()) {
+            if (!unresolved) {
+                std::stable_sort(
+                    pending.begin(),
+                    pending.end(),
+                    [](const PendingTool& a, const PendingTool& b) {
+                        return a.pos < b.pos;
+                    }
+                );
+            }
+            for (const auto& item : pending)
+                ordered.push_back(item.msg);
+            pending.clear();
+        }
+        unresolved = false;
+    };
+    for (const auto& msg : messages) {
+        if (msg.role != "tool") {
+            flush_pending();
+            if (msg.role == "assistant") {
+                call_ids.clear();
+                for (const auto& tc : msg.tool_calls)
+                    if (!tc.id.empty())
+                        call_ids.push_back(tc.id);
+            }
+            ordered.push_back(&msg);
+        } else {
+            if (!msg.images.empty())
+                unresolved = true;
+            std::optional<std::size_t> pos;
+            if (msg.tool_call_id && !msg.tool_call_id->empty()) {
+                for (std::size_t ci = 0; ci < call_ids.size(); ++ci) {
+                    if (call_ids[ci] == *msg.tool_call_id) {
+                        pos = ci;
+                        break;
+                    }
+                }
+            }
+            if (!pos)
+                unresolved = true;
+            pending.push_back({pos.value_or(pending.size()), &msg});
+        }
+    }
+    flush_pending();
+
+    std::ptrdiff_t last_user = -1;
+    if (!preserve_thinking) {
+        for (std::size_t i = 0; i < ordered.size(); ++i)
+            if (ordered[i]->role == "user")
+                last_user = std::ptrdiff_t(i);
+    }
+
+    auto emit_content = [&](const ChatMessage& msg) {
+        const std::string_view text(msg.text);
+        std::size_t start = 0;
+        for (std::size_t i = 0; i < msg.images.size(); ++i) {
+            if (msg.role != "user" && msg.role != "tool")
+                throw std::invalid_argument("chat_image_role");
+            const auto at =
+                msg.image_offsets.empty() ? text.size() : msg.image_offsets.at(i);
+            if (at > text.size() || at < start)
+                throw std::invalid_argument("chat_image_offset");
+            if (at > start)
+                result.literal(text.substr(start, at - start));
+            result.text += "<|vision_start|><|image_pad|><|vision_end|>";
+            start = at;
+        }
+        if (start < text.size())
+            result.literal(text.substr(start));
+    };
+
+    bool saw_non_system = false;
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        const auto& msg = *ordered[i];
+        const std::string_view role = msg.role == "developer"
+                                          ? std::string_view("system")
+                                          : std::string_view(msg.role);
+        if (!saw_non_system && role != "system") {
+            saw_non_system = true;
+            result.static_prefix_bytes = result.text.size();
+        }
+        if (role == "system" || role == "user") {
+            result.text += "<|im_start|>";
+            result.text += role;
+            result.text += '\n';
+            emit_content(msg);
+            result.text += "<|im_end|>\n";
+        } else if (role == "assistant") {
+            std::string reasoning;
+            if ((preserve_thinking || std::ptrdiff_t(i) >= last_user)
+                && msg.reasoning_content && !msg.reasoning_content->empty()) {
+                reasoning = trim_chat_text(*msg.reasoning_content);
+            }
+            const std::string content = trim_chat_text(msg.text);
+            result.text += "<|im_start|>assistant\n<think>";
+            result.literal(reasoning);
+            result.text += "</think>";
+            result.literal(content);
+            if (!msg.tool_calls.empty())
+                qwen4_render_tool_calls(result, msg.tool_calls);
+            result.text += "<|im_end|>\n";
+        } else if (role == "tool") {
+            result.text += "<|im_start|>tool\n";
+            emit_content(msg);
+            result.text += "\n<|im_end|>\n";
+        } else {
+            throw std::invalid_argument("chat_role");
+        }
+        if (result.text.size() > byte_limit)
+            throw std::invalid_argument("chat_prompt_bytes");
+    }
+
+    if (add_generation_prompt) {
+        result.text += "<|im_start|>assistant\n<think>";
+        if (effort == "off")
+            result.text += "</think>";
+        if (result.text.size() > byte_limit)
+            throw std::invalid_argument("chat_prompt_bytes");
+    }
+    return result;
+}
+
+inline RenderedChat qwen4_chat_prompt(
+    const std::vector<ChatMessage>& messages,
+    std::size_t byte_limit,
+    std::span<const ChatTool> tools = {},
+    const std::optional<std::string>& reasoning_effort = std::nullopt
+) {
+    if (messages.empty() || messages.size() > byte_limit)
+        throw std::invalid_argument("chat_messages");
+    if (std::none_of(messages.begin(), messages.end(), [](const auto& message) {
+            return message.role == "user" || message.role == "tool";
+        }))
+        throw std::invalid_argument("chat_user_required");
+    return qwen4_chat_messages(messages, byte_limit, tools, reasoning_effort, true);
+}
+
+// Streaming parser for Qwen 4's native `<think>...</think>` reasoning channel
+// and
+// `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>\n</tool_call>`
+// structured tool invocations.
+class Qwen4StreamParser {
+public:
+    enum class Special {
+        think_start,
+        think_end,
+        tool_call_start,
+        tool_call_end
+    };
+
+    explicit Qwen4StreamParser(bool starts_in_thinking = true)
+        : phase_(starts_in_thinking ? Phase::thinking : Phase::text) {
+    }
+
+    bool in_thinking() const {
+        return phase_ == Phase::thinking;
+    }
+
+    bool in_tool_call() const {
+        return phase_ == Phase::tool_call;
+    }
+
+    void on_special(Special token) {
+        if (phase_ == Phase::tool_call) {
+            if (token != Special::tool_call_end)
+                throw std::invalid_argument("chat_incomplete_tool_call");
+            close_tool();
+            phase_ = Phase::text;
+            return;
+        }
+        switch (token) {
+        case Special::think_start:
+            phase_ = Phase::thinking;
+            break;
+        case Special::think_end:
+            phase_ = Phase::text;
+            break;
+        case Special::tool_call_start:
+            phase_ = Phase::tool_call;
+            tool_buffer_.clear();
+            break;
+        case Special::tool_call_end:
+            throw std::invalid_argument("chat_invalid_tool_call");
+        }
+    }
+
+    struct Output {
+        std::string text;
+        std::string thinking;
+    };
+
+    Output on_chunk(std::string_view piece) {
+        Output out;
+        switch (phase_) {
+        case Phase::thinking:
+            out.thinking.assign(piece.begin(), piece.end());
+            break;
+        case Phase::text:
+            out.text.assign(piece.begin(), piece.end());
+            break;
+        case Phase::tool_call:
+            tool_buffer_ += piece;
+            break;
+        }
+        return out;
+    }
+
+    Json finish(const std::string& request_id, bool complete) {
+        if (!complete)
+            return Json::array();
+        if (phase_ == Phase::tool_call)
+            throw std::invalid_argument("chat_incomplete_tool_call");
+        for (std::size_t i = 0; i < calls_.size(); ++i)
+            calls_[i]["id"] = "call_" + request_id + "_" + std::to_string(i);
+        return std::move(calls_);
+    }
+
+private:
+    static Json parse_param_value(std::string_view raw) {
+        if (raw.empty())
+            return Json(std::string{});
+        const auto trimmed = trim_chat_text(std::string(raw));
+        if (!trimmed.empty()
+            && (trimmed.front() == '{' || trimmed.front() == '[' || trimmed == "true"
+                || trimmed == "false" || trimmed == "null"
+                || (trimmed.front() == '-'
+                    || (trimmed.front() >= '0' && trimmed.front() <= '9')))) {
+            auto parsed = Json::parse(trimmed, nullptr, false);
+            if (!parsed.is_discarded())
+                return parsed;
+        }
+        return Json(std::string(raw));
+    }
+
+    void close_tool() {
+        const std::string_view body(tool_buffer_);
+        const std::string_view fn_prefix = "<function=";
+        const std::size_t fn_pos = body.find(fn_prefix);
+        if (fn_pos == std::string_view::npos)
+            throw std::invalid_argument("chat_invalid_tool_call");
+        const std::size_t name_start = fn_pos + fn_prefix.size();
+        const std::size_t name_end = body.find('>', name_start);
+        if (name_end == std::string_view::npos)
+            throw std::invalid_argument("chat_invalid_tool_call");
+        const std::string name =
+            trim_chat_text(std::string(body.substr(name_start, name_end - name_start)));
+        if (name.empty() || name.size() > 120
+            || name.find_first_not_of(
+                   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
+               ) != std::string::npos) {
+            throw std::invalid_argument("chat_invalid_tool_call");
+        }
+        const std::size_t fn_close = body.rfind("</function>");
+        if (fn_close == std::string_view::npos || fn_close < name_end + 1)
+            throw std::invalid_argument("chat_invalid_tool_call");
+
+        Json args = Json::object();
+        std::set<std::string> seen_keys;
+        std::size_t cursor = name_end + 1;
+        const std::string_view p_prefix = "<parameter=";
+        const std::string_view p_close = "</parameter>";
+        while (cursor < fn_close) {
+            const std::size_t p_pos = body.find(p_prefix, cursor);
+            if (p_pos == std::string_view::npos || p_pos >= fn_close)
+                break;
+            const std::size_t k_start = p_pos + p_prefix.size();
+            const std::size_t k_end = body.find('>', k_start);
+            if (k_end == std::string_view::npos || k_end >= fn_close)
+                throw std::invalid_argument("chat_invalid_tool_call");
+            const std::string key =
+                trim_chat_text(std::string(body.substr(k_start, k_end - k_start)));
+            if (key.empty() || !seen_keys.insert(key).second)
+                throw std::invalid_argument("chat_duplicate_tool_field");
+            const std::size_t v_close = body.find(p_close, k_end + 1);
+            if (v_close == std::string_view::npos || v_close > fn_close)
+                throw std::invalid_argument("chat_invalid_tool_call");
+            std::string_view val = body.substr(k_end + 1, v_close - (k_end + 1));
+            if (!val.empty() && val.front() == '\n')
+                val.remove_prefix(1);
+            if (!val.empty() && val.back() == '\n')
+                val.remove_suffix(1);
+            args[key] = parse_param_value(val);
+            cursor = v_close + p_close.size();
+        }
+        calls_.push_back(
+            {{"type", "function"},
+             {"function", {{"name", name}, {"arguments", args.dump()}}}}
+        );
+        tool_buffer_.clear();
+    }
+
+    enum class Phase {
+        thinking,
+        text,
+        tool_call
+    };
+    Phase phase_ = Phase::thinking;
+    std::string tool_buffer_;
+    Json calls_ = Json::array();
+};
 }  // namespace kadan::serving

@@ -569,11 +569,14 @@ void companion_ple_table_weights() {
     weights.table("blk.1.ple_conv1d.weight", 2, 4);
     weights.table("per_layer_token_embd.weight", 6, 128);
     weights.finish();
-    // Tables never contribute to GPU execution_bytes().
+    // Tables never contribute to GPU execution_bytes(); companion PLE shards are
+    // also excluded from backbone packed_bytes() so VRAM/offload planning never
+    // reserves GPU or hybrid cache space for the host-RAM/disk Engram table.
     check(weights.execution_bytes() == 0, "ple_table_no_gpu_exec_bytes");
     check(
         weights.table_bytes("per_layer_token_embd.weight") == 6 * 136, "ple_table_bytes"
     );
+    check(weights.packed_bytes() == 4 * 2 * 2, "ple_excluded_from_backbone_packed");
     const Vec conv = weights.decode("blk.1.ple_conv1d.weight");
     check(
         conv.size() == 8 && conv[0] == 1.f && conv[2] == -2.f && conv[5] == 3.f,
@@ -609,6 +612,217 @@ void companion_ple_table_weights() {
 
     weights.release_table_ram("per_layer_token_embd.weight");
     check(!weights.table_in_ram("per_layer_token_embd.weight"), "ple_released");
+}
+
+void qwen4_imrope() {
+    // 1. Text-only parity: identical {pos, pos, pos, 0} matches standard rope.
+    constexpr std::size_t width = 256, rotary = 64;
+    constexpr float base = 10000000.0f;
+    constexpr std::array<int, 4> sections{11, 11, 10, 0};
+    Vec x_ref(width), x_im(width);
+    for (std::size_t i = 0; i < width; ++i)
+        x_ref[i] = x_im[i] = std::sin(0.13f * float(i + 1));
+    kadan::text::rope(x_ref, width, rotary, 17, base);
+    kadan::text::imrope(x_im, width, rotary, 17, 17, 17, 0, sections, base);
+    for (std::size_t i = 0; i < width; ++i)
+        near(x_im[i], x_ref[i], "imrope_text_parity", 1e-5f);
+
+    // 2. Multimodal 3D interleaved M-RoPE: pairs i % 3 == 1 (i < 33) use p_h,
+    //    i % 3 == 2 (i < 30) use p_w, remaining pairs use p_t; dims >= 64 untouched.
+    Vec m(width);
+    for (std::size_t i = 0; i < width; ++i)
+        m[i] = std::cos(0.07f * float(i + 1));
+    const Vec orig = m;
+    const std::array<int, 4> pos3d{5, 11, 23, 0};
+    kadan::text::imrope(
+        m, width, rotary, pos3d[0], pos3d[1], pos3d[2], pos3d[3], sections, base
+    );
+    const std::size_t half = rotary / 2;
+    for (std::size_t i = 0; i < half; ++i) {
+        int p = pos3d[0];
+        if (i % 3 == 1 && i < 3ULL * std::size_t(sections[1]))
+            p = pos3d[1];
+        else if (i % 3 == 2 && i < 3ULL * std::size_t(sections[2]))
+            p = pos3d[2];
+        const float theta = float(p) * std::pow(base, -2.0f * float(i) / float(rotary));
+        const float c = std::cos(theta), s = std::sin(theta);
+        near(m[i], orig[i] * c - orig[i + half] * s, "imrope_3d_lo", 1e-5f);
+        near(m[i + half], orig[i] * s + orig[i + half] * c, "imrope_3d_hi", 1e-5f);
+    }
+    for (std::size_t i = rotary; i < width; ++i)
+        check(m[i] == orig[i], "imrope_partial_untouched");
+}
+
+void qwen4_engram_hashing() {
+    kadan::text::Qwen4PleHashSpec spec;
+    spec.ngram_size = 3;
+    spec.heads_per_ngram = 8;
+    spec.eos_token_id = 248044;
+    spec.image_token_id = 248056;
+    spec.multipliers = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
+    spec.head_offsets = {
+        0u,
+        10000019u,
+        20000098u,
+        30000201u,
+        40000322u,
+        50000461u,
+        60000602u,
+        70000771u,
+        80000960u,
+        90001183u,
+        100001412u,
+        110001659u,
+        120001912u,
+        130002173u,
+        140002444u,
+        150002747u
+    };
+    spec.head_vocab_sizes = {
+        10000019u,
+        10000079u,
+        10000103u,
+        10000121u,
+        10000139u,
+        10000141u,
+        10000169u,
+        10000189u,
+        10000223u,
+        10000229u,
+        10000247u,
+        10000253u,
+        10000261u,
+        10000271u,
+        10000303u,
+        10000339u
+    };
+
+    const std::vector<unsigned> toks{100u, 248044u, 200u, 300u, 999u};
+    const std::vector<std::uint8_t> is_img{0, 0, 0, 1, 0};
+    const auto full = kadan::text::qwen4exp_ple_row_indices(spec, toks, is_img);
+    check(full.size() == toks.size() * 16, "ple_hash_count");
+
+    // Verify independent reference hash at each position:
+    // effective tokens: [100, EOS, 200, IMG(248056), 999]
+    // pos 0: ctx = [100, EOS, EOS]
+    // pos 1: ctx = [EOS, 100, EOS] (EOS cuts predecessors, not ctx[0])
+    // pos 2: ctx = [200, EOS, EOS] (pos 1 was EOS -> cuts pos 0 too)
+    // pos 3: ctx = [248056, 200, EOS]
+    // pos 4: ctx = [999, 248056, 200]
+    const std::array<std::array<std::uint64_t, 3>, 5> expected_ctx{
+        {{100ULL, 248044ULL, 248044ULL},
+         {248044ULL, 100ULL, 248044ULL},
+         {200ULL, 248044ULL, 248044ULL},
+         {248056ULL, 200ULL, 248044ULL},
+         {999ULL, 248056ULL, 200ULL}}
+    };
+    for (std::size_t i = 0; i < 5; ++i) {
+        const std::uint64_t m2 = (expected_ctx[i][0] * spec.multipliers[0])
+                                 ^ (expected_ctx[i][1] * spec.multipliers[1]);
+        const std::uint64_t m3 = m2 ^ (expected_ctx[i][2] * spec.multipliers[2]);
+        for (std::size_t g = 0; g < 8; ++g) {
+            check(
+                full[i * 16 + g]
+                    == (m2 % spec.head_vocab_sizes[g]) + spec.head_offsets[g],
+                "ple_hash_2gram"
+            );
+            check(
+                full[i * 16 + 8 + g]
+                    == (m3 % spec.head_vocab_sizes[8 + g]) + spec.head_offsets[8 + g],
+                "ple_hash_3gram"
+            );
+        }
+    }
+
+    // Verify incremental chunked hashing matches full-sequence hashing bit-for-bit.
+    kadan::text::Qwen4TokenHistoryState hist{};
+    const auto c0 = kadan::text::qwen4exp_ple_row_indices(
+        spec,
+        std::span<const unsigned>(toks).subspan(0, 2),
+        std::span<const std::uint8_t>(is_img).subspan(0, 2),
+        &hist
+    );
+    const auto c1 = kadan::text::qwen4exp_ple_row_indices(
+        spec,
+        std::span<const unsigned>(toks).subspan(2, 1),
+        std::span<const std::uint8_t>(is_img).subspan(2, 1),
+        &hist
+    );
+    const auto c2 = kadan::text::qwen4exp_ple_row_indices(
+        spec,
+        std::span<const unsigned>(toks).subspan(3, 2),
+        std::span<const std::uint8_t>(is_img).subspan(3, 2),
+        &hist
+    );
+    std::vector<std::uint64_t> stitched;
+    stitched.insert(stitched.end(), c0.begin(), c0.end());
+    stitched.insert(stitched.end(), c1.begin(), c1.end());
+    stitched.insert(stitched.end(), c2.begin(), c2.end());
+    check(stitched == full, "ple_hash_chunked_continuity");
+}
+
+void qwen4_qsa_block_selection() {
+    // 1. Dense regime: visible=10, compress=4 -> 2 complete blocks <= top_k/4 = 2.
+    const Vec q_small(4 * 4, 1.0f);
+    const Vec k_small(2 * 4, 1.0f);
+    const auto dense_pos =
+        kadan::text::qwen4exp_qsa_select_positions(q_small, k_small, 10, 4, 4, 4, 8);
+    check(
+        dense_pos == std::vector<std::size_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}),
+        "qsa_dense_all"
+    );
+
+    // 2. Sparse regime: visible=22, compress=4 -> 5 complete blocks + 2 tail tokens.
+    //    top_k=8 -> selects top 2 blocks + tail {20, 21}.
+    //    Block 0: negative dot (clamped to 0 by ReLU)
+    //    Block 1: score = 3.0
+    //    Block 2: score = 1.0
+    //    Block 3: score = 5.0
+    //    Block 4: score = 0.5
+    Vec q(2 * 4, 0.0f);
+    q[0] = 1.0f;  // head 0 reads dim 0
+    q[5] = 1.0f;  // head 1 reads dim 1
+    Vec k_pool(5 * 4, 0.0f);
+    k_pool[0 * 4 + 0] = -10.0f;
+    k_pool[0 * 4 + 1] = -10.0f;  // ReLU -> 0
+    k_pool[1 * 4 + 0] = 2.0f;
+    k_pool[1 * 4 + 1] = 1.0f;  // ReLU sum -> 3
+    k_pool[2 * 4 + 0] = 1.0f;
+    k_pool[2 * 4 + 1] = -5.0f;  // ReLU sum -> 1
+    k_pool[3 * 4 + 0] = 2.0f;
+    k_pool[3 * 4 + 1] = 3.0f;  // ReLU sum -> 5
+    k_pool[4 * 4 + 0] = 0.5f;
+    k_pool[4 * 4 + 1] = 0.0f;  // ReLU sum -> 0.5
+
+    const auto sparse_pos =
+        kadan::text::qwen4exp_qsa_select_positions(q, k_pool, 22, 2, 4, 4, 8);
+    const std::vector<std::size_t> expected{4, 5, 6, 7, 12, 13, 14, 15, 20, 21};
+    check(sparse_pos == expected, "qsa_sparse_topk_plus_tail");
+}
+
+void qwen4_moe_routing() {
+    Vec logits(256, -5.0f);
+    const std::array<std::size_t, 8> winners{17, 42, 99, 128, 150, 201, 233, 255};
+    for (std::size_t i = 0; i < winners.size(); ++i)
+        logits[winners[i]] = 1.0f + float(i) * 0.5f;
+
+    const auto routed = kadan::text::qwen4exp_moe_route_topk(logits, 8, 1.0f);
+    check(routed.size() == 8, "moe_route_k");
+    float sum = 0.0f;
+    for (std::size_t i = 0; i < 8; ++i) {
+        check(routed[i].first == winners[7 - i], "moe_route_order");
+        check(routed[i].second > 0.0f, "moe_route_pos");
+        if (i > 0)
+            check(routed[i - 1].second > routed[i].second, "moe_route_monotonic");
+        sum += routed[i].second;
+    }
+    near(sum, 1.0f, "moe_route_renorm", 1e-5f);
+
+    const auto scaled = kadan::text::qwen4exp_moe_route_topk(logits, 8, 2.5f);
+    float scaled_sum = 0.0f;
+    for (const auto& [idx, w] : scaled)
+        scaled_sum += w;
+    near(scaled_sum, 2.5f, "moe_route_scale", 1e-5f);
 }
 }  // namespace
 
@@ -648,6 +862,10 @@ int main() {
         placement();
         activations();
         companion_ple_table_weights();
+        qwen4_imrope();
+        qwen4_engram_hashing();
+        qwen4_qsa_block_selection();
+        qwen4_moe_routing();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

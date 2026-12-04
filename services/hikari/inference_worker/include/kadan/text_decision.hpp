@@ -65,6 +65,15 @@ DecisionPrompt render_inkling_decision_prompt(
     std::span<const std::string> choice_codes = {}
 );
 
+// Renders a single decision question using Qwen 4's native chat template with
+// `Reasoning effort is set to off.` and an empty `<think></think>` block so the
+// very next token distribution is the direct answer token.
+DecisionPrompt render_qwen4_decision_prompt(
+    std::string_view state,
+    const DecisionQuestion& question,
+    std::span<const std::string> choice_codes = {}
+);
+
 // Builds candidate token-ID groups (e.g. yes/no variants, option codes with optional
 // leading space, or score digits 0..K-1) for single-forward-pass logit readout.
 std::vector<std::vector<std::uint32_t>> decision_readout_groups(
@@ -108,6 +117,15 @@ shared_token_prefix_length(std::span<const PreparedDecisionQuestion> questions);
 // Rejects any sequence exceeding `max_context_tokens` or combined total exceeding
 // `max_total_tokens` without truncation.
 std::vector<PreparedDecisionQuestion> prepare_inkling_decisions(
+    std::string_view state,
+    std::span<const DecisionQuestion> questions,
+    Tokenizer& tokenizer,
+    std::size_t max_context_tokens,
+    std::size_t max_total_tokens,
+    const std::atomic_bool& cancel
+);
+
+std::vector<PreparedDecisionQuestion> prepare_qwen4_decisions(
     std::string_view state,
     std::span<const DecisionQuestion> questions,
     Tokenizer& tokenizer,

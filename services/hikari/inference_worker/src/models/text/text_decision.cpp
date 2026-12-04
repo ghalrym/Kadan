@@ -148,10 +148,9 @@ std::vector<std::pair<std::string, std::uint32_t>> resolve_choice_aliases(
     return out;
 }
 
-DecisionPrompt render_inkling_decision_prompt(
-    std::string_view state,
-    const DecisionQuestion& q,
-    std::span<const std::string> choice_codes
+namespace {
+std::string format_decision_question_body(
+    const DecisionQuestion& q, std::span<const std::string> choice_codes
 ) {
     std::string body;
     if (q.kind == DecisionQuestion::Kind::choice) {
@@ -194,7 +193,16 @@ DecisionPrompt render_inkling_decision_prompt(
         }
         body += "\n\nReply with yes or no only.";
     }
+    return body;
+}
+}  // namespace
 
+DecisionPrompt render_inkling_decision_prompt(
+    std::string_view state,
+    const DecisionQuestion& q,
+    std::span<const std::string> choice_codes
+) {
+    const std::string body = format_decision_question_body(q, choice_codes);
     // Inkling 2 Mini native chat template with thinking effort 0, ending directly at
     // <|message_model|><|content_text|> so the very next token distribution is the
     // direct answer token (no thinking block, zero autoregressive decoding).
@@ -209,6 +217,27 @@ DecisionPrompt render_inkling_decision_prompt(
     if (prompt.text.size() > literal_start)
         prompt.literal_ranges.emplace_back(literal_start, prompt.text.size());
     prompt.text += "<|end_message|><|message_model|><|content_text|>";
+    return prompt;
+}
+
+DecisionPrompt render_qwen4_decision_prompt(
+    std::string_view state,
+    const DecisionQuestion& q,
+    std::span<const std::string> choice_codes
+) {
+    const std::string body = format_decision_question_body(q, choice_codes);
+    // Qwen 4 native chat template with effort off and empty <think></think> so
+    // the next token distribution is directly the answer token.
+    DecisionPrompt prompt;
+    prompt.text += "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
+    prompt.text += "<|im_start|>user\n";
+    const std::size_t literal_start = prompt.text.size();
+    prompt.text += state;
+    prompt.text += "\n\nQUESTION:\n";
+    prompt.text += body;
+    if (prompt.text.size() > literal_start)
+        prompt.literal_ranges.emplace_back(literal_start, prompt.text.size());
+    prompt.text += "<|im_end|>\n<|im_start|>assistant\n<think></think>";
     return prompt;
 }
 
@@ -250,8 +279,9 @@ std::vector<std::vector<std::uint32_t>> decision_readout_groups(
         groups.reserve(q.levels.size());
         for (std::size_t i = 0; i < q.levels.size(); ++i) {
             std::vector<std::uint32_t> g{primary[i]};
+            const char spaced_digit[2] = {' ', static_cast<char>('0' + i)};
             if (auto spaced =
-                    single_token_id(tokenizer, " " + std::to_string(i), cancel);
+                    single_token_id(tokenizer, std::string(spaced_digit, 2), cancel);
                 spaced && !used.contains(*spaced)) {
                 used.insert(*spaced);
                 g.push_back(*spaced);
@@ -455,13 +485,16 @@ shared_token_prefix_length(std::span<const PreparedDecisionQuestion> questions) 
     return shared;
 }
 
-std::vector<PreparedDecisionQuestion> prepare_inkling_decisions(
+namespace {
+template <class RenderFn>
+std::vector<PreparedDecisionQuestion> prepare_decisions_with(
     std::string_view state,
     std::span<const DecisionQuestion> questions,
     Tokenizer& tokenizer,
     std::size_t max_context_tokens,
     std::size_t max_total_tokens,
-    const std::atomic_bool& cancel
+    const std::atomic_bool& cancel,
+    RenderFn render
 ) {
     check(!questions.empty() && questions.size() <= 8, "decision_question_count");
     check(max_context_tokens > 0 && max_total_tokens > 0, "decision_context_limit");
@@ -484,7 +517,7 @@ std::vector<PreparedDecisionQuestion> prepare_inkling_decisions(
             for (const auto& [code, _] : aliases)
                 choice_codes.push_back(code);
         }
-        auto prompt = render_inkling_decision_prompt(state, q, choice_codes);
+        auto prompt = render(state, q, choice_codes);
         const std::size_t byte_limit =
             std::max<std::size_t>(65536, prompt.text.size() + 64);
         std::vector<std::uint32_t> tokens(max_context_tokens);
@@ -506,6 +539,45 @@ std::vector<PreparedDecisionQuestion> prepare_inkling_decisions(
         prepared.push_back({std::move(tokens), std::move(groups)});
     }
     return prepared;
+}
+}  // namespace
+
+std::vector<PreparedDecisionQuestion> prepare_inkling_decisions(
+    std::string_view state,
+    std::span<const DecisionQuestion> questions,
+    Tokenizer& tokenizer,
+    std::size_t max_context_tokens,
+    std::size_t max_total_tokens,
+    const std::atomic_bool& cancel
+) {
+    return prepare_decisions_with(
+        state,
+        questions,
+        tokenizer,
+        max_context_tokens,
+        max_total_tokens,
+        cancel,
+        render_inkling_decision_prompt
+    );
+}
+
+std::vector<PreparedDecisionQuestion> prepare_qwen4_decisions(
+    std::string_view state,
+    std::span<const DecisionQuestion> questions,
+    Tokenizer& tokenizer,
+    std::size_t max_context_tokens,
+    std::size_t max_total_tokens,
+    const std::atomic_bool& cancel
+) {
+    return prepare_decisions_with(
+        state,
+        questions,
+        tokenizer,
+        max_context_tokens,
+        max_total_tokens,
+        cancel,
+        render_qwen4_decision_prompt
+    );
 }
 
 }  // namespace kadan::text

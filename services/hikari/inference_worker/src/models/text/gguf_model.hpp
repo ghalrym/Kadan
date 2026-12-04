@@ -437,6 +437,20 @@ void rope(
     float base
 );
 
+// Interleaved M-RoPE (IMRoPE) rotation with 4 section counts (e.g. [11, 11, 10, 0]).
+// Reduces bit-for-bit to `rope()` when `pos_t == pos_h == pos_w == pos_e`.
+void imrope(
+    std::span<float> x,
+    std::size_t width,
+    std::size_t rotary,
+    std::int64_t pos_t,
+    std::int64_t pos_h,
+    std::int64_t pos_w,
+    std::int64_t pos_e,
+    std::array<int, 4> sections,
+    float base
+);
+
 // Grouped-query attention for `queries` rows at positions offset..offset+queries-1
 // over keys[0..offset+queries). Q/out use [row, head, dim]; K/V [key, kv, dim].
 // `scale` multiplies dot products. Uses the device when available.
@@ -663,5 +677,71 @@ std::unique_ptr<Model> inkling2_loop_model(
     DenseCompute&,
     std::size_t context,
     std::uint32_t initial_variant_id = 0
+);
+
+// Exact metadata contract for qwen4exp, shared by acquisition and loading.
+void validate_qwen4exp(const checkpoint::GgufMetadata&);
+void validate_qwen4exp(const checkpoint::GgufCheckpoint&);
+
+// Binds every tensor of qwen4exp (40 main layers, optional blk.40 MTP, blk.1
+// Engram/PLE + companion per_layer_token_embd.weight); model is constructed
+// only after finish().
+void bind_qwen4exp(GgufWeights&);
+
+// Host bytes of DeltaNet recurrent state, blk.1 PLE conv state, and 10 QSA
+// FP16 KV + lightning indexer K caches for a context.
+std::size_t qwen4exp_state_bytes(std::size_t context);
+
+// Device bytes of QSA FP16 KV + lightning indexer K caches, DeltaNet recurrent
+// state, resident parameters, and optional blk.40 MTP QSA cache.
+std::size_t qwen4exp_device_state_bytes(std::size_t context, bool include_mtp = true);
+
+std::unique_ptr<Model> qwen4exp_model(
+    const GgufWeights&,
+    DenseCompute&,
+    std::size_t context,
+    std::uint32_t initial_variant_id = 0
+);
+
+// Pure testable qwen4exp math helpers (Engram n-gram hashing, QSA block
+// scoring/selection, mHC 4-stream combine, and MoE top-k softmax routing).
+struct Qwen4PleHashSpec {
+    std::uint32_t ngram_size = 3;
+    std::uint32_t heads_per_ngram = 8;
+    std::uint32_t eos_token_id = 248044;
+    std::uint32_t image_token_id = 248056;
+    std::array<std::uint64_t, 3> multipliers{};
+    std::array<std::uint32_t, 16> head_offsets{};
+    std::array<std::uint32_t, 16> head_vocab_sizes{};
+};
+
+// Computes 16 row indices per token into `per_layer_token_embd.weight`,
+// matching llama.cpp-qwen4 `llm_graph_input_qwen4exp_ple::set_input` bit-for-bit.
+// `history` holds the preceding committed tokens (oldest-first, up to 2 entries)
+// and is updated with the tail of `tokens` unless null.
+std::vector<std::uint64_t> qwen4exp_ple_row_indices(
+    const Qwen4PleHashSpec& spec,
+    std::span<const unsigned> tokens,
+    std::span<const std::uint8_t> is_image_token,
+    Qwen4TokenHistoryState* history = nullptr
+);
+
+// Scores pooled indexer keys [n_pools, idx_dim] against query [n_idx_heads, idx_dim]
+// via (1/sqrt(idx_dim)) * sum_h max(0, dot(q[h], k[b])) and returns the sorted
+// list of selected token positions (top_k / compress_ratio blocks + tail).
+std::vector<std::size_t> qwen4exp_qsa_select_positions(
+    std::span<const float> idx_q,
+    std::span<const float> idx_k_pooled,
+    std::size_t visible_tokens,
+    std::size_t n_idx_heads,
+    std::size_t idx_dim,
+    std::size_t compress_ratio,
+    std::size_t top_k
+);
+
+// Softmax over router logits, top-k selection, renormalization to sum=1, and
+// optional scaling (matching Qwen4's 256-expert top-8 routing).
+std::vector<std::pair<std::size_t, float>> qwen4exp_moe_route_topk(
+    std::span<const float> logits, std::size_t top_k, float weight_scale = 1.0f
 );
 }  // namespace kadan::text

@@ -29,7 +29,7 @@ struct Architecture {
     );
 };
 
-Architecture architecture(const std::string& name) {
+Architecture lookup_architecture(const std::string& name) {
     if (name == "inkling2_loop")
         return {
             bind_inkling2_loop,
@@ -39,12 +39,21 @@ Architecture architecture(const std::string& name) {
             },
             inkling2_loop_model
         };
+    if (name == "qwen4exp")
+        return {
+            bind_qwen4exp,
+            qwen4exp_state_bytes,
+            [](std::size_t context) {
+                return qwen4exp_device_state_bytes(context, true);
+            },
+            qwen4exp_model
+        };
     throw std::runtime_error("gguf_text_architecture");
 }
 
 std::unique_ptr<GgufWeights> load(const char* root, const std::atomic_bool* cancel) {
     auto weights = std::make_unique<GgufWeights>(root, cancel);
-    architecture(weights->gguf().string("general.architecture")).bind(*weights);
+    lookup_architecture(weights->gguf().string("general.architecture")).bind(*weights);
     return weights;
 }
 
@@ -54,15 +63,17 @@ std::size_t checkpoint_slot_bytes(const std::string& name, std::size_t context) 
     need(
         context && context <= serving::max_resident_capacity, "gguf_text_context_bound"
     );
-    return architecture(name).state(context) + context * sizeof(unsigned);
+    return lookup_architecture(name).state(context) + context * sizeof(unsigned);
 }
 
 // Total packed bytes of Inkling variant-differing tensors (attn_output and
 // ffn_down_exps on the modified physical layers) used to size pinned host
 // hot-swap headroom.
 std::size_t variant_delta_bytes(const GgufWeights& weights) {
-    std::size_t total = 0;
     const auto& gguf = weights.gguf();
+    if (gguf.string("general.architecture") != "inkling2_loop")
+        return 0;
+    std::size_t total = 0;
     for (std::size_t i = 0; i < gguf.tensor_count(); ++i) {
         const auto& tensor = gguf.tensor_at(i);
         if (is_inkling_variant_tensor(tensor.name))
@@ -78,6 +89,10 @@ std::string validate_metadata(const checkpoint::GgufMetadata& m) {
         validate_inkling2_loop(m);
         return "inkling2_loop";
     }
+    if (name == "qwen4exp") {
+        validate_qwen4exp(m);
+        return "qwen4exp";
+    }
     throw std::runtime_error("gguf_text_architecture");
 }
 
@@ -89,7 +104,7 @@ void validate_config(
     const auto maximum = config.at("max_position_embeddings").integer();
     need(
         config.at("kadan_checkpoint_format").string() == "gguf"
-            && type == "inkling2_loop" && maximum == 1048576,
+            && (type == "inkling2_loop" || type == "qwen4exp") && maximum == 1048576,
         "gguf_text_config"
     );
 }
@@ -105,7 +120,7 @@ Plan plan(const char* root, std::size_t context, const std::atomic_bool* cancel)
         weights->gguf().tensor_count(),
         weights->execution_bytes(),
         0,
-        architecture(name).device_state(context),
+        lookup_architecture(name).device_state(context),
         one_slot,
         variant_delta_bytes(*weights)
     };
@@ -113,6 +128,7 @@ Plan plan(const char* root, std::size_t context, const std::atomic_bool* cancel)
 
 struct Engine::Impl {
     std::string root_dir;
+    std::string arch_name;
     std::string active_variant;
     std::string active_cognitive_adapter_id;
     std::string active_domain_adapter_id;
@@ -209,6 +225,7 @@ struct Engine::Impl {
             prefix = Prefix(p.context);
             weights = load(root, cancel);
             const auto name = weights->gguf().string("general.architecture");
+            arch_name = name;
             const std::size_t one_slot = checkpoint_slot_bytes(name, p.context);
             const std::size_t pool_budget =
                 p.checkpoint_pool ? p.checkpoint_pool : one_slot;
@@ -224,7 +241,7 @@ struct Engine::Impl {
             );
             pool = CheckpointPool(pool_budget);
             weights->set_ram_budget(p.cache);
-            model = architecture(name).model(
+            model = lookup_architecture(name).model(
                 *weights,
                 *execution.compute,
                 p.context,
@@ -382,6 +399,10 @@ bool Engine::switch_variant(
     )
                                 .count();
     return true;
+}
+
+std::string_view Engine::architecture() const {
+    return impl_->arch_name;
 }
 
 std::string_view Engine::active_variant() const {
@@ -728,7 +749,7 @@ Footprint Engine::prefix_memory() const {
                           : Footprint(m.execution.resources->snapshot().used.size());
     const Bytes live_bytes =
         m.prefix.stored()
-            ? architecture(m.weights->gguf().string("general.architecture"))
+            ? lookup_architecture(m.weights->gguf().string("general.architecture"))
                       .state(m.p.context)
                   + m.p.context * sizeof(unsigned)
             : 0;

@@ -156,6 +156,7 @@ public:
         std::string_view target_variant,
         const std::atomic_bool& cancel
     );
+    std::string_view architecture() const;
     std::string_view active_variant() const;
     std::string_view active_cache_tag() const;
     double last_weight_swap_ms() const;

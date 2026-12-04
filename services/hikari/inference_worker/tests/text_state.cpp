@@ -127,10 +127,20 @@ template <class F> void buffers(ModelState& state, F fn) {
                 if constexpr (std::is_same_v<T, AttentionState>) {
                     fn(saved.keys);
                     fn(saved.values);
-                } else {
+                } else if constexpr (std::is_same_v<T, InklingLayerState>) {
                     fn(saved.attention.keys);
                     fn(saved.attention.values);
                     fn(saved.conv);
+                } else if constexpr (std::is_same_v<T, Qwen4DeltaNetState>) {
+                    fn(saved.conv);
+                    fn(saved.ssm);
+                    if (!saved.ple_conv.empty())
+                        fn(saved.ple_conv);
+                } else if constexpr (std::is_same_v<T, Qwen4QsaState>) {
+                    fn(saved.keys);
+                    fn(saved.values);
+                    fn(saved.indexer_k_raw);
+                    fn(saved.indexer_k_pooled);
                 }
             },
             layer
@@ -613,6 +623,109 @@ void chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom() {
         );
     }
 }
+
+void qwen4_state_memory_and_compact() {
+    // Verify exact Qwen4-35B-A3B state memory accounting (30 DeltaNet + 10 QSA + PLE).
+    const std::size_t ctx = 4096;
+    const std::size_t expected_deltanet =
+        30ULL * (3ULL * 8192 + 32ULL * 128 * 128) * sizeof(float)
+        + 9ULL * 8192 * sizeof(float);
+    const std::size_t expected_qsa_layer =
+        (2ULL * ctx * 512 + ctx * 128 + (ctx / 4) * 128) * sizeof(std::uint16_t);
+    const std::size_t expected_host =
+        expected_deltanet + 10ULL * expected_qsa_layer + sizeof(Qwen4TokenHistoryState);
+    check(qwen4exp_state_bytes(ctx) == expected_host, "qwen4_state_bytes");
+    const std::size_t dev_with_mtp = qwen4exp_device_state_bytes(ctx, true);
+    const std::size_t dev_no_mtp = qwen4exp_device_state_bytes(ctx, false);
+    check(dev_with_mtp == dev_no_mtp + expected_qsa_layer, "qwen4_device_state_mtp");
+    check(dev_no_mtp == expected_host + 32ULL * 1024 * 1024, "qwen4_device_state_base");
+
+    // Verify compact_state + restore_compact_state round-trip for Qwen4 state variants.
+    using HalfVec = std::vector<std::uint16_t>;
+    const std::uint16_t h1 = fp32_to_fp16(1.0f);
+    const std::uint16_t h2 = fp32_to_fp16(2.0f);
+    const std::uint16_t h3 = fp32_to_fp16(3.0f);
+    const std::uint16_t h4 = fp32_to_fp16(4.0f);
+    const std::uint16_t hm1 = fp32_to_fp16(-1.0f);
+
+    ModelState state;
+    state.layers.emplace_back(
+        Qwen4DeltaNetState{Vec{1.0f, 2.0f}, Vec{3.0f, 4.0f, 5.0f}, Vec{6.0f, 7.0f}}
+    );
+    // QSA layer: capacity=16 positions, kv_dim=2, idx_dim=2, compress_ratio=4 -> 4
+    // pools. Prefix length = 9 -> 9 raw positions and 9/4 = 2 complete pooled blocks.
+    state.layers.emplace_back(
+        Qwen4QsaState{
+            HalfVec(16 * 2, h1),
+            HalfVec(16 * 2, h2),
+            HalfVec(16 * 2, h3),
+            HalfVec(4 * 2, h4),
+            4
+        }
+    );
+    state.layers.emplace_back(Qwen4TokenHistoryState{{42u, 99u}, 2u});
+
+    const std::size_t full_bytes = state_memory_bytes(state);
+    auto compact = compact_state(state, 9, 16);
+    check(state_memory_bytes(compact) < full_bytes, "qwen4_compact_smaller");
+
+    const auto& c_dn = std::get<Qwen4DeltaNetState>(compact.layers[0]);
+    check(
+        c_dn.conv == Vec({1.0f, 2.0f}) && c_dn.ssm == Vec({3.0f, 4.0f, 5.0f})
+            && c_dn.ple_conv == Vec({6.0f, 7.0f}),
+        "qwen4_compact_deltanet"
+    );
+    const auto& c_qsa = std::get<Qwen4QsaState>(compact.layers[1]);
+    check(
+        c_qsa.keys.size() == 18 && c_qsa.values.size() == 18
+            && c_qsa.indexer_k_raw.size() == 18 && c_qsa.indexer_k_pooled.size() == 4
+            && c_qsa.compress_ratio == 4,
+        "qwen4_compact_qsa_sizes"
+    );
+    const auto& c_hist = std::get<Qwen4TokenHistoryState>(compact.layers[2]);
+    check(
+        c_hist.recent_count == 2u && c_hist.recent_tokens[0] == 42u
+            && c_hist.recent_tokens[1] == 99u,
+        "qwen4_compact_history"
+    );
+
+    ModelState target;
+    target.layers.emplace_back(
+        Qwen4DeltaNetState{Vec(2, 0.0f), Vec(3, 0.0f), Vec(2, 0.0f)}
+    );
+    target.layers.emplace_back(
+        Qwen4QsaState{
+            HalfVec(16 * 2, hm1),
+            HalfVec(16 * 2, hm1),
+            HalfVec(16 * 2, hm1),
+            HalfVec(4 * 2, hm1),
+            4
+        }
+    );
+    target.layers.emplace_back(Qwen4TokenHistoryState{{0u, 0u}, 0u});
+
+    restore_compact_state(compact, target, 9, 16);
+    const auto& r_dn = std::get<Qwen4DeltaNetState>(target.layers[0]);
+    check(
+        r_dn.conv == Vec({1.0f, 2.0f}) && r_dn.ssm == Vec({3.0f, 4.0f, 5.0f})
+            && r_dn.ple_conv == Vec({6.0f, 7.0f}),
+        "qwen4_restore_deltanet"
+    );
+    const auto& r_qsa = std::get<Qwen4QsaState>(target.layers[1]);
+    check(
+        r_qsa.keys[17] == h1 && r_qsa.keys[18] == hm1 && r_qsa.values[17] == h2
+            && r_qsa.values[18] == hm1 && r_qsa.indexer_k_raw[17] == h3
+            && r_qsa.indexer_k_raw[18] == hm1 && r_qsa.indexer_k_pooled[3] == h4
+            && r_qsa.indexer_k_pooled[4] == hm1,
+        "qwen4_restore_qsa_prefix"
+    );
+    const auto& r_hist = std::get<Qwen4TokenHistoryState>(target.layers[2]);
+    check(
+        r_hist.recent_count == 2u && r_hist.recent_tokens[0] == 42u
+            && r_hist.recent_tokens[1] == 99u,
+        "qwen4_restore_history"
+    );
+}
 }  // namespace
 
 int main() {
@@ -623,6 +736,7 @@ int main() {
         inkling_gpu_geometry_and_scratch();
         hybrid_host_cache_lru_and_variant_eviction();
         chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom();
+        qwen4_state_memory_and_compact();
         std::cout << "Same-instance text state round trips passed; no inference\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

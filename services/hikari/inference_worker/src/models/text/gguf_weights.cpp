@@ -180,8 +180,14 @@ GgufWeights::GgufWeights(
         root, *cancel_, companion_ple ? std::string(companion_ple) : std::string{}
     );
     need(!gguf_->has("prism.hadamard.sign_values"), "gguf_text_hadamard_unsupported");
-    for (std::size_t i = 0; i < gguf_->tensor_count(); ++i)
-        packed_ = checkpoint::weight_bytes_add(packed_, gguf_->tensor_at(i).bytes);
+    for (std::size_t i = 0; i < gguf_->tensor_count(); ++i) {
+        const auto& tensor = gguf_->tensor_at(i);
+        // Companion PLE/Engram shards are host-RAM/disk tables and never live in
+        // GPU VRAM or the backbone packed-weight offload budget.
+        if (gguf_->is_companion_tensor(tensor.name))
+            continue;
+        packed_ = checkpoint::weight_bytes_add(packed_, tensor.bytes);
+    }
 }
 
 GgufWeights::~GgufWeights() {
@@ -1412,6 +1418,53 @@ void rope(
             x[at + i] = a * c - b * s;
             x[at + i + half] = a * s + b * c;
             theta *= theta_scale;
+        }
+    }
+}
+
+void imrope(
+    std::span<float> x,
+    std::size_t width,
+    std::size_t rotary,
+    std::int64_t pos_t,
+    std::int64_t pos_h,
+    std::int64_t pos_w,
+    std::int64_t pos_e,
+    std::array<int, 4> sections,
+    float base
+) {
+    need(
+        width && rotary && rotary % 2 == 0 && rotary <= width && x.size() % width == 0,
+        "gguf_text_rope_shape"
+    );
+    const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+    need(sect_dims > 0, "gguf_text_rope_shape");
+    const float theta_scale = std::pow(base, -2.0f / float(rotary));
+    const auto half = rotary / 2;
+    for (std::size_t at = 0; at < x.size(); at += width) {
+        float theta_t = float(pos_t);
+        float theta_h = float(pos_h);
+        float theta_w = float(pos_w);
+        float theta_e = float(pos_e);
+        for (std::size_t i = 0; i < half; ++i) {
+            const int sector = int(i) % sect_dims;
+            float theta = theta_t;
+            if (sector % 3 == 1 && sector < 3 * sections[1])
+                theta = theta_h;
+            else if (sector % 3 == 2 && sector < 3 * sections[2])
+                theta = theta_w;
+            else if (sector % 3 == 0 && sector < 3 * sections[0])
+                theta = theta_t;
+            else
+                theta = theta_e;
+            const float c = std::cos(theta), s = std::sin(theta);
+            const float a = x[at + i], b = x[at + i + half];
+            x[at + i] = a * c - b * s;
+            x[at + i + half] = a * s + b * c;
+            theta_t *= theta_scale;
+            theta_h *= theta_scale;
+            theta_w *= theta_scale;
+            theta_e *= theta_scale;
         }
     }
 }

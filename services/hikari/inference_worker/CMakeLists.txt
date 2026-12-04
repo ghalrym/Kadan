@@ -137,10 +137,11 @@ add_library(kadan_inkling_trainer src/models/text/inkling_trainer.cpp)
 target_link_libraries(kadan_inkling_trainer PUBLIC kadan_inkling_adapter)
 target_compile_options(kadan_inkling_trainer PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 
-# Retained native GGUF text + vision model (Inkling 2 Mini) and single-pass decisions.
+# Retained native GGUF text + vision models (Inkling 2 Mini and Qwen4-35B-A3B) and single-pass decisions.
 add_library(kadan_gguf_text src/models/text/gguf_engine.cpp src/models/text/gguf_weights.cpp
   src/models/text/gguf_placement.cpp src/models/text/cpu_matvec.cpp
   src/models/text/inkling2_loop.cpp src/models/text/inkling2_vision.cpp
+  src/models/text/qwen4exp.cpp
   src/models/text/text_decision.cpp)
 target_link_libraries(kadan_gguf_text PUBLIC kadan_gguf_checkpoint kadan_metadata kadan_resources
   kadan_inkling_adapter kadan_inkling_trainer kadan_text_tokenizer

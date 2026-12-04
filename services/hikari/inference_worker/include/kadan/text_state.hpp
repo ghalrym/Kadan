@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -95,8 +96,41 @@ struct InklingLayerState {
     bool sliding_window = false;
 };
 
+struct Qwen4DeltaNetState {
+    // Causal depthwise conv1d history: (conv_kernel - 1) * conv_channels floats.
+    std::vector<float> conv;
+    // Gated DeltaNet recurrent state: num_v_heads * state_size * state_size floats.
+    std::vector<float> ssm;
+    // Optional dilated causal PLE conv1d history on blk.1:
+    // (ple_conv_kernel - 1) * ple_ngram_size * (hc * n_embd) floats.
+    std::vector<float> ple_conv;
+};
+
+struct Qwen4QsaState {
+    // FP16 KV cache: [context, kv_heads, head_dim] each.
+    std::vector<std::uint16_t> keys, values;
+    // FP16 lightning indexer raw keys: [context, idx_dim].
+    std::vector<std::uint16_t> indexer_k_raw;
+    // FP16 lightning indexer pooled keys: [context / compress_ratio, idx_dim].
+    std::vector<std::uint16_t> indexer_k_pooled;
+    std::size_t compress_ratio = 4;
+};
+
+struct Qwen4TokenHistoryState {
+    // Last (ple_ngram_size - 1) = 2 committed token IDs for incremental Engram
+    // 3-gram hashing across prefix/checkpoint restores.
+    std::array<std::uint32_t, 2> recent_tokens{0, 0};
+    std::uint32_t recent_count = 0;
+};
+
 struct ModelState {
-    std::vector<std::variant<AttentionState, InklingLayerState>> layers;
+    std::vector<std::variant<
+        AttentionState,
+        InklingLayerState,
+        Qwen4DeltaNetState,
+        Qwen4QsaState,
+        Qwen4TokenHistoryState>>
+        layers;
 };
 
 inline std::size_t
@@ -124,11 +158,23 @@ inline std::size_t state_memory_bytes(const ModelState& state) {
         std::visit(
             [&](const auto& s) {
                 using T = std::decay_t<decltype(s)>;
-                if constexpr (std::is_same_v<T, AttentionState>)
+                if constexpr (std::is_same_v<T, AttentionState>) {
                     bytes += attention_bytes(s);
-                else
+                } else if constexpr (std::is_same_v<T, InklingLayerState>) {
                     bytes += attention_bytes(s.attention)
                              + s.conv.capacity() * sizeof(float);
+                } else if constexpr (std::is_same_v<T, Qwen4DeltaNetState>) {
+                    bytes +=
+                        (s.conv.capacity() + s.ssm.capacity() + s.ple_conv.capacity())
+                        * sizeof(float);
+                } else if constexpr (std::is_same_v<T, Qwen4QsaState>) {
+                    bytes +=
+                        (s.keys.capacity() + s.values.capacity()
+                         + s.indexer_k_raw.capacity() + s.indexer_k_pooled.capacity())
+                        * sizeof(std::uint16_t);
+                } else {
+                    static_assert(std::is_same_v<T, Qwen4TokenHistoryState>);
+                }
             },
             layer
         );
@@ -137,17 +183,17 @@ inline std::size_t state_memory_bytes(const ModelState& state) {
 }
 
 // Copies only the leading `positions` rows of full-context KV buffers into a
-// right-sized checkpoint; sliding-window ring buffers and short-convolution
-// histories are copied whole.
+// right-sized checkpoint; sliding-window ring buffers, recurrent states, and
+// short-convolution histories are copied whole.
 inline ModelState
 compact_state(const ModelState& full, std::size_t positions, std::size_t context) {
     if (!context || positions > context)
         throw std::runtime_error("gguf_text_checkpoint_shape");
     ModelState out;
     out.layers.reserve(full.layers.size());
-    const auto slice = [&](const auto& src) {
+    const auto slice = [&](const auto& src, std::size_t pos, std::size_t ctx) {
         using VecT = std::decay_t<decltype(src)>;
-        const auto count = leading_floats(src.size(), positions, context);
+        const auto count = leading_floats(src.size(), pos, ctx);
         return VecT(src.begin(), src.begin() + std::ptrdiff_t(count));
     };
     for (const auto& layer : full.layers) {
@@ -156,20 +202,44 @@ compact_state(const ModelState& full, std::size_t positions, std::size_t context
                 using T = std::decay_t<decltype(src)>;
                 if constexpr (std::is_same_v<T, AttentionState>) {
                     out.layers.emplace_back(
-                        AttentionState{slice(src.keys), slice(src.values)}
+                        AttentionState{
+                            slice(src.keys, positions, context),
+                            slice(src.values, positions, context)
+                        }
                     );
-                } else {
+                } else if constexpr (std::is_same_v<T, InklingLayerState>) {
                     InklingLayerState dst;
                     dst.sliding_window = src.sliding_window;
                     if (src.sliding_window) {
                         dst.attention.keys = src.attention.keys;
                         dst.attention.values = src.attention.values;
                     } else {
-                        dst.attention.keys = slice(src.attention.keys);
-                        dst.attention.values = slice(src.attention.values);
+                        dst.attention.keys =
+                            slice(src.attention.keys, positions, context);
+                        dst.attention.values =
+                            slice(src.attention.values, positions, context);
                     }
                     dst.conv = src.conv;
                     out.layers.emplace_back(std::move(dst));
+                } else if constexpr (std::is_same_v<T, Qwen4DeltaNetState>) {
+                    out.layers.emplace_back(src);
+                } else if constexpr (std::is_same_v<T, Qwen4QsaState>) {
+                    Qwen4QsaState dst;
+                    dst.compress_ratio = src.compress_ratio;
+                    dst.keys = slice(src.keys, positions, context);
+                    dst.values = slice(src.values, positions, context);
+                    dst.indexer_k_raw = slice(src.indexer_k_raw, positions, context);
+                    const std::size_t max_pools =
+                        src.compress_ratio ? context / src.compress_ratio : 0;
+                    const std::size_t live_pools =
+                        src.compress_ratio ? positions / src.compress_ratio : 0;
+                    dst.indexer_k_pooled =
+                        max_pools ? slice(src.indexer_k_pooled, live_pools, max_pools)
+                                  : std::vector<std::uint16_t>{};
+                    out.layers.emplace_back(std::move(dst));
+                } else {
+                    static_assert(std::is_same_v<T, Qwen4TokenHistoryState>);
+                    out.layers.emplace_back(src);
                 }
             },
             layer
@@ -188,12 +258,13 @@ inline void restore_compact_state(
     if (!context || positions > context
         || compact.layers.size() != target.layers.size())
         throw std::runtime_error("gguf_text_checkpoint_layers");
-    const auto restore_leading = [&](const auto& src, auto& dst) {
-        const auto expected = leading_floats(dst.size(), positions, context);
-        if (src.size() != expected || expected > dst.size())
-            throw std::runtime_error("gguf_text_checkpoint_shape");
-        std::copy_n(src.begin(), expected, dst.begin());
-    };
+    const auto restore_leading =
+        [&](const auto& src, auto& dst, std::size_t pos, std::size_t ctx) {
+            const auto expected = leading_floats(dst.size(), pos, ctx);
+            if (src.size() != expected || expected > dst.size())
+                throw std::runtime_error("gguf_text_checkpoint_shape");
+            std::copy_n(src.begin(), expected, dst.begin());
+        };
     for (std::size_t i = 0; i < compact.layers.size(); ++i) {
         if (compact.layers[i].index() != target.layers[i].index())
             throw std::runtime_error("gguf_text_checkpoint_layers");
@@ -202,9 +273,9 @@ inline void restore_compact_state(
                 using T = std::decay_t<decltype(src)>;
                 auto& dst = std::get<T>(target.layers[i]);
                 if constexpr (std::is_same_v<T, AttentionState>) {
-                    restore_leading(src.keys, dst.keys);
-                    restore_leading(src.values, dst.values);
-                } else {
+                    restore_leading(src.keys, dst.keys, positions, context);
+                    restore_leading(src.values, dst.values, positions, context);
+                } else if constexpr (std::is_same_v<T, InklingLayerState>) {
                     if (src.sliding_window != dst.sliding_window
                         || src.conv.size() != dst.conv.size())
                         throw std::runtime_error("gguf_text_checkpoint_shape");
@@ -224,10 +295,52 @@ inline void restore_compact_state(
                             dst.attention.values.begin()
                         );
                     } else {
-                        restore_leading(src.attention.keys, dst.attention.keys);
-                        restore_leading(src.attention.values, dst.attention.values);
+                        restore_leading(
+                            src.attention.keys, dst.attention.keys, positions, context
+                        );
+                        restore_leading(
+                            src.attention.values,
+                            dst.attention.values,
+                            positions,
+                            context
+                        );
                     }
                     std::copy(src.conv.begin(), src.conv.end(), dst.conv.begin());
+                } else if constexpr (std::is_same_v<T, Qwen4DeltaNetState>) {
+                    if (src.conv.size() != dst.conv.size()
+                        || src.ssm.size() != dst.ssm.size()
+                        || src.ple_conv.size() != dst.ple_conv.size())
+                        throw std::runtime_error("gguf_text_checkpoint_shape");
+                    std::copy(src.conv.begin(), src.conv.end(), dst.conv.begin());
+                    std::copy(src.ssm.begin(), src.ssm.end(), dst.ssm.begin());
+                    std::copy(
+                        src.ple_conv.begin(), src.ple_conv.end(), dst.ple_conv.begin()
+                    );
+                } else if constexpr (std::is_same_v<T, Qwen4QsaState>) {
+                    if (src.compress_ratio != dst.compress_ratio)
+                        throw std::runtime_error("gguf_text_checkpoint_shape");
+                    restore_leading(src.keys, dst.keys, positions, context);
+                    restore_leading(src.values, dst.values, positions, context);
+                    restore_leading(
+                        src.indexer_k_raw, dst.indexer_k_raw, positions, context
+                    );
+                    const std::size_t max_pools =
+                        src.compress_ratio ? context / src.compress_ratio : 0;
+                    const std::size_t live_pools =
+                        src.compress_ratio ? positions / src.compress_ratio : 0;
+                    if (max_pools) {
+                        restore_leading(
+                            src.indexer_k_pooled,
+                            dst.indexer_k_pooled,
+                            live_pools,
+                            max_pools
+                        );
+                    } else if (!src.indexer_k_pooled.empty()) {
+                        throw std::runtime_error("gguf_text_checkpoint_shape");
+                    }
+                } else {
+                    static_assert(std::is_same_v<T, Qwen4TokenHistoryState>);
+                    dst = src;
                 }
             },
             compact.layers[i]

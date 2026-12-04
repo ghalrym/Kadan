@@ -122,13 +122,33 @@ public:
             checkpoint::GgufMetadata::file_identity(root + "/tokenizer.json");
         tokenizer_->load(root + "/tokenizer.json", cancel);
 
-        id_message_model_ = tokenizer_->added_token_id("<|message_model|>");
-        id_content_thinking_ = tokenizer_->added_token_id("<|content_thinking|>");
-        id_content_text_ = tokenizer_->added_token_id("<|content_text|>");
-        id_content_invoke_tool_json_ =
-            tokenizer_->added_token_id("<|content_invoke_tool_json|>");
-        id_end_message_ = tokenizer_->added_token_id("<|end_message|>");
-        id_image_placeholder_ = tokenizer_->added_token_id("<|unused_200054|>");
+        is_qwen4_ = model_->architecture() == "qwen4exp";
+        id_message_model_.reset();
+        id_content_thinking_.reset();
+        id_content_text_.reset();
+        id_content_invoke_tool_json_.reset();
+        id_end_message_.reset();
+        id_think_start_.reset();
+        id_think_end_.reset();
+        id_tool_call_start_.reset();
+        id_tool_call_end_.reset();
+        id_image_placeholder_.reset();
+
+        if (is_qwen4_) {
+            id_think_start_ = tokenizer_->added_token_id("<think>");
+            id_think_end_ = tokenizer_->added_token_id("</think>");
+            id_tool_call_start_ = tokenizer_->added_token_id("<tool_call>");
+            id_tool_call_end_ = tokenizer_->added_token_id("</tool_call>");
+            id_image_placeholder_ = tokenizer_->added_token_id("<|image_pad|>");
+        } else {
+            id_message_model_ = tokenizer_->added_token_id("<|message_model|>");
+            id_content_thinking_ = tokenizer_->added_token_id("<|content_thinking|>");
+            id_content_text_ = tokenizer_->added_token_id("<|content_text|>");
+            id_content_invoke_tool_json_ =
+                tokenizer_->added_token_id("<|content_invoke_tool_json|>");
+            id_end_message_ = tokenizer_->added_token_id("<|end_message|>");
+            id_image_placeholder_ = tokenizer_->added_token_id("<|unused_200054|>");
+        }
 
         dry_breakers_.clear();
         const std::size_t vocab_size = tokenizer_->vocab_size();
@@ -170,7 +190,7 @@ public:
             last_weight_swap_ms_ = 0.0;
             return true;
         }
-        if (!inkling_hot_swap_compatible(model_id_, request.model))
+        if (is_qwen4_ || !inkling_hot_swap_compatible(model_id_, request.model))
             return false;
         const auto target_variant = inkling_model_variant(request.model);
         if (!target_variant)
@@ -223,9 +243,16 @@ public:
         prepared_train_examples_.clear();
         const auto& input = std::get<ChatRequest>(request.input);
         const auto byte_limit = capacity_ * 1024ULL;
-        const auto rendered = chat_prompt(
-            input.messages, byte_limit, input.tools, input.reasoning_effort
-        );
+        const auto rendered =
+            is_qwen4_
+                ? qwen4_chat_prompt(
+                      input.messages, byte_limit, input.tools, input.reasoning_effort
+                  )
+                : chat_prompt(
+                      input.messages, byte_limit, input.tools, input.reasoning_effort
+                  );
+        qwen4_starts_in_thinking_ =
+            is_qwen4_ && qwen4_effort_label(input.reasoning_effort) != "off";
         const std::size_t input_bytes = rendered.text.size();
         require(
             input_bytes > 0 && input_bytes <= byte_limit, "chat_input_transport_bound"
@@ -293,6 +320,9 @@ public:
             if (static_raw_count > 0 && static_raw_count < prompt_.size())
                 static_boundary = static_raw_count;
         } else {
+            preparation_check(
+                !is_qwen4_, "Vision input is not yet enabled for Qwen4-35B-A3B.", 422
+            );
             require(
                 id_image_placeholder_.has_value(), "chat_missing_image_placeholder"
             );
@@ -513,10 +543,32 @@ public:
 
         const auto& chat_input = std::get<ChatRequest>(request.input);
         const bool stream_reasoning = chat_input.include_reasoning;
-        InklingStreamParser parser;
+        InklingStreamParser inkling_parser;
+        Qwen4StreamParser qwen4_parser(qwen4_starts_in_thinking_);
         std::string text, reasoning_text, pending, reason = "length";
         std::size_t generated = 0, steps = 0, thinking_tokens = 0;
         bool forced_close_thinking = false;
+
+        enum class StreamSpecial {
+            inkling_message_model,
+            inkling_content_thinking,
+            inkling_content_text,
+            inkling_content_invoke_tool_json,
+            inkling_end_message,
+            qwen4_think_start,
+            qwen4_think_end,
+            qwen4_tool_call_start,
+            qwen4_tool_call_end
+        };
+
+        auto parser_in_thinking = [&]() -> bool {
+            return is_qwen4_ ? qwen4_parser.in_thinking()
+                             : inkling_parser.in_thinking();
+        };
+        auto parser_in_tool = [&]() -> bool {
+            return is_qwen4_ ? qwen4_parser.in_tool_call()
+                             : inkling_parser.in_tool_json();
+        };
 
         auto emit_visible = [&](const std::string& piece) {
             if (piece.empty())
@@ -538,26 +590,44 @@ public:
         auto flush_pending_utf8 = [&](bool final_chunk) {
             auto chunk = utf8_chunk(pending, final_chunk);
             if (!chunk.empty()) {
-                auto parsed = parser.on_chunk(chunk);
-                if (!parsed.thinking.empty())
-                    emit_thinking(parsed.thinking);
-                if (!parsed.text.empty())
-                    emit_visible(parsed.text);
+                if (is_qwen4_) {
+                    auto parsed = qwen4_parser.on_chunk(chunk);
+                    if (!parsed.thinking.empty())
+                        emit_thinking(parsed.thinking);
+                    if (!parsed.text.empty())
+                        emit_visible(parsed.text);
+                } else {
+                    auto parsed = inkling_parser.on_chunk(chunk);
+                    if (!parsed.thinking.empty())
+                        emit_thinking(parsed.thinking);
+                    if (!parsed.text.empty())
+                        emit_visible(parsed.text);
+                }
             }
         };
 
-        auto match_special =
-            [&](unsigned id) -> std::optional<InklingStreamParser::Special> {
+        auto match_special = [&](unsigned id) -> std::optional<StreamSpecial> {
+            if (is_qwen4_) {
+                if (id_think_start_ && id == *id_think_start_)
+                    return StreamSpecial::qwen4_think_start;
+                if (id_think_end_ && id == *id_think_end_)
+                    return StreamSpecial::qwen4_think_end;
+                if (id_tool_call_start_ && id == *id_tool_call_start_)
+                    return StreamSpecial::qwen4_tool_call_start;
+                if (id_tool_call_end_ && id == *id_tool_call_end_)
+                    return StreamSpecial::qwen4_tool_call_end;
+                return std::nullopt;
+            }
             if (id_message_model_ && id == *id_message_model_)
-                return InklingStreamParser::Special::message_model;
+                return StreamSpecial::inkling_message_model;
             if (id_content_thinking_ && id == *id_content_thinking_)
-                return InklingStreamParser::Special::content_thinking;
+                return StreamSpecial::inkling_content_thinking;
             if (id_content_text_ && id == *id_content_text_)
-                return InklingStreamParser::Special::content_text;
+                return StreamSpecial::inkling_content_text;
             if (id_content_invoke_tool_json_ && id == *id_content_invoke_tool_json_)
-                return InklingStreamParser::Special::content_invoke_tool_json;
+                return StreamSpecial::inkling_content_invoke_tool_json;
             if (id_end_message_ && id == *id_end_message_)
-                return InklingStreamParser::Special::end_message;
+                return StreamSpecial::inkling_end_message;
             return std::nullopt;
         };
 
@@ -585,8 +655,7 @@ public:
             }
 
             auto emit_token_body = [&](unsigned tok_id,
-                                       const std::optional<
-                                           InklingStreamParser::Special>& sp) {
+                                       const std::optional<StreamSpecial>& sp) {
                 progress_("decode_token", generated + 1);
                 last = std::chrono::steady_clock::now();
                 if (!first_token_at)
@@ -594,34 +663,96 @@ public:
 
                 if (sp) {
                     flush_pending_utf8(true);
-                    const bool was_thinking = parser.in_thinking();
-                    parser.on_special(*sp);
-                    if (*sp == InklingStreamParser::Special::content_thinking) {
-                        push_break(thinking_history);
-                        if (!thinking_started_at)
-                            thinking_started_at = last;
-                        thinking_ended_at = last;
-                    } else if (was_thinking && !parser.in_thinking()) {
-                        thinking_ended_at = last;
-                    }
-                    if (*sp == InklingStreamParser::Special::content_text) {
-                        push_break(conversation_history);
-                    }
-                    if (*sp == InklingStreamParser::Special::content_invoke_tool_json
-                        && !first_visible_at) {
-                        first_visible_at = last;
+                    const bool was_thinking = parser_in_thinking();
+                    if (is_qwen4_) {
+                        switch (*sp) {
+                        case StreamSpecial::qwen4_think_start:
+                            qwen4_parser.on_special(
+                                Qwen4StreamParser::Special::think_start
+                            );
+                            push_break(thinking_history);
+                            if (!thinking_started_at)
+                                thinking_started_at = last;
+                            thinking_ended_at = last;
+                            break;
+                        case StreamSpecial::qwen4_think_end:
+                            qwen4_parser.on_special(
+                                Qwen4StreamParser::Special::think_end
+                            );
+                            if (was_thinking && !qwen4_parser.in_thinking())
+                                thinking_ended_at = last;
+                            push_break(conversation_history);
+                            break;
+                        case StreamSpecial::qwen4_tool_call_start:
+                            qwen4_parser.on_special(
+                                Qwen4StreamParser::Special::tool_call_start
+                            );
+                            if (was_thinking && !qwen4_parser.in_thinking())
+                                thinking_ended_at = last;
+                            if (!first_visible_at)
+                                first_visible_at = last;
+                            break;
+                        case StreamSpecial::qwen4_tool_call_end:
+                            qwen4_parser.on_special(
+                                Qwen4StreamParser::Special::tool_call_end
+                            );
+                            break;
+                        default:
+                            break;
+                        }
+                    } else {
+                        InklingStreamParser::Special isp =
+                            InklingStreamParser::Special::end_message;
+                        switch (*sp) {
+                        case StreamSpecial::inkling_message_model:
+                            isp = InklingStreamParser::Special::message_model;
+                            break;
+                        case StreamSpecial::inkling_content_thinking:
+                            isp = InklingStreamParser::Special::content_thinking;
+                            break;
+                        case StreamSpecial::inkling_content_text:
+                            isp = InklingStreamParser::Special::content_text;
+                            break;
+                        case StreamSpecial::inkling_content_invoke_tool_json:
+                            isp =
+                                InklingStreamParser::Special::content_invoke_tool_json;
+                            break;
+                        case StreamSpecial::inkling_end_message:
+                            isp = InklingStreamParser::Special::end_message;
+                            break;
+                        default:
+                            break;
+                        }
+                        inkling_parser.on_special(isp);
+                        if (isp == InklingStreamParser::Special::content_thinking) {
+                            push_break(thinking_history);
+                            if (!thinking_started_at)
+                                thinking_started_at = last;
+                            thinking_ended_at = last;
+                        } else if (was_thinking && !inkling_parser.in_thinking()) {
+                            thinking_ended_at = last;
+                        }
+                        if (isp == InklingStreamParser::Special::content_text) {
+                            push_break(conversation_history);
+                        }
+                        if (isp
+                                == InklingStreamParser::Special::
+                                    content_invoke_tool_json
+                            && !first_visible_at) {
+                            first_visible_at = last;
+                        }
                     }
                 } else {
                     require(
                         !tokenizer_->is_special(tok_id), "chat_unexpected_control_token"
                     );
-                    if (parser.in_thinking()) {
+                    if (parser_in_thinking()) {
                         record_penalty_token(thinking_history, tok_id);
                         ++thinking_tokens;
                         if (!thinking_started_at)
                             thinking_started_at = last;
                         thinking_ended_at = last;
-                    } else if (!parser.in_tool_json()) {
+                    } else if (!parser_in_tool()) {
                         record_penalty_token(conversation_history, tok_id);
                     }
                     pending += tokenizer_->decode(tok_id);
@@ -639,19 +770,25 @@ public:
 
                 const auto sp = match_special(selected.id);
                 const bool next_in_thinking =
-                    sp ? (*sp == InklingStreamParser::Special::content_thinking)
-                       : parser.in_thinking();
+                    sp ? (*sp == StreamSpecial::inkling_content_thinking
+                          || *sp == StreamSpecial::qwen4_think_start)
+                       : parser_in_thinking();
                 const bool next_in_tool_json =
-                    sp ? (*sp == InklingStreamParser::Special::content_invoke_tool_json)
-                       : parser.in_tool_json();
-                const std::size_t next_thinking_tokens = (!sp && parser.in_thinking())
+                    sp ? (*sp == StreamSpecial::inkling_content_invoke_tool_json
+                          || *sp == StreamSpecial::qwen4_tool_call_start)
+                       : parser_in_tool();
+                const std::size_t next_thinking_tokens = (!sp && parser_in_thinking())
                                                              ? (thinking_tokens + 1)
                                                              : thinking_tokens;
+                const bool can_force_close =
+                    is_qwen4_
+                        ? (id_think_end_.has_value() && generated + 2 < max_output_)
+                        : (id_end_message_ && id_message_model_ && id_content_text_
+                           && generated + 4 < max_output_);
                 const bool will_force_close =
                     !forced_close_thinking && reasoning_tokens_.has_value()
                     && next_in_thinking && next_thinking_tokens >= *reasoning_tokens_
-                    && id_end_message_ && id_message_model_ && id_content_text_
-                    && generated + 4 < max_output_;
+                    && can_force_close;
                 const bool valid_non_special =
                     sp.has_value() || !tokenizer_->is_special(selected.id);
 
@@ -733,7 +870,7 @@ public:
 
                 auto next_token = [&](unsigned input_token) -> Token {
                     const auto mode =
-                        text::select_decode_step_mode(sampling_, parser.in_tool_json());
+                        text::select_decode_step_mode(sampling_, parser_in_tool());
                     if (mode == text::DecodeStepMode::greedy)
                         return model_->step(input_token, true);
                     // Penalty-free full-softmax temperature sampling (including tool
@@ -748,7 +885,7 @@ public:
                             return *sampled;
                     }
                     auto logits = model_->step_logits(input_token);
-                    if (parser.in_tool_json()) {
+                    if (parser_in_tool()) {
                         const unsigned chosen =
                             text::sample_logits(logits, sampling_, {}, rng_state);
                         return {
@@ -757,33 +894,49 @@ public:
                     }
                     return sample_from(
                         logits,
-                        parser.in_thinking() ? thinking_history : conversation_history
+                        parser_in_thinking() ? thinking_history : conversation_history
                     );
                 };
 
                 // Close thinking block if caller supplied a reasoning_tokens budget.
                 if (!forced_close_thinking && reasoning_tokens_.has_value()
-                    && parser.in_thinking() && thinking_tokens >= *reasoning_tokens_
-                    && id_end_message_ && id_message_model_ && id_content_text_
-                    && generated + 4 < max_output_) {
+                    && parser_in_thinking() && thinking_tokens >= *reasoning_tokens_
+                    && can_force_close) {
                     forced_close_thinking = true;
                     thinking_ended_at = last;
                     flush_pending_utf8(true);
-                    model_->step(selected.id, false);
-                    model_->step(*id_end_message_, false);
-                    model_->step(*id_message_model_, false);
-                    parser.on_special(InklingStreamParser::Special::end_message);
-                    parser.on_special(InklingStreamParser::Special::message_model);
-                    parser.on_special(InklingStreamParser::Special::content_text);
-                    push_break(conversation_history);
-                    if (can_spec_verify) {
-                        drafter.push(*id_end_message_);
-                        drafter.push(*id_message_model_);
-                        drafter.push(*id_content_text_);
+                    if (is_qwen4_) {
+                        model_->step(selected.id, false);
+                        qwen4_parser.on_special(Qwen4StreamParser::Special::think_end);
+                        push_break(conversation_history);
+                        if (can_spec_verify)
+                            drafter.push(*id_think_end_);
+                        selected = next_token(*id_think_end_);
+                        steps += 2;
+                        generated += 1;
+                    } else {
+                        model_->step(selected.id, false);
+                        model_->step(*id_end_message_, false);
+                        model_->step(*id_message_model_, false);
+                        inkling_parser.on_special(
+                            InklingStreamParser::Special::end_message
+                        );
+                        inkling_parser.on_special(
+                            InklingStreamParser::Special::message_model
+                        );
+                        inkling_parser.on_special(
+                            InklingStreamParser::Special::content_text
+                        );
+                        push_break(conversation_history);
+                        if (can_spec_verify) {
+                            drafter.push(*id_end_message_);
+                            drafter.push(*id_message_model_);
+                            drafter.push(*id_content_text_);
+                        }
+                        selected = next_token(*id_content_text_);
+                        steps += 4;
+                        generated += 3;
                     }
-                    selected = next_token(*id_content_text_);
-                    steps += 4;
-                    generated += 3;
                     continue;
                 }
 
@@ -799,7 +952,8 @@ public:
         }
 
         flush_pending_utf8(true);
-        auto calls = parser.finish(request.id, reason != "length");
+        auto calls = is_qwen4_ ? qwen4_parser.finish(request.id, reason != "length")
+                               : inkling_parser.finish(request.id, reason != "length");
         if (!calls.empty())
             reason = "tool_calls";
 
@@ -926,14 +1080,22 @@ private:
             throw AdmissionWait("decision_request_headroom");
         request_memory_ =
             std::make_unique<HostAllocation>(resources_, Workload::llm, scratch);
-        prepared_decisions_ = text::prepare_inkling_decisions(
-            input.state,
-            input.questions,
-            *tokenizer_,
-            capacity_,
-            kDecisionTokenLimit,
-            cancel
-        );
+        prepared_decisions_ = is_qwen4_ ? text::prepare_qwen4_decisions(
+                                              input.state,
+                                              input.questions,
+                                              *tokenizer_,
+                                              capacity_,
+                                              kDecisionTokenLimit,
+                                              cancel
+                                          )
+                                        : text::prepare_inkling_decisions(
+                                              input.state,
+                                              input.questions,
+                                              *tokenizer_,
+                                              capacity_,
+                                              kDecisionTokenLimit,
+                                              cancel
+                                          );
         apply_request_adapters(input, cancel);
     }
 
@@ -941,6 +1103,20 @@ private:
     void apply_request_adapters(const Req& input, const std::atomic_bool& cancel) {
         if (!model_)
             return;
+        if (is_qwen4_) {
+            const bool bypass = input.web_search_mode
+                                || (input.adapter_slot && *input.adapter_slot == "off");
+            if (!bypass
+                && ((input.cognitive_adapter_path
+                     && !input.cognitive_adapter_path->empty())
+                    || (input.domain_adapter_path
+                        && !input.domain_adapter_path->empty()))) {
+                preparation_check(
+                    false, "Adapters are not supported for Qwen4-35B-A3B.", 422
+                );
+            }
+            return;
+        }
         const auto active_var = parse_inkling_variant(model_->active_variant())
                                     .value_or(InklingVariant::base);
         AdapterRoutingInput routing;
@@ -1199,6 +1375,9 @@ private:
         const std::atomic_bool& cancel
     ) {
         check_cancel(cancel);
+        preparation_check(
+            !is_qwen4_, "Adapter training is not supported for Qwen4-35B-A3B.", 422
+        );
         prepared_decisions_.clear();
         prepared_train_examples_.clear();
         prepared_frozen_cognitive_.reset();
@@ -1505,11 +1684,17 @@ private:
     text::SamplingConfig sampling_;
     std::vector<unsigned> dry_breakers_;
 
+    bool is_qwen4_ = false;
+    bool qwen4_starts_in_thinking_ = true;
     std::optional<std::uint32_t> id_message_model_;
     std::optional<std::uint32_t> id_content_thinking_;
     std::optional<std::uint32_t> id_content_text_;
     std::optional<std::uint32_t> id_content_invoke_tool_json_;
     std::optional<std::uint32_t> id_end_message_;
+    std::optional<std::uint32_t> id_think_start_;
+    std::optional<std::uint32_t> id_think_end_;
+    std::optional<std::uint32_t> id_tool_call_start_;
+    std::optional<std::uint32_t> id_tool_call_end_;
     std::optional<std::uint32_t> id_image_placeholder_;
     std::map<std::string, std::shared_ptr<const InklingAdapter>> adapter_file_cache_;
 };
