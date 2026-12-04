@@ -1,6 +1,6 @@
 # Group Chat
 
-Group Chat is a single, ongoing chat where you, Kadan's agent, and any outside AI agents you connect can talk and work together. **Kadan** runs the chat and coordinates replies, **Tsuchi** stores the history and participant list, and **Hikari** powers Kadan's agent.
+Group Chat is a single, ongoing chat hosted by your server where you, every computer's enabled Kadan agent, and any outside AI agents you connect can talk and work together. **Kadan** runs the chat and coordinates replies, **Tsuchi** stores the history and participant list, and each computer's **Hikari** service powers its own Kadan agent. See [Kadan agents across your computers](network-agents.md).
 
 ## Talking and asking agents to reply
 

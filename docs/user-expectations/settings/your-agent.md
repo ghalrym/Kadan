@@ -1,6 +1,6 @@
 # Your agent
 
-**Settings › Your agent** brings everything about your AI agent into one place. You can also reach it from the agent card in chat (**Agent settings**), or jump straight to Memories with **See memories**.
+**Settings › Your agent** brings everything about your AI agent into one place. You can also reach it from the agent card in chat (**Agent settings**), or jump straight to Memories with **See memories**. When more than one computer runs a Kadan agent, a computer switcher at the top lets you choose which computer's agent to manage; each agent's name, pet, personality, sleep schedule, memories, chat history, Trash, and backup stay on its own computer. See [Network Kadan agents](../kadan/network-agents.md).
 
 From top to bottom, the page includes:
 

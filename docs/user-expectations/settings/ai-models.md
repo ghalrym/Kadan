@@ -2,6 +2,8 @@
 
 **Settings › AI models** shows which abilities are ready to use and which ones still need a download. Kadan runs one built-in AI model for each ability (and lets you choose between **Inkling 2 Mini** and **Qwen 4 35B** for **Chat & thinking** under **More options**, one active at a time).
 
+When more than one computer is running a Kadan agent, a computer switcher at the top lets you choose which computer's AI models to inspect and download. Each computer stores and runs its own downloaded AI models—models are not shared across computers. If a chosen computer is offline, **AI models** explains that the computer must come back online before you can inspect or download models on it. See [Network Kadan agents](../kadan/network-agents.md).
+
 ## Readiness
 
 A summary line at the top shows **Everything is ready**, **Downloading…**, or **More downloads needed**, along with how many abilities are ready and the total disk space all AI models require. Kadan checks status every few seconds while downloads are running, and less often when idle. If Kadan can't be reached, the page shows the problem with **Try again** instead of outdated readiness info.

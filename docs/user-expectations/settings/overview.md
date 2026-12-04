@@ -9,7 +9,7 @@ Each section loads only what it needs when you open it. If something fails to lo
 | [Your agent](your-agent.md) | Change the agent's name, pet, and personality; manage memories, chat history, Trash, and backups; update your own name and pet; or delete the agent. |
 | [AI models](ai-models.md) | Check whether Kadan's abilities are ready and download the AI model for each one. |
 | Coding tools | Sign in to the coding tools that run tasks on each computer. See [Work](../kadan/work.md). |
-| Computers & folders | Choose where Kadan runs (**This computer** or **Another computer**), manage connected computers, and add or remove folders. See [Work](../kadan/work.md) and [Install and use](../install-and-use.md). |
+| Computers & folders | Choose where Kadan runs (**This computer** or **Another computer**), turn **Run a Kadan agent on this computer** on or off, see which computers run a Kadan agent, manage connected computers, and add or remove folders. See [Network Kadan agents](../kadan/network-agents.md), [Work](../kadan/work.md), and [Install and use](../install-and-use.md). |
 | Access from other devices | Use Kadan from a phone or another computer, manage your Kadan password, and review signed-in devices. See [Security](../security.md). |
 | [Advanced](advanced.md) | Control how Kadan starts, restart it, change its data folder and network options, and view troubleshooting tools. |
 
@@ -20,10 +20,10 @@ Other screens link straight to the section that fixes a problem. For example, **
 When everything is working, the **Settings** button shows no extra text. When something needs attention, a single status line appears beneath it:
 
 - **"Can't connect to Kadan."** with **Try again**, which reloads Kadan's status, your agent, tasks, and routines.
-- **"Chat isn't ready yet."** with **Set up chat**, which opens **AI models**.
+- **"Chat isn't ready yet."** with **Set up chat**, which opens **AI models** (only shown when the selected computer's Kadan agent is enabled).
 - **"Chat is getting ready…"** while AI model downloads are in progress (with no button).
 
-Kadan rechecks status regularly, so this line can take a few seconds to update after something changes.
+Kadan rechecks status regularly, so this line can take a few seconds to update after something changes. When **Run a Kadan agent on this computer** is turned off, Kadan does not prompt you to download AI models on this computer.
 
 ## Kadan in a browser
 
@@ -38,6 +38,6 @@ Bookmarks and older browser links continue to work and redirect automatically:
 - Old activity and server settings links open **Advanced**.
 - Old storage links open the agent's browser page.
 
-When Kadan is connected to another computer, **AI models** and **Advanced** show that computer rather than the one you are sitting at.
+When Kadan is connected to another computer, **Advanced** shows that computer rather than the one you are sitting at, while **Your agent** and **AI models** let you switch between any online computer running a Kadan agent (including this computer when **Run a Kadan agent on this computer** is enabled).
 
 See [Install and use](../install-and-use.md) for installation, updates, and data folder details.

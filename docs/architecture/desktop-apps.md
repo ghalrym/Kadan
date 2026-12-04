@@ -15,6 +15,14 @@ Both modes share the embedded loopback reverse proxy (`proxy.rs`, `axum` + `reqw
 
 Changing the mode through `PUT /__kadan_desktop__/config` starts or stops the local services immediately and retargets the local Work sidecar.
 
+## Local Kadan agent on this computer
+
+`computer_config.rs` also persists an independent `local_agent_enabled: Option<bool>` preference (managed through `GET` / `PUT /__kadan_desktop__/local-agent` and exposed alongside `machine_id` and `local_agent_ready` in `GET /__kadan_desktop__/connection`). Host mode defaults to `true`; Connect mode defaults to `true` when an existing `<data_dir>/tsuchi/tsuchi.db` is present (so standalone users connecting to a server keep their local agent) and `false` on fresh Connect installs.
+
+- **In Host mode:** `supervisor.rs` always starts `api` (the server hub) and starts or stops `runner` and `worker` according to `local_agent_enabled`. Toggling it off stops local `worker` and `runner` and marks the host's `network_agents` record `agent_enabled = false` while keeping the server hub running for connected computers, Group Chat, and Work.
+- **In Connect mode:** When `local_agent_enabled` is `false`, only the lightweight Work sidecar runs. When `true`, `supervisor.rs` supervises a loopback-only (`127.0.0.1`) local agent stack (`api` + `runner` configured with `KADAN_MACHINE_ID`, `KADAN_MACHINE_ROLE=remote`, `KADAN_KADAN_SERVER_URL`, `KADAN_DEVICE_TOKEN`, and `KADAN_LOCAL_API_URL` + local `kadan-worker`s) using this computer's local data folder and downloaded models.
+- **Direct local routing:** In `proxy.rs`, requests carrying `X-Kadan-Target-Machine: <this_machine_id>` or targeting `/__kadan_local__/*` route straight to this computer's loopback local agent stack with `X-Kadan-Local-Token`, keeping this computer's own agent, Space, Routines, Plugins, and AI models fully usable even when the remote server is unreachable. See [Network Kadan Agents architecture](kadan/network-agents.md).
+
 ## Connected Work computers
 
 `computer_config.rs` persists the installation's `machine_id` and `keep_available_in_background`, which defaults to `true`. Work device credentials are stored per server address in `work-device-tokens.dat`. The file uses owner-only `0600` permissions on Unix and Windows DPAPI through `windows-sys` on Windows.
