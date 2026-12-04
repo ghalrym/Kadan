@@ -13,6 +13,7 @@
 #include "kadan/image_convolution.hpp"
 #include "kadan/inkling_gpu.hpp"
 #include "kadan/projection_math.hpp"
+#include "kadan/qwen4_gpu.hpp"
 #include "kadan/resources.hpp"
 #include "kadan/weight_identity.hpp"
 
@@ -344,6 +345,13 @@ public:
     // (CPU mocks, multi-GPU split, or Strata tiered RAM/disk spill).
     virtual std::unique_ptr<InklingGpuExecutor>
     create_inkling_gpu(InklingGpuModelDesc, const std::atomic_bool&) {
+        return nullptr;
+    }
+
+    // Optional single-GPU CUDA fast path + entropy-prioritized hybrid Strata
+    // executor for Qwen4-35B-A3B (`qwen4exp`). Returns nullptr when unavailable.
+    virtual std::unique_ptr<Qwen4GpuExecutor>
+    create_qwen4_gpu(Qwen4GpuModelDesc, const std::atomic_bool&) {
         return nullptr;
     }
 

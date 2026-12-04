@@ -2112,6 +2112,7 @@ __global__ void narrow_bias(
 #include "inkling_gpu.cuh"
 #include "inkling_train.cuh"
 #include "inkling_vision_gpu.cuh"
+#include "qwen4_gpu.cuh"
 
 class Compute final : public DenseCompute {
     std::shared_ptr<Resources> resources_;
@@ -4619,6 +4620,26 @@ public:
                 run_on_state_device(c, std::move(fn), false);
             };
         auto exec = std::make_unique<inkling_gpu_detail::InklingGpuRunner>(
+            std::move(runner_cb), std::move(desc)
+        );
+        if (!exec->initialize(cancel))
+            return nullptr;
+        return exec;
+    }
+
+    std::unique_ptr<Qwen4GpuExecutor>
+    create_qwen4_gpu(Qwen4GpuModelDesc desc, const std::atomic_bool& cancel) override {
+        require(!cancel.load(), "h3_cuda_cancelled");
+        if (threads_.size() != 1 || workload_ != Workload::llm)
+            return nullptr;
+        auto runner_cb =
+            [this](
+                const std::atomic_bool& c,
+                std::function<void(DeviceWorkspace&, const std::atomic_bool&)> fn
+            ) {
+                run_on_state_device(c, std::move(fn), false);
+            };
+        auto exec = std::make_unique<qwen4_gpu_detail::Qwen4GpuRunner>(
             std::move(runner_cb), std::move(desc)
         );
         if (!exec->initialize(cancel))

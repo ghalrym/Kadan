@@ -10,7 +10,9 @@
 #include <utility>
 #include <vector>
 
+#include "cpu_matvec.hpp"
 #include "gguf_model.hpp"
+#include "kadan/qwen4_gpu.hpp"
 
 namespace kadan::text {
 namespace {
@@ -470,38 +472,22 @@ public:
         output_hc_norm_ = weights_.read("output_hc_norm.weight");
         layers_.resize(n_main_layers);
         for (std::size_t il = 0; il < n_main_layers; ++il) {
-            auto& lp = layers_[il];
-            lp.recurrent = is_recurrent_layer(il);
-            lp.has_ple = is_ple_layer(il);
-            lp.merged_hc_attn = gguf.has_tensor(blk(il, "hc_attn_down_inject.weight"));
-            lp.merged_hc_ffn = gguf.has_tensor(blk(il, "hc_ffn_down_inject.weight"));
-            lp.merged_gate_up_exps =
-                gguf.has_tensor(blk(il, "ffn_gate_up_exps.weight"));
-            lp.hc_attn_norm = weights_.read(blk(il, "hc_attn_norm.weight"));
-            lp.hc_ffn_norm = weights_.read(blk(il, "hc_ffn_norm.weight"));
-            lp.ffn_gate_inp_shexp = weights_.read(blk(il, "ffn_gate_inp_shexp.weight"));
-            if (lp.recurrent) {
-                lp.merged_qkv_gate = gguf.has_tensor(blk(il, "attn_qkv_gate.weight"));
-                lp.merged_beta_alpha =
-                    gguf.has_tensor(blk(il, "ssm_beta_alpha.weight"));
-                lp.ssm_conv1d = weights_.decode(blk(il, "ssm_conv1d.weight"));
-                lp.ssm_dt = weights_.read(blk(il, "ssm_dt.bias"));
-                lp.ssm_a = weights_.read(blk(il, "ssm_a"));
-                lp.ssm_norm = weights_.read(blk(il, "ssm_norm.weight"));
-            } else {
-                lp.attn_q_norm = weights_.read(blk(il, "attn_q_norm.weight"));
-                lp.attn_k_norm = weights_.read(blk(il, "attn_k_norm.weight"));
-                lp.idx_q_norm = weights_.read(blk(il, "indexer.q_norm.weight"));
-                lp.idx_k_norm = weights_.read(blk(il, "indexer.k_norm.weight"));
-            }
-            if (lp.has_ple) {
-                lp.ple_norm_key = weights_.read(blk(il, "ple_norm_key.weight"));
-                lp.ple_norm_query = weights_.read(blk(il, "ple_norm_query.weight"));
-                lp.ple_norm_conv = weights_.read(blk(il, "ple_norm_conv.weight"));
-                lp.ple_conv1d = weights_.decode(blk(il, "ple_conv1d.weight"));
-            }
+            load_layer_params(il, layers_[il]);
+            resolve_layer_host_moe(il, layers_[il]);
+        }
+        if (block_count_ > n_main_layers) {
+            const std::size_t mtp_il = n_main_layers;
+            mtp_enorm_ = weights_.read(blk(mtp_il, "nextn.enorm.weight"));
+            mtp_hnorm_ = weights_.read(blk(mtp_il, "nextn.hnorm.weight"));
+            mtp_hc_head_norm_ = weights_.read(blk(mtp_il, "nextn.hc_head_norm.weight"));
+            load_layer_params(mtp_il, mtp_layer_);
         }
         allocate_state();
+    }
+
+    ~Qwen4ExpModel() override {
+        gpu_.reset();
+        weights_.set_hybrid_pin_compute(nullptr, 0);
     }
 
     std::size_t vocabulary() const override {
@@ -518,11 +504,15 @@ public:
     }
 
     std::size_t hybrid_device_state_bytes() const override {
-        return qwen4exp_device_state_bytes(context_, false);
+        return qwen4exp_device_state_bytes(context_, block_count_ > n_main_layers);
     }
 
     Bytes device_weight_bytes() const override {
         return device_weight_bytes_;
+    }
+
+    bool has_gpu_executor() const override {
+        return gpu_ != nullptr;
     }
 
     void reset() override {
@@ -554,12 +544,28 @@ public:
                 layer
             );
         }
+        gpu_valid_tokens_ = 0;
+        gpu_state_dirty_ = false;
+        if (gpu_)
+            gpu_->reset(weights_.cancel());
     }
 
     ModelState take_state() override {
+        if (gpu_ && !gpu_state_dirty_ && gpu_valid_tokens_ > 0)
+            gpu_->sync_to_host(state_, gpu_valid_tokens_, weights_.cancel());
         ModelState out = std::move(state_);
         allocate_state();
+        gpu_valid_tokens_ = 0;
+        gpu_state_dirty_ = false;
+        if (gpu_)
+            gpu_->reset(weights_.cancel());
         return out;
+    }
+
+    ModelState snapshot_state(std::size_t tokens, std::size_t context) override {
+        if (gpu_ && !gpu_state_dirty_ && tokens > 0)
+            gpu_->sync_to_host(state_, tokens, weights_.cancel());
+        return compact_state(state_, tokens, context);
     }
 
     void restore_state(ModelState incoming) override {
@@ -602,6 +608,22 @@ public:
             "qwen4exp_state_type"
         );
         state_ = std::move(incoming);
+        gpu_valid_tokens_ = context_;
+        gpu_state_dirty_ = true;
+    }
+
+    bool restore_compact_state_direct(
+        const ModelState& compact, std::size_t positions
+    ) override {
+        restore_compact_state(compact, state_, positions, context_);
+        gpu_valid_tokens_ = positions;
+        if (gpu_) {
+            gpu_->sync_from_host(state_, positions, weights_.cancel());
+            gpu_state_dirty_ = false;
+        } else {
+            gpu_state_dirty_ = true;
+        }
+        return true;
     }
 
     Vec forward(
@@ -611,11 +633,87 @@ public:
         const Progress& progress,
         std::span<const ImageSpan> images
     ) override {
+        if (auto* gpu = ensure_gpu()) {
+            need(
+                !tokens.empty() && position <= context_
+                    && tokens.size() <= context_ - position,
+                "qwen4exp_position"
+            );
+            sync_gpu_state_if_needed(position);
+            auto [emb, ple] = gather_embeddings_and_ple(tokens, position, images);
+            Vec out_logits(logits ? n_vocab : 0);
+            if (tokens.size() == 1 && logits) {
+                gpu->step_logits(
+                    tokens[0], emb, ple, position, out_logits, weights_.cancel()
+                );
+            } else {
+                (void)gpu->prefill(
+                    tokens, emb, ple, position, out_logits, false, weights_.cancel()
+                );
+            }
+            gpu_valid_tokens_ = std::max(gpu_valid_tokens_, position + tokens.size());
+            if (progress)
+                progress("layer", n_main_layers);
+            return out_logits;
+        }
         const Vec final_hidden =
             forward_hidden(tokens, position, logits, progress, images);
         if (!logits)
             return {};
         return weights_.project(compute_, output_name_, final_hidden);
+    }
+
+    std::optional<unsigned> forward_argmax(
+        std::span<const unsigned> tokens,
+        std::size_t position,
+        const Progress& progress,
+        std::span<const ImageSpan> images
+    ) override {
+        auto* gpu = ensure_gpu();
+        if (!gpu)
+            return std::nullopt;
+        need(
+            !tokens.empty() && position <= context_
+                && tokens.size() <= context_ - position,
+            "qwen4exp_position"
+        );
+        sync_gpu_state_if_needed(position);
+        auto [emb, ple] = gather_embeddings_and_ple(tokens, position, images);
+        unsigned winner = 0;
+        if (tokens.size() == 1) {
+            winner = gpu->step_greedy(tokens[0], emb, ple, position, weights_.cancel());
+        } else {
+            winner =
+                gpu->prefill(tokens, emb, ple, position, {}, true, weights_.cancel());
+        }
+        gpu_valid_tokens_ = std::max(gpu_valid_tokens_, position + tokens.size());
+        if (progress)
+            progress("layer", n_main_layers);
+        return winner;
+    }
+
+    std::optional<unsigned> forward_sample(
+        std::span<const unsigned> tokens,
+        std::size_t position,
+        float temperature,
+        std::uint64_t rng_seed,
+        const Progress& progress
+    ) override {
+        if (tokens.size() != 1)
+            return std::nullopt;
+        auto* gpu = ensure_gpu();
+        if (!gpu)
+            return std::nullopt;
+        need(position < context_, "qwen4exp_position");
+        sync_gpu_state_if_needed(position);
+        auto [emb, ple] = gather_embeddings_and_ple(tokens, position, {});
+        const unsigned winner = gpu->step_sample(
+            tokens[0], emb, ple, position, temperature, rng_seed, weights_.cancel()
+        );
+        gpu_valid_tokens_ = std::max(gpu_valid_tokens_, position + 1);
+        if (progress)
+            progress("layer", n_main_layers);
+        return winner;
     }
 
     // Isolated single-forward-pass decision evaluation preserving live chat
@@ -632,6 +730,41 @@ public:
                 return std::nullopt;
             if (shared_prefix.size() + suffixes[i].size() > context_)
                 return std::nullopt;
+            for (std::uint32_t id : readout_ids[i])
+                need(id < n_vocab, "qwen4exp_decision_token_range");
+        }
+        if (auto* gpu = ensure_gpu()) {
+            Qwen4TokenHistoryState prefix_hist{};
+            Vec shared_emb;
+            Vec shared_ple;
+            if (!shared_prefix.empty()) {
+                auto [se, sp] =
+                    gather_embeddings_and_ple(shared_prefix, 0, {}, &prefix_hist);
+                shared_emb = std::move(se);
+                shared_ple = std::move(sp);
+            }
+            std::vector<Vec> suffix_embs;
+            std::vector<Vec> suffix_ples;
+            suffix_embs.reserve(suffixes.size());
+            suffix_ples.reserve(suffixes.size());
+            for (std::size_t i = 0; i < suffixes.size(); ++i) {
+                Qwen4TokenHistoryState branch_hist = prefix_hist;
+                auto [se, sp] = gather_embeddings_and_ple(
+                    suffixes[i], shared_prefix.size(), {}, &branch_hist
+                );
+                suffix_embs.push_back(std::move(se));
+                suffix_ples.push_back(std::move(sp));
+            }
+            if (auto res = gpu->evaluate_decisions(
+                    shared_emb,
+                    shared_ple,
+                    suffix_embs,
+                    suffix_ples,
+                    readout_ids,
+                    weights_.cancel()
+                )) {
+                return res;
+            }
         }
         ModelState saved = take_state();
 
@@ -714,7 +847,564 @@ private:
         Vec ple_norm_query;
         Vec ple_norm_conv;
         Vec ple_conv1d;
+        // Host hybrid MoE handles
+        GgufWeights::HostMatrixHandle gate_up_host;
+        GgufWeights::HostMatrixHandle gate_host;
+        GgufWeights::HostMatrixHandle up_host;
+        GgufWeights::HostMatrixHandle down_host;
+        bool host_moe_supported = false;
+        std::size_t gate_in_bytes = 0;
+        std::size_t up_in_bytes = 0;
+        std::size_t down_in_bytes = 0;
     };
+
+    void load_layer_params(std::size_t il, LayerParams& lp) const {
+        const auto& gguf = weights_.gguf();
+        lp.recurrent = is_recurrent_layer(il);
+        lp.has_ple = is_ple_layer(il);
+        lp.merged_hc_attn = gguf.has_tensor(blk(il, "hc_attn_down_inject.weight"));
+        lp.merged_hc_ffn = gguf.has_tensor(blk(il, "hc_ffn_down_inject.weight"));
+        lp.merged_gate_up_exps = gguf.has_tensor(blk(il, "ffn_gate_up_exps.weight"));
+        lp.hc_attn_norm = weights_.read(blk(il, "hc_attn_norm.weight"));
+        lp.hc_ffn_norm = weights_.read(blk(il, "hc_ffn_norm.weight"));
+        lp.ffn_gate_inp_shexp = weights_.read(blk(il, "ffn_gate_inp_shexp.weight"));
+        if (lp.recurrent) {
+            lp.merged_qkv_gate = gguf.has_tensor(blk(il, "attn_qkv_gate.weight"));
+            lp.merged_beta_alpha = gguf.has_tensor(blk(il, "ssm_beta_alpha.weight"));
+            lp.ssm_conv1d = weights_.decode(blk(il, "ssm_conv1d.weight"));
+            lp.ssm_dt = weights_.read(blk(il, "ssm_dt.bias"));
+            lp.ssm_a = weights_.read(blk(il, "ssm_a"));
+            lp.ssm_norm = weights_.read(blk(il, "ssm_norm.weight"));
+        } else {
+            lp.attn_q_norm = weights_.read(blk(il, "attn_q_norm.weight"));
+            lp.attn_k_norm = weights_.read(blk(il, "attn_k_norm.weight"));
+            lp.idx_q_norm = weights_.read(blk(il, "indexer.q_norm.weight"));
+            lp.idx_k_norm = weights_.read(blk(il, "indexer.k_norm.weight"));
+        }
+        if (lp.has_ple) {
+            lp.ple_norm_key = weights_.read(blk(il, "ple_norm_key.weight"));
+            lp.ple_norm_query = weights_.read(blk(il, "ple_norm_query.weight"));
+            lp.ple_norm_conv = weights_.read(blk(il, "ple_norm_conv.weight"));
+            lp.ple_conv1d = weights_.decode(blk(il, "ple_conv1d.weight"));
+        }
+    }
+
+    void resolve_layer_host_moe(std::size_t il, LayerParams& lp) const {
+        lp.down_host =
+            weights_.resolve_host_matrix(blk(il, "ffn_down_exps.weight"), n_embd);
+        if (lp.merged_gate_up_exps) {
+            lp.gate_up_host = weights_.resolve_host_matrix(
+                blk(il, "ffn_gate_up_exps.weight"), 2 * n_ff_exp
+            );
+            lp.host_moe_supported =
+                lp.gate_up_host.entry && lp.down_host.entry
+                && CpuMatvec::supported(lp.gate_up_host.type, n_embd)
+                && CpuMatvec::supported(lp.down_host.type, n_ff_exp);
+            if (lp.host_moe_supported) {
+                lp.gate_in_bytes =
+                    CpuMatvec::input_row_bytes(lp.gate_up_host.type, n_embd);
+                lp.down_in_bytes =
+                    CpuMatvec::input_row_bytes(lp.down_host.type, n_ff_exp);
+            }
+        } else {
+            lp.gate_host =
+                weights_.resolve_host_matrix(blk(il, "ffn_gate_exps.weight"), n_ff_exp);
+            lp.up_host =
+                weights_.resolve_host_matrix(blk(il, "ffn_up_exps.weight"), n_ff_exp);
+            lp.host_moe_supported =
+                lp.gate_host.entry && lp.up_host.entry && lp.down_host.entry
+                && CpuMatvec::supported(lp.gate_host.type, n_embd)
+                && CpuMatvec::supported(lp.up_host.type, n_embd)
+                && CpuMatvec::supported(lp.down_host.type, n_ff_exp);
+            if (lp.host_moe_supported) {
+                lp.gate_in_bytes =
+                    CpuMatvec::input_row_bytes(lp.gate_host.type, n_embd);
+                lp.up_in_bytes = CpuMatvec::input_row_bytes(lp.up_host.type, n_embd);
+                lp.down_in_bytes =
+                    CpuMatvec::input_row_bytes(lp.down_host.type, n_ff_exp);
+            }
+        }
+    }
+
+    static Qwen4MatrixDesc to_qwen4_matrix(const InklingMatrixDesc& m) {
+        Qwen4MatrixDesc out;
+        out.identity = m.identity;
+        out.in = m.in;
+        out.out = m.out;
+        out.row_bytes = m.row_bytes;
+        out.encoding = m.encoding;
+        out.source = m.source;
+        return out;
+    }
+
+    std::pair<Vec, Vec> gather_embeddings_and_ple(
+        std::span<const unsigned> tokens,
+        std::size_t position,
+        std::span<const ImageSpan> images,
+        Qwen4TokenHistoryState* hist_override = nullptr
+    ) {
+        const std::size_t rows = tokens.size();
+        Vec emb(rows * n_embd);
+        std::vector<std::uint8_t> is_image_tok(rows, 0);
+        for (std::size_t t = 0; t < rows; ++t) {
+            need(tokens[t] < n_vocab, "qwen4exp_token_range");
+            weights_.rows(
+                "token_embd.weight",
+                tokens[t],
+                std::span<float>(emb).subspan(t * n_embd, n_embd)
+            );
+        }
+        for (const auto& span : images) {
+            if (span.tokens == 0)
+                continue;
+            need(span.embeddings.size() == span.tokens * n_embd, "qwen4exp_image_span");
+            const std::size_t begin = std::max(position, span.offset);
+            const std::size_t end =
+                std::min(position + rows, span.offset + span.tokens);
+            for (std::size_t p = begin; p < end; ++p) {
+                const std::size_t t = p - position;
+                const std::size_t img_i = p - span.offset;
+                std::memcpy(
+                    emb.data() + t * n_embd,
+                    span.embeddings.data() + img_i * n_embd,
+                    n_embd * sizeof(float)
+                );
+                is_image_tok[t] = 1;
+            }
+        }
+
+        Vec ple_emb;
+        if (has_ple_table_) {
+            auto* tok_hist =
+                hist_override
+                    ? hist_override
+                    : &std::get<Qwen4TokenHistoryState>(state_.layers[n_main_layers]);
+            const auto row_indices =
+                qwen4exp_ple_row_indices(ple_spec_, tokens, is_image_tok, tok_hist);
+            ple_emb.resize(rows * ple_emb_dim);
+            weights_.gather_rows("per_layer_token_embd.weight", row_indices, ple_emb);
+            if (ple_scale_ != 1.0f) {
+                for (float& v : ple_emb)
+                    v *= ple_scale_;
+            }
+        }
+        return {std::move(emb), std::move(ple_emb)};
+    }
+
+    void sync_gpu_state_if_needed(std::size_t position) {
+        if (!gpu_ || !gpu_state_dirty_)
+            return;
+        const std::size_t valid = std::min(gpu_valid_tokens_, position);
+        gpu_->sync_from_host(state_, valid, weights_.cancel());
+        gpu_state_dirty_ = false;
+    }
+
+    void read_host_expert(
+        std::size_t il,
+        std::size_t expert,
+        int which,
+        std::span<std::byte> dst,
+        const std::atomic_bool& cancel
+    ) const {
+        need(il < n_main_layers && expert < n_experts, "qwen4exp_host_expert_range");
+        const auto& lp = layers_[il];
+        std::string name;
+        if (which == 0)
+            name = lp.merged_gate_up_exps ? blk(il, "ffn_gate_up_exps.weight")
+                                          : blk(il, "ffn_gate_exps.weight");
+        else if (which == 1)
+            name = blk(il, "ffn_up_exps.weight");
+        else
+            name = blk(il, "ffn_down_exps.weight");
+        weights_.read_host_slice_into(name, expert, dst, cancel);
+    }
+
+    bool run_host_moe_decode(
+        std::size_t il,
+        std::span<const unsigned> experts,
+        std::span<const float> exp_weights,
+        std::span<const float> x_in,
+        std::span<float> out,
+        const std::atomic_bool& cancel
+    ) const {
+        need(!cancel.load(), "gguf_text_cancelled");
+        if (il >= n_main_layers || experts.empty()
+            || experts.size() != exp_weights.size() || experts.size() > n_experts_used
+            || x_in.size() != n_embd || out.size() != n_embd) {
+            return false;
+        }
+        const auto& lp = layers_[il];
+        if (!lp.host_moe_supported)
+            return false;
+
+        const std::size_t count = experts.size();
+        constexpr std::size_t kMaxInBytes = n_embd * sizeof(float);
+        constexpr std::size_t kMaxDnInBytes = n_ff_exp * sizeof(float);
+
+        std::array<const std::byte*, n_experts_used> g_ptrs{};
+        std::array<const std::byte*, n_experts_used> u_ptrs{};
+        std::array<const std::byte*, n_experts_used> d_ptrs{};
+        std::array<std::shared_ptr<const GgufWeights::HostExpertSlab>, n_experts_used>
+            g_keep, u_keep, d_keep;
+
+        if (lp.merged_gate_up_exps) {
+            if (!weights_.try_get_flat_host_slices(
+                    lp.gate_up_host, experts, std::span(g_ptrs).first(count)
+                )) {
+                weights_.read_or_cache_host_slices(
+                    lp.gate_up_host, experts, std::span(g_keep).first(count), cancel
+                );
+                for (std::size_t j = 0; j < count; ++j)
+                    g_ptrs[j] = g_keep[j]->data();
+            }
+        } else {
+            if (!weights_.try_get_flat_host_slices(
+                    lp.gate_host, experts, std::span(g_ptrs).first(count)
+                )) {
+                weights_.read_or_cache_host_slices(
+                    lp.gate_host, experts, std::span(g_keep).first(count), cancel
+                );
+                for (std::size_t j = 0; j < count; ++j)
+                    g_ptrs[j] = g_keep[j]->data();
+            }
+            if (!weights_.try_get_flat_host_slices(
+                    lp.up_host, experts, std::span(u_ptrs).first(count)
+                )) {
+                weights_.read_or_cache_host_slices(
+                    lp.up_host, experts, std::span(u_keep).first(count), cancel
+                );
+                for (std::size_t j = 0; j < count; ++j)
+                    u_ptrs[j] = u_keep[j]->data();
+            }
+        }
+        if (!weights_.try_get_flat_host_slices(
+                lp.down_host, experts, std::span(d_ptrs).first(count)
+            )) {
+            weights_.read_or_cache_host_slices(
+                lp.down_host, experts, std::span(d_keep).first(count), cancel
+            );
+            for (std::size_t j = 0; j < count; ++j)
+                d_ptrs[j] = d_keep[j]->data();
+        }
+
+        alignas(64) std::array<std::byte, kMaxInBytes> q_gate_in{};
+        alignas(64) std::array<std::byte, kMaxInBytes> q_up_in{};
+        const std::uint32_t g_type =
+            lp.merged_gate_up_exps ? lp.gate_up_host.type : lp.gate_host.type;
+        const std::size_t g_rb =
+            lp.merged_gate_up_exps ? lp.gate_up_host.row_bytes : lp.gate_host.row_bytes;
+        CpuMatvec::quantize_input(g_type, x_in.data(), n_embd, q_gate_in.data());
+        const bool same_gu_type =
+            lp.merged_gate_up_exps || (lp.up_host.type == lp.gate_host.type);
+        if (!same_gu_type)
+            CpuMatvec::quantize_input(
+                lp.up_host.type, x_in.data(), n_embd, q_up_in.data()
+            );
+        const std::byte* u_in_ptr = same_gu_type ? q_gate_in.data() : q_up_in.data();
+
+        alignas(64) std::array<std::array<std::byte, kMaxDnInBytes>, n_experts_used>
+            dn_in;
+        std::array<std::array<float, n_ff_exp>, n_experts_used> acts;
+
+        // Barrier 1: Gate + Up + SiLU activation across experts in parallel.
+        weights_.parallel(count, [&](std::size_t j) {
+            float g_buf[n_ff_exp];
+            float u_buf[n_ff_exp];
+            if (lp.merged_gate_up_exps) {
+                CpuMatvec::dot_slice(
+                    g_type,
+                    n_embd,
+                    g_ptrs[j],
+                    g_rb,
+                    0,
+                    n_ff_exp,
+                    q_gate_in.data(),
+                    g_buf
+                );
+                CpuMatvec::dot_slice(
+                    g_type,
+                    n_embd,
+                    g_ptrs[j],
+                    g_rb,
+                    n_ff_exp,
+                    2 * n_ff_exp,
+                    q_gate_in.data(),
+                    u_buf
+                );
+            } else {
+                CpuMatvec::dot_slice(
+                    g_type,
+                    n_embd,
+                    g_ptrs[j],
+                    g_rb,
+                    0,
+                    n_ff_exp,
+                    q_gate_in.data(),
+                    g_buf
+                );
+                CpuMatvec::dot_slice(
+                    lp.up_host.type,
+                    n_embd,
+                    u_ptrs[j],
+                    lp.up_host.row_bytes,
+                    0,
+                    n_ff_exp,
+                    u_in_ptr,
+                    u_buf
+                );
+            }
+            for (std::size_t d = 0; d < n_ff_exp; ++d)
+                acts[j][d] = silu(g_buf[d]) * u_buf[d];
+            CpuMatvec::quantize_input(
+                lp.down_host.type, acts[j].data(), n_ff_exp, dn_in[j].data()
+            );
+        });
+
+        // Barrier 2: Down projection split across 64-col chunks for full multi-core
+        // saturation with zero atomic contention on `out`.
+        constexpr std::size_t kDownUnit = 64;
+        constexpr std::size_t kDownUnits = n_embd / kDownUnit;
+        weights_.parallel(kDownUnits, [&](std::size_t unit) {
+            const std::size_t first = unit * kDownUnit;
+            const std::size_t end = first + kDownUnit;
+            float accum[kDownUnit]{};
+            float tmp[kDownUnit];
+            for (std::size_t j = 0; j < count; ++j) {
+                CpuMatvec::dot_slice(
+                    lp.down_host.type,
+                    n_ff_exp,
+                    d_ptrs[j],
+                    lp.down_host.row_bytes,
+                    first,
+                    end,
+                    dn_in[j].data(),
+                    tmp
+                );
+                const float w = exp_weights[j];
+                for (std::size_t d = 0; d < kDownUnit; ++d)
+                    accum[d] += w * tmp[d];
+            }
+            std::memcpy(out.data() + first, accum, kDownUnit * sizeof(float));
+        });
+        return true;
+    }
+
+    Qwen4LayerDesc build_layer_desc(
+        std::size_t il,
+        const LayerParams& lp,
+        std::size_t& non_expert_bytes,
+        std::size_t* out_expert_triple_bytes
+    ) const {
+        Qwen4LayerDesc dst;
+        dst.recurrent = lp.recurrent;
+        dst.has_ple = lp.has_ple;
+        dst.merged_hc_attn = lp.merged_hc_attn;
+        dst.merged_hc_ffn = lp.merged_hc_ffn;
+        dst.merged_qkv_gate = lp.merged_qkv_gate;
+        dst.merged_beta_alpha = lp.merged_beta_alpha;
+        dst.merged_gate_up_exps = lp.merged_gate_up_exps;
+
+        dst.hc_attn_norm = lp.hc_attn_norm;
+        dst.hc_ffn_norm = lp.hc_ffn_norm;
+        dst.ffn_gate_inp_shexp = lp.ffn_gate_inp_shexp;
+        if (lp.recurrent) {
+            dst.ssm_conv1d = lp.ssm_conv1d;
+            dst.ssm_dt = lp.ssm_dt;
+            dst.ssm_a = lp.ssm_a;
+            dst.ssm_norm = lp.ssm_norm;
+        } else {
+            dst.attn_q_norm = lp.attn_q_norm;
+            dst.attn_k_norm = lp.attn_k_norm;
+            dst.idx_q_norm = lp.idx_q_norm;
+            dst.idx_k_norm = lp.idx_k_norm;
+        }
+        if (lp.has_ple) {
+            dst.ple_norm_key = lp.ple_norm_key;
+            dst.ple_norm_query = lp.ple_norm_query;
+            dst.ple_norm_conv = lp.ple_norm_conv;
+            dst.ple_conv1d = lp.ple_conv1d;
+        }
+
+        auto bind_dense = [&](const std::string& name) {
+            auto m = to_qwen4_matrix(weights_.describe_matrix(name));
+            non_expert_bytes += m.out * m.row_bytes;
+            return m;
+        };
+
+        if (lp.merged_hc_attn) {
+            dst.hc_attn_down_inject = bind_dense(blk(il, "hc_attn_down_inject.weight"));
+        } else {
+            dst.hc_attn_down = bind_dense(blk(il, "hc_attn_down.weight"));
+            dst.hc_attn_inject = bind_dense(blk(il, "hc_attn_inject.weight"));
+        }
+        dst.hc_attn_up = bind_dense(blk(il, "hc_attn_up.weight"));
+
+        if (lp.merged_hc_ffn) {
+            dst.hc_ffn_down_inject = bind_dense(blk(il, "hc_ffn_down_inject.weight"));
+        } else {
+            dst.hc_ffn_down = bind_dense(blk(il, "hc_ffn_down.weight"));
+            dst.hc_ffn_inject = bind_dense(blk(il, "hc_ffn_inject.weight"));
+        }
+        dst.hc_ffn_up = bind_dense(blk(il, "hc_ffn_up.weight"));
+
+        if (lp.recurrent) {
+            if (lp.merged_qkv_gate) {
+                dst.attn_qkv_gate = bind_dense(blk(il, "attn_qkv_gate.weight"));
+            } else {
+                dst.attn_qkv = bind_dense(blk(il, "attn_qkv.weight"));
+                dst.attn_gate = bind_dense(blk(il, "attn_gate.weight"));
+            }
+            if (lp.merged_beta_alpha) {
+                dst.ssm_beta_alpha = bind_dense(blk(il, "ssm_beta_alpha.weight"));
+            } else {
+                dst.ssm_beta = bind_dense(blk(il, "ssm_beta.weight"));
+                dst.ssm_alpha = bind_dense(blk(il, "ssm_alpha.weight"));
+            }
+            dst.ssm_out = bind_dense(blk(il, "ssm_out.weight"));
+        } else {
+            dst.attn_q = bind_dense(blk(il, "attn_q.weight"));
+            dst.attn_k = bind_dense(blk(il, "attn_k.weight"));
+            dst.attn_v = bind_dense(blk(il, "attn_v.weight"));
+            dst.attn_output = bind_dense(blk(il, "attn_output.weight"));
+            dst.idx_q_proj = bind_dense(blk(il, "indexer.q_proj.weight"));
+            dst.idx_k_proj = bind_dense(blk(il, "indexer.k_proj.weight"));
+        }
+
+        if (lp.has_ple) {
+            dst.ple_key = bind_dense(blk(il, "ple_key.weight"));
+            dst.ple_value = bind_dense(blk(il, "ple_value.weight"));
+        }
+
+        dst.ffn_gate_inp = bind_dense(blk(il, "ffn_gate_inp.weight"));
+        dst.ffn_gate_shexp = bind_dense(blk(il, "ffn_gate_shexp.weight"));
+        dst.ffn_up_shexp = bind_dense(blk(il, "ffn_up_shexp.weight"));
+        dst.ffn_down_shexp = bind_dense(blk(il, "ffn_down_shexp.weight"));
+
+        std::size_t triple = 0;
+        for (std::size_t e = 0; e < n_experts; ++e) {
+            std::size_t e_bytes = 0;
+            if (lp.merged_gate_up_exps) {
+                dst.ffn_gate_up_exps[e] = to_qwen4_matrix(
+                    weights_.describe_matrix(blk(il, "ffn_gate_up_exps.weight"), e)
+                );
+                e_bytes +=
+                    dst.ffn_gate_up_exps[e].out * dst.ffn_gate_up_exps[e].row_bytes;
+            } else {
+                dst.ffn_gate_exps[e] = to_qwen4_matrix(
+                    weights_.describe_matrix(blk(il, "ffn_gate_exps.weight"), e)
+                );
+                dst.ffn_up_exps[e] = to_qwen4_matrix(
+                    weights_.describe_matrix(blk(il, "ffn_up_exps.weight"), e)
+                );
+                e_bytes += dst.ffn_gate_exps[e].out * dst.ffn_gate_exps[e].row_bytes
+                           + dst.ffn_up_exps[e].out * dst.ffn_up_exps[e].row_bytes;
+            }
+            dst.ffn_down_exps[e] = to_qwen4_matrix(
+                weights_.describe_matrix(blk(il, "ffn_down_exps.weight"), e)
+            );
+            e_bytes += dst.ffn_down_exps[e].out * dst.ffn_down_exps[e].row_bytes;
+            if (e == 0)
+                triple = e_bytes;
+            if (!out_expert_triple_bytes)
+                non_expert_bytes += e_bytes;
+        }
+        if (out_expert_triple_bytes)
+            *out_expert_triple_bytes = triple;
+        return dst;
+    }
+
+    Qwen4GpuExecutor* ensure_gpu() {
+        if (gpu_)
+            return gpu_.get();
+        if (gpu_attempted_)
+            return nullptr;
+        gpu_attempted_ = true;
+        if (!weights_.gguf().has_tensor("output.weight"))
+            return nullptr;
+
+        Qwen4GpuModelDesc desc;
+        desc.context = context_;
+        desc.expert_weight_scale = expert_weight_scale_;
+        desc.has_ple_table = has_ple_table_;
+        desc.output_hc_norm = output_hc_norm_;
+
+        std::size_t non_expert_bytes = 0;
+        desc.output_hc_down =
+            to_qwen4_matrix(weights_.describe_matrix("output_hc_down.weight"));
+        desc.output_hc_up =
+            to_qwen4_matrix(weights_.describe_matrix("output_hc_up.weight"));
+        desc.output_weight = to_qwen4_matrix(weights_.describe_matrix("output.weight"));
+        non_expert_bytes += desc.output_hc_down.out * desc.output_hc_down.row_bytes
+                            + desc.output_hc_up.out * desc.output_hc_up.row_bytes
+                            + desc.output_weight.out * desc.output_weight.row_bytes;
+
+        desc.layers.resize(n_main_layers);
+        for (std::size_t il = 0; il < n_main_layers; ++il) {
+            desc.layers[il] = build_layer_desc(
+                il, layers_[il], non_expert_bytes, &desc.layer_expert_triple_bytes[il]
+            );
+        }
+
+        if (block_count_ > n_main_layers) {
+            const std::size_t mtp_il = n_main_layers;
+            desc.mtp.present = true;
+            desc.mtp.enorm = mtp_enorm_;
+            desc.mtp.hnorm = mtp_hnorm_;
+            desc.mtp.hc_head_norm = mtp_hc_head_norm_;
+            desc.mtp.eh_proj = to_qwen4_matrix(
+                weights_.describe_matrix(blk(mtp_il, "nextn.eh_proj.weight"))
+            );
+            desc.mtp.hc_head_down = to_qwen4_matrix(
+                weights_.describe_matrix(blk(mtp_il, "nextn.hc_head_down.weight"))
+            );
+            desc.mtp.hc_head_up = to_qwen4_matrix(
+                weights_.describe_matrix(blk(mtp_il, "nextn.hc_head_up.weight"))
+            );
+            non_expert_bytes +=
+                desc.mtp.eh_proj.out * desc.mtp.eh_proj.row_bytes
+                + desc.mtp.hc_head_down.out * desc.mtp.hc_head_down.row_bytes
+                + desc.mtp.hc_head_up.out * desc.mtp.hc_head_up.row_bytes;
+            // All of blk.40 (dense + MoE) is pinned in VRAM first alongside dense
+            // weights.
+            desc.mtp.layer =
+                build_layer_desc(mtp_il, mtp_layer_, non_expert_bytes, nullptr);
+        }
+
+        desc.non_expert_bytes = non_expert_bytes;
+        desc.host_read_expert = [this](
+                                    std::size_t il,
+                                    std::size_t expert,
+                                    int which,
+                                    std::span<std::byte> dst,
+                                    const std::atomic_bool& cancel
+                                ) {
+            read_host_expert(il, expert, which, dst, cancel);
+        };
+        desc.host_moe_decode = [this](
+                                   std::size_t il,
+                                   std::span<const unsigned> experts,
+                                   std::span<const float> exp_weights,
+                                   std::span<const float> x_in,
+                                   std::span<float> out,
+                                   const std::atomic_bool& cancel
+                               ) {
+            return run_host_moe_decode(il, experts, exp_weights, x_in, out, cancel);
+        };
+        desc.host_token_embedding = [this](unsigned token, std::span<float> out) {
+            need(token < n_vocab && out.size() == n_embd, "qwen4exp_token_range");
+            weights_.rows("token_embd.weight", token, out);
+        };
+
+        gpu_ = compute_.create_qwen4_gpu(std::move(desc), weights_.cancel());
+        if (gpu_ && gpu_->is_hybrid()) {
+            const Bytes pin_cap =
+                std::min<Bytes>(weights_.ram_budget() / 2, 8ULL << 30);
+            weights_.set_hybrid_pin_compute(&compute_, pin_cap);
+        } else {
+            weights_.set_hybrid_pin_compute(nullptr, 0);
+        }
+        return gpu_.get();
+    }
 
     void allocate_state() {
         state_.layers.clear();
@@ -1465,7 +2155,15 @@ private:
     Qwen4PleHashSpec ple_spec_;
     Vec output_hc_norm_;
     std::vector<LayerParams> layers_;
+    Vec mtp_enorm_;
+    Vec mtp_hnorm_;
+    Vec mtp_hc_head_norm_;
+    LayerParams mtp_layer_;
     ModelState state_;
+    std::unique_ptr<Qwen4GpuExecutor> gpu_;
+    bool gpu_attempted_ = false;
+    bool gpu_state_dirty_ = false;
+    std::size_t gpu_valid_tokens_ = 0;
 };
 }  // namespace
 
@@ -1727,12 +2425,24 @@ std::size_t qwen4exp_state_bytes(std::size_t context) {
 
 std::size_t qwen4exp_device_state_bytes(std::size_t context, bool include_mtp) {
     const std::size_t base = qwen4exp_state_bytes(context);
+    constexpr std::size_t n_recr = 30;
+    const std::size_t deltanet_bytes =
+        n_recr
+            * (ssm_conv_hist * ssm_conv_channels
+               + ssm_v_heads * ssm_state_size * ssm_state_size)
+            * sizeof(float)
+        + ple_conv_hist * hc_dim * sizeof(float);
     const std::size_t qsa_layer_bytes = (2 * context * n_embd_kv + context * idx_dim
                                          + (context / idx_compress_ratio) * idx_dim)
                                         * sizeof(std::uint16_t);
-    // Small F32 norm/SSM/conv parameters + activation scratch reserve on device.
+    // Small F32 norm/SSM/conv parameters + pointer tables + activation reserve on
+    // device.
     constexpr std::size_t resident_param_bytes = 32ULL * 1024 * 1024;
-    return base + (include_mtp ? qsa_layer_bytes : 0) + resident_param_bytes;
+    // When MTP is enabled, reserve blk.40 QSA mirror + 2 DeltaNet/PLE rollback
+    // snapshots.
+    const std::size_t mtp_extra =
+        include_mtp ? (qsa_layer_bytes + 2 * deltanet_bytes) : 0;
+    return base + mtp_extra + resident_param_bytes;
 }
 
 std::unique_ptr<Model> qwen4exp_model(

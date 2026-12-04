@@ -15,6 +15,7 @@
 #include "../src/models/text/gguf_model.hpp"
 #include "kadan/gguf_text.hpp"
 #include "kadan/inkling_gpu.hpp"
+#include "kadan/qwen4_gpu.hpp"
 
 namespace {
 using namespace kadan::text;
@@ -637,7 +638,10 @@ void qwen4_state_memory_and_compact() {
     check(qwen4exp_state_bytes(ctx) == expected_host, "qwen4_state_bytes");
     const std::size_t dev_with_mtp = qwen4exp_device_state_bytes(ctx, true);
     const std::size_t dev_no_mtp = qwen4exp_device_state_bytes(ctx, false);
-    check(dev_with_mtp == dev_no_mtp + expected_qsa_layer, "qwen4_device_state_mtp");
+    check(
+        dev_with_mtp == dev_no_mtp + expected_qsa_layer + 2ULL * expected_deltanet,
+        "qwen4_device_state_mtp"
+    );
     check(dev_no_mtp == expected_host + 32ULL * 1024 * 1024, "qwen4_device_state_base");
 
     // Verify compact_state + restore_compact_state round-trip for Qwen4 state variants.
@@ -726,6 +730,130 @@ void qwen4_state_memory_and_compact() {
         "qwen4_restore_history"
     );
 }
+
+void qwen4_hybrid_strata_planner() {
+    using G = kadan::Qwen4Geometry;
+
+    // 1. Empirical entropy order must be a complete permutation of 0..39 with
+    //    highest-entropy thrashers first and most-skewed layers last.
+    std::array<bool, G::n_main_layers> seen{};
+    for (std::size_t il : G::kLayerEntropyOrder) {
+        check(il < G::n_main_layers && !seen[il], "qwen4_entropy_order_permutation");
+        seen[il] = true;
+    }
+    check(
+        G::kLayerEntropyOrder[0] == 14 && G::kLayerEntropyOrder[1] == 0
+            && G::kLayerEntropyOrder[2] == 18 && G::kLayerEntropyOrder[3] == 39,
+        "qwen4_entropy_top_thrashers"
+    );
+    check(
+        G::kLayerEntropyOrder[39] == 19 && G::kLayerEntropyOrder[38] == 24
+            && G::kLayerEntropyOrder[37] == 6 && G::kLayerEntropyOrder[36] == 20,
+        "qwen4_entropy_most_skewed_last"
+    );
+
+    // Verify recurrent/QSA slot indexing across all 40 main layers.
+    std::size_t recr_count = 0;
+    std::size_t qsa_count = 0;
+    for (std::size_t il = 0; il < G::n_main_layers; ++il) {
+        if (G::is_recurrent_layer(il)) {
+            check(G::recurrent_slot(il) == recr_count++, "qwen4_recurrent_slot");
+        } else {
+            check(G::qsa_slot(il) == qsa_count++, "qwen4_qsa_slot");
+        }
+    }
+    check(
+        recr_count == G::n_recr_layers && qsa_count == G::n_qsa_layers,
+        "qwen4_layer_counts"
+    );
+
+    // 2. 48 GB+ GPU with UD-Q8_K_XL (~41.5 GiB backbone): 100% resident.
+    {
+        const std::size_t non_exp = 5200ULL << 20;  // ~5.2 GiB dense + output + blk.40
+        std::array<std::size_t, G::n_main_layers> triples{};
+        triples.fill(3500ULL * 1024);  // ~3.5 MiB/expert -> ~896 MiB/layer
+        const auto plan =
+            kadan::plan_qwen4_hybrid_experts(44ULL << 30, non_exp, triples);
+        check(plan.feasible && plan.full_resident, "qwen4_plan_48gb_full_resident");
+        check(
+            plan.full_resident_layers == G::n_main_layers && plan.hot_cached_layers == 0
+                && plan.total_resident_experts == G::n_main_layers * G::n_experts,
+            "qwen4_plan_48gb_counts"
+        );
+    }
+
+    // 3. 24 GB RTX 4090 with UD-Q4_K_XL (~19.5 GiB weight bank):
+    //    ~30 highest-entropy layers fully resident, ~10 most-skewed layers spilled
+    //    with GPU hot-cache slots prioritized on blk.19, 24, 6, 20.
+    {
+        const std::size_t non_exp = 4050ULL << 20;  // ~4.05 GiB dense + output + blk.40
+        std::array<std::size_t, G::n_main_layers> triples{};
+        triples.fill(2040ULL * 1024);  // ~510 MiB/layer (256 experts)
+        const std::size_t bank = 19500ULL << 20;
+        const auto plan = kadan::plan_qwen4_hybrid_experts(bank, non_exp, triples);
+        check(plan.feasible && !plan.full_resident, "qwen4_plan_24gb_hybrid");
+        check(
+            plan.full_resident_layers >= 28 && plan.full_resident_layers <= 31,
+            "qwen4_plan_24gb_resident_layers"
+        );
+        // Top thrashers must be 256/256 resident.
+        check(
+            plan.layer_resident_experts[14] == G::n_experts
+                && plan.layer_resident_experts[0] == G::n_experts
+                && plan.layer_resident_experts[18] == G::n_experts
+                && plan.layer_resident_experts[39] == G::n_experts,
+            "qwen4_plan_24gb_thrashers_pinned"
+        );
+        // Most skewed layer (blk.19) must spill first and get hot-cache slots if slack
+        // permits.
+        check(
+            plan.layer_resident_experts[19] < G::n_experts,
+            "qwen4_plan_24gb_skewed_spills_first"
+        );
+        check(
+            plan.non_expert_bytes + plan.resident_expert_bytes <= bank,
+            "qwen4_plan_24gb_within_budget"
+        );
+    }
+
+    // 4. 8 GB GPU with UD-IQ2_S (~6.5 GiB weight bank, ~3.4 GiB non-expert + MTP,
+    //    ~260 MiB/layer MoE): pins top ~11 thrashers and hot-caches skewed layers.
+    {
+        const std::size_t non_exp = 3400ULL << 20;
+        std::array<std::size_t, G::n_main_layers> triples{};
+        triples.fill(1040ULL * 1024);  // ~260 MiB/layer
+        const std::size_t bank = 6600ULL << 20;
+        const auto plan = kadan::plan_qwen4_hybrid_experts(bank, non_exp, triples);
+        check(plan.feasible && !plan.full_resident, "qwen4_plan_8gb_hybrid");
+        check(
+            plan.full_resident_layers >= 10 && plan.full_resident_layers <= 13,
+            "qwen4_plan_8gb_resident_layers"
+        );
+        check(
+            plan.layer_resident_experts[14] == G::n_experts
+                && plan.layer_resident_experts[0] == G::n_experts,
+            "qwen4_plan_8gb_top_thrashers"
+        );
+        check(
+            plan.layer_resident_experts[19] < G::n_experts,
+            "qwen4_plan_8gb_skewed_spills"
+        );
+        check(
+            plan.non_expert_bytes + plan.resident_expert_bytes <= bank,
+            "qwen4_plan_8gb_within_budget"
+        );
+    }
+
+    // 5. Infeasible VRAM budget (smaller than non-expert + headroom) fails cleanly.
+    {
+        const std::size_t non_exp = 4050ULL << 20;
+        std::array<std::size_t, G::n_main_layers> triples{};
+        triples.fill(2040ULL * 1024);
+        const auto plan =
+            kadan::plan_qwen4_hybrid_experts(3000ULL << 20, non_exp, triples);
+        check(!plan.feasible, "qwen4_plan_infeasible_tiny_vram");
+    }
+}
 }  // namespace
 
 int main() {
@@ -737,6 +865,7 @@ int main() {
         hybrid_host_cache_lru_and_variant_eviction();
         chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom();
         qwen4_state_memory_and_compact();
+        qwen4_hybrid_strata_planner();
         std::cout << "Same-instance text state round trips passed; no inference\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
