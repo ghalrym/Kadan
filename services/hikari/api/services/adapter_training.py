@@ -10,6 +10,7 @@ from api.pydantic_models.inference_task import (
     AdapterDomain,
     AdapterKind,
     TrainAdapterTask,
+    is_qwen4_model,
 )
 from api.services.inference import inference
 from api.services.inference_errors import InferenceFailure
@@ -198,6 +199,20 @@ def detect_hardware_suitability() -> HardwareSuitabilityResponse:
     base_vram = _DEFAULT_IQ4_BASE_VRAM
     models = getattr(inference.worker, "models", None)
     selected_id = getattr(models, "selected_model_id", None) if models else None
+    if is_qwen4_model(selected_id):
+        return HardwareSuitabilityResponse(
+            deep_dreaming_supported=False,
+            recommended_residual_ffn_dim=0,
+            recommended_cognitive_rank=0,
+            recommended_domain_rank=0,
+            recommended_max_seq_len=0,
+            estimated_training_vram_bytes=0,
+            detected_vram_bytes=vram_bytes,
+            plain_language_summary=(
+                "Overnight Deep Dreaming is currently available with Inkling 2 Mini. "
+                "Switch to Inkling 2 Mini in Settings to enable it."
+            ),
+        )
     if isinstance(selected_id, str) and "q8-0" in selected_id:
         base_vram = _DEFAULT_Q8_BASE_VRAM
 
@@ -260,6 +275,17 @@ class AdapterTrainingManager:
         return job
 
     async def start_job(self, body: TrainAdapterTask) -> AdapterTrainingJobStatus:
+        models = getattr(inference.worker, "models", None)
+        effective_model = (
+            body.model_id
+            or body.model
+            or (getattr(models, "selected_model_id", None) if models else None)
+        )
+        if is_qwen4_model(effective_model):
+            raise InferenceFailure(
+                "Overnight adapter training is only available with Inkling 2 Mini. Switch to Inkling 2 Mini in Settings to train adapters.",
+                422,
+            )
         active = self._active_job()
         if active is not None:
             raise InferenceFailure(

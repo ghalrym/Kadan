@@ -5,6 +5,89 @@ export type ClientOptions = {
 }
 
 /**
+ * AdapterTrainingJobList
+ */
+export type AdapterTrainingJobList = {
+  /**
+   * Jobs
+   */
+  jobs: Array<AdapterTrainingJobStatus>
+}
+
+/**
+ * AdapterTrainingJobStatus
+ */
+export type AdapterTrainingJobStatus = {
+  /**
+   * Adapter Id
+   */
+  adapter_id?: string
+  /**
+   * Adapter Kind
+   */
+  adapter_kind: 'lora' | 'residual_ffn' | 'bundle'
+  /**
+   * Domain
+   */
+  domain: 'cognitive' | 'chat' | 'harness'
+  /**
+   * Error
+   */
+  error?: string | null
+  /**
+   * Job Id
+   */
+  job_id: string
+  /**
+   * Max Steps
+   */
+  max_steps?: number
+  /**
+   * Mean Loss
+   */
+  mean_loss?: number | null
+  /**
+   * Staging Adapter Path
+   */
+  staging_adapter_path?: string
+  /**
+   * Staging Checkpoint Path
+   */
+  staging_checkpoint_path?: string
+  /**
+   * Started At
+   */
+  started_at: string
+  /**
+   * Status
+   */
+  status:
+    | 'queued'
+    | 'running'
+    | 'completed'
+    | 'paused'
+    | 'preempted'
+    | 'cancelled'
+    | 'failed'
+  /**
+   * Step
+   */
+  step?: number
+  /**
+   * Steps Completed In Slice
+   */
+  steps_completed_in_slice?: number
+  /**
+   * Updated At
+   */
+  updated_at: string
+  /**
+   * Vram Required Bytes
+   */
+  vram_required_bytes?: number | null
+}
+
+/**
  * AssistantMessage
  */
 export type AssistantMessage = {
@@ -351,6 +434,10 @@ export type CheckpointStatus = {
    */
   license_url: string | null
   /**
+   * Remaining Download Bytes
+   */
+  remaining_download_bytes?: number | null
+  /**
    * Repo Id
    */
   repo_id: string
@@ -488,11 +575,37 @@ export type CompletionOutputMessage = {
  */
 export type CompletionRequest = {
   /**
+   * Adapter Slot
+   *
+   * Optional GPU adapter slot mode ('off', 'active', 'candidate').
+   */
+  adapter_slot?: 'off' | 'active' | 'candidate' | null
+  /**
+   * Cognitive Adapter Id
+   */
+  cognitive_adapter_id?: string | null
+  /**
+   * Cognitive Adapter Path
+   */
+  cognitive_adapter_path?: string | null
+  /**
    * Conversation Id
    *
    * Client-owned opaque conversation ID; omitted IDs never retain prefix state.
    */
   conversation_id?: string | null
+  /**
+   * Domain Adapter Domain
+   */
+  domain_adapter_domain?: 'chat' | 'harness' | null
+  /**
+   * Domain Adapter Id
+   */
+  domain_adapter_id?: string | null
+  /**
+   * Domain Adapter Path
+   */
+  domain_adapter_path?: string | null
   /**
    * Dry Allowed Length
    *
@@ -547,6 +660,12 @@ export type CompletionRequest = {
     | 'inkling-2-mini-q8-0'
     | 'inkling-2-mini-abliterated-iq4-nl'
     | 'inkling-2-mini-abliterated-q8-0'
+    | 'qwen4-35b-q2-engram-q4'
+    | 'qwen4-35b-q2-engram-q8'
+    | 'qwen4-35b-q4-engram-q4'
+    | 'qwen4-35b-q4-engram-q8'
+    | 'qwen4-35b-q8-engram-q4'
+    | 'qwen4-35b-q8-engram-q8'
     | null
   /**
    * Presence Penalty
@@ -594,6 +713,12 @@ export type CompletionRequest = {
    */
   stream?: boolean
   /**
+   * Task Class
+   *
+   * Optional adapter routing class ('persona_chat', 'harness', 'web_search', 'judge_eval').
+   */
+  task_class?: 'persona_chat' | 'harness' | 'web_search' | 'judge_eval' | null
+  /**
    * Temperature
    *
    * Sampling temperature in [0, 2]; omitted or 0 uses greedy decoding.
@@ -615,6 +740,12 @@ export type CompletionRequest = {
    * Nucleus sampling cumulative probability cutoff in (0, 1].
    */
   top_p?: number | null
+  /**
+   * Web Search Mode
+   *
+   * When true, forces clean 'base' weights with all adapters bypassed.
+   */
+  web_search_mode?: boolean
   /**
    * Weight Variant
    *
@@ -692,6 +823,30 @@ export type DecisionPlaygroundResponse = {
  */
 export type DecisionRequest = {
   /**
+   * Adapter Slot
+   */
+  adapter_slot?: 'off' | 'active' | 'candidate' | null
+  /**
+   * Cognitive Adapter Id
+   */
+  cognitive_adapter_id?: string | null
+  /**
+   * Cognitive Adapter Path
+   */
+  cognitive_adapter_path?: string | null
+  /**
+   * Domain Adapter Domain
+   */
+  domain_adapter_domain?: 'chat' | 'harness' | null
+  /**
+   * Domain Adapter Id
+   */
+  domain_adapter_id?: string | null
+  /**
+   * Domain Adapter Path
+   */
+  domain_adapter_path?: string | null
+  /**
    * Questions
    */
   questions: Array<ChoiceQuestion | ScoreQuestion | NoulQuestion>
@@ -699,6 +854,14 @@ export type DecisionRequest = {
    * State
    */
   state: string
+  /**
+   * Task Class
+   */
+  task_class?: 'persona_chat' | 'harness' | 'web_search' | 'judge_eval' | null
+  /**
+   * Web Search Mode
+   */
+  web_search_mode?: boolean
   /**
    * Weight Variant
    *
@@ -765,6 +928,44 @@ export type HttpValidationError = {
    * Detail
    */
   detail?: Array<ValidationError>
+}
+
+/**
+ * HardwareSuitabilityResponse
+ */
+export type HardwareSuitabilityResponse = {
+  /**
+   * Deep Dreaming Supported
+   */
+  deep_dreaming_supported: boolean
+  /**
+   * Detected Vram Bytes
+   */
+  detected_vram_bytes?: number | null
+  /**
+   * Estimated Training Vram Bytes
+   */
+  estimated_training_vram_bytes: number
+  /**
+   * Plain Language Summary
+   */
+  plain_language_summary: string
+  /**
+   * Recommended Cognitive Rank
+   */
+  recommended_cognitive_rank: number
+  /**
+   * Recommended Domain Rank
+   */
+  recommended_domain_rank: number
+  /**
+   * Recommended Max Seq Len
+   */
+  recommended_max_seq_len: number
+  /**
+   * Recommended Residual Ffn Dim
+   */
+  recommended_residual_ffn_dim: 0 | 128 | 256
 }
 
 /**
@@ -1010,6 +1211,12 @@ export type ModelAssignments = {
     | 'inkling-2-mini-q8-0'
     | 'inkling-2-mini-abliterated-iq4-nl'
     | 'inkling-2-mini-abliterated-q8-0'
+    | 'qwen4-35b-q2-engram-q4'
+    | 'qwen4-35b-q2-engram-q8'
+    | 'qwen4-35b-q4-engram-q4'
+    | 'qwen4-35b-q4-engram-q8'
+    | 'qwen4-35b-q8-engram-q4'
+    | 'qwen4-35b-q8-engram-q8'
   /**
    * Image
    */
@@ -1022,6 +1229,12 @@ export type ModelAssignments = {
     | 'inkling-2-mini-q8-0'
     | 'inkling-2-mini-abliterated-iq4-nl'
     | 'inkling-2-mini-abliterated-q8-0'
+    | 'qwen4-35b-q2-engram-q4'
+    | 'qwen4-35b-q2-engram-q8'
+    | 'qwen4-35b-q4-engram-q4'
+    | 'qwen4-35b-q4-engram-q8'
+    | 'qwen4-35b-q8-engram-q4'
+    | 'qwen4-35b-q8-engram-q8'
   /**
    * Speech
    */
@@ -1245,6 +1458,12 @@ export type RequestRecord = {
     | 'inkling-2-mini-q8-0'
     | 'inkling-2-mini-abliterated-iq4-nl'
     | 'inkling-2-mini-abliterated-q8-0'
+    | 'qwen4-35b-q2-engram-q4'
+    | 'qwen4-35b-q2-engram-q8'
+    | 'qwen4-35b-q4-engram-q4'
+    | 'qwen4-35b-q4-engram-q8'
+    | 'qwen4-35b-q8-engram-q4'
+    | 'qwen4-35b-q8-engram-q8'
     | null
   /**
    * Output
@@ -1435,6 +1654,12 @@ export type SettingsRequest = {
     | 'inkling-2-mini-q8-0'
     | 'inkling-2-mini-abliterated-iq4-nl'
     | 'inkling-2-mini-abliterated-q8-0'
+    | 'qwen4-35b-q2-engram-q4'
+    | 'qwen4-35b-q2-engram-q8'
+    | 'qwen4-35b-q4-engram-q4'
+    | 'qwen4-35b-q4-engram-q8'
+    | 'qwen4-35b-q8-engram-q4'
+    | 'qwen4-35b-q8-engram-q8'
     | null
 }
 
@@ -1531,6 +1756,176 @@ export type SpeechUnavailable = {
    * Detail
    */
   detail: string
+}
+
+/**
+ * TrainAdapterExampleTask
+ */
+export type TrainAdapterExampleTask = {
+  /**
+   * Advantage Weight
+   */
+  advantage_weight?: number
+  /**
+   * Assistant Mask
+   */
+  assistant_mask?: Array<number> | null
+  /**
+   * Messages
+   */
+  messages?: Array<ChatMessageInput> | null
+  /**
+   * Tokens
+   */
+  tokens?: Array<number> | null
+}
+
+/**
+ * TrainAdapterTask
+ */
+export type TrainAdapterTask = {
+  /**
+   * Adapter Id
+   */
+  adapter_id?: string
+  /**
+   * Adapter Kind
+   */
+  adapter_kind?: 'lora' | 'residual_ffn' | 'bundle'
+  /**
+   * Domain
+   */
+  domain?: 'cognitive' | 'chat' | 'harness'
+  /**
+   * Examples
+   */
+  examples: Array<TrainAdapterExampleTask>
+  /**
+   * Feature
+   */
+  feature?: 'train_adapter'
+  /**
+   * Ffn Scale
+   */
+  ffn_scale?: number
+  /**
+   * Frozen Cognitive Adapter Path
+   */
+  frozen_cognitive_adapter_path?: string | null
+  /**
+   * Grad Accum Steps
+   */
+  grad_accum_steps?: number
+  /**
+   * Kl Beta
+   */
+  kl_beta?: number
+  /**
+   * Learning Rate
+   */
+  learning_rate?: number
+  /**
+   * Loop Grad Clip Norm
+   */
+  loop_grad_clip_norm?: number
+  /**
+   * Loop Residual Scale
+   */
+  loop_residual_scale?: number
+  /**
+   * Lora Alpha
+   */
+  lora_alpha?: number
+  /**
+   * Lora Rank
+   */
+  lora_rank?: number
+  /**
+   * Max Grad Norm
+   */
+  max_grad_norm?: number
+  /**
+   * Max Seq Len
+   */
+  max_seq_len?: number
+  /**
+   * Max Steps
+   */
+  max_steps?: number
+  /**
+   * Max Steps This Slice
+   */
+  max_steps_this_slice?: number
+  /**
+   * Min Learning Rate
+   */
+  min_learning_rate?: number
+  /**
+   * Model
+   */
+  model?:
+    | 'inkling-2-mini-iq4-nl'
+    | 'inkling-2-mini-q8-0'
+    | 'inkling-2-mini-abliterated-iq4-nl'
+    | 'inkling-2-mini-abliterated-q8-0'
+    | 'qwen4-35b-q2-engram-q4'
+    | 'qwen4-35b-q2-engram-q8'
+    | 'qwen4-35b-q4-engram-q4'
+    | 'qwen4-35b-q4-engram-q8'
+    | 'qwen4-35b-q8-engram-q4'
+    | 'qwen4-35b-q8-engram-q8'
+    | null
+  /**
+   * Model Id
+   */
+  model_id?:
+    | 'inkling-2-mini-iq4-nl'
+    | 'inkling-2-mini-q8-0'
+    | 'inkling-2-mini-abliterated-iq4-nl'
+    | 'inkling-2-mini-abliterated-q8-0'
+    | 'qwen4-35b-q2-engram-q4'
+    | 'qwen4-35b-q2-engram-q8'
+    | 'qwen4-35b-q4-engram-q4'
+    | 'qwen4-35b-q4-engram-q8'
+    | 'qwen4-35b-q8-engram-q4'
+    | 'qwen4-35b-q8-engram-q8'
+    | null
+  /**
+   * Priority
+   */
+  priority?: 'interactive' | 'background'
+  /**
+   * Residual Ffn Dim
+   */
+  residual_ffn_dim?: 0 | 128 | 256
+  /**
+   * Resume
+   */
+  resume?: boolean
+  /**
+   * Seed
+   */
+  seed?: number
+  /**
+   * Staging Adapter Path
+   */
+  staging_adapter_path?: string
+  /**
+   * Staging Checkpoint Path
+   */
+  staging_checkpoint_path?: string
+  /**
+   * Warmup Steps
+   */
+  warmup_steps?: number
+  /**
+   * Weight Decay
+   */
+  weight_decay?: number
+  /**
+   * Weight Variant
+   */
+  weight_variant?: 'base' | 'abliterated' | null
 }
 
 /**
@@ -1778,6 +2173,131 @@ export type UnloadSelectedModelResponses = {
 
 export type UnloadSelectedModelResponse =
   UnloadSelectedModelResponses[keyof UnloadSelectedModelResponses]
+
+export type GetAdapterHardwareSuitabilityData = {
+  body?: never
+  path?: never
+  query?: never
+  url: '/v1/adapters/suitability'
+}
+
+export type GetAdapterHardwareSuitabilityResponses = {
+  /**
+   * Successful Response
+   */
+  200: HardwareSuitabilityResponse
+}
+
+export type GetAdapterHardwareSuitabilityResponse =
+  GetAdapterHardwareSuitabilityResponses[keyof GetAdapterHardwareSuitabilityResponses]
+
+export type ListAdapterTrainingJobsData = {
+  body?: never
+  path?: never
+  query?: never
+  url: '/v1/adapters/train'
+}
+
+export type ListAdapterTrainingJobsResponses = {
+  /**
+   * Successful Response
+   */
+  200: AdapterTrainingJobList
+}
+
+export type ListAdapterTrainingJobsResponse =
+  ListAdapterTrainingJobsResponses[keyof ListAdapterTrainingJobsResponses]
+
+export type StartAdapterTrainingJobData = {
+  body: TrainAdapterTask
+  path?: never
+  query?: never
+  url: '/v1/adapters/train'
+}
+
+export type StartAdapterTrainingJobErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError
+}
+
+export type StartAdapterTrainingJobError =
+  StartAdapterTrainingJobErrors[keyof StartAdapterTrainingJobErrors]
+
+export type StartAdapterTrainingJobResponses = {
+  /**
+   * Successful Response
+   */
+  202: AdapterTrainingJobStatus
+}
+
+export type StartAdapterTrainingJobResponse =
+  StartAdapterTrainingJobResponses[keyof StartAdapterTrainingJobResponses]
+
+export type GetAdapterTrainingJobData = {
+  body?: never
+  path: {
+    /**
+     * Job Id
+     */
+    job_id: string
+  }
+  query?: never
+  url: '/v1/adapters/train/{job_id}'
+}
+
+export type GetAdapterTrainingJobErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError
+}
+
+export type GetAdapterTrainingJobError =
+  GetAdapterTrainingJobErrors[keyof GetAdapterTrainingJobErrors]
+
+export type GetAdapterTrainingJobResponses = {
+  /**
+   * Successful Response
+   */
+  200: AdapterTrainingJobStatus
+}
+
+export type GetAdapterTrainingJobResponse =
+  GetAdapterTrainingJobResponses[keyof GetAdapterTrainingJobResponses]
+
+export type CancelAdapterTrainingJobData = {
+  body?: never
+  path: {
+    /**
+     * Job Id
+     */
+    job_id: string
+  }
+  query?: never
+  url: '/v1/adapters/train/{job_id}/cancel'
+}
+
+export type CancelAdapterTrainingJobErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError
+}
+
+export type CancelAdapterTrainingJobError =
+  CancelAdapterTrainingJobErrors[keyof CancelAdapterTrainingJobErrors]
+
+export type CancelAdapterTrainingJobResponses = {
+  /**
+   * Successful Response
+   */
+  200: AdapterTrainingJobStatus
+}
+
+export type CancelAdapterTrainingJobResponse =
+  CancelAdapterTrainingJobResponses[keyof CancelAdapterTrainingJobResponses]
 
 export type ListSpeechData = {
   body?: never

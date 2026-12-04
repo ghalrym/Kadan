@@ -144,9 +144,12 @@ def requested_model(
             return value
     variant = getattr(request.input, "weight_variant", None)
     if variant is not None and request.feature in ("llm", "decisions", "train_adapter"):
-        return resolve_inkling_variant_model(
-            selected_llm_id or "inkling-2-mini-iq4-nl", variant
-        )
+        try:
+            return resolve_inkling_variant_model(
+                selected_llm_id or "inkling-2-mini-iq4-nl", variant
+            )
+        except ValueError as exc:
+            raise InferenceFailure(str(exc), 422) from exc
     return None
 
 

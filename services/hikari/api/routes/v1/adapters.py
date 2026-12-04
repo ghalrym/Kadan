@@ -52,7 +52,7 @@ async def start_adapter_training_job(
     try:
         return await adapter_training.start_job(body)
     except InferenceFailure as exc:
-        raise HTTPException(exc.status_code, exc.detail) from exc
+        raise HTTPException(exc.status_code, str(exc)) from exc
 
 
 @router.get(
@@ -65,7 +65,7 @@ def get_adapter_training_job(job_id: str) -> AdapterTrainingJobStatus:
     try:
         return adapter_training.get_job(job_id)
     except InferenceFailure as exc:
-        raise HTTPException(exc.status_code, exc.detail) from exc
+        raise HTTPException(exc.status_code, str(exc)) from exc
 
 
 @router.post(
@@ -78,4 +78,4 @@ async def cancel_adapter_training_job(job_id: str) -> AdapterTrainingJobStatus:
     try:
         return await adapter_training.cancel_job(job_id)
     except InferenceFailure as exc:
-        raise HTTPException(exc.status_code, exc.detail) from exc
+        raise HTTPException(exc.status_code, str(exc)) from exc

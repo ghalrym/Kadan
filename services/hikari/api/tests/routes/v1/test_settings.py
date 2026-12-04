@@ -97,10 +97,19 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             "inkling-2-mini-q8-0",
             "inkling-2-mini-abliterated-iq4-nl",
             "inkling-2-mini-abliterated-q8-0",
+            "qwen4-35b-q2-engram-q4",
+            "qwen4-35b-q2-engram-q8",
+            "qwen4-35b-q4-engram-q4",
+            "qwen4-35b-q4-engram-q8",
+            "qwen4-35b-q8-engram-q4",
+            "qwen4-35b-q8-engram-q8",
         ):
             status = snapshot()
             status.selected_model_id = model_id
             status.defaults.llm = model_id
+            status.defaults.decisions = model_id
+            status.models[0].id = model_id
+            status.models[0].remaining_download_bytes = 12
             with (
                 patch.object(settings.inference, "models_status", return_value=status),
                 patch.object(settings.inference, "submit", new=AsyncMock()) as submit,
@@ -114,3 +123,5 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                 operation="configure",
             )
             self.assertEqual(result.defaults.llm, model_id)
+            self.assertEqual(result.defaults.decisions, model_id)
+            self.assertEqual(result.models[0].remaining_download_bytes, 12)

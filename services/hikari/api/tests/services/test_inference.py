@@ -375,6 +375,107 @@ class ImageProgressTests(unittest.IsolatedAsyncioTestCase):
                 ImageRequest(prompt="test"), feature="image", job_id="a" * 32
             )
 
+    async def test_qwen4_active_clamps_reasoning_effort_and_gates_inkling_features(
+        self,
+    ):
+        from api.pydantic_models.model_store import ModelStoreStatus
+        from api.routes.v1.chat.completions import CompletionRequest
+        from api.routes.v1.decisions import DecisionRequest
+        from api.services.inference_errors import InferenceFailure
+
+        service = InferenceService()
+        service.worker.models = ModelStoreStatus.model_validate(
+            {
+                "selected_model_id": "qwen4-35b-q4-engram-q8",
+                "defaults": {
+                    "llm": "qwen4-35b-q4-engram-q8",
+                    "decisions": "qwen4-35b-q4-engram-q8",
+                },
+                "models": [
+                    {
+                        "id": "qwen4-35b-q4-engram-q8",
+                        "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+                        "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519",
+                        "license": "apache-2.0",
+                        "estimated_bytes": 47382415904,
+                        "kind": "llm",
+                        "display_name": "Qwen 4 35B (UD-Q4_K_XL, Engram Q8_0)",
+                        "license_url": None,
+                        "license_notice": None,
+                        "inference_available": True,
+                        "status": "not_downloaded",
+                        "downloaded_bytes": 0,
+                        "total_bytes": 0,
+                        "remaining_download_bytes": 21760487616,
+                        "error": None,
+                        "context_limit": 65536,
+                        "architecture_context_limit": 1048576,
+                    }
+                ],
+            }
+        )
+        # remaining_download_bytes is preserved from worker status
+        self.assertEqual(
+            service.models_status().models[0].remaining_download_bytes, 21760487616
+        )
+
+        # Active Qwen 4 clamps omitted-model chat reasoning_effort
+        submitted = []
+
+        async def fake_submit(request, **kwargs):
+            submitted.append(request)
+            job = InferenceJob(request, False)
+            job.result.set_result(
+                {
+                    "text": "ok",
+                    "model": "qwen4-35b-q4-engram-q8",
+                    "finish_reason": "stop",
+                }
+            )
+            return job
+
+        with patch.object(service.worker, "submit", side_effect=fake_submit):
+            for raw, expected in (
+                ("minimal", "low"),
+                ("medium", "high"),
+                ("max", "xhigh"),
+            ):
+                await service.submit(
+                    CompletionRequest(
+                        messages=[{"role": "user", "content": "hi"}],
+                        reasoning_effort=raw,
+                    ),
+                    feature="llm",
+                    operation="completion",
+                )
+                self.assertEqual(submitted[-1].input.reasoning_effort, expected)
+
+            # Weight variant and active adapters are rejected with 422 while Qwen 4 is active
+            with self.assertRaises(InferenceFailure) as caught_var:
+                await service.submit(
+                    CompletionRequest(
+                        messages=[{"role": "user", "content": "hi"}],
+                        weight_variant="abliterated",
+                    ),
+                    feature="llm",
+                    operation="completion",
+                )
+            self.assertEqual(caught_var.exception.status_code, 422)
+
+            with self.assertRaises(InferenceFailure) as caught_adp:
+                await service.submit(
+                    DecisionRequest(
+                        state="Check",
+                        questions=[
+                            {"key": "q", "instructions": "Pick", "type": "Noul"}
+                        ],
+                        adapter_slot="active",
+                        cognitive_adapter_id="cog-1",
+                    ),
+                    feature="decisions",
+                )
+            self.assertEqual(caught_adp.exception.status_code, 422)
+
 
 class UnloadTests(unittest.IsolatedAsyncioTestCase):
     def chat_job(self, service):

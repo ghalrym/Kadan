@@ -3,7 +3,14 @@ import unittest
 from pydantic import ValidationError
 
 from api.pydantic_models.inference_task import (
+    QWEN4_LLM_MODELS,
     InferenceTask,
+    is_inkling_model,
+    is_qwen4_model,
+    llm_model_family,
+    llm_supports_abliterated,
+    llm_supports_adapters,
+    normalize_reasoning_effort,
     resolve_inkling_variant_model,
     same_inkling_precision_family,
 )
@@ -129,3 +136,90 @@ class InferenceTaskTests(unittest.TestCase):
                 "inkling-2-mini-iq4-nl", "inkling-2-mini-q8-0"
             )
         )
+
+    def test_qwen4_models_capabilities_effort_clamping_and_gating(self):
+        expected = {
+            "qwen4-35b-q2-engram-q4",
+            "qwen4-35b-q2-engram-q8",
+            "qwen4-35b-q4-engram-q4",
+            "qwen4-35b-q4-engram-q8",
+            "qwen4-35b-q8-engram-q4",
+            "qwen4-35b-q8-engram-q8",
+        }
+        self.assertEqual(QWEN4_LLM_MODELS, expected)
+        for model_id in expected:
+            self.assertTrue(is_qwen4_model(model_id))
+            self.assertFalse(is_inkling_model(model_id))
+            self.assertEqual(llm_model_family(model_id), "qwen4-35b")
+            self.assertFalse(llm_supports_adapters(model_id))
+            self.assertFalse(llm_supports_abliterated(model_id))
+            with self.assertRaises(ValueError):
+                resolve_inkling_variant_model(model_id, "abliterated")
+            selection = InferenceTask(
+                operation="configure",
+                input={"feature": "llm_selection", "model_id": model_id},
+            )
+            self.assertEqual(selection.input.model_id, model_id)
+
+        self.assertEqual(llm_model_family("inkling-2-mini-iq4-nl"), "inkling-2-mini")
+        self.assertTrue(llm_supports_adapters("inkling-2-mini-iq4-nl"))
+        self.assertTrue(llm_supports_abliterated("inkling-2-mini-iq4-nl"))
+
+        # Reasoning effort clamping for Qwen 4 vs unchanged for Inkling
+        for raw, clamped in (
+            ("none", "none"),
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ):
+            self.assertEqual(
+                normalize_reasoning_effort(raw, "qwen4-35b-q4-engram-q8"), clamped
+            )
+            self.assertEqual(
+                normalize_reasoning_effort(raw, "inkling-2-mini-iq4-nl"), raw
+            )
+            chat = InferenceTask(
+                operation="completion",
+                input={
+                    "feature": "llm",
+                    "model": "qwen4-35b-q4-engram-q8",
+                    "messages": [{"role": "user", "text": "Hello"}],
+                    "reasoning_effort": raw,
+                },
+            )
+            self.assertEqual(chat.input.reasoning_effort, clamped)
+
+        # Inkling-only features rejected on explicit Qwen 4 tasks
+        with self.assertRaises(ValidationError):
+            InferenceTask(
+                operation="completion",
+                input={
+                    "feature": "llm",
+                    "model": "qwen4-35b-q4-engram-q8",
+                    "messages": [{"role": "user", "text": "Hello"}],
+                    "weight_variant": "abliterated",
+                },
+            )
+        with self.assertRaises(ValidationError):
+            InferenceTask(
+                operation="completion",
+                input={
+                    "feature": "llm",
+                    "model": "qwen4-35b-q4-engram-q8",
+                    "messages": [{"role": "user", "text": "Hello"}],
+                    "adapter_slot": "active",
+                    "cognitive_adapter_id": "cog-1",
+                },
+            )
+        with self.assertRaises(ValidationError):
+            InferenceTask(
+                operation="generate",
+                input={
+                    "feature": "train_adapter",
+                    "model": "qwen4-35b-q4-engram-q8",
+                    "examples": [{"tokens": [1, 2], "assistant_mask": [0, 1]}],
+                },
+            )

@@ -111,6 +111,30 @@ class ConnectedModelOwnersTests(unittest.TestCase):
             },
         )
 
+    def test_llm_worker_qwen4_selection_propagates_without_inkling_companions(self):
+        qwen4_catalog = CATALOG + (
+            ("qwen4-35b-q4-engram-q4", "llm"),
+            ("qwen4-35b-q4-engram-q8", "llm"),
+        )
+        hub = WorkerHub()
+        hub.workers = {
+            "llm": connected_worker(
+                "llm",
+                catalog=qwen4_catalog,
+                selected_model_id="qwen4-35b-q4-engram-q8",
+            ),
+            "image": connected_worker("image", catalog=qwen4_catalog),
+        }
+        hub.primary = "image"
+        hub._refresh_models()
+        self.assertEqual(hub.models.selected_model_id, "qwen4-35b-q4-engram-q8")
+        self.assertEqual(hub.models.defaults.llm, "qwen4-35b-q4-engram-q8")
+        self.assertEqual(hub.models.defaults.decisions, "qwen4-35b-q4-engram-q8")
+        self.assertEqual(
+            {model.id for model in hub.models.models},
+            {"qwen4-35b-q4-engram-q8", "flux.2-klein-4b"},
+        )
+
     def test_snapshot_rows_are_deep_copied_and_duplicate_owners_are_deduplicated(self):
         first = connected_worker(
             "speech", catalog=(("qwen3-asr-1.7b", "transcription"),)

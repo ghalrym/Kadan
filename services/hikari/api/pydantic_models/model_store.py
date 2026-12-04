@@ -22,6 +22,7 @@ class CheckpointStatus(BaseModel):
     status: DownloadStatus
     downloaded_bytes: int
     total_bytes: int
+    remaining_download_bytes: int | None = None
     error: str | None
     id: str
     repo_id: str

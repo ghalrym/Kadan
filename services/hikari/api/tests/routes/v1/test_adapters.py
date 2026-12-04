@@ -140,6 +140,32 @@ class AdapterSuitabilityAndRoutingTests(unittest.TestCase):
             assert data["deep_dreaming_supported"] is True
             assert data["recommended_residual_ffn_dim"] == 256
 
+    def test_qwen4_active_disables_suitability_and_rejects_training(self):
+        fake_worker = SimpleNamespace(
+            memory=SimpleNamespace(capacity=[64 * GIB, 24 * GIB]),
+            machines={},
+            models=SimpleNamespace(selected_model_id="qwen4-35b-q4-engram-q8"),
+        )
+        with patch("api.services.adapter_training.inference.worker", fake_worker):
+            client = TestClient(app)
+            suit = client.get("/v1/adapters/suitability")
+            assert suit.status_code == 200
+            data = suit.json()
+            assert data["deep_dreaming_supported"] is False
+            assert "Inkling 2 Mini" in data["plain_language_summary"]
+
+            resp = client.post(
+                "/v1/adapters/train",
+                json={
+                    "domain": "cognitive",
+                    "adapter_kind": "lora",
+                    "adapter_id": "cog-1",
+                    "examples": [{"tokens": [1, 2, 3], "assistant_mask": [0, 1, 1]}],
+                },
+            )
+            assert resp.status_code == 422
+            assert "Inkling 2 Mini" in resp.json()["detail"]
+
 
 class AdapterTrainingJobLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):

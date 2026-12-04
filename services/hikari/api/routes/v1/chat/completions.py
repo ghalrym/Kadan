@@ -18,7 +18,9 @@ from api.pydantic_models.inference_task import (
     ReasoningEffort,
     WeightVariant,
     inkling_model_variant,
+    normalize_reasoning_effort,
     validate_and_normalize_adapter_routing,
+    validate_qwen4_gating,
 )
 from api.services.inference import inference
 from api.services.inference_errors import InferenceFailure
@@ -179,6 +181,18 @@ class CompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_weight_variant(self):
+        validate_qwen4_gating(
+            self.model,
+            weight_variant=self.weight_variant,
+            adapter_slot=self.adapter_slot,
+            cognitive_adapter_id=self.cognitive_adapter_id,
+            cognitive_adapter_path=self.cognitive_adapter_path,
+            domain_adapter_id=self.domain_adapter_id,
+            domain_adapter_path=self.domain_adapter_path,
+            domain_adapter_domain=self.domain_adapter_domain,
+            web_search_mode=self.web_search_mode,
+            task_class=self.task_class,
+        )
         if (
             self.weight_variant is not None
             and self.model is not None
@@ -199,6 +213,10 @@ class CompletionRequest(BaseModel):
             self.domain_adapter_id = None
             self.domain_adapter_path = None
             self.domain_adapter_domain = None
+        if self.model is not None and self.reasoning_effort is not None:
+            self.reasoning_effort = normalize_reasoning_effort(
+                self.reasoning_effort, self.model
+            )
         return self
 
 

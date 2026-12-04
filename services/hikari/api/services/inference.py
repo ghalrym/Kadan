@@ -15,7 +15,10 @@ from api.pydantic_models.inference import (
 from api.pydantic_models.inference_task import (
     DownloadTask,
     InferenceTask,
+    is_qwen4_model,
+    normalize_reasoning_effort,
     same_inkling_precision_family,
+    validate_qwen4_gating,
 )
 from api.pydantic_models.model_store import (
     DownloadObservation,
@@ -212,6 +215,11 @@ class InferenceService:
             raise InferenceFailure("Worker model status is unavailable.", 503)
         snapshot = self.worker.models.model_copy(deep=True)
         for model in snapshot.models:
+            if (
+                model.status == "complete"
+                and model.remaining_download_bytes is not None
+            ):
+                model.remaining_download_bytes = 0
             observation = self.downloads.get(model.id)
             if observation is not None and model.status != "complete":
                 for field in DownloadObservation.model_fields:
@@ -365,6 +373,14 @@ class InferenceService:
             elif event.state in ("failed", "cancelled"):
                 self.state, self.error = "error", event.error or "Cancelled"
 
+    def _effective_llm_model(self, body: BaseModel) -> str | None:
+        for field in ("model_id", "model"):
+            value = getattr(body, field, None)
+            if isinstance(value, str):
+                return value
+        models = getattr(self.worker, "models", None)
+        return getattr(models, "selected_model_id", None) if models else None
+
     async def _submit(
         self,
         body: BaseModel,
@@ -373,13 +389,45 @@ class InferenceService:
         streaming: bool = False,
         job_id: str | None = None,
     ):
+        payload = {
+            "feature": feature,
+            **body.model_dump(mode="json", exclude_unset=True),
+        }
+        if feature in ("llm", "decisions", "train_adapter"):
+            effective_model = self._effective_llm_model(body)
+            if is_qwen4_model(effective_model):
+                if feature == "train_adapter":
+                    raise InferenceFailure(
+                        "Overnight adapter training is only available with Inkling 2 Mini. Switch to Inkling 2 Mini in Settings to train adapters.",
+                        422,
+                    )
+                try:
+                    validate_qwen4_gating(
+                        effective_model,
+                        weight_variant=payload.get("weight_variant"),
+                        adapter_slot=payload.get("adapter_slot"),
+                        cognitive_adapter_id=payload.get("cognitive_adapter_id"),
+                        cognitive_adapter_path=payload.get("cognitive_adapter_path"),
+                        domain_adapter_id=payload.get("domain_adapter_id"),
+                        domain_adapter_path=payload.get("domain_adapter_path"),
+                        domain_adapter_domain=payload.get("domain_adapter_domain"),
+                        web_search_mode=bool(payload.get("web_search_mode", False)),
+                        task_class=payload.get("task_class"),
+                    )
+                except ValueError as exc:
+                    raise InferenceFailure(str(exc), 422) from exc
+                if (
+                    feature == "llm"
+                    and "reasoning_effort" in payload
+                    and payload["reasoning_effort"] is not None
+                ):
+                    payload["reasoning_effort"] = normalize_reasoning_effort(
+                        payload["reasoning_effort"], effective_model
+                    )
         request = InferenceTask(
             **({"id": job_id} if job_id is not None else {}),
             operation=operation,
-            input={
-                "feature": feature,
-                **body.model_dump(mode="json", exclude_unset=True),
-            },
+            input=payload,
         )
         job = await self.worker.submit(request, streaming=streaming)
         task = asyncio.create_task(self._complete(job))

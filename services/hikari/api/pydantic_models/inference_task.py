@@ -21,7 +21,14 @@ LlmModel = Literal[
     "inkling-2-mini-q8-0",
     "inkling-2-mini-abliterated-iq4-nl",
     "inkling-2-mini-abliterated-q8-0",
+    "qwen4-35b-q2-engram-q4",
+    "qwen4-35b-q2-engram-q8",
+    "qwen4-35b-q4-engram-q4",
+    "qwen4-35b-q4-engram-q8",
+    "qwen4-35b-q8-engram-q4",
+    "qwen4-35b-q8-engram-q8",
 ]
+LlmFamily = Literal["inkling-2-mini", "qwen4-35b"]
 WeightVariant = Literal["base", "abliterated"]
 AdapterTaskClass = Literal["persona_chat", "harness", "web_search", "judge_eval"]
 AdapterSlotMode = Literal["off", "active", "candidate"]
@@ -29,6 +36,126 @@ AdapterDomain = Literal["cognitive", "chat", "harness"]
 PersonalAdapterDomain = Literal["chat", "harness"]
 AdapterKind = Literal["lora", "residual_ffn", "bundle"]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+INKLING_LLM_MODELS: frozenset[str] = frozenset(
+    {
+        "inkling-2-mini-iq4-nl",
+        "inkling-2-mini-q8-0",
+        "inkling-2-mini-abliterated-iq4-nl",
+        "inkling-2-mini-abliterated-q8-0",
+    }
+)
+QWEN4_LLM_MODELS: frozenset[str] = frozenset(
+    {
+        "qwen4-35b-q2-engram-q4",
+        "qwen4-35b-q2-engram-q8",
+        "qwen4-35b-q4-engram-q4",
+        "qwen4-35b-q4-engram-q8",
+        "qwen4-35b-q8-engram-q4",
+        "qwen4-35b-q8-engram-q8",
+    }
+)
+
+_QWEN4_REASONING_EFFORT_MAP: dict[ReasoningEffort, ReasoningEffort] = {
+    "none": "none",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+
+
+def is_inkling_model(model_id: str | None) -> bool:
+    return isinstance(model_id, str) and model_id in INKLING_LLM_MODELS
+
+
+def is_qwen4_model(model_id: str | None) -> bool:
+    return isinstance(model_id, str) and model_id in QWEN4_LLM_MODELS
+
+
+def llm_model_family(model_id: str | None) -> LlmFamily | None:
+    if is_inkling_model(model_id):
+        return "inkling-2-mini"
+    if is_qwen4_model(model_id):
+        return "qwen4-35b"
+    return None
+
+
+def llm_supports_adapters(model_id: str | None) -> bool:
+    return is_inkling_model(model_id)
+
+
+def llm_supports_abliterated(model_id: str | None) -> bool:
+    return is_inkling_model(model_id)
+
+
+def normalize_reasoning_effort(
+    effort: ReasoningEffort | None, model_id: str | None
+) -> ReasoningEffort | None:
+    """Clamp reasoning effort to Qwen 4's native ladder when a Qwen 4 model is active."""
+    if effort is None or not is_qwen4_model(model_id):
+        return effort
+    return _QWEN4_REASONING_EFFORT_MAP[effort]
+
+
+def has_active_adapter_request(
+    *,
+    adapter_slot: AdapterSlotMode | None = None,
+    cognitive_adapter_id: str | None = None,
+    cognitive_adapter_path: str | None = None,
+    domain_adapter_id: str | None = None,
+    domain_adapter_path: str | None = None,
+    domain_adapter_domain: PersonalAdapterDomain | None = None,
+) -> bool:
+    if adapter_slot == "off":
+        return False
+    return bool(
+        adapter_slot in ("active", "candidate")
+        or cognitive_adapter_id
+        or cognitive_adapter_path
+        or domain_adapter_id
+        or domain_adapter_path
+        or domain_adapter_domain
+    )
+
+
+def validate_qwen4_gating(
+    model_id: str | None,
+    *,
+    weight_variant: WeightVariant | None = None,
+    adapter_slot: AdapterSlotMode | None = None,
+    cognitive_adapter_id: str | None = None,
+    cognitive_adapter_path: str | None = None,
+    domain_adapter_id: str | None = None,
+    domain_adapter_path: str | None = None,
+    domain_adapter_domain: PersonalAdapterDomain | None = None,
+    web_search_mode: bool = False,
+    task_class: AdapterTaskClass | None = None,
+) -> None:
+    """Reject Inkling-only features cleanly when Qwen 4 35B is selected or requested."""
+    if not is_qwen4_model(model_id):
+        return
+    if weight_variant is not None:
+        raise ValueError(
+            "Unfiltered weight variants are only available with Inkling 2 Mini and are not supported by Qwen 4 35B."
+        )
+    if (
+        not web_search_mode
+        and task_class != "web_search"
+        and has_active_adapter_request(
+            adapter_slot=adapter_slot,
+            cognitive_adapter_id=cognitive_adapter_id,
+            cognitive_adapter_path=cognitive_adapter_path,
+            domain_adapter_id=domain_adapter_id,
+            domain_adapter_path=domain_adapter_path,
+            domain_adapter_domain=domain_adapter_domain,
+        )
+    ):
+        raise ValueError(
+            "Personal adapters are only available with Inkling 2 Mini and cannot be used while Qwen 4 35B is active."
+        )
 
 
 def validate_and_normalize_adapter_routing(
@@ -94,6 +221,10 @@ def inkling_model_quant(model_id: str | None) -> Literal["iq4-nl", "q8-0"] | Non
 def resolve_inkling_variant_model(
     selected_model_id: str, variant: WeightVariant
 ) -> LlmModel:
+    if is_qwen4_model(selected_model_id):
+        raise ValueError(
+            "Unfiltered weight variants are only available with Inkling 2 Mini and are not supported by Qwen 4 35B."
+        )
     q8 = inkling_model_quant(selected_model_id) == "q8-0"
     if variant == "abliterated":
         return (
@@ -174,6 +305,18 @@ class ChatTask(TaskInput):
     @model_validator(mode="after")
     def validate_weight_variant(self):
         explicit_model = self.model_id or self.model
+        validate_qwen4_gating(
+            explicit_model,
+            weight_variant=self.weight_variant,
+            adapter_slot=self.adapter_slot,
+            cognitive_adapter_id=self.cognitive_adapter_id,
+            cognitive_adapter_path=self.cognitive_adapter_path,
+            domain_adapter_id=self.domain_adapter_id,
+            domain_adapter_path=self.domain_adapter_path,
+            domain_adapter_domain=self.domain_adapter_domain,
+            web_search_mode=self.web_search_mode,
+            task_class=self.task_class,
+        )
         if (
             self.weight_variant is not None
             and explicit_model is not None
@@ -194,6 +337,10 @@ class ChatTask(TaskInput):
             self.domain_adapter_id = None
             self.domain_adapter_path = None
             self.domain_adapter_domain = None
+        if explicit_model is not None and self.reasoning_effort is not None:
+            self.reasoning_effort = normalize_reasoning_effort(
+                self.reasoning_effort, explicit_model
+            )
         return self
 
 
@@ -321,6 +468,11 @@ class TrainAdapterTask(TaskInput):
 
     @model_validator(mode="after")
     def validate_training_rules(self):
+        explicit_model = self.model_id or self.model
+        if is_qwen4_model(explicit_model):
+            raise ValueError(
+                "Overnight adapter training is only available with Inkling 2 Mini and is not supported by Qwen 4 35B."
+            )
         if self.domain == "cognitive":
             if self.adapter_kind != "lora" or self.residual_ffn_dim != 0:
                 raise ValueError("Cognitive training uses dense LoRA only")
