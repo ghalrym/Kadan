@@ -1002,16 +1002,16 @@ export default function App() {
           onOpenNetworkAgent={(machineId) => {
             selectNetworkMachine(machineId);
             const matched = visibleNetworkAgents.find((a) => a.machine_id === machineId);
-            const isOwnLocal =
-              Boolean(serverConnection.machineId && machineId === serverConnection.machineId) ||
-              (!serverConnection.machineId && matched?.role === "host");
-            if (isOwnLocal) {
+            const isOfflineRemote = Boolean(
+              matched && !matched.online && machineId !== serverConnection.machineId,
+            );
+            if (isOfflineRemote) {
+              setError("");
+              show({ name: "network-chat", machineId });
+            } else {
               show({ name: "chat" });
               void refreshAgent();
               void refreshStatus();
-            } else {
-              setError("");
-              show({ name: "network-chat", machineId });
             }
           }}
         />
@@ -1082,26 +1082,24 @@ export default function App() {
             if (!targetAgent) {
               return <Loading fill>Loading agent…</Loading>;
             }
+            if (targetAgent.online) {
+              return (
+                <NetworkAgentChat
+                  key={targetAgent.machine_id}
+                  agent={targetAgent}
+                  onOpenLiveChat={() => {
+                    selectNetworkMachine(targetAgent.machine_id);
+                    show({ name: "chat" });
+                    void refreshAgent();
+                    void refreshStatus();
+                  }}
+                />
+              );
+            }
             return (
               <NetworkAgentChat
                 key={targetAgent.machine_id}
                 agent={targetAgent}
-                onOpenSpace={() => {
-                  selectNetworkMachine(targetAgent.machine_id);
-                  show({ name: "space" });
-                }}
-                onOpenPlugins={() => {
-                  selectNetworkMachine(targetAgent.machine_id);
-                  show({ name: "plugins" });
-                }}
-                onOpenModels={() => {
-                  selectNetworkMachine(targetAgent.machine_id);
-                  openSettings("ai-models");
-                }}
-                onOpenAgentSettings={() => {
-                  selectNetworkMachine(targetAgent.machine_id);
-                  openSettings("your-agent");
-                }}
               />
             );
           })()
@@ -1311,7 +1309,7 @@ export default function App() {
           </>
         ) : chain && resourceOwner === key && chain.id === selectedId ? (
           <Chat
-            key={`${key}:${chain.id}`}
+            key={selectedMachineId ? `${selectedMachineId}:${key}:${chain.id}` : `${key}:${chain.id}`}
             agentKey={key}
             agentName={agent?.name || key}
             chain={chain}

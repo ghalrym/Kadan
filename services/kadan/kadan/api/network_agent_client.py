@@ -132,10 +132,9 @@ class NetworkAgentClient:
         return NetworkAgentPetRecord.model_validate(data)
 
     async def get_pet_sprite(self, machine_id: UUID) -> bytes:
-        response = await self.services.request(
+        return await self.services.bytes_request(
             "Tsuchi", "GET", f"/api/network-agents/{machine_id}/pet/sprite.png"
         )
-        return response.content
 
     async def get_chat_snapshot(
         self, machine_id: UUID, *, after_seq: int = 0, limit: int = 200

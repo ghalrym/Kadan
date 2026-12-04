@@ -211,3 +211,89 @@ async def test_network_agent_bridge_arrival_order_group_chat_and_relay(tmp_path)
 
         await server_tsuchi_client.aclose()
         await laptop_tsuchi_client.aclose()
+
+
+@pytest.mark.anyio
+async def test_network_bridge_uploads_custom_pet_atlas_sprite(tmp_path):
+    """Ensure a ready PetJob with manifest.atlas_asset_id uploads real PNG bytes via bytes_request."""
+    from fastapi import FastAPI
+
+    tsuchi = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "host"))
+    async with tsuchi.router.lifespan_context(tsuchi):
+        tsuchi_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=tsuchi),
+            base_url="http://tsuchi-host.test",
+        )
+        host_id = uuid4()
+        settings = Settings(
+            tsuchi_url="http://tsuchi-host.test",
+            hikari_url="http://hikari-host.test",
+            machine_id=str(host_id),
+            machine_role="host",
+            computer_name="Home Server",
+        )
+        kadan_app = create_kadan_app(settings)
+        services = LocalServices(tsuchi_client, settings)
+        kadan_app.state.services = services
+        root = FastAPI()
+        root.mount("/kadan", kadan_app)
+
+        await services.list_agents()
+        # Minimal valid 1x1 PNG
+        import base64
+
+        png_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        upload = await tsuchi_client.post(
+            "/api/agents/kadan/assets",
+            files={"file": ("atlas.png", png_bytes, "image/png")},
+        )
+        assert upload.status_code == 201
+        atlas_asset_id = upload.json()["id"]
+
+        from tsuchi.models import PET_ANIMATIONS
+
+        imported = await tsuchi_client.post(
+            "/api/agents/kadan/pets/imports",
+            json={
+                "id": str(uuid4()),
+                "prompt": "Mi\nCustom sprite",
+                "manifest": {
+                    "atlas_asset_id": atlas_asset_id,
+                    "animations": [
+                        {"name": anim, "row": row, "durations": [120]}
+                        for row, anim in enumerate(PET_ANIMATIONS)
+                    ],
+                },
+            },
+        )
+        assert imported.status_code == 201, imported.text
+        pet_id = imported.json()["id"]
+        selected = await tsuchi_client.put(
+            "/api/agents/kadan/pet", json={"pet_id": pet_id}
+        )
+        assert selected.status_code == 200
+
+        bridge = NetworkAgentBridge(services)
+        await bridge.sync_heartbeat_and_chat()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=root),
+            base_url="http://127.0.0.1:8000",
+        ) as http:
+            agent = (await http.get(f"/kadan/api/network/agents/{host_id}")).json()
+            assert agent["has_cached_pet"] is True
+            assert agent["pet_url"] == f"/kadan/api/network/agents/{host_id}/pet/sprite.png"
+
+            pet_record = (
+                await http.get(f"/kadan/api/network/agents/{host_id}/pet")
+            ).json()
+            assert pet_record["has_sprite"] is True
+            assert pet_record["manifest"]["atlas_asset_id"] == atlas_asset_id
+
+            sprite_resp = await http.get(agent["pet_url"])
+            assert sprite_resp.status_code == 200
+            assert sprite_resp.content == png_bytes
+
+        await tsuchi_client.aclose()

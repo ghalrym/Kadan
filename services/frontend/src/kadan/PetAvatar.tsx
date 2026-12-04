@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import type { GroupChatParticipant } from "./groupChat";
+import NetworkAgentPet from "./NetworkAgentPet";
 import Pet from "./Pet.tsx";
 import { agentHue, type PetSheet, type PetState } from "./pet";
 import { useAgentPet, usePetRefSheet } from "./PetContext";
@@ -32,15 +33,35 @@ function AgentAvatar({ agentKey, ...rest }: { agentKey: string } & Omit<Props, "
   return <PetAvatar sheet={useAgentPet(agentKey)} seed={agentKey} {...rest} />;
 }
 
+function MachineAgentAvatar({
+  machineId,
+  size = 36,
+  state = "idle",
+  className = "",
+}: { machineId: string } & Omit<Props, "sheet" | "seed">) {
+  const style = { "--avatar-h": agentHue(machineId), "--avatar-size": `${size}px` } as CSSProperties;
+  return (
+    <span className={`pet-avatar ${className}`} style={style} aria-hidden="true">
+      <NetworkAgentPet agent={{ machine_id: machineId }} state={state} size={Math.round(size * 0.94)} />
+    </span>
+  );
+}
+
 function BorrowedAvatar({ pet, seed, ...rest }: { pet: PetRef | null; seed: string } & Omit<Props, "sheet" | "seed">) {
   return <PetAvatar sheet={usePetRefSheet(pet)} seed={seed} {...rest} />;
 }
 
-/** Kadan's agent shows its own pet; other agents show the pet assigned to them in Group Chat. */
+/** Kadan's agents show their own per-computer pets; other agents show the pet assigned to them in Group Chat. */
 export function ParticipantAvatar({ participant, ...rest }: {
-  participant: Pick<GroupChatParticipant, "kind" | "agent_key" | "handle" | "pet">;
+  participant: Pick<GroupChatParticipant, "kind" | "agent_key" | "handle" | "pet" | "machine_id">;
 } & Omit<Props, "sheet" | "seed">) {
-  return participant.kind === "kadan_agent" && participant.agent_key
-    ? <AgentAvatar agentKey={participant.agent_key} {...rest} />
-    : <BorrowedAvatar pet={participant.pet} seed={participant.handle} {...rest} />;
+  if (participant.kind === "kadan_agent") {
+    if (participant.machine_id) {
+      return <MachineAgentAvatar machineId={participant.machine_id} {...rest} />;
+    }
+    if (participant.agent_key) {
+      return <AgentAvatar agentKey={participant.agent_key} {...rest} />;
+    }
+  }
+  return <BorrowedAvatar pet={participant.pet} seed={participant.handle} {...rest} />;
 }

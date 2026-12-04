@@ -1,7 +1,7 @@
-/** 1-on-1 chat screen for a Kadan agent running on another computer on the network. */
+/** 1-on-1 offline/queued chat view for a Kadan agent whose computer is currently offline. */
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Clock, Cpu, LayoutGrid, Puzzle, Send, Settings } from "lucide-react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Clock, Send } from "lucide-react";
 import Markdown from "./Markdown";
 import NetworkAgentPet from "./NetworkAgentPet";
 import ProblemMessage from "./ProblemMessage";
@@ -12,31 +12,28 @@ import {
   type NetworkAgentPublic,
   type NetworkAgentQueuedMessage,
 } from "./networkAgents";
-import { Button, Loading, Notice, StatusPill } from "./ui";
+import { Button, Loading, Notice } from "./ui";
 import { randomUuid } from "./uuid";
 
 interface Props {
   agent: NetworkAgentPublic;
-  onOpenSpace: () => void;
-  onOpenPlugins: () => void;
-  onOpenModels: () => void;
-  onOpenAgentSettings: () => void;
+  onOpenLiveChat?: () => void;
 }
 
-function formatMessageTime(iso: string | null | undefined): string {
-  if (!iso) return "";
+const BREAK_MS = 1000 * 60 * 20;
+
+function formatBreakLabel(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return date.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
-export default function NetworkAgentChat({
-  agent,
-  onOpenSpace,
-  onOpenPlugins,
-  onOpenModels,
-  onOpenAgentSettings,
-}: Props) {
+export default function NetworkAgentChat({ agent, onOpenLiveChat }: Props) {
   const [messages, setMessages] = useState<NetworkAgentChatMessage[]>([]);
   const [queued, setQueued] = useState<NetworkAgentQueuedMessage[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -44,6 +41,12 @@ export default function NetworkAgentChat({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (agent.online && onOpenLiveChat) {
+      onOpenLiveChat();
+    }
+  }, [agent.online, onOpenLiveChat]);
 
   const load = useCallback(async () => {
     try {
@@ -62,7 +65,7 @@ export default function NetworkAgentChat({
     setMessages([]);
     setQueued([]);
     void load();
-    const timer = setInterval(() => void load(), 2500);
+    const timer = setInterval(() => void load(), 3000);
     return () => clearInterval(timer);
   }, [load]);
 
@@ -97,117 +100,135 @@ export default function NetworkAgentChat({
     }
   }
 
+  const empty = loaded && messages.length === 0 && queued.length === 0;
+
   return (
-    <section className="chat-view network-agent-chat" aria-label={agent.effective_display_name}>
-      <header className="network-chat-header">
-        <div className="network-chat-identity">
-          <span className="network-chat-pet" aria-hidden="true">
+    <section
+      className="chat network-agent-chat"
+      aria-label={`Messages with ${agent.effective_display_name}`}
+    >
+      {!empty && (
+        <div className="lookout">
+          <span className="lookout-pet" aria-hidden="true">
             <NetworkAgentPet
               agent={agent}
               state={agent.online ? "idle" : "waiting"}
-              size={36}
+              size={96}
+              className="hero-pet"
             />
           </span>
-          <div className="network-chat-titles">
-            <h1>{agent.effective_display_name}</h1>
-            <div className="network-chat-meta">
-              <span>{agent.computer_name}</span>
-              <StatusPill tone={agent.online ? "ok" : "muted"}>
-                {agent.online ? "Online" : "Offline"}
-              </StatusPill>
-            </div>
-          </div>
+          <span className="lookout-ledge">{agent.effective_display_name}</span>
         </div>
-        <div className="network-chat-actions">
-          <Button onClick={onOpenSpace} disabled={!agent.online}>
-            <LayoutGrid size={14} aria-hidden="true" />
-            Space
-          </Button>
-          <Button onClick={onOpenPlugins} disabled={!agent.online}>
-            <Puzzle size={14} aria-hidden="true" />
-            Plugins
-          </Button>
-          <Button onClick={onOpenModels} disabled={!agent.online}>
-            <Cpu size={14} aria-hidden="true" />
-            AI models
-          </Button>
-          <Button onClick={onOpenAgentSettings} disabled={!agent.online}>
-            <Settings size={14} aria-hidden="true" />
-            Settings
-          </Button>
-        </div>
-      </header>
-
-      {!agent.online && (
-        <Notice>
-          {agent.computer_name} is offline right now. You can still read past messages and send new ones—they’ll wait in line and run as soon as {agent.computer_name} comes back online.
-        </Notice>
       )}
 
-      <ProblemMessage error={error} onDismiss={() => setError("")} />
+      <div className="messages" role="region" aria-label="Chat messages" tabIndex={-1}>
+        <div className={`messages-inner ${empty ? "is-empty" : ""}`}>
+          {!agent.online && (
+            <Notice>
+              {agent.computer_name} is offline right now. You can read past messages and send new ones—they’ll wait in line and run as soon as {agent.computer_name} comes back online.
+            </Notice>
+          )}
 
-      <div className="network-chat-messages">
-        {!loaded ? (
-          <Loading>Loading chat…</Loading>
-        ) : messages.length === 0 && queued.length === 0 ? (
-          <p className="field-hint network-chat-empty">
-            Say hello to {agent.display_name} on {agent.computer_name}.
-          </p>
-        ) : (
-          <>
-            {messages.map((msg) => (
-              <article
-                key={msg.message_id}
-                className={`message ${msg.role === "user" ? "user" : "assistant"}`}
-              >
-                <div className="bubble">
-                  <Markdown>{msg.content}</Markdown>
-                  <span className="network-msg-time">
-                    {formatMessageTime(msg.received_at || msg.created_at)}
-                  </span>
-                </div>
-              </article>
-            ))}
-            {queued.map((item) => (
-              <article key={item.id} className="message user is-queued">
-                <div className="bubble">
-                  <Markdown>{item.content}</Markdown>
-                  <span className="network-msg-queued-badge">
+          <ProblemMessage error={error} onDismiss={() => setError("")} />
+
+          {!loaded ? (
+            <Loading>Loading messages…</Loading>
+          ) : empty ? (
+            <div className="home-stage">
+              <div className="home-pet">
+                <NetworkAgentPet
+                  agent={agent}
+                  state={agent.online ? "idle" : "waiting"}
+                  size={192}
+                  className="hero-pet"
+                />
+              </div>
+              <p className="field-hint network-chat-empty">
+                Send a message to {agent.display_name}. It will run as soon as {agent.computer_name} comes back online.
+              </p>
+            </div>
+          ) : (
+            <>
+              {messages.map((msg, index) => {
+                const previous = messages[index - 1];
+                const next = messages[index + 1];
+                const gap = (a?: NetworkAgentChatMessage, b?: NetworkAgentChatMessage) =>
+                  !a ||
+                  !b ||
+                  new Date(b.received_at || b.created_at).getTime() -
+                    new Date(a.received_at || a.created_at).getTime() >
+                    BREAK_MS;
+                const split = gap(previous, msg);
+                const first = split || previous?.role !== msg.role;
+                const last = gap(msg, next) || next?.role !== msg.role;
+                const stampIso = msg.received_at || msg.created_at;
+                return (
+                  <Fragment key={msg.message_id}>
+                    {split && (
+                      <div className="time-break" role="separator">
+                        <time dateTime={stampIso}>{formatBreakLabel(stampIso)}</time>
+                      </div>
+                    )}
+                    <article
+                      className={`message ${msg.role} ${first ? "first" : ""} ${last ? "last" : ""}`}
+                      title={formatBreakLabel(stampIso)}
+                    >
+                      <h3 className="sr-only">
+                        {msg.role === "assistant" ? agent.display_name : "You"}
+                      </h3>
+                      <div className="body">
+                        <Markdown>{msg.content}</Markdown>
+                      </div>
+                    </article>
+                  </Fragment>
+                );
+              })}
+              {queued.map((item) => (
+                <article key={item.id} className="message user first last sending">
+                  <h3 className="sr-only">You</h3>
+                  <div className="body">
+                    <Markdown>{item.content}</Markdown>
+                  </div>
+                  <p className="receipt network-msg-queued-badge" aria-live="polite">
                     <Clock size={12} aria-hidden="true" />
                     {agent.online
                       ? `Delivering to ${agent.computer_name}…`
-                      : `Queued — will reply when ${agent.computer_name} is back online`}
-                  </span>
-                </div>
-              </article>
-            ))}
-          </>
-        )}
-        <div ref={endRef} />
+                      : `Waiting for ${agent.computer_name} to come back online`}
+                  </p>
+                </article>
+              ))}
+            </>
+          )}
+          <div ref={endRef} />
+        </div>
       </div>
 
       <form className="network-chat-composer" onSubmit={(e) => void handleSend(e)}>
-        <textarea
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              void handleSend(e);
-            }
-          }}
-          placeholder={
-            agent.online
-              ? `Message ${agent.display_name} on ${agent.computer_name}…`
-              : `Queue a message for ${agent.display_name} (${agent.computer_name} is offline)…`
-          }
-          rows={2}
-          disabled={sending}
-        />
-        <Button variant="primary" type="submit" busy={sending} busyLabel="Sending…" disabled={!draft.trim()}>
-          <Send size={14} aria-hidden="true" />
-          {agent.online ? "Send" : "Queue"}
-        </Button>
+        <div className="network-chat-composer-inner">
+          <textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void handleSend(e);
+              }
+            }}
+            placeholder={`Message ${agent.display_name} (queued until ${agent.computer_name} is online)…`}
+            rows={2}
+            disabled={sending}
+          />
+          <Button
+            variant="primary"
+            type="submit"
+            busy={sending}
+            busyLabel="Sending…"
+            disabled={!draft.trim()}
+          >
+            <Send size={14} aria-hidden="true" />
+            Send
+          </Button>
+        </div>
       </form>
     </section>
   );

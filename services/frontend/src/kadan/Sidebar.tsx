@@ -686,9 +686,12 @@ export default function Sidebar(props: Props) {
             const isOwnLocal =
               Boolean(props.thisMachineId && netAgent.machine_id === props.thisMachineId) ||
               (!props.thisMachineId && netAgent.role === "host");
-            const selected = isOwnLocal
-              ? page.name === "chat"
-              : page.name === "network-chat" && page.machineId === netAgent.machine_id;
+            const isSelectedMachine = props.activeMachineId
+              ? props.activeMachineId === netAgent.machine_id
+              : isOwnLocal;
+            const selected =
+              (page.name === "chat" && isSelectedMachine) ||
+              (page.name === "network-chat" && page.machineId === netAgent.machine_id);
             const showComputerSub = (props.networkAgents?.length ?? 0) > 1;
             const isOnline = isOwnLocal ? !serverDisconnected || Boolean(props.localAgentEnabled) : netAgent.online;
             return (
@@ -705,7 +708,13 @@ export default function Sidebar(props: Props) {
                 }}
               >
                 <span className="agent-link-pet" aria-hidden="true">
-                  {isOwnLocal ? (
+                  {netAgent.has_cached_pet && netAgent.pet_url ? (
+                    <NetworkAgentPet
+                      agent={netAgent}
+                      state={!isOnline || (isSelectedMachine && props.heartbeatPulsing) ? "waiting" : "idle"}
+                      size={28}
+                    />
+                  ) : isSelectedMachine ? (
                     <Pet
                       sheet={sheet}
                       state={!isOnline || props.heartbeatPulsing ? "waiting" : "idle"}
@@ -730,7 +739,7 @@ export default function Sidebar(props: Props) {
                 ) : netAgent.queued_count > 0 ? (
                   <span className="agent-link-hint">{netAgent.queued_count} queued</span>
                 ) : (
-                  isOwnLocal && props.chatUnread && (
+                  isSelectedMachine && props.chatUnread && (
                     <span className="unread-dot" role="status" aria-label="New messages" />
                   )
                 )}

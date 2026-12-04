@@ -164,6 +164,37 @@ class LocalServices:
                 f"{service} returned an invalid response.", 502, "invalid_response"
             ) from error
 
+    async def bytes_request(
+        self,
+        service: str,
+        method: str,
+        path: str,
+        *,
+        timeout: float = 15,
+        **kwargs,
+    ) -> bytes:
+        base = {
+            "Kadan": self.settings.kadan_server_url,
+            "Tsuchi": self.settings.tsuchi_url,
+            "Hikari": self.settings.hikari_url,
+        }[service]
+        if base is None:
+            raise ServiceError("Kadan Server is unavailable.")
+        headers = self.auth_headers(kwargs.pop("headers", None))
+        if headers:
+            kwargs["headers"] = headers
+        try:
+            response = await self.client.request(
+                method, base + path, timeout=httpx.Timeout(timeout, connect=3), **kwargs
+            )
+        except httpx.RequestError as error:
+            raise ServiceError(
+                f"{service} is unavailable. Check that its local service is running."
+            ) from error
+        if not response.is_success:
+            raise response_error(response, service)
+        return response.content
+
     async def agent(self, key: str) -> Agent:
         value = await self.json_request("Tsuchi", "GET", f"/api/agents/{key}")
         record = parse_agent(value)

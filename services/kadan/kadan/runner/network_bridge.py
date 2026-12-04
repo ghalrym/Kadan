@@ -303,12 +303,11 @@ class NetworkAgentBridge:
                         or pet_manifest.get("sprite_asset_id")
                     )
                     if asset_id:
-                        resp = await self.services.request(
+                        sprite_png = await self.services.bytes_request(
                             "Tsuchi",
                             "GET",
                             f"/api/agents/{DEFAULT_AGENT_KEY}/assets/{asset_id}/content",
                         )
-                        sprite_png = resp.content
                     digest = hashlib.sha256(
                         json.dumps(pet_manifest, sort_keys=True).encode("utf-8")
                     )
@@ -710,14 +709,8 @@ class NetworkAgentBridge:
         while not self._stop.is_set():
             try:
                 await self.sync_heartbeat_and_chat()
-            except (
-                httpx.HTTPError,
-                ServiceError,
-                ValueError,
-                RuntimeError,
-                OSError,
-            ) as exc:
-                logger.debug("Network agent heartbeat skipped: %s", exc)
+            except Exception:
+                logger.warning("Network agent heartbeat failed", exc_info=True)
             try:
                 await asyncio.wait_for(
                     self._stop.wait(), timeout=HEARTBEAT_INTERVAL_SECONDS
@@ -731,14 +724,8 @@ class NetworkAgentBridge:
                 await self.poll_once(
                     timeout=POLL_TIMEOUT_SECONDS if self.is_remote else 0.0
                 )
-            except (
-                httpx.HTTPError,
-                ServiceError,
-                ValueError,
-                RuntimeError,
-                OSError,
-            ) as exc:
-                logger.debug("Network agent poll skipped: %s", exc)
+            except Exception:
+                logger.warning("Network agent poll failed", exc_info=True)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=3.0)
                 except TimeoutError:

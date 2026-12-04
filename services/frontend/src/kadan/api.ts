@@ -57,11 +57,12 @@ export async function api<T>(
   path: string,
   body?: unknown,
   method = "POST",
+  target: AgentApiTarget = currentAgentApiTarget,
 ): Promise<T> {
   let response: Response;
   try {
     response = await fetch(
-      resolveKadanApiUrl(path),
+      resolveKadanApiUrl(path, target),
       body === undefined
         // A bodiless call is a read unless another method such as DELETE is named.
         ? method === "POST" ? {} : { method }

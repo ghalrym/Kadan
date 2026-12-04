@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
-import { agentPath, resolveKadanApiUrl } from "./api";
+import { agentPath, resolveKadanApiUrl, type AgentApiTarget } from "./api";
 import { agentPet } from "./Pet.tsx";
 import type { PetSheet } from "./pet";
 import { loadPetRef, petRefKey, type PetRef } from "./profile";
@@ -7,11 +7,12 @@ import type { PetJob } from "./types";
 
 export const PetContext = createContext<Record<string, PetJob | null>>({});
 
-export function petSheet(job: PetJob | null): PetSheet | null {
+export function petSheet(job: PetJob | null, target?: AgentApiTarget): PetSheet | null {
   if (!job?.manifest || job.status !== "ready") return null;
   return {
     url: resolveKadanApiUrl(
       `${agentPath(job.agent_key)}/assets/${encodeURIComponent(job.manifest.atlas_asset_id)}/content`,
+      target,
     ),
     version: job.manifest.sprite_version,
     pixelated: job.manifest.pixelated,
@@ -56,10 +57,12 @@ export function usePetRefJob(ref: PetRef | null | undefined): PetJob | null {
   return key && loaded.key === key ? loaded.job : null;
 }
 
-/** Sprite sheet for a borrowed pet, falling back to the default pet until it loads. */
+const SERVER_TARGET: AgentApiTarget = { kind: "default" };
+
+/** Sprite sheet for a borrowed pet (external agent or user profile), always loaded from the server. */
 export function usePetRefSheet(ref: PetRef | null | undefined): PetSheet {
   const job = usePetRefJob(ref);
-  const sheet = useMemo(() => petSheet(job), [job]);
+  const sheet = useMemo(() => petSheet(job, SERVER_TARGET), [job]);
   const image = usePetImage(sheet);
   return sheet && image.ready ? sheet : agentPet();
 }

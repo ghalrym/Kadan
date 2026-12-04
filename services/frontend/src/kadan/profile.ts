@@ -25,12 +25,17 @@ export function petRefKey(ref: PetRef | null | undefined): string {
 
 const jobs = new Map<string, Promise<PetJob | null>>();
 
-/** Read a borrowed pet once per session; a missing pet resolves to null so its owner shows the default pet. */
+/** Read a borrowed pet once per session from the server; a missing pet resolves to null so its owner shows the default pet. */
 export function loadPetRef(ref: PetRef): Promise<PetJob | null> {
   const key = petRefKey(ref);
   let job = jobs.get(key);
   if (!job) {
-    job = api<PetJob>(`${agentPath(ref.agent_key)}/pets/${encodeURIComponent(ref.pet_id)}`).catch(() => {
+    job = api<PetJob>(
+      `${agentPath(ref.agent_key)}/pets/${encodeURIComponent(ref.pet_id)}`,
+      undefined,
+      "POST",
+      { kind: "default" },
+    ).catch(() => {
       jobs.delete(key);
       return null;
     });
