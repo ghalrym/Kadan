@@ -66,7 +66,11 @@ private:
 // rows, experts) or explicitly skipped before execution starts.
 class GgufWeights {
 public:
-    GgufWeights(const char* root, const std::atomic_bool* cancel);
+    GgufWeights(
+        const char* root,
+        const std::atomic_bool* cancel,
+        const char* companion_ple = nullptr
+    );
     ~GgufWeights();
 
     const checkpoint::GgufCheckpoint& gguf() const {
@@ -104,9 +108,22 @@ public:
     Vec read(const std::string& name) const;
     // Every decoded value of a small table, expert-major then row-major.
     Vec decode(const std::string& name) const;
-    // Decoded whole rows of a matrix, for embedding lookups.
+    // Decoded whole rows of a matrix or table, for embedding lookups.
     void
     rows(const std::string& name, std::size_t first, std::span<float> output) const;
+    // Decoded non-contiguous whole rows of a table (e.g. Engram/PLE gather).
+    void gather_rows(
+        const std::string& name,
+        std::span<const std::uint64_t> row_indices,
+        std::span<float> output
+    ) const;
+    // Loads a bound 2D table's packed bytes into host RAM if it fits within
+    // `budget_bytes`. Returns true if resident (newly or already); false if
+    // larger than budget (lookups continue streaming via pread / overlapped I/O).
+    bool pin_table_in_ram(const std::string& name, Bytes budget_bytes) const;
+    bool table_in_ram(const std::string& name) const;
+    void release_table_ram(const std::string& name) const;
+    Bytes table_bytes(const std::string& name) const;
     // input holds whole rows of `columns`; returns rows of `rows`.
     Vec project(
         DenseCompute& compute,
@@ -345,6 +362,17 @@ private:
     std::uint64_t packed_ = 0, execution_ = 0;
     std::atomic_bool idle_cancel_{false};
     const std::atomic_bool* cancel_ = &idle_cancel_;
+
+    struct ResidentTable {
+        std::unique_ptr<std::byte[]> data;
+        Bytes bytes = 0;
+        std::size_t row_bytes = 0;
+        std::size_t rows = 0;
+        std::size_t columns = 0;
+        std::uint32_t type = 0;
+    };
+
+    mutable std::map<std::string, ResidentTable, std::less<>> resident_tables_;
     // Projections run on one model thread; device reader callbacks only read
     // host slices, which change between projections.
     Bytes ram_budget_ = 0;

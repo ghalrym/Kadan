@@ -159,6 +159,47 @@ q4k_run(const unsigned char* block, unsigned element, float* out) {
     }
 }
 
+// gguf::decode_run<q5_k> with word loads: every Q5_K block starts on a 16-byte
+// boundary (rows are multiples of 176 bytes and chunk bases are 256-aligned).
+__device__ inline void
+q5k_run(const unsigned char* block, unsigned element, float* out) {
+    const auto* words = reinterpret_cast<const unsigned*>(block);
+    const unsigned dm = words[0], s0 = words[1], s1 = words[2], s2 = words[3];
+    const auto scale_byte = [&](unsigned i) {
+        return ((i < 4 ? s0 : i < 8 ? s1 : s2) >> (8 * (i % 4))) & 255u;
+    };
+    const unsigned group = element / 32;
+    const unsigned scale =
+        group < 4 ? scale_byte(group) & 63u
+                  : (scale_byte(group + 4) & 15u) | ((scale_byte(group - 4) >> 6) << 4);
+    const unsigned minimum =
+        group < 4 ? scale_byte(group + 4) & 63u
+                  : (scale_byte(group + 4) >> 4) | ((scale_byte(group) >> 6) << 4);
+    const float scaled = __fmul_rn(
+        __half2float(__ushort_as_half(static_cast<unsigned short>(dm & 0xffffu))),
+        float(scale)
+    );
+    const float offset = __fmul_rn(
+        __half2float(__ushort_as_half(static_cast<unsigned short>(dm >> 16))),
+        float(minimum)
+    );
+    const unsigned lane = element % 32;
+    const uint2 highs = *reinterpret_cast<const uint2*>(block + 16 + lane);
+    const uint2 codes =
+        *reinterpret_cast<const uint2*>(block + 48 + (element / 64) * 32 + lane);
+    const unsigned shift = (group & 1u) ? 4 : 0;
+    const unsigned high_mask = 1u << group;
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned bit_shift = 8 * (i % 4);
+        const unsigned qbyte = ((i < 4 ? codes.x : codes.y) >> bit_shift) & 255u;
+        const unsigned hbyte = ((i < 4 ? highs.x : highs.y) >> bit_shift) & 255u;
+        const unsigned code =
+            ((qbyte >> shift) & 15u) + ((hbyte & high_mask) ? 16u : 0u);
+        out[i] = __fsub_rn(__fmul_rn(scaled, float(code)), offset);
+    }
+}
+
 __device__ inline void
 iq4nl_run(const unsigned char* block, unsigned element, float* out) {
     const unsigned short bits =
@@ -214,6 +255,8 @@ __device__ void matvec_rows(const MatvecJob& job, unsigned column) {
             weight[4] = b.x, weight[5] = b.y, weight[6] = b.z, weight[7] = b.w;
         } else if constexpr (encoding == gguf::Encoding::q4_k)
             q4k_run(row + std::size_t(i / values) * bytes, i % values, weight);
+        else if constexpr (encoding == gguf::Encoding::q5_k)
+            q5k_run(row + std::size_t(i / values) * bytes, i % values, weight);
         else if constexpr (encoding == gguf::Encoding::iq4_nl)
             iq4nl_run(row + std::size_t(i / values) * bytes, i % values, weight);
         else if constexpr (encoding == gguf::Encoding::q8_0)
@@ -303,6 +346,8 @@ template <class F> void with_matvec_kind(int kind, F&& f) {
         return f(std::integral_constant<int, int(Encoding::q3_k)>{});
     case int(Encoding::q4_k):
         return f(std::integral_constant<int, int(Encoding::q4_k)>{});
+    case int(Encoding::q5_k):
+        return f(std::integral_constant<int, int(Encoding::q5_k)>{});
     case int(Encoding::q8_0):
         return f(std::integral_constant<int, int(Encoding::q8_0)>{});
     case int(Encoding::q6_k):
@@ -319,6 +364,8 @@ template <class F> void with_matvec_kind(int kind, F&& f) {
         return f(std::integral_constant<int, int(Encoding::iq3_s)>{});
     case int(Encoding::bf16):
         return f(std::integral_constant<int, int(Encoding::bf16)>{});
+    case int(Encoding::f16):
+        return f(std::integral_constant<int, int(Encoding::f16)>{});
     }
     throw std::invalid_argument("h3_cuda_matvec_kind");
 }

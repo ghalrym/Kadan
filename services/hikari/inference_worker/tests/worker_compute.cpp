@@ -504,7 +504,11 @@ int main() {
     }
     // Packed GGUF retains compressed blocks but always admits a decoded tile.
     for (auto encoding :
-         {gguf::Encoding::q3_k, gguf::Encoding::q4_k, gguf::Encoding::q8_0}) {
+         {gguf::Encoding::q3_k,
+          gguf::Encoding::q4_k,
+          gguf::Encoding::q5_k,
+          gguf::Encoding::q8_0,
+          gguf::Encoding::f16}) {
         const auto block = gguf::block_values(encoding);
         const auto width = gguf::block_bytes(encoding);
         check(gguf_projection_row_bytes(block * 3, encoding) == width * 3);

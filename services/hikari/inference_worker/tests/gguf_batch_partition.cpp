@@ -101,10 +101,11 @@ void eligibility_and_mixed_dispatch() {
 
 void dispatch(std::span<const Bytes> capacities) {
     constexpr Bytes scratch = 64 * 1024 * 1024;
-    const std::array<std::optional<gguf::Encoding>, 11> encodings{
+    const std::array<std::optional<gguf::Encoding>, 13> encodings{
         std::nullopt,
         gguf::Encoding::q3_k,
         gguf::Encoding::q4_k,
+        gguf::Encoding::q5_k,
         gguf::Encoding::q8_0,
         gguf::Encoding::q6_k,
         gguf::Encoding::iq3_xxs,
@@ -112,7 +113,8 @@ void dispatch(std::span<const Bytes> capacities) {
         gguf::Encoding::iq4_xs,
         gguf::Encoding::iq2_s,
         gguf::Encoding::iq3_s,
-        gguf::Encoding::bf16
+        gguf::Encoding::bf16,
+        gguf::Encoding::f16
     };
     // Mixed jobs, uneven partitions and a job narrower than the device count.
     for (auto rows : {1u, 8u}) {

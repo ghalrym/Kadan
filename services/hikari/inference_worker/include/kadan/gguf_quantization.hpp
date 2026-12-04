@@ -17,6 +17,7 @@ namespace kadan::gguf {
 enum class Encoding {
     q3_k,
     q4_k,
+    q5_k,
     q8_0,
     q6_k,
     iq3_xxs,
@@ -24,18 +25,23 @@ enum class Encoding {
     iq4_xs,
     iq2_s,
     iq3_s,
-    bf16
+    bf16,
+    f16
 };
 
 // GGML type IDs of the packed encodings a projection can decode on device.
 inline std::optional<Encoding> encoding(std::uint32_t ggml_type) {
     switch (ggml_type) {
+    case 1:
+        return Encoding::f16;
     case 8:
         return Encoding::q8_0;
     case 11:
         return Encoding::q3_k;
     case 12:
         return Encoding::q4_k;
+    case 13:
+        return Encoding::q5_k;
     case 14:
         return Encoding::q6_k;
     case 18:
@@ -57,14 +63,15 @@ inline std::optional<Encoding> encoding(std::uint32_t ggml_type) {
 
 KADAN_GGUF_HD constexpr bool supported(Encoding encoding) {
     return encoding == Encoding::q3_k || encoding == Encoding::q4_k
-           || encoding == Encoding::q8_0 || encoding == Encoding::q6_k
-           || encoding == Encoding::iq3_xxs || encoding == Encoding::iq4_nl
-           || encoding == Encoding::iq4_xs || encoding == Encoding::iq2_s
-           || encoding == Encoding::iq3_s || encoding == Encoding::bf16;
+           || encoding == Encoding::q5_k || encoding == Encoding::q8_0
+           || encoding == Encoding::q6_k || encoding == Encoding::iq3_xxs
+           || encoding == Encoding::iq4_nl || encoding == Encoding::iq4_xs
+           || encoding == Encoding::iq2_s || encoding == Encoding::iq3_s
+           || encoding == Encoding::bf16 || encoding == Encoding::f16;
 }
 
 KADAN_GGUF_HD constexpr std::size_t block_values(Encoding encoding) {
-    return encoding == Encoding::bf16                                   ? 1
+    return encoding == Encoding::bf16 || encoding == Encoding::f16      ? 1
            : encoding == Encoding::q8_0 || encoding == Encoding::iq4_nl ? 32
                                                                         : 256;
 }
@@ -75,6 +82,8 @@ KADAN_GGUF_HD constexpr std::size_t block_bytes(Encoding encoding) {
         return 110;
     case Encoding::q4_k:
         return 144;
+    case Encoding::q5_k:
+        return 176;
     case Encoding::q8_0:
         return 34;
     case Encoding::q6_k:
@@ -90,6 +99,8 @@ KADAN_GGUF_HD constexpr std::size_t block_bytes(Encoding encoding) {
     case Encoding::iq3_s:
         return 110;
     case Encoding::bf16:
+        return 2;
+    case Encoding::f16:
         return 2;
     }
     return 0;
@@ -639,6 +650,8 @@ KADAN_GGUF_HD inline std::uint32_t word(const unsigned char* bytes) {
 // Byte loads support unaligned packed staging without aliasing packed structs.
 KADAN_GGUF_HD inline float
 decode(Encoding encoding, const unsigned char* block, std::size_t element) {
+    if (encoding == Encoding::f16)
+        return detail::half(block);
     if (encoding == Encoding::bf16)
         return detail::float_bits(
             (std::uint32_t(block[0]) | (std::uint32_t(block[1]) << 8)) << 16
@@ -755,6 +768,25 @@ decode(Encoding encoding, const unsigned char* block, std::size_t element) {
             detail::iq4nl_value(within < 16 ? packed & 15u : packed >> 4)
         );
     }
+    if (encoding == Encoding::q5_k) {
+        // half d, half dmin, scales[12], qh[32], qs[128].
+        const unsigned group = unsigned(element / 32);
+        const unsigned lane = unsigned(element % 32);
+        const auto* scales = block + 4;
+        const unsigned scale =
+            group < 4 ? scales[group] & 63u
+                      : (scales[group + 4] & 15u) | ((scales[group - 4] >> 6) << 4);
+        const unsigned minimum =
+            group < 4 ? scales[group + 4] & 63u
+                      : (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4);
+        const unsigned packed = block[48 + (element / 64) * 32 + lane];
+        const unsigned low = (group & 1u) ? packed >> 4 : packed & 15u;
+        const unsigned high = (block[16 + lane] & (1u << group)) ? 16u : 0u;
+        const unsigned code = low + high;
+        const float scaled = detail::multiply(detail::half(block), float(scale));
+        const float offset = detail::multiply(detail::half(block + 2), float(minimum));
+        return detail::subtract(detail::multiply(scaled, float(code)), offset);
+    }
     const unsigned group = unsigned(element / 32);
     const auto* scales = block + 4;
     const unsigned scale =
@@ -773,12 +805,15 @@ decode(Encoding encoding, const unsigned char* block, std::size_t element) {
 // Eight consecutive values from `element` (a multiple of 8) of one block, each
 // exactly decode(encoding, block, element + i). An aligned run of eight never
 // crosses a scale group, so the shared factors and grid entries are decoded
-// once. BF16 runs read eight consecutive one-value blocks starting at `block`.
+// once. F16/BF16 runs read eight consecutive one-value blocks starting at `block`.
 template <Encoding encoding>
 KADAN_GGUF_HD inline void
 decode_run(const unsigned char* block, std::size_t element, float* out) {
     constexpr unsigned run = 8;
-    if constexpr (encoding == Encoding::bf16) {
+    if constexpr (encoding == Encoding::f16) {
+        for (unsigned i = 0; i < run; ++i)
+            out[i] = detail::half(block + 2 * i);
+    } else if constexpr (encoding == Encoding::bf16) {
         for (unsigned i = 0; i < run; ++i)
             out[i] = detail::float_bits(
                 (std::uint32_t(block[2 * i]) | (std::uint32_t(block[2 * i + 1]) << 8))
@@ -903,6 +938,27 @@ decode_run(const unsigned char* block, std::size_t element, float* out) {
                 detail::multiply(scale, float((grids[i / 4] >> (8 * (i % 4))) & 255u));
             out[i] = detail::multiply(magnitude, (signs >> i) & 1u ? -1.f : 1.f);
         }
+    } else if constexpr (encoding == Encoding::q5_k) {
+        const unsigned group = unsigned(element / 32);
+        const auto* scales = block + 4;
+        const unsigned scale =
+            group < 4 ? scales[group] & 63u
+                      : (scales[group + 4] & 15u) | ((scales[group - 4] >> 6) << 4);
+        const unsigned minimum =
+            group < 4 ? scales[group + 4] & 63u
+                      : (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4);
+        const float scaled = detail::multiply(detail::half(block), float(scale));
+        const float offset = detail::multiply(detail::half(block + 2), float(minimum));
+        const unsigned high_mask = 1u << group;
+        const auto* highs = block + 16;
+        const auto* codes = block + 48 + (element / 64) * 32;
+        for (unsigned i = 0; i < run; ++i) {
+            const unsigned lane = unsigned((element + i) % 32);
+            const unsigned packed = codes[lane];
+            const unsigned low = (group & 1u) ? packed >> 4 : packed & 15u;
+            const unsigned code = low + ((highs[lane] & high_mask) ? 16u : 0u);
+            out[i] = detail::subtract(detail::multiply(scaled, float(code)), offset);
+        }
     } else {
         static_assert(encoding == Encoding::q4_k);
         const unsigned group = unsigned(element / 32);
@@ -933,6 +989,8 @@ KADAN_GGUF_HD inline void decode_run(
         return decode_run<Encoding::q3_k>(block, element, out);
     case Encoding::q4_k:
         return decode_run<Encoding::q4_k>(block, element, out);
+    case Encoding::q5_k:
+        return decode_run<Encoding::q5_k>(block, element, out);
     case Encoding::q8_0:
         return decode_run<Encoding::q8_0>(block, element, out);
     case Encoding::q6_k:
@@ -949,6 +1007,8 @@ KADAN_GGUF_HD inline void decode_run(
         return decode_run<Encoding::iq3_s>(block, element, out);
     case Encoding::bf16:
         return decode_run<Encoding::bf16>(block, element, out);
+    case Encoding::f16:
+        return decode_run<Encoding::f16>(block, element, out);
     }
 }
 

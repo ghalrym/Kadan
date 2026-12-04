@@ -616,7 +616,7 @@ void metadata_failures() {
     f.write(1, {{"vector", 0, {4}, f32({1, 2, 3, 4})}}, 1);
     fails([&] { GgufCheckpoint bad(f.root, cancel); }, "gguf_split_metadata");
     f.write(0, {}, 1);
-    f.write(1, {{"unsupported", 1, {4}, f32({1, 2, 3, 4})}}, 1);
+    f.write(1, {{"unsupported", 2, {4}, Bytes(18)}}, 1);
     fails([&] { GgufCheckpoint bad(f.root, cancel); }, "gguf_tensor_type");
     f.write(1, {{"unaligned", 11, {255, 1}, Bytes(110)}}, 1);
     fails([&] { GgufCheckpoint bad(f.root, cancel); }, "gguf_tensor_block_alignment");
@@ -699,6 +699,197 @@ void single_file_tensors() {
     fails([&] { checkpoint.read_vector("conv", wrong, cancel); }, "gguf_vector_shape");
 }
 
+void write_companion_shard(
+    const std::filesystem::path& path,
+    const std::vector<Tensor>& tensors,
+    std::uint32_t stale_split_tensors = 882
+) {
+    Bytes b;
+    append(b, 0x46554747, 4);
+    append(b, 3, 4);
+    append(b, tensors.size(), 8);
+    append(b, 4, 8);
+    auto integer = [&](std::string_view key, std::uint32_t value) {
+        text(b, key);
+        append(b, 4, 4);
+        append(b, value, 4);
+    };
+    integer("split.no", 0);
+    integer("split.count", 1);
+    integer("split.tensors.count", stale_split_tensors);
+    integer("general.alignment", 32);
+    std::uint64_t offset = 0;
+    for (const auto& t : tensors) {
+        text(b, t.name);
+        append(b, t.shape.size(), 4);
+        for (auto d : t.shape)
+            append(b, d, 8);
+        append(b, t.type, 4);
+        append(b, offset, 8);
+        offset = (offset + t.data.size() + 31) / 32 * 32;
+    }
+    if (!tensors.empty())
+        while (b.size() % 32)
+            b.push_back(0);
+    const auto begin = b.size();
+    for (const auto& t : tensors) {
+        b.insert(b.end(), t.data.begin(), t.data.end());
+        while ((b.size() - begin) % 32)
+            b.push_back(0);
+    }
+    write_bytes(path, b);
+}
+
+void companion_ple_and_q5k_f16() {
+    // Construct Q5_K (type 13, 176B), F16 (type 1, 2B/elem), and companion
+    // Q8_0 PLE table (128 cols x 5 rows, 136B/row) with distinct per-row values.
+    Bytes q5(176, 0);
+    q5[0] = 0x00;
+    q5[1] = 0x3c;                                   // d = 1.0
+    std::fill(q5.begin() + 4, q5.begin() + 16, 1);  // scales = 1, mins = 0/1
+    for (unsigned i = 16; i < 48; ++i)
+        q5[i] = 0xaa;  // +16 on odd groups
+    for (unsigned i = 48; i < 176; ++i)
+        q5[i] = 0x21;  // low=1 on even, 2 on odd -> 18 on odd with qh
+
+    Bytes f16;
+    append(f16, 0x3c00, 2);  // 1.0
+    append(f16, 0xc000, 2);  // -2.0
+    append(f16, 0x3800, 2);  // 0.5
+    append(f16, 0xbc00, 2);  // -1.0
+
+    Bytes ple_q8;
+    for (unsigned row = 0; row < 5; ++row) {
+        for (unsigned blk = 0; blk < 4; ++blk) {
+            append(ple_q8, 0x3c00, 2);  // d = 1.0
+            for (unsigned j = 0; j < 32; ++j)
+                ple_q8.push_back(std::uint8_t(int(row * 10 + blk + 1)));
+        }
+    }
+
+    const std::atomic_bool cancel{false};
+
+    // Case 1: Split backbone (00001-of-00002.gguf declaring 3 total tensors) +
+    // companion .gguf_file in the same directory supplying the 3rd tensor.
+    {
+        Fixture f;
+        f.write(0, {{"q5", 13, {256, 1}, q5}, {"conv_f16", 1, {4, 1}, f16}}, 3);
+        const auto companion_path = f.root / "model-engram-Q8_0.gguf_file";
+        write_companion_shard(
+            companion_path, {{"per_layer_token_embd.weight", 8, {128, 5}, ple_q8}}
+        );
+
+        GgufCheckpoint ckpt(f.root, cancel);
+        check(ckpt.tensor_count() == 3);
+        check(ckpt.has_tensor("q5") && !ckpt.is_companion_tensor("q5"));
+        check(ckpt.has_tensor("conv_f16") && !ckpt.is_companion_tensor("conv_f16"));
+        check(
+            ckpt.has_tensor("per_layer_token_embd.weight")
+            && ckpt.is_companion_tensor("per_layer_token_embd.weight")
+        );
+        check(!ckpt.has_tensor("missing"));
+
+        std::array<float, 256> q5_out{};
+        ckpt.read_rows("q5", 0, 0, q5_out, cancel);
+        check(q5_out[0] == 1.f && q5_out[32] == 18.f);
+
+        std::array<float, 4> f16_out{};
+        ckpt.read_rows("conv_f16", 0, 0, f16_out, cancel);
+        check(
+            f16_out[0] == 1.f && f16_out[1] == -2.f && f16_out[2] == 0.5f
+            && f16_out[3] == -1.f
+        );
+
+        // Batched non-contiguous row gather on companion PLE table.
+        const std::array<std::uint64_t, 3> indices{4, 1, 3};
+        std::vector<float> gathered(indices.size() * 128);
+        ckpt.read_indexed_rows(
+            "per_layer_token_embd.weight", 0, indices, gathered, cancel
+        );
+        for (std::size_t k = 0; k < indices.size(); ++k) {
+            for (std::size_t c = 0; c < 128; ++c) {
+                const float expected = float(indices[k] * 10 + c / 32 + 1);
+                check(gathered[k * 128 + c] == expected);
+            }
+        }
+        std::vector<std::byte> gathered_packed(indices.size() * 136);
+        ckpt.read_indexed_packed_rows(
+            "per_layer_token_embd.weight", 0, indices, gathered_packed, cancel
+        );
+        for (std::size_t k = 0; k < indices.size(); ++k)
+            for (std::size_t b = 0; b < 136; ++b)
+                check(
+                    std::to_integer<std::uint8_t>(gathered_packed[k * 136 + b])
+                    == ple_q8[indices[k] * 136 + b]
+                );
+
+        // Out-of-range index rejection.
+        const std::array<std::uint64_t, 1> bad_idx{5};
+        std::vector<float> bad_out(128);
+        fails(
+            [&] {
+                ckpt.read_indexed_rows(
+                    "per_layer_token_embd.weight", 0, bad_idx, bad_out, cancel
+                );
+            },
+            "gguf_row_range"
+        );
+
+        // Companion file mutation is detected by check_unchanged and reads.
+        std::ofstream(companion_path, std::ios::app).put(0);
+        fails([&] { ckpt.check_unchanged(); }, "gguf_checkpoint_changed");
+        fails(
+            [&] {
+                ckpt.read_indexed_rows(
+                    "per_layer_token_embd.weight", 0, indices, gathered, cancel
+                );
+            },
+            "gguf_checkpoint_changed"
+        );
+    }
+
+    // Case 2: Auto-discovery inside engram/ subdirectory + direct file + explicit
+    // companion_ple_path.
+    {
+        Fixture f;
+        f.write(0, {{"q5", 13, {256, 1}, q5}}, 2);
+        std::filesystem::create_directory(f.root / "engram");
+        const auto sub_companion = f.root / "engram" / "model-engram-Q8_0.gguf_file";
+        write_companion_shard(
+            sub_companion, {{"per_layer_token_embd.weight", 8, {128, 5}, ple_q8}}
+        );
+        GgufCheckpoint via_dir(f.root, cancel);
+        check(
+            via_dir.tensor_count() == 2
+            && via_dir.is_companion_tensor("per_layer_token_embd.weight")
+        );
+        GgufCheckpoint via_explicit(f.file(0), cancel, sub_companion);
+        check(
+            via_explicit.tensor_count() == 2
+            && via_explicit.is_companion_tensor("per_layer_token_embd.weight")
+        );
+        std::array<float, 128> row2{};
+        via_explicit.read_rows("per_layer_token_embd.weight", 0, 2, row2, cancel);
+        check(row2[0] == 21.f && row2[96] == 24.f);
+
+        // Duplicate companion shard in same directory is rejected.
+        write_companion_shard(
+            f.root / "engram" / "model-engram-IQ4_NL.gguf_file",
+            {{"per_layer_token_embd.weight", 8, {128, 5}, ple_q8}}
+        );
+        fails([&] { GgufCheckpoint dup(f.root, cancel); }, "gguf_companion_count");
+    }
+
+    // Case 3: Duplicate tensor name across backbone and companion is rejected.
+    {
+        Fixture f;
+        f.write(0, {{"q5", 13, {256, 1}, q5}}, 1, true);
+        const auto dup_companion = f.root / "ple-dup.gguf_file";
+        write_companion_shard(dup_companion, {{"q5", 13, {256, 1}, q5}});
+        fails([&] { GgufCheckpoint dup(f.root, cancel); }, "gguf_duplicate_tensor");
+    }
+}
+
 void packed_f32_payload() {
     Fixture f;
     const auto bytes = f32({1, -2, std::numeric_limits<float>::infinity(), 4});
@@ -725,6 +916,7 @@ int main() {
         reader_rows();
         reader_batched_rows();
         packed_f32_payload();
+        companion_ple_and_q5k_f16();
         single_file_tensors();
         metadata_failures();
     } catch (const std::exception& e) {

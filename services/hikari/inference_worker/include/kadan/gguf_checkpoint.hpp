@@ -56,11 +56,17 @@ private:
 // graph or inference runtime is created.
 class GgufCheckpoint {
 public:
-    GgufCheckpoint(const std::string& root, const std::atomic_bool& cancel);
+    GgufCheckpoint(
+        const std::string& root,
+        const std::atomic_bool& cancel,
+        const std::string& companion_ple_path = {}
+    );
     ~GgufCheckpoint();
     GgufCheckpoint(const GgufCheckpoint&) = delete;
     GgufCheckpoint& operator=(const GgufCheckpoint&) = delete;
     std::size_t tensor_count() const;
+    bool has_tensor(std::string_view name) const;
+    bool is_companion_tensor(std::string_view name) const;
     const GgufTensor& tensor(std::string_view name) const;
     const GgufTensor& tensor_at(std::size_t index) const;
     WeightIdentity identity(std::string_view name, std::size_t expert = 0) const;
@@ -74,6 +80,15 @@ public:
         std::span<float> output,
         const std::atomic_bool& cancel
     ) const;
+    // Decodes non-contiguous whole rows into `output` in a single checked batch
+    // (e.g. PLE/Engram hash table lookups via pread / Windows overlapped I/O).
+    void read_indexed_rows(
+        std::string_view name,
+        std::size_t expert,
+        std::span<const std::uint64_t> row_indices,
+        std::span<float> output,
+        const std::atomic_bool& cancel
+    ) const;
     // Copies encoded whole rows without decoding or finite validation. Caller
     // admits output storage and validates decoded values. Concurrent calls use
     // independent caller buffers and pread; discard partial output on failure.
@@ -81,6 +96,14 @@ public:
         std::string_view name,
         std::size_t expert,
         std::size_t first_row,
+        std::span<std::byte> output,
+        const std::atomic_bool& cancel
+    ) const;
+    // Copies non-contiguous encoded whole rows into `output` without decoding.
+    void read_indexed_packed_rows(
+        std::string_view name,
+        std::size_t expert,
+        std::span<const std::uint64_t> row_indices,
         std::span<std::byte> output,
         const std::atomic_bool& cancel
     ) const;

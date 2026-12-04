@@ -76,6 +76,33 @@ void literal_codes() {
             2.f * float(group + 1) * (group % 2 ? 12.f : 3.f) - .5f * float(8 - group)
         );
     }
+
+    // Q5_K: d=2, dmin=0.5, same packed scales 1..8 and mins 8..1, qh=0xaa
+    // (sets +16 on odd groups 1,3,5,7), qs=0xc3 (low=3 on even, 12 on odd).
+    block.fill(0);
+    half_bits(block, 0, 0x4000);  // 2
+    half_bits(block, 2, 0x3800);  // 0.5
+    for (unsigned i = 0; i < scales.size(); ++i)
+        block[4 + i] = scales[i];
+    for (unsigned i = 16; i < 48; ++i)
+        block[i] = 0xaa;
+    for (unsigned i = 48; i < 176; ++i)
+        block[i] = 0xc3;
+    for (unsigned i = 0; i < 256; ++i) {
+        const unsigned group = i / 32;
+        const float code = (group % 2) ? 28.f : 3.f;
+        same(
+            decode(Encoding::q5_k, block.data(), i),
+            2.f * float(group + 1) * code - .5f * float(8 - group)
+        );
+    }
+
+    // F16 literal values: +1.5 (0x3e00) and -0.25 (0xb400).
+    block.fill(0);
+    half_bits(block, 0, 0x3e00);
+    half_bits(block, 2, 0xb400);
+    same(decode(Encoding::f16, block.data(), 0), 1.5f);
+    same(decode(Encoding::f16, block.data() + 2, 0), -0.25f);
 }
 
 void all_half_patterns() {
@@ -137,7 +164,7 @@ void reference_blocks(Encoding encoding, ggml_type type) {
                 : (random_bits(state) & 0x83ffu) | ((random_bits(state) % 31) << 10);
         if (encoding != Encoding::bf16)
             half_bits(block, offset, scale);
-        if (encoding == Encoding::q4_k) {
+        if (encoding == Encoding::q4_k || encoding == Encoding::q5_k) {
             const unsigned minimum = trial < halves.size()
                                          ? halves[halves.size() - 1 - trial]
                                          : (random_bits(state) & 0x83ffu)
@@ -147,9 +174,9 @@ void reference_blocks(Encoding encoding, ggml_type type) {
         to_float(block.data(), expected.data(), values);
         for (std::size_t i = 0; i < values; ++i)
             same(decode(encoding, block.data(), i), expected[i]);
-        // Aligned runs of eight equal their single-value decodes. BF16 runs
+        // Aligned runs of eight equal their single-value decodes. F16/BF16 runs
         // read eight one-value blocks.
-        if (encoding == Encoding::bf16) {
+        if (encoding == Encoding::bf16 || encoding == Encoding::f16) {
             std::array<float, 8> run{};
             kadan::gguf::decode_run(encoding, block.data(), 0, run.data());
             for (std::size_t i = 0; i < 8; ++i)
@@ -171,6 +198,7 @@ int main() {
         all_half_patterns();
         reference_blocks(Encoding::q3_k, GGML_TYPE_Q3_K);
         reference_blocks(Encoding::q4_k, GGML_TYPE_Q4_K);
+        reference_blocks(Encoding::q5_k, GGML_TYPE_Q5_K);
         reference_blocks(Encoding::q8_0, GGML_TYPE_Q8_0);
         reference_blocks(Encoding::q6_k, GGML_TYPE_Q6_K);
         reference_blocks(Encoding::iq3_xxs, GGML_TYPE_IQ3_XXS);
@@ -179,12 +207,14 @@ int main() {
         reference_blocks(Encoding::iq2_s, GGML_TYPE_IQ2_S);
         reference_blocks(Encoding::iq3_s, GGML_TYPE_IQ3_S);
         reference_blocks(Encoding::bf16, GGML_TYPE_BF16);
+        reference_blocks(Encoding::f16, GGML_TYPE_F16);
         for (std::uint32_t type = 0; type < 64; ++type) {
             const auto mapped = kadan::gguf::encoding(type);
             check(
                 mapped.has_value()
-                == (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q3_K
-                    || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K
+                == (type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0
+                    || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K
+                    || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K
                     || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_NL
                     || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ2_S
                     || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_BF16)

@@ -9,10 +9,13 @@
 #include <immintrin.h>
 #endif
 
+#include <ggml.h>
+
 #include "cpu_matvec.hpp"
 #include "gguf_model.hpp"
 #include "kadan/gguf_quantization.hpp"
 #include "kadan/inkling_variant.hpp"
+#include "kadan/quantization.hpp"
 #include "kadan/weight_inventory.hpp"
 
 namespace kadan::text {
@@ -167,11 +170,15 @@ void Workers::run(std::size_t count, const std::function<void(std::size_t)>& bod
     wait();
 }
 
-GgufWeights::GgufWeights(const char* root, const std::atomic_bool* cancel) {
+GgufWeights::GgufWeights(
+    const char* root, const std::atomic_bool* cancel, const char* companion_ple
+) {
     if (cancel)
         cancel_ = cancel;
     check_cancel();
-    gguf_ = std::make_unique<checkpoint::GgufCheckpoint>(root, *cancel_);
+    gguf_ = std::make_unique<checkpoint::GgufCheckpoint>(
+        root, *cancel_, companion_ple ? std::string(companion_ple) : std::string{}
+    );
     need(!gguf_->has("prism.hadamard.sign_values"), "gguf_text_hadamard_unsupported");
     for (std::size_t i = 0; i < gguf_->tensor_count(); ++i)
         packed_ = checkpoint::weight_bytes_add(packed_, gguf_->tensor_at(i).bytes);
@@ -315,7 +322,107 @@ void GgufWeights::rows(
             && output.size() % it->second.columns == 0,
         "gguf_text_rows"
     );
+    const auto rt = resident_tables_.find(name);
+    if (rt != resident_tables_.end()) {
+        check_cancel();
+        const auto& table = rt->second;
+        const std::size_t count = output.size() / table.columns;
+        need(first <= table.rows && count <= table.rows - first, "gguf_row_range");
+        const auto type = static_cast<ggml_type>(table.type);
+        const auto to_float =
+            type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(type)->to_float;
+        for (std::size_t r = 0; r < count; ++r) {
+            check_cancel();
+            const auto* src = table.data.get() + (first + r) * table.row_bytes;
+            auto dst = output.subspan(r * table.columns, table.columns);
+            if (type == GGML_TYPE_F32)
+                std::memcpy(dst.data(), src, table.row_bytes);
+            else
+                to_float(src, dst.data(), std::int64_t(table.columns));
+            need(quantization::all_finite(dst), "gguf_nonfinite_weight");
+        }
+        return;
+    }
     gguf_->read_rows(name, 0, first, output, *cancel_);
+}
+
+void GgufWeights::gather_rows(
+    const std::string& name,
+    std::span<const std::uint64_t> row_indices,
+    std::span<float> output
+) const {
+    const auto it = matrices_.find(name);
+    need(
+        it != matrices_.end() && it->second.experts == 1
+            && output.size() == row_indices.size() * it->second.columns,
+        "gguf_text_rows"
+    );
+    const auto rt = resident_tables_.find(name);
+    if (rt != resident_tables_.end()) {
+        check_cancel();
+        const auto& table = rt->second;
+        for (const auto row_index : row_indices)
+            need(row_index < table.rows, "gguf_row_range");
+        const auto type = static_cast<ggml_type>(table.type);
+        const auto to_float =
+            type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(type)->to_float;
+        for (std::size_t i = 0; i < row_indices.size(); ++i) {
+            check_cancel();
+            const auto* src = table.data.get() + row_indices[i] * table.row_bytes;
+            auto dst = output.subspan(i * table.columns, table.columns);
+            if (type == GGML_TYPE_F32)
+                std::memcpy(dst.data(), src, table.row_bytes);
+            else
+                to_float(src, dst.data(), std::int64_t(table.columns));
+            need(quantization::all_finite(dst), "gguf_nonfinite_weight");
+        }
+        return;
+    }
+    gguf_->read_indexed_rows(name, 0, row_indices, output, *cancel_);
+}
+
+bool GgufWeights::pin_table_in_ram(const std::string& name, Bytes budget_bytes) const {
+    check_cancel();
+    const auto it = matrices_.find(name);
+    need(it != matrices_.end() && it->second.experts == 1, "gguf_text_table");
+    if (resident_tables_.contains(name))
+        return true;
+    const auto& tensor = gguf_->tensor(name);
+    if (tensor.bytes == 0 || tensor.bytes > budget_bytes)
+        return false;
+    ResidentTable table;
+    table.bytes = tensor.bytes;
+    table.rows = it->second.rows;
+    table.columns = it->second.columns;
+    table.type = tensor.type;
+    table.row_bytes =
+        ggml_row_size(static_cast<ggml_type>(tensor.type), std::int64_t(table.columns));
+    table.data.reset(new std::byte[table.bytes]);
+    gguf_->read_packed_rows(
+        name, 0, 0, std::span<std::byte>(table.data.get(), table.bytes), *cancel_
+    );
+    if (tensor.type == 0) {
+        const std::span values(
+            reinterpret_cast<const float*>(table.data.get()), table.rows * table.columns
+        );
+        need(quantization::all_finite(values), "gguf_text_nonfinite_weight");
+    }
+    resident_tables_.emplace(name, std::move(table));
+    return true;
+}
+
+bool GgufWeights::table_in_ram(const std::string& name) const {
+    return resident_tables_.contains(name);
+}
+
+void GgufWeights::release_table_ram(const std::string& name) const {
+    resident_tables_.erase(name);
+}
+
+Bytes GgufWeights::table_bytes(const std::string& name) const {
+    const auto it = matrices_.find(name);
+    need(it != matrices_.end(), "gguf_text_missing_matrix");
+    return gguf_->tensor(name).bytes;
 }
 
 // Applies one placement decision: device evictions leave the banks, host

@@ -1,8 +1,11 @@
 // Component units for the GGUF text layer math against independent naive
 // formulas. No checkpoint is opened and no model runs.
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <ggml.h>
 #include <iostream>
 #include <stdexcept>
@@ -210,9 +213,12 @@ void cpu_matvec() {
         v = next();
     for (const auto type :
          {GGML_TYPE_F32,
+          GGML_TYPE_F16,
           GGML_TYPE_Q8_0,
           GGML_TYPE_Q4_K,
+          GGML_TYPE_Q5_K,
           GGML_TYPE_Q6_K,
+          GGML_TYPE_IQ4_NL,
           GGML_TYPE_IQ4_XS}) {
         check(CpuMatvec::supported(type, in), "cpu_matvec_supported");
         Vec values(out * in);
@@ -302,6 +308,9 @@ void cpu_matvec() {
 void cpu_matvec_blocks() {
     using kadan::text::CpuMatvec;
     check(CpuMatvec::supported(GGML_TYPE_IQ4_NL, 640), "cpu_matvec_iq4nl_640");
+    check(CpuMatvec::supported(GGML_TYPE_Q5_K, 512), "cpu_matvec_q5k_512");
+    check(!CpuMatvec::supported(GGML_TYPE_Q5_K, 640), "cpu_matvec_q5k_640");
+    check(CpuMatvec::supported(GGML_TYPE_F16, 640), "cpu_matvec_f16_640");
     check(!CpuMatvec::supported(GGML_TYPE_Q4_K, 640), "cpu_matvec_q4k_640");
     check(!CpuMatvec::supported(GGML_TYPE_COUNT, 256), "cpu_matvec_type_range");
 }
@@ -456,6 +465,151 @@ void activations() {
     near(kadan::text::silu(1), 1 / (1 + std::exp(-1.f)), "silu");
     near(kadan::text::sigmoid(0), .5f, "sigmoid");
 }
+
+void companion_ple_table_weights() {
+    using Raw = std::vector<std::uint8_t>;
+    auto append = [](Raw& b, std::uint64_t v, unsigned w) {
+        for (unsigned i = 0; i < w; ++i)
+            b.push_back(std::uint8_t(v >> (8 * i)));
+    };
+    auto str = [&](Raw& b, std::string_view s) {
+        append(b, s.size(), 8);
+        b.insert(b.end(), s.begin(), s.end());
+    };
+    auto write_gguf = [&](const std::filesystem::path& path,
+                          std::string_view tname,
+                          std::uint32_t ttype,
+                          std::uint64_t cols,
+                          std::uint64_t rows,
+                          const Raw& payload,
+                          std::uint32_t split_count,
+                          std::uint32_t split_total) {
+        Raw b;
+        append(b, 0x46554747, 4);
+        append(b, 3, 4);
+        append(b, 1, 8);
+        append(b, 4, 8);
+        auto kv_u32 = [&](std::string_view k, std::uint32_t v) {
+            str(b, k);
+            append(b, 4, 4);
+            append(b, v, 4);
+        };
+        kv_u32("split.no", 0);
+        kv_u32("split.count", split_count);
+        kv_u32("split.tensors.count", split_total);
+        kv_u32("general.alignment", 32);
+        str(b, tname);
+        append(b, 2, 4);
+        append(b, cols, 8);
+        append(b, rows, 8);
+        append(b, ttype, 4);
+        append(b, 0, 8);
+        while (b.size() % 32)
+            b.push_back(0);
+        b.insert(b.end(), payload.begin(), payload.end());
+        while (b.size() % 32)
+            b.push_back(0);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+        check(bool(out), "ple_table_write");
+    };
+
+    const auto dir =
+        std::filesystem::temp_directory_path() / "kadan-gguf-text-ple-unit-test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+
+    struct Cleanup {
+        std::filesystem::path p;
+
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(p, e);
+        }
+    } cleanup{dir};
+
+    // Backbone holds a small F16 2D table (4x2); companion holds a Q8_0 PLE
+    // table (128x6).
+    Raw conv_f16;
+    for (unsigned bits :
+         {0x3c00u, 0x4000u, 0xc000u, 0x3800u, 0xbc00u, 0x4200u, 0x4400u, 0x0000u})
+        append(conv_f16, bits, 2);
+    write_gguf(
+        dir / "qwen4-00001-of-00002.gguf",
+        "blk.1.ple_conv1d.weight",
+        GGML_TYPE_F16,
+        4,
+        2,
+        conv_f16,
+        2,
+        2
+    );
+    Raw ple_q8;
+    for (unsigned row = 0; row < 6; ++row) {
+        for (unsigned blk = 0; blk < 4; ++blk) {
+            append(ple_q8, 0x3800, 2);  // d = 0.5
+            for (unsigned j = 0; j < 32; ++j)
+                ple_q8.push_back(std::uint8_t(int(row * 8 + blk + 1)));
+        }
+    }
+    write_gguf(
+        dir / "qwen4-engram-Q8_0.gguf_file",
+        "per_layer_token_embd.weight",
+        GGML_TYPE_Q8_0,
+        128,
+        6,
+        ple_q8,
+        1,
+        882
+    );
+
+    const std::atomic_bool cancel{false};
+    kadan::text::GgufWeights weights(dir.string().c_str(), &cancel);
+    weights.table("blk.1.ple_conv1d.weight", 2, 4);
+    weights.table("per_layer_token_embd.weight", 6, 128);
+    weights.finish();
+    // Tables never contribute to GPU execution_bytes().
+    check(weights.execution_bytes() == 0, "ple_table_no_gpu_exec_bytes");
+    check(
+        weights.table_bytes("per_layer_token_embd.weight") == 6 * 136, "ple_table_bytes"
+    );
+    const Vec conv = weights.decode("blk.1.ple_conv1d.weight");
+    check(
+        conv.size() == 8 && conv[0] == 1.f && conv[2] == -2.f && conv[5] == 3.f,
+        "ple_conv_f16_decode"
+    );
+
+    const std::array<std::uint64_t, 3> indices{5, 0, 2};
+    Vec disk_gather(indices.size() * 128), disk_rows(2 * 128);
+    check(!weights.table_in_ram("per_layer_token_embd.weight"), "ple_initially_disk");
+    weights.gather_rows("per_layer_token_embd.weight", indices, disk_gather);
+    weights.rows("per_layer_token_embd.weight", 2, disk_rows);
+
+    // Budget smaller than table refuses pinning and stays on disk.
+    check(
+        !weights.pin_table_in_ram("per_layer_token_embd.weight", 6 * 136 - 1),
+        "ple_budget_too_small"
+    );
+    check(!weights.table_in_ram("per_layer_token_embd.weight"), "ple_still_disk");
+
+    // Exact budget pins the table in host RAM and produces bit-identical reads.
+    check(
+        weights.pin_table_in_ram("per_layer_token_embd.weight", 6 * 136),
+        "ple_pin_in_ram"
+    );
+    check(weights.table_in_ram("per_layer_token_embd.weight"), "ple_resident");
+    Vec ram_gather(indices.size() * 128), ram_rows(2 * 128);
+    weights.gather_rows("per_layer_token_embd.weight", indices, ram_gather);
+    weights.rows("per_layer_token_embd.weight", 2, ram_rows);
+    check(ram_gather == disk_gather, "ple_ram_gather_parity");
+    check(ram_rows == disk_rows, "ple_ram_rows_parity");
+    check(ram_gather[0] == 0.5f * float(5 * 8 + 1), "ple_value_check");
+    check(ram_gather[128 + 32] == 0.5f * float(0 * 8 + 2), "ple_value_check2");
+
+    weights.release_table_ram("per_layer_token_embd.weight");
+    check(!weights.table_in_ram("per_layer_token_embd.weight"), "ple_released");
+}
 }  // namespace
 
 void projection_timing_aggregates() {
@@ -493,6 +647,7 @@ int main() {
         attention();
         placement();
         activations();
+        companion_ple_table_weights();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

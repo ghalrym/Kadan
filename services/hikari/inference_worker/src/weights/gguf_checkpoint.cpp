@@ -227,7 +227,9 @@ HANDLE open_checkpoint(
     return open_checkpoint(std::filesystem::path(path), directory, nonblock);
 }
 
-HANDLE open_checkpoint_child(const File& directory, const std::string& name) {
+HANDLE open_checkpoint_child(
+    const File& directory, const std::string& name, bool is_directory = false
+) {
     const DWORD size =
         GetFinalPathNameByHandleW(directory.fd, nullptr, 0, FILE_NAME_NORMALIZED);
     if (!size)
@@ -239,7 +241,7 @@ HANDLE open_checkpoint_child(const File& directory, const std::string& name) {
     if (!written || written >= size)
         throw std::runtime_error("gguf_directory_path");
     path.resize(written);
-    return open_checkpoint(std::filesystem::path(path) / name);
+    return open_checkpoint(std::filesystem::path(path) / name, is_directory);
 }
 #else
 struct File {
@@ -331,10 +333,25 @@ int open_checkpoint(
     );
 }
 
-int open_checkpoint_child(const File& directory, const std::string& name) {
-    return ::openat(directory.fd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+int open_checkpoint_child(
+    const File& directory, const std::string& name, bool is_directory = false
+) {
+    return ::openat(
+        directory.fd,
+        name.c_str(),
+        O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (is_directory ? O_DIRECTORY : 0)
+    );
 }
 #endif
+
+bool is_companion_ple_filename(std::string_view name) {
+    if (name.ends_with(".gguf_file"))
+        return true;
+    if (!name.ends_with(".gguf"))
+        return false;
+    return name.find("-engram-") != std::string_view::npos
+           || name.starts_with("engram-") || name.starts_with("ple-");
+}
 
 struct ContextDeleter {
     void operator()(gguf_context* context) const {
@@ -629,101 +646,102 @@ struct GgufCheckpoint::Impl {
         GgufTensor tensor;
         std::size_t file;
         std::uint64_t begin;
+        bool companion = false;
     };
 
     std::vector<File> files;
     std::vector<Entry> tensors;
     Context metadata;
 
-    const Entry& find(std::string_view name) const {
+    const Entry* find_optional(std::string_view name) const {
         auto it = std::lower_bound(
             tensors.begin(),
             tensors.end(),
             name,
             [](const Entry& e, std::string_view n) { return e.tensor.name < n; }
         );
-        require(it != tensors.end() && it->tensor.name == name, "gguf_missing_tensor");
-        return *it;
+        if (it == tensors.end() || it->tensor.name != name)
+            return nullptr;
+        return &(*it);
+    }
+
+    const Entry& find(std::string_view name) const {
+        const auto* entry = find_optional(name);
+        require(entry != nullptr, "gguf_missing_tensor");
+        return *entry;
     }
 };
 
-GgufCheckpoint::GgufCheckpoint(const std::string& root, const std::atomic_bool& cancel)
+GgufCheckpoint::GgufCheckpoint(
+    const std::string& root,
+    const std::atomic_bool& cancel,
+    const std::string& companion_ple_path
+)
     : impl_(std::make_unique<Impl>()) {
     require(std::endian::native == std::endian::little, "gguf_host_endian");
     const std::regex pattern(R"((.+)-([0-9]{5})-of-([0-9]{5})\.gguf)");
     std::vector<std::string> names;
+    std::string discovered_companion;
+    std::string discovered_companion_dir;
     const std::filesystem::path root_path(root);
-    const bool direct_file =
-        std::filesystem::is_regular_file(root_path) && root_path.extension() == ".gguf";
+    const auto ext = root_path.extension();
+    const bool direct_file = std::filesystem::is_regular_file(root_path)
+                             && (ext == ".gguf" || ext == ".gguf_file");
     std::unique_ptr<File> directory;
     if (direct_file) {
         names.push_back(root_path.filename().string());
     } else {
         for (const auto& entry : std::filesystem::directory_iterator(root)) {
             stop(cancel);
+            auto name = entry.path().filename().string();
+            if (name.starts_with("mmproj-"))
+                continue;
+            if (is_companion_ple_filename(name)) {
+                if (companion_ple_path.empty()) {
+                    require(discovered_companion.empty(), "gguf_companion_count");
+                    discovered_companion = std::move(name);
+                }
+                continue;
+            }
             if (entry.path().extension() == ".gguf") {
-                auto name = entry.path().filename().string();
-                if (name.starts_with("mmproj-"))
-                    continue;
                 names.push_back(std::move(name));
             }
             require(names.size() <= 512, "gguf_split_count");
+        }
+        if (companion_ple_path.empty() && discovered_companion.empty()) {
+            const auto engram_dir = root_path / "engram";
+            std::error_code ec;
+            if (std::filesystem::is_directory(engram_dir, ec) && !ec
+                && !std::filesystem::is_symlink(engram_dir, ec) && !ec) {
+                for (const auto& entry :
+                     std::filesystem::directory_iterator(engram_dir)) {
+                    stop(cancel);
+                    auto name = entry.path().filename().string();
+                    if (is_companion_ple_filename(name)) {
+                        require(discovered_companion.empty(), "gguf_companion_count");
+                        discovered_companion = std::move(name);
+                        discovered_companion_dir = "engram";
+                    }
+                }
+            }
         }
         require(!names.empty(), "gguf_missing_files");
         std::sort(names.begin(), names.end());
         directory = std::make_unique<File>(open_checkpoint(root, true), true);
     }
+    const bool has_companion =
+        !companion_ple_path.empty() || !discovered_companion.empty();
     std::string prefix;
     std::uint64_t total_tensors = 0, metadata_bytes = 0;
+    std::size_t expected_split_count = names.size();
     // One unsplit file carries no split metadata; split sets are numbered.
     const bool single =
         direct_file || (names.size() == 1 && !std::regex_match(names[0], pattern));
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        std::smatch match;
-        require(
-            names[i].size() <= 255
-                && (single || std::regex_match(names[i], match, pattern)),
-            "gguf_split_name"
-        );
-        if (!single && i == 0)
-            prefix = match[1];
-        require(
-            single
-                || (match[1] == prefix && std::stoul(match[2]) == i + 1
-                    && std::stoul(match[3]) == names.size()),
-            "gguf_split_name"
-        );
-        File opened(
-            direct_file ? open_checkpoint(root)
-                        : open_checkpoint_child(*directory, names[i])
-        );
-        impl_->files.push_back(std::move(opened));
-        const auto& file = impl_->files.back();
-        Header header(file, cancel);
-        metadata_bytes = add(metadata_bytes, header.at);
-        require(metadata_bytes <= 64 * 1024 * 1024, "gguf_metadata_limit");
-        auto context = parse_metadata(file, header);
-        require(gguf_get_version(context.get()) == 3, "gguf_version");
-        require(
-            single
-                || (::kadan::checkpoint::integer(
-                        context.get(), key_id(context.get(), "split.no")
-                    ) == i
-                    && ::kadan::checkpoint::integer(
-                           context.get(), key_id(context.get(), "split.count")
-                       ) == names.size()),
-            "gguf_split_metadata"
-        );
-        const auto expected =
-            single ? header.tensors.size()
-                   : ::kadan::checkpoint::integer(
-                         context.get(), key_id(context.get(), "split.tensors.count")
-                     );
-        if (i == 0)
-            total_tensors = expected;
-        require(
-            expected == total_tensors && total_tensors <= 200000, "gguf_split_metadata"
-        );
+    auto append_file_tensors = [&](const File& file,
+                                   Header& header,
+                                   const Context& context,
+                                   std::size_t file_index,
+                                   bool companion) {
         require(
             gguf_get_n_tensors(context.get()) == std::int64_t(header.tensors.size()),
             "gguf_tensor_count"
@@ -751,17 +769,108 @@ GgufCheckpoint::GgufCheckpoint(const std::string& root, const std::atomic_bool& 
             );
             ranges.emplace_back(offset, add(offset, header.tensors[t].bytes));
             impl_->tensors.push_back(
-                {std::move(header.tensors[t]), i, add(begin, offset)}
+                {std::move(header.tensors[t]),
+                 file_index,
+                 add(begin, offset),
+                 companion}
             );
         }
         std::sort(ranges.begin(), ranges.end());
         for (std::size_t t = 1; t < ranges.size(); ++t)
             require(ranges[t].first >= ranges[t - 1].second, "gguf_tensor_overlap");
+    };
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        std::smatch match;
+        require(
+            names[i].size() <= 255
+                && (single || std::regex_match(names[i], match, pattern)),
+            "gguf_split_name"
+        );
+        if (!single && i == 0) {
+            prefix = match[1];
+            const auto declared = std::stoul(match[3]);
+            // When a companion PLE/Engram shard is present, the backbone split
+            // set may omit the final split replaced by the companion shard
+            // (e.g. `00001-of-00002.gguf` + `*-engram-*.gguf_file`).
+            if (has_companion && declared == names.size() + 1)
+                expected_split_count = declared;
+        }
+        require(
+            single
+                || (match[1] == prefix && std::stoul(match[2]) == i + 1
+                    && std::stoul(match[3]) == expected_split_count),
+            "gguf_split_name"
+        );
+        File opened(
+            direct_file ? open_checkpoint(root)
+                        : open_checkpoint_child(*directory, names[i])
+        );
+        impl_->files.push_back(std::move(opened));
+        const auto& file = impl_->files.back();
+        Header header(file, cancel);
+        metadata_bytes = add(metadata_bytes, header.at);
+        require(metadata_bytes <= 64 * 1024 * 1024, "gguf_metadata_limit");
+        auto context = parse_metadata(file, header);
+        require(gguf_get_version(context.get()) == 3, "gguf_version");
+        require(
+            single
+                || (::kadan::checkpoint::integer(
+                        context.get(), key_id(context.get(), "split.no")
+                    ) == i
+                    && ::kadan::checkpoint::integer(
+                           context.get(), key_id(context.get(), "split.count")
+                       ) == expected_split_count),
+            "gguf_split_metadata"
+        );
+        const auto expected =
+            single ? header.tensors.size()
+                   : ::kadan::checkpoint::integer(
+                         context.get(), key_id(context.get(), "split.tensors.count")
+                     );
+        if (i == 0)
+            total_tensors = expected;
+        require(
+            expected == total_tensors && total_tensors <= 200000, "gguf_split_metadata"
+        );
+        append_file_tensors(file, header, context, i, false);
         file.unchanged();
         if (i == 0)
             impl_->metadata = std::move(context);
     }
-    require(impl_->tensors.size() == total_tensors, "gguf_tensor_count");
+    std::size_t companion_tensors = 0;
+    if (has_companion) {
+        std::unique_ptr<File> companion_sub_dir;
+        File companion_file = [&]() -> File {
+            if (!companion_ple_path.empty())
+                return File(open_checkpoint(companion_ple_path));
+            if (!discovered_companion_dir.empty()) {
+                companion_sub_dir = std::make_unique<File>(
+                    open_checkpoint_child(*directory, discovered_companion_dir, true),
+                    true
+                );
+                return File(
+                    open_checkpoint_child(*companion_sub_dir, discovered_companion)
+                );
+            }
+            return File(open_checkpoint_child(*directory, discovered_companion));
+        }();
+        const std::size_t companion_index = impl_->files.size();
+        impl_->files.push_back(std::move(companion_file));
+        const auto& file = impl_->files.back();
+        Header header(file, cancel);
+        metadata_bytes = add(metadata_bytes, header.at);
+        require(metadata_bytes <= 64 * 1024 * 1024, "gguf_metadata_limit");
+        auto context = parse_metadata(file, header);
+        require(gguf_get_version(context.get()) == 3, "gguf_version");
+        companion_tensors = header.tensors.size();
+        append_file_tensors(file, header, context, companion_index, true);
+        file.unchanged();
+    }
+    const std::uint64_t expected_total =
+        (!single && expected_split_count == names.size() + 1)
+            ? total_tensors
+            : add(total_tensors, companion_tensors);
+    require(impl_->tensors.size() == expected_total, "gguf_tensor_count");
     std::sort(
         impl_->tensors.begin(), impl_->tensors.end(), [](const auto& a, const auto& b) {
             return a.tensor.name < b.tensor.name;
@@ -779,6 +888,15 @@ GgufCheckpoint::~GgufCheckpoint() = default;
 
 std::size_t GgufCheckpoint::tensor_count() const {
     return impl_->tensors.size();
+}
+
+bool GgufCheckpoint::has_tensor(std::string_view name) const {
+    return impl_->find_optional(name) != nullptr;
+}
+
+bool GgufCheckpoint::is_companion_tensor(std::string_view name) const {
+    const auto* entry = impl_->find_optional(name);
+    return entry != nullptr && entry->companion;
 }
 
 const GgufTensor& GgufCheckpoint::tensor(std::string_view name) const {
@@ -849,7 +967,8 @@ void GgufCheckpoint::read_rows(
         const auto count = std::min(batch_rows, rows - begin);
         file.read(
             add(entry.begin, mul(add(first, begin), row_bytes)),
-            std::span(packed).first(count * row_bytes)
+            std::span(packed).first(count * row_bytes),
+            &cancel
         );
         for (std::size_t r = 0; r < count; ++r) {
             stop(cancel);
@@ -861,6 +980,60 @@ void GgufCheckpoint::read_rows(
                 ggml_get_type_traits(type)->to_float(source, row.data(), t.shape[0]);
             require(quantization::all_finite(row), "gguf_nonfinite_weight");
         }
+    }
+    file.unchanged();
+    stop(cancel);
+}
+
+void GgufCheckpoint::read_indexed_rows(
+    std::string_view name,
+    std::size_t expert,
+    std::span<const std::uint64_t> row_indices,
+    std::span<float> output,
+    const std::atomic_bool& cancel
+) const {
+    stop(cancel);
+    const auto& entry = impl_->find(name);
+    const auto& t = entry.tensor;
+    const std::uint64_t cols = t.shape[0];
+    require(
+        t.rank >= 2 && expert < t.shape[2]
+            && output.size() == mul(row_indices.size(), cols),
+        "gguf_row_range"
+    );
+    const auto type = static_cast<ggml_type>(t.type);
+    const auto row_bytes = ggml_row_size(type, cols);
+    require(row_bytes <= 1024 * 1024, "gguf_row_scratch_limit");
+    for (const auto row_index : row_indices)
+        require(row_index < t.shape[1], "gguf_row_range");
+    const auto& file = impl_->files[entry.file];
+    file.unchanged();
+    if (row_indices.empty()) {
+        stop(cancel);
+        return;
+    }
+    std::array<std::uint8_t, 4096> stack_buf{};
+    std::vector<std::uint8_t> heap_buf;
+    std::span<std::uint8_t> packed;
+    if (row_bytes <= stack_buf.size()) {
+        packed = std::span(stack_buf).first(row_bytes);
+    } else {
+        heap_buf.resize(row_bytes);
+        packed = heap_buf;
+    }
+    const auto expert_base = mul(expert, t.shape[1]);
+    const auto to_float =
+        type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(type)->to_float;
+    for (std::size_t i = 0; i < row_indices.size(); ++i) {
+        stop(cancel);
+        const auto abs_row = add(expert_base, row_indices[i]);
+        file.read(add(entry.begin, mul(abs_row, row_bytes)), packed, &cancel);
+        auto row = output.subspan(i * cols, cols);
+        if (type == GGML_TYPE_F32)
+            std::memcpy(row.data(), packed.data(), row_bytes);
+        else
+            to_float(packed.data(), row.data(), cols);
+        require(quantization::all_finite(row), "gguf_nonfinite_weight");
     }
     file.unchanged();
     stop(cancel);
@@ -898,6 +1071,41 @@ void GgufCheckpoint::read_packed_rows(
     stop(cancel);
 }
 
+void GgufCheckpoint::read_indexed_packed_rows(
+    std::string_view name,
+    std::size_t expert,
+    std::span<const std::uint64_t> row_indices,
+    std::span<std::byte> output,
+    const std::atomic_bool& cancel
+) const {
+    stop(cancel);
+    const auto& entry = impl_->find(name);
+    const auto& t = entry.tensor;
+    const auto row_bytes = ggml_row_size(static_cast<ggml_type>(t.type), t.shape[0]);
+    require(
+        t.rank >= 2 && expert < t.shape[2]
+            && output.size() == mul(row_indices.size(), row_bytes),
+        "gguf_row_range"
+    );
+    for (const auto row_index : row_indices)
+        require(row_index < t.shape[1], "gguf_row_range");
+    const auto& file = impl_->files[entry.file];
+    file.unchanged();
+    const auto expert_base = mul(expert, t.shape[1]);
+    auto raw = std::span(reinterpret_cast<std::uint8_t*>(output.data()), output.size());
+    for (std::size_t i = 0; i < row_indices.size(); ++i) {
+        stop(cancel);
+        const auto abs_row = add(expert_base, row_indices[i]);
+        file.read(
+            add(entry.begin, mul(abs_row, row_bytes)),
+            raw.subspan(i * row_bytes, row_bytes),
+            &cancel
+        );
+    }
+    file.unchanged();
+    stop(cancel);
+}
+
 void GgufCheckpoint::read_vector(
     std::string_view name, std::span<float> output, const std::atomic_bool& cancel
 ) const {
@@ -917,7 +1125,7 @@ void GgufCheckpoint::read_vector(
     for (std::size_t at = 0; at < raw.size();) {
         stop(cancel);
         const auto count = std::min<std::size_t>(65536, raw.size() - at);
-        file.read(add(entry.begin, at), raw.subspan(at, count));
+        file.read(add(entry.begin, at), raw.subspan(at, count), &cancel);
         at += count;
     }
     for (auto value : output)
