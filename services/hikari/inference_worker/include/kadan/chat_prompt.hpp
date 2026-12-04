@@ -610,6 +610,10 @@ public:
         return phase_ == Phase::tool_call;
     }
 
+    void lock_out_thinking() noexcept {
+        block_thinking_reopen_ = true;
+    }
+
     void on_special(Special token) {
         if (phase_ == Phase::tool_call) {
             if (token != Special::tool_call_end)
@@ -618,9 +622,15 @@ public:
             phase_ = Phase::text;
             return;
         }
+        if (phase_ == Phase::thinking) {
+            if (token == Special::think_end)
+                phase_ = Phase::text;
+            return;
+        }
         switch (token) {
         case Special::think_start:
-            phase_ = Phase::thinking;
+            if (!block_thinking_reopen_)
+                phase_ = Phase::thinking;
             break;
         case Special::think_end:
             phase_ = Phase::text;
@@ -666,6 +676,41 @@ public:
     }
 
 private:
+    static std::string strip_optional_quotes(std::string value) {
+        value = trim_chat_text(std::move(value));
+        if (value.size() >= 2
+            && ((value.front() == '"' && value.back() == '"')
+                || (value.front() == '\'' && value.back() == '\''))) {
+            value = trim_chat_text(value.substr(1, value.size() - 2));
+        }
+        return value;
+    }
+
+    static bool valid_tool_name(std::string_view name) {
+        return !name.empty() && name.size() <= 120
+               && name.find_first_not_of(
+                      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_."
+                      "-"
+                  ) == std::string_view::npos;
+    }
+
+    static Json parse_unique_json(std::string_view raw) {
+        std::vector<std::set<std::string>> fields;
+        auto unique = [&](int, Json::parse_event_t event, Json& value) {
+            if (event == Json::parse_event_t::object_start)
+                fields.emplace_back();
+            else if (event == Json::parse_event_t::object_end)
+                fields.pop_back();
+            else if (
+                event == Json::parse_event_t::key
+                && !fields.back().insert(value.get<std::string>()).second
+            )
+                throw std::invalid_argument("chat_duplicate_tool_field");
+            return true;
+        };
+        return Json::parse(raw.begin(), raw.end(), unique, false);
+    }
+
     static Json parse_param_value(std::string_view raw) {
         if (raw.empty())
             return Json(std::string{});
@@ -686,51 +731,84 @@ private:
         const std::string_view body(tool_buffer_);
         const std::string_view fn_prefix = "<function=";
         const std::size_t fn_pos = body.find(fn_prefix);
-        if (fn_pos == std::string_view::npos)
-            throw std::invalid_argument("chat_invalid_tool_call");
+        if (fn_pos == std::string_view::npos) {
+            // Fallback for Qwen JSON tool-call envelope:
+            // {"name": "...", "arguments": {...}} or {"name": "...", "args": {...}}.
+            const std::string trimmed = trim_chat_text(tool_buffer_);
+            if (trimmed.empty() || trimmed.front() != '{')
+                throw std::invalid_argument("chat_invalid_tool_call");
+            const Json call = parse_unique_json(trimmed);
+            if (!call.is_object() || !call.contains("name") || !call["name"].is_string()
+                || (call.contains("args") == call.contains("arguments"))
+                || call.size() != 2) {
+                throw std::invalid_argument("chat_invalid_tool_call");
+            }
+            const std::string name = trim_chat_text(call["name"].get<std::string>());
+            const Json& args = call.at(call.contains("args") ? "args" : "arguments");
+            if (!valid_tool_name(name) || !args.is_object())
+                throw std::invalid_argument("chat_invalid_tool_call");
+            calls_.push_back(
+                {{"type", "function"},
+                 {"function", {{"name", name}, {"arguments", args.dump()}}}}
+            );
+            tool_buffer_.clear();
+            return;
+        }
         const std::size_t name_start = fn_pos + fn_prefix.size();
         const std::size_t name_end = body.find('>', name_start);
         if (name_end == std::string_view::npos)
             throw std::invalid_argument("chat_invalid_tool_call");
-        const std::string name =
-            trim_chat_text(std::string(body.substr(name_start, name_end - name_start)));
-        if (name.empty() || name.size() > 120
-            || name.find_first_not_of(
-                   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
-               ) != std::string::npos) {
+        const std::string name = strip_optional_quotes(
+            std::string(body.substr(name_start, name_end - name_start))
+        );
+        if (!valid_tool_name(name))
             throw std::invalid_argument("chat_invalid_tool_call");
-        }
         const std::size_t fn_close = body.rfind("</function>");
         if (fn_close == std::string_view::npos || fn_close < name_end + 1)
             throw std::invalid_argument("chat_invalid_tool_call");
 
         Json args = Json::object();
-        std::set<std::string> seen_keys;
-        std::size_t cursor = name_end + 1;
+        const std::string_view params_body =
+            body.substr(name_end + 1, fn_close - (name_end + 1));
         const std::string_view p_prefix = "<parameter=";
         const std::string_view p_close = "</parameter>";
-        while (cursor < fn_close) {
-            const std::size_t p_pos = body.find(p_prefix, cursor);
-            if (p_pos == std::string_view::npos || p_pos >= fn_close)
-                break;
-            const std::size_t k_start = p_pos + p_prefix.size();
-            const std::size_t k_end = body.find('>', k_start);
-            if (k_end == std::string_view::npos || k_end >= fn_close)
-                throw std::invalid_argument("chat_invalid_tool_call");
-            const std::string key =
-                trim_chat_text(std::string(body.substr(k_start, k_end - k_start)));
-            if (key.empty() || !seen_keys.insert(key).second)
-                throw std::invalid_argument("chat_duplicate_tool_field");
-            const std::size_t v_close = body.find(p_close, k_end + 1);
-            if (v_close == std::string_view::npos || v_close > fn_close)
-                throw std::invalid_argument("chat_invalid_tool_call");
-            std::string_view val = body.substr(k_end + 1, v_close - (k_end + 1));
-            if (!val.empty() && val.front() == '\n')
-                val.remove_prefix(1);
-            if (!val.empty() && val.back() == '\n')
-                val.remove_suffix(1);
-            args[key] = parse_param_value(val);
-            cursor = v_close + p_close.size();
+        if (params_body.find(p_prefix) == std::string_view::npos) {
+            const std::string trimmed = trim_chat_text(std::string(params_body));
+            if (!trimmed.empty()) {
+                if (trimmed.front() != '{')
+                    throw std::invalid_argument("chat_invalid_tool_call");
+                const Json parsed = parse_unique_json(trimmed);
+                if (!parsed.is_object())
+                    throw std::invalid_argument("chat_invalid_tool_call");
+                args = parsed;
+            }
+        } else {
+            std::set<std::string> seen_keys;
+            std::size_t cursor = name_end + 1;
+            while (cursor < fn_close) {
+                const std::size_t p_pos = body.find(p_prefix, cursor);
+                if (p_pos == std::string_view::npos || p_pos >= fn_close)
+                    break;
+                const std::size_t k_start = p_pos + p_prefix.size();
+                const std::size_t k_end = body.find('>', k_start);
+                if (k_end == std::string_view::npos || k_end >= fn_close)
+                    throw std::invalid_argument("chat_invalid_tool_call");
+                const std::string key = strip_optional_quotes(
+                    std::string(body.substr(k_start, k_end - k_start))
+                );
+                if (key.empty() || !seen_keys.insert(key).second)
+                    throw std::invalid_argument("chat_duplicate_tool_field");
+                const std::size_t v_close = body.find(p_close, k_end + 1);
+                if (v_close == std::string_view::npos || v_close > fn_close)
+                    throw std::invalid_argument("chat_invalid_tool_call");
+                std::string_view val = body.substr(k_end + 1, v_close - (k_end + 1));
+                if (!val.empty() && val.front() == '\n')
+                    val.remove_prefix(1);
+                if (!val.empty() && val.back() == '\n')
+                    val.remove_suffix(1);
+                args[key] = parse_param_value(val);
+                cursor = v_close + p_close.size();
+            }
         }
         calls_.push_back(
             {{"type", "function"},
@@ -745,6 +823,7 @@ private:
         tool_call
     };
     Phase phase_ = Phase::thinking;
+    bool block_thinking_reopen_ = false;
     std::string tool_buffer_;
     Json calls_ = Json::array();
 };

@@ -1016,9 +1016,12 @@ public:
         std::size_t position,
         float temperature,
         std::uint64_t rng_seed,
-        const Progress& progress
+        const Progress& progress,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
     ) override {
-        if (!(temperature > 0.0f) || !std::isfinite(temperature))
+        if (!(temperature > 0.0f) || !std::isfinite(temperature) || top_p < 1.0f
+            || top_k > 0)
             return std::nullopt;
         InklingGpuSampleParams sp{1.0f / temperature, rng_seed, true};
         return forward_select_gpu(tokens, position, progress, {}, &sp);

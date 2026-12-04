@@ -761,6 +761,72 @@ int main() {
             unclosed_rejected = true;
         }
         assert(unclosed_rejected);
+
+        // <tool_call> / </tool_call> inside <think> stays in thinking and never
+        // leaks reasoning into visible text or emits a spurious tool call.
+        Qwen4StreamParser think_guard(true);
+        think_guard.on_special(Qwen4StreamParser::Special::tool_call_start);
+        assert(think_guard.in_thinking() && !think_guard.in_tool_call());
+        auto tg1 = think_guard.on_chunk("considering tool");
+        assert(tg1.thinking == "considering tool" && tg1.text.empty());
+        think_guard.on_special(Qwen4StreamParser::Special::tool_call_end);
+        assert(think_guard.in_thinking());
+        think_guard.on_special(Qwen4StreamParser::Special::think_end);
+        think_guard.lock_out_thinking();
+        think_guard.on_special(Qwen4StreamParser::Special::think_start);
+        assert(!think_guard.in_thinking());
+        assert(think_guard.on_chunk("Answer").text == "Answer");
+        assert(think_guard.finish("req_tg", true).empty());
+
+        // Fallback parsing: JSON body inside <function=...> and Qwen JSON envelope,
+        // plus quoted parameter keys and rejection of malformed non-empty bodies.
+        Qwen4StreamParser fb(false);
+        fb.on_special(Qwen4StreamParser::Special::tool_call_start);
+        (void)fb.on_chunk(
+            "<function=update_persona>\n{\"markdown\":\"# Yu\"}\n</function>"
+        );
+        fb.on_special(Qwen4StreamParser::Special::tool_call_end);
+        fb.on_special(Qwen4StreamParser::Special::tool_call_start);
+        (void)fb.on_chunk("{\"name\":\"rename_self\",\"arguments\":{\"name\":\"Yu\"}}");
+        fb.on_special(Qwen4StreamParser::Special::tool_call_end);
+        fb.on_special(Qwen4StreamParser::Special::tool_call_start);
+        (void)fb.on_chunk(
+            "<function=\"update_persona\"><parameter=\"markdown\">hello</parameter></"
+            "function>"
+        );
+        fb.on_special(Qwen4StreamParser::Special::tool_call_end);
+        const auto fb_calls = fb.finish("req_fb", true);
+        assert(fb_calls.size() == 3);
+        assert(fb_calls[0]["function"]["name"] == "update_persona");
+        assert(
+            Json::parse(
+                fb_calls[0]["function"]["arguments"].get<std::string>()
+            )["markdown"]
+            == "# Yu"
+        );
+        assert(fb_calls[1]["function"]["name"] == "rename_self");
+        assert(
+            Json::parse(fb_calls[1]["function"]["arguments"].get<std::string>())["name"]
+            == "Yu"
+        );
+        assert(fb_calls[2]["function"]["name"] == "update_persona");
+        assert(
+            Json::parse(
+                fb_calls[2]["function"]["arguments"].get<std::string>()
+            )["markdown"]
+            == "hello"
+        );
+
+        Qwen4StreamParser bad_body(false);
+        bad_body.on_special(Qwen4StreamParser::Special::tool_call_start);
+        (void)bad_body.on_chunk("<function=update_persona>not-valid-params</function>");
+        bool bad_body_rejected = false;
+        try {
+            bad_body.on_special(Qwen4StreamParser::Special::tool_call_end);
+        } catch (const std::invalid_argument&) {
+            bad_body_rejected = true;
+        }
+        assert(bad_body_rejected);
     }
 
     std::cout << "Inference request parser units passed\n";

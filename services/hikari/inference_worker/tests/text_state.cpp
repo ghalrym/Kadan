@@ -980,6 +980,53 @@ void qwen4_mtp_speculative_verification_and_rollback() {
                 "qwen4_mtp_stochastic_lossless_parity"
             );
         }
+
+        // Sparse Top-K/Top-P Leviathan verification matches dense verification
+        // across accept, reject-residual, and bonus-token paths.
+        const std::vector<std::pair<float, unsigned>> topk_draft{
+            {3.0f, 100u}, {2.5f, 200u}, {1.0f, 300u}, {-1.0f, 400u}
+        };
+        const std::vector<std::pair<float, unsigned>> topk_target{
+            {2.8f, 200u}, {2.6f, 100u}, {2.2f, 500u}, {0.5f, 300u}
+        };
+        const auto sp_q = kadan::qwen4_topk_to_sparse_probs(topk_draft, 0.7f, 0.8f);
+        const auto sp_p = kadan::qwen4_topk_to_sparse_probs(topk_target, 0.7f, 0.8f);
+        check(!sp_q.empty() && sp_q.size() <= topk_draft.size(), "qwen4_sparse_q_size");
+        check(
+            !sp_p.empty() && sp_p.size() <= topk_target.size(), "qwen4_sparse_p_size"
+        );
+        double sp_sum = 0.0;
+        for (const auto& e : sp_p)
+            sp_sum += double(e.prob);
+        check(std::abs(sp_sum - 1.0) < 1e-5, "qwen4_sparse_p_norm");
+
+        // Monte Carlo parity: sparse Leviathan rejection matches target sparse p.
+        std::vector<std::vector<kadan::Qwen4SparseProb>> sp_dp{sp_q};
+        std::vector<std::vector<kadan::Qwen4SparseProb>> sp_tp{sp_p, sp_p};
+        std::array<std::size_t, 600> sp_counts{};
+        std::uint64_t rng_sp = 0x13579bdf2468ace0ULL;
+        auto next_u_sp = [&]() -> float {
+            rng_sp = rng_sp * 6364136223846793005ULL + 1442695040888963407ULL;
+            return float(rng_sp >> 40) * (1.0f / 16777216.0f);
+        };
+        constexpr std::size_t kSparseTrials = 40000;
+        for (std::size_t t = 0; t < kSparseTrials; ++t) {
+            const unsigned d_tok = kadan::qwen4_sample_sparse_probs(sp_q, next_u_sp());
+            const std::array<unsigned, 1> d_arr{d_tok};
+            const std::array<float, 1> u_arr{next_u_sp()};
+            const auto res = kadan::qwen4_mtp_verify_stochastic_sparse(
+                d_arr, sp_dp, sp_tp, u_arr, next_u_sp()
+            );
+            check(!res.tokens.empty() && res.tokens[0] < 600u, "qwen4_sparse_mc_range");
+            ++sp_counts[res.tokens[0]];
+        }
+        for (const auto& e : sp_p) {
+            const double emp = double(sp_counts[e.token]) / double(kSparseTrials);
+            check(
+                std::abs(emp - double(e.prob)) < 0.015,
+                "qwen4_sparse_mtp_lossless_parity"
+            );
+        }
     }
 
     // 3. Engram 3-gram Qwen4TokenHistoryState rollback parity across partial MTP

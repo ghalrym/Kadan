@@ -63,17 +63,41 @@ struct alignas(4) Q4Q8Block {
 
 static_assert(sizeof(Q4Q8Block) == 40);
 
+constexpr unsigned kMaxGpuTopK = unsigned(kadan::kQwen4MaxGpuTopK);
+
 struct Q4ArgmaxOut {
     unsigned token;
     unsigned nonfinite;
 };
 
+struct Q4TopKItem {
+    float logit;
+    unsigned token;
+};
+
+struct Q4TopKRowOut {
+    Q4TopKItem items[kMaxGpuTopK];
+    unsigned count;
+    unsigned nonfinite;
+};
+
+struct Q4TopKState {
+    unsigned hist[2048];
+    unsigned prefix_val;
+    unsigned prefix_mask;
+    unsigned rem_k;
+    unsigned out_count;
+    unsigned first_eq_tok;
+};
+
 struct Q4StepParams {
     unsigned position;
-    unsigned sample_mode;  // 0 = greedy argmax, 1 = Gumbel-Max temperature
+    unsigned sample_mode;  // 0 = greedy argmax, 1 = Gumbel-Max, 2 = GPU top-k/top-p
     float inv_temp;
     unsigned rope_pos;  // M-RoPE 1D position = position - rope_delta
     std::uint64_t rng_seed;
+    float top_p;
+    unsigned top_k;
 };
 
 // ============================================================================
@@ -1489,6 +1513,343 @@ __global__ void q4_lm_head_argmax_batch_stage2_kernel(
     if (tid == 0u) {
         out[r].token = s_id[0];
         out[r].nonfinite = *nonfinite_flag;
+    }
+}
+
+// Batched 1-pass LM head logits writer (`rows <= MaxRows`): reads `output.weight`
+// (~500 MB) ONCE across all rows and writes `[rows, vocab_size]` logits to L2-hot
+// scratch for exact GPU Top-K selection inside CUDA Graphs.
+template <int Kind, unsigned MaxRows>
+__global__ void q4_lm_head_logits_batch_kernel(
+    const unsigned char* const* __restrict__ chunk_ptrs,
+    std::size_t row_bytes,
+    const Q4Q8Block* __restrict__ x_q8,
+    const float* __restrict__ x_f32,
+    unsigned rows,
+    unsigned vocab_size,
+    float* __restrict__ logits_out,
+    unsigned* __restrict__ nonfinite_flag
+) {
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned total_warps = gridDim.x * 4u;
+    const unsigned global_warp = blockIdx.x * 4u + warp;
+
+    unsigned bad = 0u;
+    for (unsigned tok = global_warp; tok < vocab_size; tok += total_warps) {
+        const unsigned char* w_row = chunk_ptrs[tok >> kOutputChunkShift]
+                                     + std::size_t(tok & kOutputChunkMask) * row_bytes;
+        float sums[MaxRows];
+        q4_warp_dot_row<Kind, MaxRows>(
+            w_row, x_q8, x_f32, unsigned(G::n_embd), rows, sums
+        );
+        if (lane == 0u) {
+#pragma unroll
+            for (unsigned r = 0; r < MaxRows; ++r) {
+                if (r >= rows)
+                    break;
+                const float v = sums[r];
+                if (!isfinite(v))
+                    bad = 1u;
+                logits_out[std::size_t(r) * vocab_size + tok] = v;
+            }
+        }
+    }
+    if (lane == 0u && bad)
+        atomicOr(nonfinite_flag, 1u);
+}
+
+__device__ inline unsigned q4_float_to_ordered_u32(float f) {
+    if (!isfinite(f))
+        return 0u;
+    if (f == 0.0f)
+        f = 0.0f;
+    const unsigned bits = __float_as_uint(f);
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+// Grid: rows, Block: 256 threads.
+__global__ void q4_topk_reset_kernel(
+    Q4TopKState* __restrict__ states,
+    const Q4StepParams* __restrict__ step_params,
+    unsigned vocab_size
+) {
+    const unsigned r = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    for (unsigned i = tid; i < 2048u; i += 256u)
+        states[r].hist[i] = 0u;
+    if (tid == 0u) {
+        unsigned k = step_params ? step_params->top_k : 1u;
+        if (k == 0u)
+            k = 1u;
+        if (k > kMaxGpuTopK)
+            k = kMaxGpuTopK;
+        if (k > vocab_size)
+            k = vocab_size;
+        states[r].prefix_val = 0u;
+        states[r].prefix_mask = 0u;
+        states[r].rem_k = k;
+        states[r].out_count = 0u;
+        states[r].first_eq_tok = 0xffffffffu;
+    }
+}
+
+// Grid: dim3(64, rows), Block: 256 threads.
+template <unsigned Shift, unsigned Mask, bool CheckPrefix>
+__global__ void q4_topk_hist_kernel(
+    const float* __restrict__ logits,
+    Q4TopKState* __restrict__ states,
+    unsigned vocab_size
+) {
+    constexpr unsigned kBins = Mask + 1u;
+    __shared__ unsigned s_hist[kBins];
+    const unsigned tid = threadIdx.x;
+    for (unsigned i = tid; i < kBins; i += 256u)
+        s_hist[i] = 0u;
+    __syncthreads();
+
+    const unsigned r = blockIdx.y;
+    const float* row_logits = logits + std::size_t(r) * vocab_size;
+    const unsigned pval = CheckPrefix ? states[r].prefix_val : 0u;
+    const unsigned pmask = CheckPrefix ? states[r].prefix_mask : 0u;
+
+    const unsigned stride = gridDim.x * 256u;
+    for (unsigned tok = blockIdx.x * 256u + tid; tok < vocab_size; tok += stride) {
+        const unsigned u = q4_float_to_ordered_u32(row_logits[tok]);
+        if (!CheckPrefix || (u & pmask) == pval)
+            atomicAdd(&s_hist[(u >> Shift) & Mask], 1u);
+    }
+    __syncthreads();
+
+    unsigned* g_hist = states[r].hist;
+    for (unsigned i = tid; i < kBins; i += 256u) {
+        const unsigned c = s_hist[i];
+        if (c)
+            atomicAdd(&g_hist[i], c);
+    }
+}
+
+// Grid: rows, Block: 256 threads.
+template <unsigned Shift, unsigned Mask, bool ClearHist>
+__global__ void q4_topk_select_bin_kernel(Q4TopKState* __restrict__ states) {
+    constexpr unsigned kBins = Mask + 1u;
+    constexpr unsigned kPerThread = kBins / 256u;
+    __shared__ unsigned s_chunk[256];
+    const unsigned r = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    unsigned* hist = states[r].hist;
+
+    unsigned local_sum = 0u;
+#pragma unroll
+    for (unsigned j = 0u; j < kPerThread; ++j)
+        local_sum += hist[tid * kPerThread + j];
+    s_chunk[tid] = local_sum;
+    __syncthreads();
+
+    if (tid == 0u) {
+        const unsigned rem_k = states[r].rem_k;
+        unsigned acc = 0u;
+        unsigned chosen_bin = 0u;
+        unsigned above = 0u;
+        for (int c = 255; c >= 0; --c) {
+            const unsigned cs = s_chunk[c];
+            if (acc + cs >= rem_k) {
+                const int hi = (c + 1) * int(kPerThread) - 1;
+                const int lo = c * int(kPerThread);
+                for (int b = hi; b >= lo; --b) {
+                    const unsigned bc = hist[b];
+                    if (acc + bc >= rem_k) {
+                        chosen_bin = unsigned(b);
+                        above = acc;
+                        break;
+                    }
+                    acc += bc;
+                }
+                break;
+            }
+            acc += cs;
+        }
+        states[r].prefix_val |= (chosen_bin << Shift);
+        states[r].prefix_mask |= (Mask << Shift);
+        states[r].rem_k = rem_k - above;
+    }
+    __syncthreads();
+
+    if constexpr (ClearHist) {
+        for (unsigned i = tid; i < 2048u; i += 256u)
+            hist[i] = 0u;
+    }
+}
+
+// Grid: dim3(64, rows), Block: 256 threads.
+__global__ void q4_topk_gather_kernel(
+    const float* __restrict__ logits,
+    Q4TopKState* __restrict__ states,
+    unsigned vocab_size,
+    Q4TopKRowOut* __restrict__ out
+) {
+    const unsigned r = blockIdx.y;
+    const float* row_logits = logits + std::size_t(r) * vocab_size;
+    const unsigned thresh_u = states[r].prefix_val;
+    const unsigned stride = gridDim.x * 256u;
+    for (unsigned tok = blockIdx.x * 256u + threadIdx.x; tok < vocab_size;
+         tok += stride) {
+        const float v = row_logits[tok];
+        const unsigned u = q4_float_to_ordered_u32(v);
+        if (u > thresh_u) {
+            const unsigned pos = atomicAdd(&states[r].out_count, 1u);
+            if (pos < kMaxGpuTopK)
+                out[r].items[pos] = {v, tok};
+        } else if (u == thresh_u) {
+            atomicMin(&states[r].first_eq_tok, tok);
+        }
+    }
+}
+
+// Grid: rows, Block: 256 threads.
+// Fills any exact threshold ties in deterministic ascending token-ID order,
+// rank-sorts the exact top-K items descending by `(logit, -token)`, and when
+// `sample_out != nullptr` applies exact double-precision softmax + top_p + draw.
+__global__ void q4_topk_finalize_kernel(
+    const float* __restrict__ logits,
+    const Q4TopKState* __restrict__ states,
+    const Q4StepParams* __restrict__ step_params,
+    const unsigned* __restrict__ nonfinite_flag,
+    unsigned vocab_size,
+    Q4TopKRowOut* __restrict__ out,
+    Q4ArgmaxOut* __restrict__ sample_out
+) {
+    const unsigned r = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const float* row_logits = logits + std::size_t(r) * vocab_size;
+
+    unsigned k = step_params ? step_params->top_k : 1u;
+    if (k == 0u)
+        k = 1u;
+    if (k > kMaxGpuTopK)
+        k = kMaxGpuTopK;
+    if (k > vocab_size)
+        k = vocab_size;
+
+    __shared__ unsigned s_cnt;
+    __shared__ unsigned s_match[256];
+    __shared__ Q4TopKItem s_in[kMaxGpuTopK];
+
+    if (tid == 0u)
+        s_cnt = states[r].out_count;
+    __syncthreads();
+
+    const unsigned thresh_u = states[r].prefix_val;
+    const unsigned first_eq = states[r].first_eq_tok;
+    if (s_cnt < k) {
+        if (s_cnt + 1u == k && first_eq < vocab_size) {
+            if (tid == 0u) {
+                out[r].items[s_cnt] = {row_logits[first_eq], first_eq};
+                s_cnt = k;
+            }
+            __syncthreads();
+        } else {
+            const unsigned start_tok = (first_eq < vocab_size) ? first_eq : 0u;
+            for (unsigned base = start_tok; base < vocab_size && s_cnt < k;
+                 base += 256u) {
+                const unsigned tok = base + tid;
+                unsigned hit = 0u;
+                if (tok < vocab_size
+                    && q4_float_to_ordered_u32(row_logits[tok]) == thresh_u) {
+                    hit = 1u;
+                }
+                s_match[tid] = hit;
+                __syncthreads();
+                if (tid == 0u) {
+                    for (unsigned j = 0u; j < 256u && s_cnt < k; ++j) {
+                        if (s_match[j]) {
+                            const unsigned t = base + j;
+                            out[r].items[s_cnt] = {row_logits[t], t};
+                            ++s_cnt;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    const unsigned final_k = (s_cnt < k) ? s_cnt : k;
+    if (tid < final_k)
+        s_in[tid] = out[r].items[tid];
+    __syncthreads();
+
+    if (tid < final_k) {
+        const float li = s_in[tid].logit;
+        const unsigned ti = s_in[tid].token;
+        unsigned rank = 0u;
+        for (unsigned j = 0u; j < final_k; ++j) {
+            if (j == tid)
+                continue;
+            const float lj = s_in[j].logit;
+            const unsigned tj = s_in[j].token;
+            if (lj > li || (lj == li && tj < ti))
+                ++rank;
+        }
+        out[r].items[rank] = s_in[tid];
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const unsigned nf = *nonfinite_flag;
+        out[r].count = final_k;
+        out[r].nonfinite = nf;
+        if (sample_out != nullptr) {
+            unsigned chosen = (final_k > 0u) ? out[r].items[0].token : 0u;
+            if (final_k > 1u && step_params != nullptr) {
+                const double inv_t = double(step_params->inv_temp);
+                const double top_scaled = double(out[r].items[0].logit) * inv_t;
+                double probs[kMaxGpuTopK];
+                double total = 0.0;
+                for (unsigned i = 0u; i < final_k; ++i) {
+                    probs[i] = exp(double(out[r].items[i].logit) * inv_t - top_scaled);
+                    total += probs[i];
+                }
+                if (total > 0.0 && isfinite(total)) {
+                    for (unsigned i = 0u; i < final_k; ++i)
+                        probs[i] /= total;
+                    unsigned kept = final_k;
+                    const float top_p = step_params->top_p;
+                    if (top_p > 0.0f && top_p < 1.0f) {
+                        double cum = 0.0;
+                        for (unsigned i = 0u; i < final_k; ++i) {
+                            cum += probs[i];
+                            if (cum >= double(top_p)) {
+                                kept = i + 1u;
+                                break;
+                            }
+                        }
+                    }
+                    double kept_sum = 0.0;
+                    for (unsigned i = 0u; i < kept; ++i)
+                        kept_sum += probs[i];
+                    std::uint64_t z =
+                        step_params->rng_seed
+                        + 0x9e3779b97f4a7c15ULL * (std::uint64_t(r) + 1ULL);
+                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                    z ^= (z >> 31);
+                    const double u =
+                        double(z >> 11) * (1.0 / 9007199254740992.0) * kept_sum;
+                    double acc = 0.0;
+                    chosen = out[r].items[kept - 1u].token;
+                    for (unsigned i = 0u; i < kept; ++i) {
+                        acc += probs[i];
+                        if (u < acc) {
+                            chosen = out[r].items[i].token;
+                            break;
+                        }
+                    }
+                }
+            }
+            sample_out[r].token = chosen;
+            sample_out[r].nonfinite = nf;
+        }
     }
 }
 
@@ -3135,12 +3496,17 @@ public:
         float temperature,
         std::uint64_t rng_seed,
         const std::atomic_bool& cancel,
-        std::uint32_t rope_delta = 0
+        std::uint32_t rope_delta = 0,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
     ) override {
         unsigned winner = 0;
         run_on_device_(
             cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
                 const float inv_t = temperature > 0.0f ? (1.0f / temperature) : 1.0f;
+                const bool use_topk =
+                    temperature > 0.0f && top_k > 0 && top_k <= kMaxGpuTopK;
+                const unsigned mode = temperature <= 0.0f ? 0u : (use_topk ? 2u : 1u);
                 winner = step_single_on_device(
                     ws,
                     token,
@@ -3148,12 +3514,14 @@ public:
                     ple_emb,
                     position,
                     rope_delta,
-                    temperature > 0.0f ? 1u : 0u,
+                    mode,
                     inv_t,
                     rng_seed,
                     {},
                     cancel,
-                    failed
+                    failed,
+                    top_p,
+                    unsigned(use_topk ? top_k : 0u)
                 );
             }
         );
@@ -3199,7 +3567,9 @@ public:
         std::uint64_t rng_seed,
         std::function<void(std::span<const unsigned>, std::span<float>)> ple_gather_fn,
         const std::atomic_bool& cancel,
-        std::uint32_t rope_delta = 0
+        std::uint32_t rope_delta = 0,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
     ) override {
         if (!supports_mtp() || !desc_.host_token_embedding || n_max == 0
             || n_max > mtp_snap_slots_ || position + 1 + n_max > desc_.context) {
@@ -3218,6 +3588,8 @@ public:
                     n_max,
                     temperature,
                     rng_seed,
+                    top_p,
+                    top_k,
                     ple_gather_fn,
                     cancel,
                     failed
@@ -3297,6 +3669,8 @@ private:
         std::size_t argmax_ids = 0;
         std::size_t argmax_nf = 0;
         std::size_t argmax_out = 0;
+        std::size_t topk_state = 0;
+        std::size_t topk_out = 0;
         std::size_t total = 0;
     };
 
@@ -3332,6 +3706,8 @@ private:
         l.argmax_ids = alloc(kMaxBatchArgmaxRows * kMaxArgmaxBlocks * sizeof(unsigned));
         l.argmax_nf = alloc(sizeof(unsigned));
         l.argmax_out = alloc(kMaxBatchArgmaxRows * sizeof(Q4ArgmaxOut));
+        l.topk_state = alloc(kMaxBatchArgmaxRows * sizeof(Q4TopKState));
+        l.topk_out = alloc(kMaxBatchArgmaxRows * sizeof(Q4TopKRowOut));
 
         // Phase-aliased work region: take max across mHC, DeltaNet, QSA, PLE, MoE,
         // MTP prefill catch-up, and Logits.
@@ -3387,8 +3763,10 @@ private:
         const std::size_t mtp_prefill_bytes =
             align256(rows * G::hc_mult * (2u * G::n_embd) * sizeof(float))
             + align256(rows * G::hc_dim * sizeof(float));
-        const std::size_t logits_bytes =
-            align256(std::min<std::size_t>(rows, 4u) * G::n_vocab * sizeof(float));
+        const std::size_t logits_bytes = align256(
+            std::min<std::size_t>(rows, kMaxBatchArgmaxRows) * G::n_vocab
+            * sizeof(float)
+        );
         const std::size_t work_size = std::max(
             {hc_bytes,
              dn_bytes,
@@ -4336,6 +4714,8 @@ private:
         };
         free_one(decode_graph_);
         free_one(decode_graph_sparse_);
+        free_one(decode_graph_topk_);
+        free_one(decode_graph_topk_sparse_);
         decode_graph_scratch_ = nullptr;
         decode_graph_kv_cap_ = 0;
     }
@@ -4352,6 +4732,10 @@ private:
         free_one(mtp_draft_graph_sparse_);
         free_one(mtp_verify_graph_);
         free_one(mtp_verify_graph_sparse_);
+        free_one(mtp_draft_graph_topk_);
+        free_one(mtp_draft_graph_topk_sparse_);
+        free_one(mtp_verify_graph_topk_);
+        free_one(mtp_verify_graph_topk_sparse_);
         mtp_graph_scratch_ = nullptr;
         mtp_graph_kv_cap_ = 0;
         mtp_graph_batch_m_ = 0;
@@ -4360,6 +4744,26 @@ private:
     void destroy_graphs(CudaDeviceOperations& arena) {
         destroy_decode_graphs(arena);
         destroy_mtp_graphs(arena);
+    }
+
+    void set_qsa_mirrors_valid(
+        CudaDeviceOperations& arena,
+        std::size_t valid_tokens,
+        bool include_mtp,
+        bool decision_overlay
+    ) {
+        const std::size_t n_qsa =
+            include_mtp ? (G::n_qsa_layers + 1u) : G::n_qsa_layers;
+        const std::uint64_t kv_base =
+            decision_overlay ? kQwen4DecisionKvKeyBase : kQwen4QsaKvKeyBase;
+        const std::uint64_t idx_base =
+            decision_overlay ? kQwen4DecisionIdxKeyBase : kQwen4QsaIdxKeyBase;
+        for (std::size_t q = 0; q < n_qsa; ++q) {
+            if (auto it = arena.mirrors.find(kv_base + q); it != arena.mirrors.end())
+                it->second.valid = std::min(valid_tokens, it->second.capacity);
+            if (auto it = arena.mirrors.find(idx_base + q); it != arena.mirrors.end())
+                it->second.valid = std::min(valid_tokens, it->second.capacity);
+        }
     }
 
     // Ensures all QSA KV + indexer mirrors have capacity >= `need_pos`.
@@ -4383,26 +4787,50 @@ private:
             bool any_release = false;
             for (std::size_t q = 0; q < n_qsa; ++q) {
                 if (auto it = arena.mirrors.find(kv_base + q);
-                    it != arena.mirrors.end() && it->second.capacity < need_pos) {
-                    if (!any_release) {
-                        arena.sync_inkling_stream();
-                        any_release = true;
+                    it != arena.mirrors.end()) {
+                    if (it->second.capacity < need_pos) {
+                        if (!any_release) {
+                            arena.sync_inkling_stream();
+                            any_release = true;
+                        }
+                        arena.release_mirror(it->second);
+                        arena.mirrors.erase(it);
+                        reallocated = true;
+                    } else {
+                        it->second.valid = 0;
                     }
-                    arena.release_mirror(it->second);
-                    arena.mirrors.erase(it);
-                    reallocated = true;
                 }
                 if (auto it = arena.mirrors.find(idx_base + q);
-                    it != arena.mirrors.end() && it->second.capacity < need_pos) {
-                    if (!any_release) {
-                        arena.sync_inkling_stream();
-                        any_release = true;
+                    it != arena.mirrors.end()) {
+                    if (it->second.capacity < need_pos) {
+                        if (!any_release) {
+                            arena.sync_inkling_stream();
+                            any_release = true;
+                        }
+                        arena.release_mirror(it->second);
+                        arena.mirrors.erase(it);
+                        reallocated = true;
+                    } else {
+                        it->second.valid = 0;
                     }
-                    arena.release_mirror(it->second);
-                    arena.mirrors.erase(it);
-                    reallocated = true;
                 }
             }
+        } else {
+            // Ensure all in-flight KV / indexer writes on `inkling_stream` finish
+            // before `arena.mirror()` copies `valid` rows on the default stream.
+            bool need_sync = false;
+            for (std::size_t q = 0; q < n_qsa && !need_sync; ++q) {
+                if (auto it = arena.mirrors.find(kv_base + q);
+                    it != arena.mirrors.end() && it->second.valid > 0
+                    && it->second.capacity < need_pos)
+                    need_sync = true;
+                if (auto it = arena.mirrors.find(idx_base + q);
+                    it != arena.mirrors.end() && it->second.valid > 0
+                    && it->second.capacity < need_pos)
+                    need_sync = true;
+            }
+            if (need_sync)
+                arena.sync_inkling_stream();
         }
         for (std::size_t q = 0; q < n_qsa; ++q) {
             auto* prev_kv = arena.mirrors.contains(kv_base + q)
@@ -6369,6 +6797,137 @@ private:
         );
     }
 
+    // Batched 1-pass LM head logits + exact 3-pass GPU radix Top-K (`K <= 64`)
+    // directly on `cur` (`[rows, G::n_embd]`). 100% CUDA-Graph capturable.
+    // When `sample_out != nullptr`, also performs exact double-precision softmax +
+    // top_p + deterministic draw into `sample_out[0..rows-1]` (8 bytes/row D2H).
+    void launch_lm_head_topk_batch(
+        CudaDeviceOperations& arena,
+        cudaStream_t stream,
+        const ScratchLayout& sc,
+        const float* cur,
+        const Q4StepParams* step_params_dev,
+        unsigned rows,
+        Q4ArgmaxOut* sample_out
+    ) {
+        auto* x_q8 = arena.at<Q4Q8Block>(sc.x_q8);
+        auto* logits_dev = arena.at<float>(sc.work);
+        auto* nf = arena.at<unsigned>(sc.argmax_nf);
+        auto* states = arena.at<Q4TopKState>(sc.topk_state);
+        auto* topk_out = arena.at<Q4TopKRowOut>(sc.topk_out);
+
+        checked(cudaMemsetAsync(nf, 0, sizeof(unsigned), stream));
+        with_q4_kind(output_kind_, [&](auto K) {
+            constexpr int Kind = decltype(K)::value;
+            if constexpr (q4_kind_uses_q8<Kind>()) {
+                q4_quantize_q8_kernel<<<dim3(G::n_embd >> 5, rows), 32, 0, stream>>>(
+                    cur, x_q8, unsigned(G::n_embd)
+                );
+            }
+            if (rows == 1u) {
+                q4_lm_head_logits_batch_kernel<Kind, 1>
+                    <<<kMaxArgmaxBlocks, 128, 0, stream>>>(
+                        output_chunk_ptrs_dev_,
+                        output_row_bytes_,
+                        x_q8,
+                        cur,
+                        1u,
+                        unsigned(G::n_vocab),
+                        logits_dev,
+                        nf
+                    );
+            } else if (rows <= 3u) {
+                q4_lm_head_logits_batch_kernel<Kind, 3>
+                    <<<kMaxArgmaxBlocks, 128, 0, stream>>>(
+                        output_chunk_ptrs_dev_,
+                        output_row_bytes_,
+                        x_q8,
+                        cur,
+                        rows,
+                        unsigned(G::n_vocab),
+                        logits_dev,
+                        nf
+                    );
+            } else {
+                q4_lm_head_logits_batch_kernel<Kind, kMaxBatchArgmaxRows>
+                    <<<kMaxArgmaxBlocks, 128, 0, stream>>>(
+                        output_chunk_ptrs_dev_,
+                        output_row_bytes_,
+                        x_q8,
+                        cur,
+                        rows,
+                        unsigned(G::n_vocab),
+                        logits_dev,
+                        nf
+                    );
+            }
+        });
+        constexpr unsigned kTopKGridX = 64u;
+        q4_topk_reset_kernel<<<rows, 256, 0, stream>>>(
+            states, step_params_dev, unsigned(G::n_vocab)
+        );
+        q4_topk_hist_kernel<21u, 2047u, false>
+            <<<dim3(kTopKGridX, rows), 256, 0, stream>>>(
+                logits_dev, states, unsigned(G::n_vocab)
+            );
+        q4_topk_select_bin_kernel<21u, 2047u, true><<<rows, 256, 0, stream>>>(states);
+        q4_topk_hist_kernel<10u, 2047u, true>
+            <<<dim3(kTopKGridX, rows), 256, 0, stream>>>(
+                logits_dev, states, unsigned(G::n_vocab)
+            );
+        q4_topk_select_bin_kernel<10u, 2047u, true><<<rows, 256, 0, stream>>>(states);
+        q4_topk_hist_kernel<0u, 1023u, true>
+            <<<dim3(kTopKGridX, rows), 256, 0, stream>>>(
+                logits_dev, states, unsigned(G::n_vocab)
+            );
+        q4_topk_select_bin_kernel<0u, 1023u, false><<<rows, 256, 0, stream>>>(states);
+        q4_topk_gather_kernel<<<dim3(kTopKGridX, rows), 256, 0, stream>>>(
+            logits_dev, states, unsigned(G::n_vocab), topk_out
+        );
+        q4_topk_finalize_kernel<<<rows, 256, 0, stream>>>(
+            logits_dev,
+            states,
+            step_params_dev,
+            nf,
+            unsigned(G::n_vocab),
+            topk_out,
+            sample_out
+        );
+    }
+
+    // Batched multi-row final output_hc_mix + 1-pass LM head + exact GPU Top-K.
+    void launch_final_head_topk(
+        CudaDeviceOperations& arena,
+        cudaStream_t stream,
+        const ScratchLayout& sc,
+        const float* res_hc_rows,
+        const Q4StepParams* step_params_dev,
+        unsigned rows,
+        Q4ArgmaxOut* sample_out
+    ) {
+        auto* cur = arena.at<float>(sc.cur);
+        Q4MatrixRef dummy{};
+        launch_hc_mix(
+            arena,
+            stream,
+            sc,
+            res_hc_rows,
+            output_hc_norm_,
+            false,
+            dummy,
+            output_hc_down_,
+            dummy,
+            output_hc_up_,
+            false,
+            cur,
+            nullptr,
+            rows
+        );
+        launch_lm_head_topk_batch(
+            arena, stream, sc, cur, step_params_dev, rows, sample_out
+        );
+    }
+
     unsigned prefill_on_device(
         DeviceWorkspace& ws,
         std::span<const unsigned> /*tokens*/,
@@ -6591,6 +7150,7 @@ private:
         hot_cache_warm_ = false;
         decode_steps_since_promote_ = 0u;
         mtp_rounds_since_promote_ = 0u;
+        set_qsa_mirrors_valid(arena, position + total_rows, mtp_.present, false);
         checked(cudaStreamSynchronize(stream));
         return winner;
     }
@@ -6607,7 +7167,9 @@ private:
         std::uint64_t rng_seed,
         std::span<float> out_logits,
         const std::atomic_bool& cancel,
-        const std::atomic_bool& failed
+        const std::atomic_bool& failed,
+        float top_p = 1.0f,
+        unsigned top_k = 0u
     ) {
         ws.activate();
         auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
@@ -6644,8 +7206,16 @@ private:
         }
         const unsigned rope_pos =
             position >= rope_delta ? unsigned(position - rope_delta) : 0u;
+        const bool use_topk_head =
+            (sample_mode == 2u) && (top_k > 0u) && (top_k <= kMaxGpuTopK);
         const Q4StepParams sp{
-            unsigned(position), sample_mode, inv_temp, rope_pos, rng_seed
+            unsigned(position),
+            sample_mode,
+            inv_temp,
+            rope_pos,
+            rng_seed,
+            top_p,
+            use_topk_head ? top_k : 0u
         };
         auto* sp_dev = arena.at<Q4StepParams>(sc.step_params);
         checked(
@@ -6666,7 +7236,9 @@ private:
                 decode_graph_kv_cap_ = kv_cap;
             }
             cudaGraphExec_t& target_graph =
-                sparse ? decode_graph_sparse_ : decode_graph_;
+                use_topk_head
+                    ? (sparse ? decode_graph_topk_sparse_ : decode_graph_topk_)
+                    : (sparse ? decode_graph_sparse_ : decode_graph_);
             if (!target_graph) {
                 checked(cudaStreamSynchronize(stream));
                 cudaGraph_t graph = nullptr;
@@ -6696,9 +7268,21 @@ private:
                         stream
                     ));
                 }
-                (void)launch_final_head(
-                    arena, stream, sc, arena.at<float>(sc.res_hc), sp_dev, {}, true
-                );
+                if (use_topk_head) {
+                    launch_final_head_topk(
+                        arena,
+                        stream,
+                        sc,
+                        arena.at<float>(sc.res_hc),
+                        sp_dev,
+                        1u,
+                        arena.at<Q4ArgmaxOut>(sc.argmax_out)
+                    );
+                } else {
+                    (void)launch_final_head(
+                        arena, stream, sc, arena.at<float>(sc.res_hc), sp_dev, {}, true
+                    );
+                }
                 if (mtp_.present) {
                     launch_mtp_block(
                         arena,
@@ -6745,6 +7329,7 @@ private:
                 decode_steps_since_promote_ = 0u;
                 promote_hot_experts(arena, stream, true);
             }
+            set_qsa_mirrors_valid(arena, position + 1, mtp_.present, false);
             return host_res.token;
         }
 
@@ -6776,15 +7361,28 @@ private:
                 stream
             ));
         }
-        unsigned winner = launch_final_head(
-            arena,
-            stream,
-            sc,
-            arena.at<float>(sc.res_hc),
-            out_logits.empty() ? sp_dev : nullptr,
-            out_logits,
-            out_logits.empty()
-        );
+        unsigned winner = 0u;
+        if (out_logits.empty() && use_topk_head) {
+            launch_final_head_topk(
+                arena,
+                stream,
+                sc,
+                arena.at<float>(sc.res_hc),
+                sp_dev,
+                1u,
+                arena.at<Q4ArgmaxOut>(sc.argmax_out)
+            );
+        } else {
+            winner = launch_final_head(
+                arena,
+                stream,
+                sc,
+                arena.at<float>(sc.res_hc),
+                out_logits.empty() ? sp_dev : nullptr,
+                out_logits,
+                out_logits.empty()
+            );
+        }
         if (out_logits.empty()) {
             Q4ArgmaxOut host_res{};
             checked(cudaMemcpyAsync(
@@ -6830,6 +7428,7 @@ private:
             decode_steps_since_promote_ = 0u;
             promote_hot_experts(arena, stream, true);
         }
+        set_qsa_mirrors_valid(arena, position + 1, mtp_.present, false);
         return winner;
     }
 
@@ -6855,6 +7454,8 @@ private:
         std::size_t n_max,
         float temperature,
         std::uint64_t rng_seed,
+        float top_p,
+        std::size_t top_k,
         std::function<void(std::span<const unsigned>, std::span<float>)>& ple_gather_fn,
         const std::atomic_bool& cancel,
         const std::atomic_bool& failed
@@ -6873,6 +7474,7 @@ private:
         cudaStream_t stream = arena.ensure_inkling_stream();
 
         const bool stochastic = temperature > 0.0f;
+        const bool use_gpu_topk = stochastic && top_k > 0 && top_k <= kMaxGpuTopK;
         const float inv_t = stochastic ? (1.0f / temperature) : 1.0f;
         auto next_u01 = [&]() -> float {
             rng_seed = (rng_seed + 0x9e3779b97f4a7c15ULL);
@@ -6881,6 +7483,17 @@ private:
             z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
             z ^= (z >> 31);
             return float(z >> 40) * (1.0f / 16777216.0f);
+        };
+        auto row_topk_to_sparse = [&](const Q4TopKRowOut& row) {
+            std::array<std::pair<float, unsigned>, kMaxGpuTopK> pairs{};
+            const std::size_t cnt = std::min<std::size_t>(row.count, kMaxGpuTopK);
+            for (std::size_t i = 0; i < cnt; ++i)
+                pairs[i] = {row.items[i].logit, row.items[i].token};
+            return kadan::qwen4_topk_to_sparse_probs(
+                std::span<const std::pair<float, unsigned>>(pairs.data(), cnt),
+                temperature,
+                top_p
+            );
         };
         auto softmax_probs = [&](const std::vector<float>& logits) {
             std::vector<float> p(logits.size());
@@ -6907,7 +7520,10 @@ private:
             batch_embs.data(), input_embedding.data(), G::n_embd * sizeof(float)
         );
         std::vector<std::vector<float>> draft_probs;
-        if (stochastic)
+        std::vector<std::vector<kadan::Qwen4SparseProb>> draft_sparse_probs;
+        if (use_gpu_topk)
+            draft_sparse_probs.reserve(n_max);
+        else if (stochastic)
             draft_probs.reserve(n_max);
 
         // Current h_in for blk.40 starts at pending_h_nextn_dev_ (which is at pos - 1).
@@ -6922,7 +7538,7 @@ private:
 
         const std::size_t kv_cap = arena.mirrors.at(kQwen4QsaKvKeyBase).capacity;
         const void* cur_scratch = arena.at<void>(0);
-        const bool can_mtp_graph = !stochastic;
+        const bool can_mtp_graph = !stochastic || use_gpu_topk;
         if (can_mtp_graph
             && (mtp_graph_scratch_ != cur_scratch || mtp_graph_kv_cap_ != kv_cap
                 || mtp_graph_batch_m_ != batch_m)) {
@@ -6949,7 +7565,7 @@ private:
                     : 0u;
             if (!stochastic) {
                 const Q4StepParams dsp{
-                    unsigned(position + step), 0u, 1.0f, step_rope_pos, 0ULL
+                    unsigned(position + step), 0u, 1.0f, step_rope_pos, 0ULL, 1.0f, 0u
                 };
                 checked(cudaMemcpyAsync(
                     sp_dev, &dsp, sizeof(dsp), cudaMemcpyHostToDevice, stream
@@ -7080,6 +7696,65 @@ private:
                 checked(cudaStreamSynchronize(stream));
                 require(!h_res.nonfinite, "qwen4_gpu_nonfinite_mtp_draft");
                 drafted_tok = h_res.token;
+            } else if (use_gpu_topk) {
+                const Q4StepParams dsp{
+                    unsigned(position + step),
+                    2u,
+                    inv_t,
+                    step_rope_pos,
+                    0ULL,
+                    top_p,
+                    unsigned(top_k)
+                };
+                checked(cudaMemcpyAsync(
+                    sp_dev, &dsp, sizeof(dsp), cudaMemcpyHostToDevice, stream
+                ));
+                const bool sparse_d = (position + step + 1u > G::idx_top_k);
+                cudaGraphExec_t& dgraph =
+                    sparse_d ? mtp_draft_graph_topk_sparse_ : mtp_draft_graph_topk_;
+                if (!dgraph) {
+                    checked(cudaStreamSynchronize(stream));
+                    cudaGraph_t graph = nullptr;
+                    checked(
+                        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal)
+                    );
+                    auto* cur_head = arena.at<float>(sc.cur);
+                    launch_mtp_block(
+                        arena,
+                        stream,
+                        sc,
+                        arena.at<float>(sc.emb_in),
+                        d_h_cur,
+                        d_h_cur,
+                        sp_dev,
+                        unsigned(position + step),
+                        1u,
+                        true,
+                        cur_head,
+                        true,
+                        cancel
+                    );
+                    launch_lm_head_topk_batch(
+                        arena, stream, sc, cur_head, sp_dev, 1u, nullptr
+                    );
+                    checked(cudaStreamEndCapture(stream, &graph));
+                    checked(cudaGraphInstantiate(&dgraph, graph, nullptr, nullptr, 0));
+                    checked(cudaGraphDestroy(graph));
+                }
+                checked(cudaGraphLaunch(dgraph, stream));
+                Q4TopKRowOut h_topk{};
+                checked(cudaMemcpyAsync(
+                    &h_topk,
+                    arena.at<Q4TopKRowOut>(sc.topk_out),
+                    sizeof(h_topk),
+                    cudaMemcpyDeviceToHost,
+                    stream
+                ));
+                checked(cudaStreamSynchronize(stream));
+                require(!h_topk.nonfinite, "qwen4_gpu_nonfinite_mtp_draft");
+                auto probs = row_topk_to_sparse(h_topk);
+                drafted_tok = kadan::qwen4_sample_sparse_probs(probs, next_u01());
+                draft_sparse_probs.push_back(std::move(probs));
             } else {
                 auto* cur_head = arena.at<float>(sc.cur);
                 launch_mtp_block(
@@ -7171,7 +7846,7 @@ private:
             const bool can_verify_graph = can_mtp_graph && all_layers_gpu_addressable_;
             if (can_verify_graph) {
                 const Q4StepParams vsp{
-                    unsigned(position), 0u, 1.0f, verify_rope_pos, 0ULL
+                    unsigned(position), 0u, 1.0f, verify_rope_pos, 0ULL, 1.0f, 0u
                 };
                 checked(cudaMemcpyAsync(
                     sp_dev, &vsp, sizeof(vsp), cudaMemcpyHostToDevice, stream
@@ -7258,6 +7933,114 @@ private:
             }
             result = kadan::qwen4_mtp_verify_greedy(
                 std::span<const unsigned>(batch_tokens).subspan(1, n_max), target_argmax
+            );
+        } else if (use_gpu_topk) {
+            const Q4StepParams vsp{
+                unsigned(position),
+                2u,
+                inv_t,
+                verify_rope_pos,
+                0ULL,
+                top_p,
+                unsigned(top_k)
+            };
+            checked(cudaMemcpyAsync(
+                sp_dev, &vsp, sizeof(vsp), cudaMemcpyHostToDevice, stream
+            ));
+            const bool can_verify_graph = can_mtp_graph && all_layers_gpu_addressable_;
+            if (can_verify_graph) {
+                const bool sparse_v = (position + batch_m > G::idx_top_k);
+                cudaGraphExec_t& vgraph =
+                    sparse_v ? mtp_verify_graph_topk_sparse_ : mtp_verify_graph_topk_;
+                if (!vgraph) {
+                    checked(cudaStreamSynchronize(stream));
+                    cudaGraph_t graph = nullptr;
+                    checked(
+                        cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal)
+                    );
+                    launch_main_trunk(
+                        arena,
+                        stream,
+                        sc,
+                        delta_live_dev_,
+                        delta_snaps_dev_,
+                        unsigned(n_max),
+                        false,
+                        sp_dev,
+                        unsigned(position),
+                        batch_m,
+                        true,
+                        cancel
+                    );
+                    checked(cudaMemcpyAsync(
+                        verify_h_nextn_dev_,
+                        arena.at<float>(sc.res_hc),
+                        batch_m * G::hc_dim * sizeof(float),
+                        cudaMemcpyDeviceToDevice,
+                        stream
+                    ));
+                    launch_final_head_topk(
+                        arena, stream, sc, verify_h_nextn_dev_, sp_dev, batch_m, nullptr
+                    );
+                    checked(cudaStreamEndCapture(stream, &graph));
+                    checked(cudaGraphInstantiate(&vgraph, graph, nullptr, nullptr, 0));
+                    checked(cudaGraphDestroy(graph));
+                }
+                checked(cudaGraphLaunch(vgraph, stream));
+            } else {
+                launch_main_trunk(
+                    arena,
+                    stream,
+                    sc,
+                    delta_live_dev_,
+                    delta_snaps_dev_,
+                    unsigned(n_max),
+                    false,
+                    nullptr,
+                    unsigned(position),
+                    batch_m,
+                    false,
+                    cancel,
+                    nullptr,
+                    rope_delta
+                );
+                checked(cudaMemcpyAsync(
+                    verify_h_nextn_dev_,
+                    arena.at<float>(sc.res_hc),
+                    batch_m * G::hc_dim * sizeof(float),
+                    cudaMemcpyDeviceToDevice,
+                    stream
+                ));
+                launch_final_head_topk(
+                    arena, stream, sc, verify_h_nextn_dev_, sp_dev, batch_m, nullptr
+                );
+            }
+            std::array<Q4TopKRowOut, kMaxBatchArgmaxRows> h_topk{};
+            checked(cudaMemcpyAsync(
+                h_topk.data(),
+                arena.at<Q4TopKRowOut>(sc.topk_out),
+                batch_m * sizeof(Q4TopKRowOut),
+                cudaMemcpyDeviceToHost,
+                stream
+            ));
+            checked(cudaStreamSynchronize(stream));
+            std::vector<std::vector<kadan::Qwen4SparseProb>> target_sparse_probs(
+                batch_m
+            );
+            for (unsigned r = 0; r < batch_m; ++r) {
+                require(!h_topk[r].nonfinite, "qwen4_gpu_nonfinite_mtp_verify");
+                target_sparse_probs[r] = row_topk_to_sparse(h_topk[r]);
+            }
+            std::vector<float> u_draws(n_max);
+            for (std::size_t r = 0; r < n_max; ++r)
+                u_draws[r] = next_u01();
+            const float bonus_u = next_u01();
+            result = kadan::qwen4_mtp_verify_stochastic_sparse(
+                std::span<const unsigned>(batch_tokens).subspan(1, n_max),
+                draft_sparse_probs,
+                target_sparse_probs,
+                u_draws,
+                bonus_u
             );
         } else {
             launch_main_trunk(
@@ -7373,6 +8156,9 @@ private:
         ++mtp_stats_.rounds;
         mtp_stats_.drafted_tokens += result.drafted;
         mtp_stats_.accepted_tokens += result.accepted;
+        set_qsa_mirrors_valid(
+            arena, position + 1 + result.accepted, mtp_.present, false
+        );
         return result;
     }
 
@@ -7689,7 +8475,7 @@ private:
         auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
         require(ensure_runtime_state(arena), "qwen4_gpu_state_oom");
         if (valid_tokens > 0
-            && ensure_qsa_mirrors(arena, valid_tokens, mtp_.present, false))
+            && ensure_qsa_mirrors(arena, valid_tokens, mtp_.present, false, true))
             destroy_graphs(arena);
         cudaStream_t stream = arena.ensure_inkling_stream();
         const std::size_t n_pools = valid_tokens / G::idx_compress_ratio;
@@ -7764,6 +8550,7 @@ private:
                 }
             }
         }
+        set_qsa_mirrors_valid(arena, valid_tokens, mtp_.present, false);
         checked(cudaStreamSynchronize(stream));
     }
 
@@ -7780,6 +8567,7 @@ private:
         checked(
             cudaMemsetAsync(pending_h_nextn_dev_, 0, G::hc_dim * sizeof(float), stream)
         );
+        set_qsa_mirrors_valid(arena, 0, mtp_.present, false);
         checked(cudaStreamSynchronize(stream));
     }
 
@@ -7834,6 +8622,8 @@ private:
 
     cudaGraphExec_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_sparse_ = nullptr;
+    cudaGraphExec_t decode_graph_topk_ = nullptr;
+    cudaGraphExec_t decode_graph_topk_sparse_ = nullptr;
     const void* decode_graph_scratch_ = nullptr;
     std::size_t decode_graph_kv_cap_ = 0;
 
@@ -7841,6 +8631,10 @@ private:
     cudaGraphExec_t mtp_draft_graph_sparse_ = nullptr;
     cudaGraphExec_t mtp_verify_graph_ = nullptr;
     cudaGraphExec_t mtp_verify_graph_sparse_ = nullptr;
+    cudaGraphExec_t mtp_draft_graph_topk_ = nullptr;
+    cudaGraphExec_t mtp_draft_graph_topk_sparse_ = nullptr;
+    cudaGraphExec_t mtp_verify_graph_topk_ = nullptr;
+    cudaGraphExec_t mtp_verify_graph_topk_sparse_ = nullptr;
     const void* mtp_graph_scratch_ = nullptr;
     std::size_t mtp_graph_kv_cap_ = 0;
     unsigned mtp_graph_batch_m_ = 0;

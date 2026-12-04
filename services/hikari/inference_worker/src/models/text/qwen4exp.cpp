@@ -726,9 +726,13 @@ public:
         std::size_t position,
         float temperature,
         std::uint64_t rng_seed,
-        const Progress& progress
+        const Progress& progress,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
     ) override {
         if (tokens.size() != 1)
+            return std::nullopt;
+        if (top_k > kQwen4MaxGpuTopK || (top_k == 0 && top_p < 1.0f))
             return std::nullopt;
         auto* gpu = ensure_gpu();
         if (!gpu)
@@ -746,7 +750,9 @@ public:
             temperature,
             rng_seed,
             weights_.cancel(),
-            start_delta
+            start_delta,
+            top_p,
+            top_k
         );
         gpu_valid_tokens_ = std::max(gpu_valid_tokens_, position + 1);
         if (progress)
@@ -767,11 +773,16 @@ public:
         std::size_t position,
         std::size_t n_max,
         float temperature,
-        std::uint64_t rng_seed
+        std::uint64_t rng_seed,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
     ) override {
         auto* gpu = ensure_gpu();
         if (!gpu || !gpu->supports_mtp() || n_max == 0
             || position + 1 + n_max > context_)
+            return std::nullopt;
+        if (temperature > 0.0f
+            && (top_k > kQwen4MaxGpuTopK || (top_k == 0 && top_p < 1.0f)))
             return std::nullopt;
         need(input_token < n_vocab, "qwen4exp_token_range");
         sync_gpu_state_if_needed(position);
@@ -825,7 +836,9 @@ public:
             rng_seed,
             std::move(ple_gather_fn),
             weights_.cancel(),
-            rope_delta
+            rope_delta,
+            top_p,
+            top_k
         );
         if (!res)
             return std::nullopt;

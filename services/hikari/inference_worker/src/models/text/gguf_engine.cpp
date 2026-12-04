@@ -862,14 +862,20 @@ std::vector<float> Engine::step_logits(unsigned token) {
     }
 }
 
-std::optional<serving::Token>
-Engine::step_sample(unsigned token, float temperature, std::uint64_t rng_seed) {
+std::optional<serving::Token> Engine::step_sample(
+    unsigned token,
+    float temperature,
+    std::uint64_t rng_seed,
+    float top_p,
+    std::size_t top_k
+) {
     auto& m = *impl_;
     need(m.active && !m.poisoned && m.tokens < m.p.context, "gguf_text_step_state");
     try {
         const std::array<unsigned, 1> row{token};
-        if (const auto chosen =
-                m.model->forward_sample(row, m.tokens, temperature, rng_seed, {})) {
+        if (const auto chosen = m.model->forward_sample(
+                row, m.tokens, temperature, rng_seed, {}, top_p, top_k
+            )) {
             m.weights->advance(1);
             ++m.tokens;
             m.prefix.commit(row);
@@ -973,7 +979,12 @@ bool Engine::supports_mtp() const noexcept {
 }
 
 std::optional<Engine::MtpStepResult> Engine::step_mtp(
-    unsigned token, std::size_t n_max, float temperature, std::uint64_t rng_seed
+    unsigned token,
+    std::size_t n_max,
+    float temperature,
+    std::uint64_t rng_seed,
+    float top_p,
+    std::size_t top_k
 ) {
     auto& m = *impl_;
     if (m.async_pending)
@@ -981,8 +992,9 @@ std::optional<Engine::MtpStepResult> Engine::step_mtp(
     if (!m.active || m.poisoned || n_max == 0 || m.tokens + 1 + n_max > m.p.context)
         return std::nullopt;
     try {
-        const auto res =
-            m.model->forward_mtp(token, m.tokens, n_max, temperature, rng_seed);
+        const auto res = m.model->forward_mtp(
+            token, m.tokens, n_max, temperature, rng_seed, top_p, top_k
+        );
         if (!res || res->tokens.empty())
             return std::nullopt;
         const std::size_t committed = 1 + res->accepted;

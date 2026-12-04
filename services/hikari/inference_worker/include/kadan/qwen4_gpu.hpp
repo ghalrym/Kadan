@@ -561,6 +561,156 @@ inline Qwen4MtpStepResult qwen4_mtp_verify_stochastic(
     return res;
 }
 
+inline constexpr std::size_t kQwen4MaxGpuTopK = 64;
+
+struct Qwen4SparseProb {
+    unsigned token = 0;
+    float prob = 0.0f;
+};
+
+// Converts descending-sorted top-K `(logit, token)` candidates into a normalized
+// sparse probability distribution after temperature scaling and optional nucleus
+// (`top_p`) truncation, matching `text::sample_logits` semantics exactly.
+inline std::vector<Qwen4SparseProb> qwen4_topk_to_sparse_probs(
+    std::span<const std::pair<float, unsigned>> topk_sorted,
+    float temperature,
+    float top_p
+) {
+    std::vector<Qwen4SparseProb> out;
+    if (topk_sorted.empty())
+        return out;
+    const float inv_temp = temperature > 0.0f ? (1.0f / temperature) : 1.0f;
+    const double top_scaled =
+        static_cast<double>(topk_sorted.front().first) * static_cast<double>(inv_temp);
+    std::vector<double> probs(topk_sorted.size());
+    double total = 0.0;
+    for (std::size_t i = 0; i < topk_sorted.size(); ++i) {
+        const double scaled =
+            static_cast<double>(topk_sorted[i].first) * static_cast<double>(inv_temp);
+        probs[i] = std::exp(scaled - top_scaled);
+        total += probs[i];
+    }
+    if (total <= 0.0 || !std::isfinite(total)) {
+        out.push_back({topk_sorted.front().second, 1.0f});
+        return out;
+    }
+    for (double& p : probs)
+        p /= total;
+
+    std::size_t kept = probs.size();
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double cumulative = 0.0;
+        for (std::size_t i = 0; i < probs.size(); ++i) {
+            cumulative += probs[i];
+            if (cumulative >= static_cast<double>(top_p)) {
+                kept = i + 1;
+                break;
+            }
+        }
+    }
+
+    double kept_sum = 0.0;
+    for (std::size_t i = 0; i < kept; ++i)
+        kept_sum += probs[i];
+    const double inv_kept = kept_sum > 0.0 ? (1.0 / kept_sum) : 1.0;
+
+    out.reserve(kept);
+    for (std::size_t i = 0; i < kept; ++i) {
+        out.push_back({topk_sorted[i].second, static_cast<float>(probs[i] * inv_kept)});
+    }
+    return out;
+}
+
+inline unsigned
+qwen4_sample_sparse_probs(std::span<const Qwen4SparseProb> probs, float u01) {
+    if (probs.empty())
+        return 0u;
+    double acc = 0.0;
+    unsigned chosen = probs.front().token;
+    for (const auto& entry : probs) {
+        acc += static_cast<double>(entry.prob);
+        chosen = entry.token;
+        if (acc >= static_cast<double>(u01))
+            break;
+    }
+    return chosen;
+}
+
+// Lossless Leviathan stochastic speculative rejection sampling on sparse
+// Top-K/Top-P distributions (mathematically identical to dense rejection
+// sampling where tokens outside Top-K/Top-P have probability 0).
+inline Qwen4MtpStepResult qwen4_mtp_verify_stochastic_sparse(
+    std::span<const unsigned> draft_tokens,
+    std::span<const std::vector<Qwen4SparseProb>> draft_probs,
+    std::span<const std::vector<Qwen4SparseProb>> target_probs,
+    std::span<const float> u_draws,
+    float bonus_u
+) {
+    Qwen4MtpStepResult res;
+    res.drafted = draft_tokens.size();
+    if (target_probs.size() < draft_tokens.size() + 1
+        || draft_probs.size() < draft_tokens.size()
+        || u_draws.size() < draft_tokens.size()) {
+        return res;
+    }
+    auto lookup_prob = [](const std::vector<Qwen4SparseProb>& dist,
+                          unsigned tok) -> float {
+        for (const auto& e : dist) {
+            if (e.token == tok)
+                return e.prob;
+        }
+        return 0.0f;
+    };
+
+    res.tokens.reserve(draft_tokens.size() + 1);
+    std::size_t accepted = 0;
+    for (std::size_t i = 0; i < draft_tokens.size(); ++i) {
+        const unsigned d = draft_tokens[i];
+        const float q = lookup_prob(draft_probs[i], d);
+        const float p = lookup_prob(target_probs[i], d);
+        const float accept_prob = q > 0.0f ? std::min(1.0f, p / q) : 0.0f;
+        if (u_draws[i] <= accept_prob) {
+            res.tokens.push_back(d);
+            ++accepted;
+        } else {
+            // Residual norm(max(0, p_target - p_draft)) is supported strictly on
+            // tokens present in `target_probs[i]`.
+            const auto& tp = target_probs[i];
+            const auto& dp = draft_probs[i];
+            double sum = 0.0;
+            for (const auto& te : tp) {
+                const float diff = te.prob - lookup_prob(dp, te.token);
+                if (diff > 0.0f)
+                    sum += static_cast<double>(diff);
+            }
+            unsigned sampled = tp.empty() ? 0u : tp.front().token;
+            if (sum > 0.0) {
+                const double thresh = static_cast<double>(bonus_u) * sum;
+                double acc = 0.0;
+                for (const auto& te : tp) {
+                    const float diff = te.prob - lookup_prob(dp, te.token);
+                    if (diff > 0.0f) {
+                        acc += static_cast<double>(diff);
+                        sampled = te.token;
+                        if (acc >= thresh)
+                            break;
+                    }
+                }
+            } else {
+                sampled = qwen4_sample_sparse_probs(tp, bonus_u);
+            }
+            res.tokens.push_back(sampled);
+            res.accepted = accepted;
+            return res;
+        }
+    }
+    res.accepted = accepted;
+    res.tokens.push_back(
+        qwen4_sample_sparse_probs(target_probs[draft_tokens.size()], bonus_u)
+    );
+    return res;
+}
+
 // ============================================================================
 // Qwen 4 Vision (`mmproj-BF16.gguf` / `qwen3vl_merger`) & M-RoPE 3D Contracts
 // ============================================================================
@@ -869,7 +1019,9 @@ public:
         float temperature,
         std::uint64_t rng_seed,
         const std::atomic_bool& cancel,
-        std::uint32_t rope_delta = 0
+        std::uint32_t rope_delta = 0,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
     ) = 0;
 
     virtual void step_logits(
@@ -886,7 +1038,8 @@ public:
     // verifies fixed batch `1 + n_max` with main model, rolls back DeltaNet/PLE/QSA
     // state on partial acceptance, and updates blk.40 catch-up state).
     // When `temperature <= 0.0f`, runs exact greedy verification; otherwise runs
-    // lossless stochastic rejection sampling with `rng_seed`.
+    // lossless stochastic rejection sampling with `rng_seed` (CUDA-Graph Top-K/Top-P
+    // when `1 <= top_k <= kQwen4MaxGpuTopK`).
     virtual std::optional<Qwen4MtpStepResult> step_mtp(
         unsigned input_token,
         std::span<const float> input_embedding,
@@ -897,7 +1050,9 @@ public:
         std::uint64_t rng_seed,
         std::function<void(std::span<const unsigned>, std::span<float>)> ple_gather_fn,
         const std::atomic_bool& cancel,
-        std::uint32_t rope_delta = 0
+        std::uint32_t rope_delta = 0,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
     ) = 0;
 
     // Isolated single-forward-pass decision readout without disturbing live chat state.

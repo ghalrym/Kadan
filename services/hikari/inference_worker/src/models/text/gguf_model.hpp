@@ -602,15 +602,17 @@ public:
         return std::nullopt;
     }
 
-    // Optional GPU-side penalty-free softmax(logits / temperature) sampling
-    // inside the captured decode CUDA Graph (avoids 800 KB logits D2H + CPU
-    // scans/sort on default T>0 chat). Returns std::nullopt when unsupported.
+    // Optional GPU-side penalty-free softmax(logits / temperature) or top-k/top-p
+    // sampling inside the captured decode CUDA Graph (avoids 800 KB+ logits D2H +
+    // CPU scans/sort on T>0 chat). Returns std::nullopt when unsupported.
     virtual std::optional<unsigned> forward_sample(
         std::span<const unsigned> /*tokens*/,
         std::size_t /*position*/,
         float /*temperature*/,
         std::uint64_t /*rng_seed*/,
-        const Progress& /*progress*/
+        const Progress& /*progress*/,
+        float /*top_p*/ = 1.0f,
+        std::size_t /*top_k*/ = 0
     ) {
         return std::nullopt;
     }
@@ -661,7 +663,9 @@ public:
         std::size_t /*position*/,
         std::size_t /*n_max*/,
         float /*temperature*/,
-        std::uint64_t /*rng_seed*/
+        std::uint64_t /*rng_seed*/,
+        float /*top_p*/ = 1.0f,
+        std::size_t /*top_k*/ = 0
     ) {
         return std::nullopt;
     }

@@ -225,10 +225,15 @@ public:
     // Commits a single token and returns the full vocabulary logits for custom
     // sampling.
     std::vector<float> step_logits(unsigned token);
-    // Optional GPU-side penalty-free softmax(logits / temperature) sampling
-    // inside the captured decode CUDA Graph; returns nullopt if unsupported.
-    std::optional<serving::Token>
-    step_sample(unsigned token, float temperature, std::uint64_t rng_seed);
+    // Optional GPU-side penalty-free softmax(logits / temperature) or top-k/top-p
+    // sampling inside the captured decode CUDA Graph; returns nullopt if unsupported.
+    std::optional<serving::Token> step_sample(
+        unsigned token,
+        float temperature,
+        std::uint64_t rng_seed,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
+    );
     // Optional pipelined async single-token decode: launches the next GPU CUDA
     // Graph step without blocking so host detokenization and streaming overlap
     // with GPU execution. Returns false if synchronous step/step_sample is needed.
@@ -266,7 +271,12 @@ public:
     // lossless Leviathan rejection sampling when temperature > 0).
     bool supports_mtp() const noexcept;
     std::optional<MtpStepResult> step_mtp(
-        unsigned token, std::size_t n_max, float temperature, std::uint64_t rng_seed
+        unsigned token,
+        std::size_t n_max,
+        float temperature,
+        std::uint64_t rng_seed,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
     );
     MtpStats mtp_stats() const noexcept;
     // Optional isolated GPU batch decision evaluation that preserves live chat

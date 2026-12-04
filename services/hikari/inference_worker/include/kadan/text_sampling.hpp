@@ -48,9 +48,12 @@ struct SamplingConfig {
     }
 };
 
+inline constexpr std::size_t kMaxGpuTopK = 64;
+
 enum class DecodeStepMode {
     greedy,
     gpu_temperature,
+    gpu_topk_topp,
     host_sample,
 };
 
@@ -62,9 +65,13 @@ inline DecodeStepMode
 select_decode_step_mode(const SamplingConfig& config, bool in_tool_json) noexcept {
     if (config.is_greedy() || (in_tool_json && config.temperature <= 0.0f))
         return DecodeStepMode::greedy;
-    if (config.temperature > 0.0f && config.top_p >= 1.0f && config.top_k == 0
-        && config.min_p <= 0.0f && (!config.has_penalties() || in_tool_json))
-        return DecodeStepMode::gpu_temperature;
+    if (config.temperature > 0.0f && config.min_p <= 0.0f
+        && (!config.has_penalties() || in_tool_json)) {
+        if (config.top_p >= 1.0f && config.top_k == 0)
+            return DecodeStepMode::gpu_temperature;
+        if (config.top_k > 0 && config.top_k <= kMaxGpuTopK)
+            return DecodeStepMode::gpu_topk_topp;
+    }
     return DecodeStepMode::host_sample;
 }
 

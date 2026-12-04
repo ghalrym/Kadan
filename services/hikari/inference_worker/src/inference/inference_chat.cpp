@@ -796,14 +796,31 @@ public:
                 const bool valid_non_special =
                     sp.has_value() || !tokenizer_->is_special(selected.id);
 
+                auto effective_qwen4_tool_sampling = [&]() {
+                    // Keep Qwen 4 tool-call XML tags and parameter names tightly
+                    // sampled across the 248K vocabulary.
+                    auto tool_sampling = sampling_;
+                    tool_sampling.temperature =
+                        std::min(tool_sampling.temperature, 0.2f);
+                    tool_sampling.top_p = std::min(tool_sampling.top_p, 0.8f);
+                    if (tool_sampling.top_k == 0 || tool_sampling.top_k > 20)
+                        tool_sampling.top_k = 20;
+                    return tool_sampling;
+                };
+
                 // Built-in blk.40 MTP speculative decoding for Qwen4 (greedy or
-                // lossless Leviathan stochastic rejection sampling).
+                // lossless Leviathan stochastic rejection sampling, including
+                // CUDA-Graph GPU Top-K/Top-P for chat and tightened tool calls).
                 if (can_mtp && valid_non_special && !will_force_close
                     && generated + 1 < max_output_) {
+                    const auto eff_sampling = (is_qwen4_ && next_in_tool_json)
+                                                  ? effective_qwen4_tool_sampling()
+                                                  : sampling_;
                     const auto next_mode =
-                        text::select_decode_step_mode(sampling_, next_in_tool_json);
+                        text::select_decode_step_mode(eff_sampling, next_in_tool_json);
                     if (next_mode == text::DecodeStepMode::greedy
-                        || next_mode == text::DecodeStepMode::gpu_temperature) {
+                        || next_mode == text::DecodeStepMode::gpu_temperature
+                        || next_mode == text::DecodeStepMode::gpu_topk_topp) {
                         std::size_t n_max =
                             std::min<std::size_t>(2, max_output_ - generated - 1);
                         if (!forced_close_thinking && reasoning_tokens_.has_value()
@@ -816,16 +833,29 @@ public:
                         }
                         if (n_max >= 1) {
                             const float mtp_temp =
-                                (next_mode == text::DecodeStepMode::gpu_temperature)
-                                    ? sampling_.temperature
-                                    : 0.0f;
+                                (next_mode == text::DecodeStepMode::greedy)
+                                    ? 0.0f
+                                    : eff_sampling.temperature;
+                            const float mtp_top_p =
+                                (next_mode == text::DecodeStepMode::gpu_topk_topp)
+                                    ? eff_sampling.top_p
+                                    : 1.0f;
+                            const std::size_t mtp_top_k =
+                                (next_mode == text::DecodeStepMode::gpu_topk_topp)
+                                    ? eff_sampling.top_k
+                                    : 0u;
                             std::uint64_t mtp_seed = 0ULL;
                             if (mtp_temp > 0.0f) {
                                 rng_state = text::splitmix64(rng_state);
                                 mtp_seed = rng_state;
                             }
                             if (const auto mres = model_->step_mtp(
-                                    selected.id, n_max, mtp_temp, mtp_seed
+                                    selected.id,
+                                    n_max,
+                                    mtp_temp,
+                                    mtp_seed,
+                                    mtp_top_p,
+                                    mtp_top_k
                                 )) {
                                 emit_token_body(selected.id, sp);
                                 bool hit_eos = false;
@@ -908,7 +938,10 @@ public:
                     if (next_mode == text::DecodeStepMode::greedy) {
                         launched_async =
                             model_->begin_step_async(selected.id, false, 1.0f, 0ULL);
-                    } else if (next_mode == text::DecodeStepMode::gpu_temperature) {
+                    } else if (
+                        next_mode == text::DecodeStepMode::gpu_temperature
+                        && !(is_qwen4_ && next_in_tool_json)
+                    ) {
                         const auto candidate_seed = text::splitmix64(rng_state);
                         if (model_->begin_step_async(
                                 selected.id, true, sampling_.temperature, candidate_seed
@@ -926,25 +959,40 @@ public:
                 }
 
                 auto next_token = [&](unsigned input_token) -> Token {
+                    const auto eff_sampling = (is_qwen4_ && parser_in_tool())
+                                                  ? effective_qwen4_tool_sampling()
+                                                  : sampling_;
                     const auto mode =
-                        text::select_decode_step_mode(sampling_, parser_in_tool());
+                        text::select_decode_step_mode(eff_sampling, parser_in_tool());
                     if (mode == text::DecodeStepMode::greedy)
                         return model_->step(input_token, true);
-                    // Penalty-free full-softmax temperature sampling (including tool
-                    // JSON when top_p=1, top_k=0, min_p=0) runs directly on GPU inside
-                    // the captured CUDA Graph (8-byte D2H result, no 800 KB logits
-                    // transfer or 200K CPU sort).
-                    if (mode == text::DecodeStepMode::gpu_temperature) {
+                    // Penalty-free full-softmax temperature OR GPU Top-K/Top-P
+                    // sampling runs directly on GPU inside the captured CUDA Graph
+                    // (8-byte D2H result, no 800 KB+ logits transfer or 248K CPU sort).
+                    if (mode == text::DecodeStepMode::gpu_temperature
+                        || mode == text::DecodeStepMode::gpu_topk_topp) {
                         rng_state = text::splitmix64(rng_state);
+                        const float eff_top_p =
+                            (mode == text::DecodeStepMode::gpu_topk_topp)
+                                ? eff_sampling.top_p
+                                : 1.0f;
+                        const std::size_t eff_top_k =
+                            (mode == text::DecodeStepMode::gpu_topk_topp)
+                                ? eff_sampling.top_k
+                                : 0u;
                         if (const auto sampled = model_->step_sample(
-                                input_token, sampling_.temperature, rng_state
+                                input_token,
+                                eff_sampling.temperature,
+                                rng_state,
+                                eff_top_p,
+                                eff_top_k
                             ))
                             return *sampled;
                     }
                     auto logits = model_->step_logits(input_token);
                     if (parser_in_tool()) {
                         const unsigned chosen =
-                            text::sample_logits(logits, sampling_, {}, rng_state);
+                            text::sample_logits(logits, eff_sampling, {}, rng_state);
                         return {
                             chosen, model_->eos(chosen), model_->committed_tokens()
                         };
@@ -965,6 +1013,7 @@ public:
                     if (is_qwen4_) {
                         model_->step(selected.id, false);
                         qwen4_parser.on_special(Qwen4StreamParser::Special::think_end);
+                        qwen4_parser.lock_out_thinking();
                         push_break(conversation_history);
                         if (can_spec_verify)
                             drafter.push(*id_think_end_);

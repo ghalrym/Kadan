@@ -189,6 +189,39 @@ int main() {
             select_decode_step_mode(chat_penalized_filtered, true)
             == DecodeStepMode::host_sample
         );
+
+        // Penalty-free Top-K/Top-P (e.g. Qwen 4 chat: T=0.7, top_p=0.8, top_k=20)
+        // routes to the GPU Top-K/Top-P CUDA Graph + MTP fast path.
+        SamplingConfig qwen4_chat;
+        qwen4_chat.temperature = 0.7f;
+        qwen4_chat.top_p = 0.8f;
+        qwen4_chat.top_k = 20;
+        qwen4_chat.min_p = 0.0f;
+        assert(
+            select_decode_step_mode(qwen4_chat, false) == DecodeStepMode::gpu_topk_topp
+        );
+        assert(
+            select_decode_step_mode(qwen4_chat, true) == DecodeStepMode::gpu_topk_topp
+        );
+
+        // Above the GPU Top-K cap (64) or with min_p/penalties outside tool calls,
+        // fall back cleanly to host_sample.
+        SamplingConfig wide_topk = qwen4_chat;
+        wide_topk.top_k = 65;
+        assert(
+            select_decode_step_mode(wide_topk, false) == DecodeStepMode::host_sample
+        );
+
+        SamplingConfig penalized_topk = qwen4_chat;
+        penalized_topk.presence_penalty = 0.2f;
+        assert(
+            select_decode_step_mode(penalized_topk, false)
+            == DecodeStepMode::host_sample
+        );
+        assert(
+            select_decode_step_mode(penalized_topk, true)
+            == DecodeStepMode::gpu_topk_topp
+        );
     }
 
     // 10. DRY penalizes continuations of matched n-grams >= dry_allowed_length
