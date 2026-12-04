@@ -1,6 +1,6 @@
 # Chat attachments
 
-Kadan lets users attach files to a message or saved note. Choose **Attach files** beside the message box, wait for each file to show "Attached", then send the message. A message can include up to ten files totaling 100 MB; going over either limit says "Attach up to 10 files per message." or "Attach up to 100 MB per message." Sizes show in MB. Tsuchi stores the files, and an operator's storage limit may be lower.
+Kadan lets users attach files to a message or saved note. Choose **Attach files** beside the message box, or paste a screenshot, copied picture or copied file into the message box, then wait for each file to show "Attached", then send the message. A message can include up to ten files totaling 100 MB; going over either limit says "Attach up to 10 files per message." or "Attach up to 100 MB per message." Sizes show in MB. Tsuchi stores the files, and an operator's storage limit may be lower.
 
 Uploading and sending are separate. Uploading saves a file into the agent's [Space](space.md); sending associates it with the message. Removing an attachment from the draft does not delete its stored file. Notes can contain attachments even when inference is unavailable. A nonblank text message is still required.
 

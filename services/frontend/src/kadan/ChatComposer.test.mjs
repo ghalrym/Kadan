@@ -22,6 +22,7 @@ const modules = {
   "./ProblemMessage": "export default function ProblemMessage() {}",
   "./problem": "export class PlainError extends Error {}",
   "./ui": "export function Notice() {}",
+  "./desktop": "export const clipboardReads = []; export const clipboardPicture = { file: null }; export async function readDesktopClipboardPicture() { clipboardReads.push(1); return clipboardPicture.file; }",
   "./voiceInput": "export const microphoneUnavailable = () => null; export class VoiceInput {}",
 };
 const composerUrl = new URL("./ChatComposer.tsx", import.meta.url).href;
@@ -43,7 +44,7 @@ const loader = registerHooks({
 const composer = await import(composerUrl);
 const react = await import(`data:text/javascript,${encodeURIComponent(modules.react)}`);
 loader.deregister();
-const { default: ChatComposer, UnsentBanner, DiscardedNotice, appendDictation, isSendKey, MESSAGE_LIMIT } = composer;
+const { default: ChatComposer, UnsentBanner, DiscardedNotice, appendDictation, isSendKey, pastedFiles, MESSAGE_LIMIT } = composer;
 
 function render(overrides = {}) {
   return ChatComposer({
@@ -143,6 +144,67 @@ test("attach comes first on the left, then voice, then the screen's tools", () =
   assert.equal(target.value, "");
   assert.equal(named(render(), "Attach files"), undefined);
   assert.equal(named(render(), "Speak your message"), undefined);
+});
+
+function clipboard(files, text = "") {
+  let prevented = false;
+  return {
+    clipboardData: { files, getData: type => type === "text/plain" ? text : "" },
+    get defaultPrevented() { return prevented; },
+    preventDefault() { prevented = true; },
+  };
+}
+
+test("a pasted picture goes to the attach handler and pasted text stays text", async () => {
+  assert.deepEqual(pastedFiles(null), []);
+  assert.deepEqual(pastedFiles({ files: [], getData: () => "hello" }), []);
+  assert.deepEqual(pastedFiles({ files: ["shot.png"], getData: () => "" }), ["shot.png"]);
+  // A copied table arrives as text plus a picture of it: keep the text.
+  assert.deepEqual(pastedFiles({ files: ["cells.png"], getData: () => "1\t2" }), []);
+
+  const attached = [];
+  const attach = { label: "Attach files", onFiles: files => attached.push(files) };
+  const box = tree => byType(tree, "textarea");
+
+  const picture = clipboard(["shot.png"]);
+  box(render({ attach })).props.onPaste(picture);
+  assert.deepEqual(attached, [["shot.png"]]);
+  assert.equal(picture.defaultPrevented, true);
+
+  const text = clipboard([], "hello");
+  box(render({ attach })).props.onPaste(text);
+  assert.equal(text.defaultPrevented, false);
+  assert.equal(attached.length, 1);
+
+  // Nothing takes files: the paste is left alone.
+  for (const props of [{}, { attach: { ...attach, disabled: true } }, { attach, disabled: true }]) {
+    const ignored = clipboard(["shot.png"]);
+    box(render(props)).props.onPaste(ignored);
+    assert.equal(ignored.defaultPrevented, false);
+  }
+  assert.equal(attached.length, 1);
+
+  // A paste the page sees nothing in may be a picture only the app can read.
+  const desktop = await import(`data:text/javascript,${encodeURIComponent(modules["./desktop"])}`);
+  const before = desktop.clipboardReads.length;
+  desktop.clipboardPicture.file = "Pasted picture.png";
+  box(render({ attach })).props.onPaste(clipboard([]));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(desktop.clipboardReads.length, before + 1);
+  assert.deepEqual(attached.at(-1), ["Pasted picture.png"]);
+  // Pasted text never asks the app, and neither does a box that takes no files.
+  box(render({ attach })).props.onPaste(clipboard([], "hello"));
+  box(render()).props.onPaste(clipboard([]));
+  assert.equal(desktop.clipboardReads.length, before + 1);
+  desktop.clipboardPicture.file = null;
+  attached.length = 1;
+
+  // A screen can take pasted files without showing the attach button.
+  const taken = [];
+  const tree = render({ onFiles: files => taken.push(files) });
+  box(tree).props.onPaste(clipboard(["shot.png"]));
+  assert.deepEqual(taken, [["shot.png"]]);
+  assert.equal(named(tree, "Attach files"), undefined);
 });
 
 test("voice is unavailable while the box is locked or a message is sending", () => {

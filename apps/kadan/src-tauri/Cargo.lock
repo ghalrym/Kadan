@@ -1976,6 +1976,7 @@ dependencies = [
  "bytes",
  "directories",
  "futures-util",
+ "gtk",
  "hex",
  "http-body-util",
  "mime_guess",

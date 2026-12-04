@@ -29,7 +29,13 @@ from kadan.work.codex_adapter import (
     CodexHarnessSession,
     _parse_codex_models,
 )
-from kadan.work.contract import HarnessModelInfo, ModelCatalogCache, SessionConfig
+from kadan.work.contract import (
+    HarnessError,
+    HarnessModelInfo,
+    ModelCatalogCache,
+    SessionConfig,
+    split_image_data_url,
+)
 from kadan.work.grok_adapter import GrokHarnessAdapter, _parse_grok_models_output
 
 
@@ -38,7 +44,7 @@ class FakeStdioTransport:
 
     def __init__(
         self,
-        on_write: Callable[[dict[str, Any], "FakeStdioTransport"], None],
+        on_write: Callable[[dict[str, Any], FakeStdioTransport], None],
     ):
         self.on_write = on_write
         self.written: list[dict[str, Any]] = []
@@ -1467,3 +1473,138 @@ async def test_claude_fallback_tool_result_background_tracking_without_system_ev
     assert events[-1].kind == "turn_completed"
     assert events[-1].terminal_status == "completed"
     assert events[-1].text == "Render complete."
+
+
+PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgo="
+JPEG_DATA_URL = "data:image/jpeg;base64,/9j/4AAQ"
+
+
+def test_split_image_data_url_reads_pictures_and_rejects_anything_else():
+    assert split_image_data_url(PNG_DATA_URL) == ("image/png", "iVBORw0KGgo=")
+    assert split_image_data_url(JPEG_DATA_URL) == ("image/jpeg", "/9j/4AAQ")
+    for bad in (
+        "",
+        "iVBORw0KGgo=",
+        "data:image/png;base64,",
+        "data:image/png,iVBORw0KGgo=",
+        "data:text/plain;base64,aGk=",
+        "https://example.com/picture.png",
+    ):
+        with pytest.raises(HarnessError, match="picture could not be read"):
+            split_image_data_url(bad)
+
+
+@pytest.mark.anyio
+async def test_claude_turn_sends_attached_pictures_as_image_blocks(tmp_path):
+    def handle_write(frame: dict[str, Any], transport: FakeStdioTransport) -> None:
+        if frame.get("type") == "user":
+            transport.push(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": "Done",
+                    "session_id": "claude-img-1",
+                }
+            )
+
+    transport = FakeStdioTransport(handle_write)
+
+    async def factory(cmd, cwd, env):
+        return transport
+
+    session = ClaudeHarnessSession(
+        SessionConfig(thread_id=uuid4(), working_dir=str(tmp_path)),
+        binary="claude",
+        process_factory=factory,
+    )
+    assert session.supports_images is True
+    events = [
+        ev
+        async for ev in session.start_turn(
+            "What is wrong here?", images=[PNG_DATA_URL, JPEG_DATA_URL]
+        )
+    ]
+    assert events[-1].terminal_status == "completed"
+    sent = [frame for frame in transport.written if frame.get("type") == "user"]
+    assert sent[0]["message"]["content"] == [
+        {"type": "text", "text": "What is wrong here?"},
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgo=",
+            },
+        },
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": "/9j/4AAQ",
+            },
+        },
+    ]
+
+    # A message without pictures stays plain text.
+    async for _ in session.start_turn("Thanks"):
+        pass
+    sent = [frame for frame in transport.written if frame.get("type") == "user"]
+    assert sent[1]["message"]["content"] == "Thanks"
+
+    # A picture that cannot be read fails before anything is sent.
+    with pytest.raises(HarnessError, match="picture could not be read"):
+        async for _ in session.start_turn("Look", images=["not a picture"]):
+            pass
+    assert len([f for f in transport.written if f.get("type") == "user"]) == 2
+    await session.close()
+
+
+@pytest.mark.anyio
+async def test_codex_turn_sends_attached_pictures_as_image_inputs(tmp_path):
+    turn_inputs: list[list[dict[str, Any]]] = []
+
+    def handle_codex(frame: dict[str, Any], transport: FakeStdioTransport) -> None:
+        method = frame.get("method")
+        req_id = frame.get("id")
+        if method == "initialize":
+            transport.push({"id": req_id, "result": {"userAgent": "codex-test"}})
+        elif method == "thread/start":
+            transport.push({"id": req_id, "result": {"thread": {"id": "thr-img"}}})
+        elif method == "turn/start":
+            turn_inputs.append(frame["params"]["input"])
+            transport.push({"id": req_id, "result": {"turn": {"id": "turn-img"}}})
+            transport.push(
+                {
+                    "method": "turn/completed",
+                    "params": {"turn": {"id": "turn-img", "status": "completed"}},
+                }
+            )
+
+    transport = FakeStdioTransport(handle_codex)
+
+    async def factory(cmd, cwd, env):
+        return transport
+
+    session = CodexHarnessSession(
+        SessionConfig(thread_id=uuid4(), working_dir=str(tmp_path)),
+        binary="codex",
+        process_factory=factory,
+    )
+    assert session.supports_images is True
+    async for _ in session.start_turn("What is wrong here?", images=[PNG_DATA_URL]):
+        pass
+    async for _ in session.start_turn("Thanks"):
+        pass
+    with pytest.raises(HarnessError, match="picture could not be read"):
+        async for _ in session.start_turn("Look", images=["not a picture"]):
+            pass
+    await session.close()
+    assert turn_inputs == [
+        [
+            {"type": "text", "text": "What is wrong here?"},
+            {"type": "image", "url": PNG_DATA_URL},
+        ],
+        [{"type": "text", "text": "Thanks"}],
+    ]

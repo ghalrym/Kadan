@@ -66,6 +66,7 @@ The sidecar's `WorkRunner` claims runs for its own `machine_id` via Tsuchi's `PO
 - `HarnessSession`:
   - `session_id`: Durable provider session/thread ID persisted on `WorkThread.harness_session_id` for resume across turns and restarts.
   - `start_turn(prompt) -> AsyncIterator[NormalizedEvent]`: Streams uniform events (`session_started`, `text_delta`, `reasoning_delta`, `assistant_message`, `tool_call`, `tool_result`, `file_change`, `pending_question`, `pending_approval`, `status`, `error`, `turn_completed`). Sessions declaring `supports_images = True` also accept optional `images: Sequence[str] | None` forwarded from `WorkRun.images`.
+  - `supports_images`: When true, `start_turn` also takes `images`, the run's pictures as base64 data URLs, and the adapter passes them in its tool's own format: `image_url` parts for Inkling, base64 `image` content blocks for Claude Code, and `image` inputs for Codex. The ACP tools (Antigravity, Grok) leave it false because picture support there depends on a capability each agent reports only after a session opens. A run's pictures never ride on a live steer, so a message with pictures always starts its own turn.
   - `steer(prompt) -> bool`: Optional inline live steering; returning `False` causes `WorkRunner` to run the follow-up turn sequentially.
   - `interrupt()`: Requests immediate cancellation of the active turn.
   - `respond_pending(request_id, response)`: Delivers user answers or permission decisions back to the harness.

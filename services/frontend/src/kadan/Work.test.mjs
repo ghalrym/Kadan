@@ -589,6 +589,8 @@ test("WorkThreadView enables screenshot attachment control and queues image foll
 
   const menu = nodes.find(n => n.type === "ChatComposer").props.more;
   assert.equal(nodes.find(n => n.type === "ChatComposer").props.attach, undefined);
+  // Pasted pictures go the same way as chosen ones.
+  assert.equal(typeof nodes.find(n => n.type === "ChatComposer").props.onFiles, "function");
   assert.equal(nodes.find(n => n.type === "input" && n.props.type === "file").props["aria-label"], "Attach pictures");
   assert.equal(menu.find(item => item.label === "Attach pictures…").disabled, false);
   const steerBtn = menu.find(item => item.label === "Send now");

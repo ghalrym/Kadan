@@ -196,8 +196,24 @@ class NormalizedEvent:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+def split_image_data_url(data_url: str) -> tuple[str, str]:
+    """Return the media type and base64 data of an attached picture."""
+    header, _, data = data_url.partition(",")
+    media_type = header.removeprefix("data:").split(";", 1)[0]
+    if (
+        not header.startswith("data:image/")
+        or not header.endswith(";base64")
+        or not data
+    ):
+        raise HarnessError("An attached picture could not be read.")
+    return media_type, data
+
+
 class HarnessSession(ABC):
     """A live coding session bound to a local project folder."""
+
+    # When True, `start_turn` also accepts `images`: pictures as base64 data URLs.
+    supports_images: bool = False
 
     @property
     @abstractmethod

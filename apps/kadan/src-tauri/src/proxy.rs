@@ -357,6 +357,10 @@ fn proxy_router(state: ProxyState) -> Router {
         )
         .route("/__kadan_desktop__/test", post(test_connection))
         .route("/__kadan_desktop__/pick-folder", post(pick_folder))
+        .route(
+            "/__kadan_desktop__/clipboard-picture",
+            post(clipboard_picture),
+        )
         .route("/__kadan_desktop__/save-download", post(save_download))
         .route("/__kadan_desktop__/updates", get(check_desktop_updates))
         .route(
@@ -728,6 +732,32 @@ fn run_native_folder_dialog() -> Option<Result<Option<String>, String>> {
             }
             Ok(_) => Some(Ok(None)),
             Err(err) => Some(Err(err.to_string())),
+        }
+    }
+}
+
+/// Whether a clipboard request came from Kadan's own page and not another site.
+fn from_own_page(headers: &HeaderMap, proxy_origin: &str) -> bool {
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|origin| origin.to_str().ok())
+        .is_some_and(|origin| origin == proxy_origin)
+}
+
+/// The copied picture as PNG, or no content when the clipboard holds none.
+async fn clipboard_picture(State(state): State<ProxyState>, headers: HeaderMap) -> Response {
+    if !from_own_page(&headers, &state.proxy_origin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(app) = &state.app_handle else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    match crate::clipboard::picture_png(app).await {
+        Ok(Some(png)) => ([(axum::http::header::CONTENT_TYPE, "image/png")], png).into_response(),
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            eprintln!("Could not read a picture from the clipboard: {error}");
+            StatusCode::NO_CONTENT.into_response()
         }
     }
 }
@@ -1856,6 +1886,21 @@ mod tests {
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn only_kadans_own_page_may_read_the_clipboard() {
+        let from = |origin: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(origin) = origin {
+                headers.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+            }
+            from_own_page(&headers, "http://127.0.0.1:4100")
+        };
+        assert!(from(Some("http://127.0.0.1:4100")));
+        assert!(!from(Some("http://127.0.0.1:4101")));
+        assert!(!from(Some("https://example.com")));
+        assert!(!from(None));
+    }
 
     async fn mock_service(app: Router) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

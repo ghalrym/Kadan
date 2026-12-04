@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import shutil
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -32,6 +32,7 @@ from .contract import (
     NormalizedEvent,
     SessionConfig,
     fingerprint_secret,
+    split_image_data_url,
 )
 from .stdio_jsonrpc import ProcessFactory, StdioProcess
 
@@ -161,8 +162,25 @@ def _extract_bg_task_from_tool_result(
     return None
 
 
+def _user_content(prompt: str, images: Sequence[str] | None) -> str | list[dict]:
+    if not images:
+        return prompt
+    blocks: list[dict] = [{"type": "text", "text": prompt}]
+    for data_url in images:
+        media_type, data = split_image_data_url(data_url)
+        blocks.append(
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": data},
+            }
+        )
+    return blocks
+
+
 class ClaudeHarnessSession(HarnessSession):
     """Live Claude Code `stream-json` coding session."""
+
+    supports_images = True
 
     def __init__(
         self,
@@ -234,13 +252,16 @@ class ClaudeHarnessSession(HarnessSession):
             )
         return self._transport
 
-    async def start_turn(self, prompt: str) -> AsyncIterator[NormalizedEvent]:
+    async def start_turn(
+        self, prompt: str, images: Sequence[str] | None = None
+    ) -> AsyncIterator[NormalizedEvent]:
         self._interrupted = False
+        content = _user_content(prompt, images)
         transport = await self._ensure_started()
         await transport.write_json(
             {
                 "type": "user",
-                "message": {"role": "user", "content": prompt},
+                "message": {"role": "user", "content": content},
             }
         )
 
@@ -913,6 +934,7 @@ class ClaudeHarnessAdapter(HarnessAdapter):
             supports_resume=True,
             supports_approvals=True,
             supports_questions=True,
+            supports_images=True,
         )
 
     async def start_sign_in(

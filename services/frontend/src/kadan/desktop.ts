@@ -33,6 +33,18 @@ export function isDesktopApp(): boolean {
   return typeof window !== "undefined" && Boolean(window.__KADAN_DESKTOP__);
 }
 
+/**
+ * The picture on the clipboard, when the app has to read it for the page.
+ * On Linux the app's window does not pass pasted pictures to the page.
+ */
+export async function readDesktopClipboardPicture(): Promise<File | null> {
+  if (!isDesktopApp()) return null;
+  const response = await fetch("/__kadan_desktop__/clipboard-picture", { method: "POST", cache: "no-store" });
+  if (response.status !== 200) return null;
+  const picture = await response.blob();
+  return picture.size > 0 ? new File([picture], "Pasted picture.png", { type: "image/png" }) : null;
+}
+
 export async function getDesktopServerConfig(): Promise<DesktopServerConfig> {
   const response = await fetch("/__kadan_desktop__/config", { cache: "no-store" });
   if (!response.ok) {

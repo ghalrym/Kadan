@@ -12,7 +12,7 @@ import logging
 import os
 import shutil
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,6 +30,7 @@ from .contract import (
     NormalizedEvent,
     SessionConfig,
     fingerprint_secret,
+    split_image_data_url,
 )
 from .stdio_jsonrpc import JsonRpcStdioClient, ProcessFactory, StdioProcess
 
@@ -118,6 +119,8 @@ def _approval_policy(permission_mode: str) -> str:
 
 class CodexHarnessSession(HarnessSession):
     """Live `codex app-server` coding session bound to a workspace directory."""
+
+    supports_images = True
 
     def __init__(
         self,
@@ -213,7 +216,13 @@ class CodexHarnessSession(HarnessSession):
             raise HarnessError("Codex did not return a thread identifier.")
         return rpc
 
-    async def start_turn(self, prompt: str) -> AsyncIterator[NormalizedEvent]:
+    async def start_turn(
+        self, prompt: str, images: Sequence[str] | None = None
+    ) -> AsyncIterator[NormalizedEvent]:
+        pictures = []
+        for data_url in images or ():
+            split_image_data_url(data_url)
+            pictures.append({"type": "image", "url": data_url})
         rpc = await self._ensure_started()
         assert self._thread_id is not None
         yield NormalizedEvent(kind="session_started", session_id=self._thread_id)
@@ -222,7 +231,7 @@ class CodexHarnessSession(HarnessSession):
             "turn/start",
             {
                 "threadId": self._thread_id,
-                "input": [{"type": "text", "text": prompt}],
+                "input": [{"type": "text", "text": prompt}, *pictures],
             },
         )
         turn_id = (
@@ -697,6 +706,7 @@ class CodexHarnessAdapter(HarnessAdapter):
             supports_resume=True,
             supports_approvals=True,
             supports_questions=True,
+            supports_images=True,
         )
 
     async def start_sign_in(

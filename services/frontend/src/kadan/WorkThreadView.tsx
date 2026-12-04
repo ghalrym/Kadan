@@ -602,6 +602,14 @@ export default function WorkThreadView({
 
   function handleSelectImages(files: File[]) {
     if (files.length === 0) return;
+    if (!currentHarness?.supports_images) {
+      setError(`${currentHarness?.display_name ?? "This coding tool"} can't read pictures. Choose another AI model to share one.`);
+      return;
+    }
+    if (attachedImages.length >= 8) {
+      setError("Attach up to 8 pictures per message.");
+      return;
+    }
     const allowed = files.filter(
       (f) => f.type === "image/png" || f.type === "image/jpeg",
     );
@@ -1029,6 +1037,7 @@ export default function WorkThreadView({
       onStop={active ? () => void handleInterrupt() : undefined}
       stopDisabled={busy}
       more={composerMenu}
+      onFiles={busy ? undefined : handleSelectImages}
       tools={<>
         {currentHarness?.supports_images && (
           <input

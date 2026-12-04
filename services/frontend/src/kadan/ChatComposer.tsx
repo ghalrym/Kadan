@@ -4,12 +4,14 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ClipboardEvent,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
 } from "react";
 import { ArrowUp, Check, Ellipsis, Mic, Paperclip, Square, X } from "lucide-react";
 import { busyLabel } from "./confirmLabels";
+import { readDesktopClipboardPicture } from "./desktop";
 import { usePopover } from "./popover";
 import ProblemMessage from "./ProblemMessage";
 import { PlainError } from "./problem";
@@ -105,6 +107,15 @@ export function appendDictation(draft: string, text: string): string {
   return next;
 }
 
+/**
+ * The files a paste carries. Copied text wins over a picture of the same text,
+ * which is what spreadsheets and documents put on the clipboard together.
+ */
+export function pastedFiles(data: Pick<DataTransfer, "files" | "getData"> | null): File[] {
+  if (!data || data.files.length === 0) return [];
+  return data.getData("text/plain") ? [] : Array.from(data.files);
+}
+
 /** True when the key press should send: Enter without Shift, outside text composition. */
 export function isSendKey(event: Pick<KeyboardEvent, "key" | "shiftKey"> & { nativeEvent?: { isComposing?: boolean } }) {
   return event.key === "Enter" && !event.shiftKey && !event.nativeEvent?.isComposing;
@@ -142,6 +153,8 @@ export interface ChatComposerProps {
   onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
   /** Shows the attach button, first on the left. */
   attach?: ComposerAttach;
+  /** Takes files pasted into the box. Defaults to the attach button's `onFiles` while it is enabled. */
+  onFiles?: (files: File[]) => void;
   /** Shows the voice button, right after attach. Dictated text is added to the draft for review. */
   voice?: boolean;
   /** Told when a recording starts and ends. */
@@ -239,7 +252,7 @@ function MoreMenu({ items }: { items: ComposerMenuItem[] }) {
 export default function ChatComposer({
   value, onChange, onSubmit, canSend, label, placeholder, id, rows = 1, autoFocus, inputRef,
   disabled = false, sendLabel = "Send", sending = false, onStop, stopping = false, stopDisabled = false, stopHint,
-  onKeyDown, attach, voice = false, onDictating, tools, hint, actions, more,
+  onKeyDown, attach, onFiles, voice = false, onDictating, tools, hint, actions, more,
   problem, unsent, discarded, notices, status, context, footer, perch, className,
 }: ChatComposerProps) {
   const ownField = useRef<HTMLTextAreaElement>(null);
@@ -253,6 +266,21 @@ export default function ChatComposer({
   const voiceOff = !voice || disabled || sending;
   const ready = canSend && recording === null;
   const stopHintId = id ? `${id}-stop-help` : "composer-stop-help";
+  const takeFiles = disabled ? undefined : (onFiles ?? (attach && !attach.disabled ? attach.onFiles : undefined));
+  function paste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (!takeFiles) return;
+    const files = pastedFiles(event.clipboardData);
+    if (files.length > 0) {
+      event.preventDefault();
+      takeFiles(files);
+    } else if (!event.clipboardData.getData("text/plain")) {
+      // Nothing the page can see was pasted. It may be a picture only the app can read.
+      void readDesktopClipboardPicture().then(
+        (picture) => { if (picture) takeFiles([picture]); },
+        () => undefined,
+      );
+    }
+  }
 
   useEffect(() => () => microphone.current?.cancel(), []);
   useEffect(() => onDictating?.(recording !== null), [recording, onDictating]);
@@ -315,6 +343,7 @@ export default function ChatComposer({
           maxLength={MESSAGE_LIMIT}
           rows={rows}
           disabled={disabled}
+          onPaste={paste}
           onKeyDown={(event) => {
             onKeyDown?.(event);
             if (event.defaultPrevented) return;

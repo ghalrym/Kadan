@@ -1,3 +1,4 @@
+mod clipboard;
 mod computer_config;
 mod config;
 mod control;
