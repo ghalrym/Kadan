@@ -73,7 +73,38 @@ pub fn run() {
             supervisor.set_control_endpoint(control_endpoint);
 
             let hosting = cfg.run_mode() == RunMode::Host;
-            if hosting && host_cfg.auto_start_server {
+            let initial_local_agent_enabled = computer
+                .local_agent_enabled(cfg.run_mode(), supervisor.has_existing_local_agent_data());
+            let initial_device_token = if !hosting && !cfg.active_host.trim().is_empty() {
+                computer
+                    .device_credential(&cfg.active_host)
+                    .ok()
+                    .flatten()
+                    .and_then(|cred| match cred {
+                        computer_config::DeviceCredential::Active { token, .. } => Some(token),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            let computer_name = {
+                let host = hardware::collect_hardware().hostname;
+                if host.trim().is_empty() {
+                    "This computer".to_string()
+                } else {
+                    host
+                }
+            };
+            supervisor.set_agent_link(supervisor::AgentLinkConfig {
+                machine_id: computer.machine_id.clone(),
+                role: cfg.run_mode().work_role().to_string(),
+                computer_name,
+                server_url: (!hosting && !cfg.active_host.trim().is_empty())
+                    .then_some(cfg.active_host.clone()),
+                device_token: initial_device_token,
+                local_agent_enabled: initial_local_agent_enabled,
+            });
+            if (hosting || initial_local_agent_enabled) && host_cfg.auto_start_server {
                 let sup = supervisor.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = sup.start_all().await;

@@ -11,6 +11,8 @@ use uuid::Uuid;
 struct ComputerPreferences {
     machine_id: String,
     keep_available_in_background: bool,
+    #[serde(default)]
+    local_agent_enabled: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -23,6 +25,7 @@ pub struct ComputerConfig {
     directory: PathBuf,
     pub machine_id: String,
     keep_available_in_background: AtomicBool,
+    local_agent_enabled: std::sync::RwLock<Option<bool>>,
 }
 
 impl ComputerConfig {
@@ -40,6 +43,7 @@ impl ComputerConfig {
                 let preferences = ComputerPreferences {
                     machine_id: Uuid::new_v4().to_string(),
                     keep_available_in_background: true,
+                    local_agent_enabled: None,
                 };
                 write_private_file(&path, &serde_json::to_vec(&preferences)?)?;
                 preferences
@@ -49,11 +53,47 @@ impl ComputerConfig {
             directory: directory.to_path_buf(),
             machine_id: preferences.machine_id,
             keep_available_in_background: AtomicBool::new(preferences.keep_available_in_background),
+            local_agent_enabled: std::sync::RwLock::new(preferences.local_agent_enabled),
         })
     }
 
     pub fn keep_available_in_background(&self) -> bool {
         self.keep_available_in_background.load(Ordering::Relaxed)
+    }
+
+    pub fn local_agent_preference(&self) -> Option<bool> {
+        *self.local_agent_enabled.read().unwrap()
+    }
+
+    /// Resolve whether this computer should run a local Kadan agent:
+    /// - Explicit user preference always wins.
+    /// - Otherwise, Host mode defaults to `true`, and Connect mode defaults to `true`
+    ///   only when this machine already has an existing local Tsuchi store so standalone
+    ///   users connecting to a server never lose their existing local agent.
+    pub fn local_agent_enabled(
+        &self,
+        mode: crate::config::RunMode,
+        has_existing_local_data: bool,
+    ) -> bool {
+        match self.local_agent_preference() {
+            Some(explicit) => explicit,
+            None => mode == crate::config::RunMode::Host || has_existing_local_data,
+        }
+    }
+
+    pub fn set_local_agent_enabled(&self, enabled: bool) -> io::Result<()> {
+        let _lock = lock_store(&self.directory)?;
+        let preferences = ComputerPreferences {
+            machine_id: self.machine_id.clone(),
+            keep_available_in_background: self.keep_available_in_background(),
+            local_agent_enabled: Some(enabled),
+        };
+        write_private_file(
+            &self.directory.join("work-computer.json"),
+            &serde_json::to_vec(&preferences)?,
+        )?;
+        *self.local_agent_enabled.write().unwrap() = Some(enabled);
+        Ok(())
     }
 
     pub fn desktop_config_path(&self) -> PathBuf {
@@ -65,6 +105,7 @@ impl ComputerConfig {
         let preferences = ComputerPreferences {
             machine_id: self.machine_id.clone(),
             keep_available_in_background: keep_available,
+            local_agent_enabled: self.local_agent_preference(),
         };
         write_private_file(
             &self.directory.join("work-computer.json"),
@@ -254,6 +295,15 @@ pub mod tests {
         let reloaded = ComputerConfig::load(&directory.0).unwrap();
         assert_eq!(initial.machine_id, reloaded.machine_id);
         assert!(!reloaded.keep_available_in_background());
+        assert_eq!(reloaded.local_agent_preference(), None);
+        assert!(reloaded.local_agent_enabled(crate::config::RunMode::Host, false));
+        assert!(!reloaded.local_agent_enabled(crate::config::RunMode::Connect, false));
+        assert!(reloaded.local_agent_enabled(crate::config::RunMode::Connect, true));
+        reloaded.set_local_agent_enabled(false).unwrap();
+        let reloaded_again = ComputerConfig::load(&directory.0).unwrap();
+        assert_eq!(reloaded_again.local_agent_preference(), Some(false));
+        assert!(!reloaded_again.local_agent_enabled(crate::config::RunMode::Host, true));
+        assert!(!reloaded_again.keep_available_in_background());
 
         let other = TestDirectory::new();
         assert_ne!(

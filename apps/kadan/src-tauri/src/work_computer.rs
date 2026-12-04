@@ -175,6 +175,13 @@ impl WorkComputer {
         self.upstream().is_some_and(|upstream| upstream.has_auth())
     }
 
+    pub fn active_device_token(&self) -> Option<String> {
+        match &self.credential {
+            Some(DeviceCredential::Active { token, .. }) => Some(token.clone()),
+            _ => None,
+        }
+    }
+
     fn auth_revoked(&self) -> bool {
         matches!(self.credential, Some(DeviceCredential::Revoked { .. }))
             && self.session_cookie.is_none()

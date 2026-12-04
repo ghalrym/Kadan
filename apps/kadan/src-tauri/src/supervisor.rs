@@ -193,9 +193,33 @@ pub fn discover_runtime_paths(resource_dir: Option<&Path>) -> RuntimePaths {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLinkConfig {
+    pub machine_id: String,
+    pub role: String,
+    pub computer_name: String,
+    pub server_url: Option<String>,
+    pub device_token: Option<String>,
+    pub local_agent_enabled: bool,
+}
+
+impl Default for AgentLinkConfig {
+    fn default() -> Self {
+        Self {
+            machine_id: String::new(),
+            role: "host".to_string(),
+            computer_name: String::new(),
+            server_url: None,
+            device_token: None,
+            local_agent_enabled: true,
+        }
+    }
+}
+
 struct ManagedState {
     running: bool,
     config: ServerConfig,
+    agent_link: AgentLinkConfig,
     control: Option<ControlEndpoint>,
     statuses: HashMap<ServiceId, ServiceStatus>,
     logs: VecDeque<LogEntry>,
@@ -240,6 +264,7 @@ impl ServerSupervisor {
             state: Arc::new(Mutex::new(ManagedState {
                 running: false,
                 config,
+                agent_link: AgentLinkConfig::default(),
                 control,
                 statuses,
                 logs: VecDeque::with_capacity(MAX_LOG_LINES),
@@ -263,6 +288,26 @@ impl ServerSupervisor {
 
     pub fn update_config(&self, config: ServerConfig) {
         self.state.lock().unwrap().config = config;
+    }
+
+    pub fn set_agent_link(&self, link: AgentLinkConfig) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        let changed = guard.agent_link != link;
+        guard.agent_link = link;
+        changed
+    }
+
+    pub fn is_api_running(&self) -> bool {
+        let guard = self.state.lock().unwrap();
+        matches!(
+            guard.statuses.get(&ServiceId::Api).map(|s| &s.phase),
+            Some(ServicePhase::Running)
+        )
+    }
+
+    pub fn has_existing_local_agent_data(&self) -> bool {
+        let data_dir = PathBuf::from(&self.state.lock().unwrap().config.data_dir);
+        data_dir.join("tsuchi").join("tsuchi.db").is_file()
     }
 
     pub fn snapshot(&self) -> ServerStatusSnapshot {
@@ -313,7 +358,14 @@ impl ServerSupervisor {
 
     pub async fn start_all(&self) -> Result<(), String> {
         self.stop_all().await;
-        let cfg = self.state.lock().unwrap().config.clone();
+        let (cfg, link) = {
+            let guard = self.state.lock().unwrap();
+            (guard.config.clone(), guard.agent_link.clone())
+        };
+        let is_remote = link.role == "remote";
+        if is_remote && !link.local_agent_enabled {
+            return Ok(());
+        }
         let data_dir = PathBuf::from(&cfg.data_dir);
         for sub in ["tsuchi", "models"] {
             std::fs::create_dir_all(data_dir.join(sub))
@@ -334,16 +386,50 @@ impl ServerSupervisor {
                 .await?;
         }
 
-        // 2. Kadan Agent Runner
-        self.start_service(ServiceId::Runner).await?;
+        if link.local_agent_enabled {
+            // 2. Kadan Agent Runner
+            self.start_service(ServiceId::Runner).await?;
 
-        // 3. Native C++ Local Model Workers (Hikari owns all model downloads & lifecycle)
-        if let Err(err) = self.start_service(ServiceId::Worker).await {
-            push_log_shared(&self.state, "worker", format!("Worker not started: {err}"));
-            self.set_status(ServiceId::Worker, ServicePhase::Error, err, None);
+            // 3. Native C++ Local Model Workers (Hikari owns all model downloads & lifecycle)
+            if let Err(err) = self.start_service(ServiceId::Worker).await {
+                push_log_shared(&self.state, "worker", format!("Worker not started: {err}"));
+                self.set_status(ServiceId::Worker, ServicePhase::Error, err, None);
+            }
         }
 
         Ok(())
+    }
+
+    pub async fn apply_local_agent_enabled(&self, enabled: bool) -> Result<(), String> {
+        let link = {
+            let mut guard = self.state.lock().unwrap();
+            guard.agent_link.local_agent_enabled = enabled;
+            guard.agent_link.clone()
+        };
+        let is_remote = link.role == "remote";
+        if is_remote {
+            if enabled {
+                self.start_all().await
+            } else {
+                self.stop_all().await;
+                Ok(())
+            }
+        } else if enabled {
+            if self.is_api_running() {
+                self.start_service(ServiceId::Runner).await?;
+                if let Err(err) = self.start_service(ServiceId::Worker).await {
+                    push_log_shared(&self.state, "worker", format!("Worker not started: {err}"));
+                    self.set_status(ServiceId::Worker, ServicePhase::Error, err, None);
+                }
+                Ok(())
+            } else {
+                self.start_all().await
+            }
+        } else {
+            self.stop_service(ServiceId::Worker).await;
+            self.stop_service(ServiceId::Runner).await;
+            Ok(())
+        }
     }
 
     pub async fn stop_all(&self) {
@@ -529,18 +615,22 @@ impl ServerSupervisor {
     }
 
     async fn start_service(&self, id: ServiceId) -> Result<(), String> {
-        let (cfg, control) = {
+        let (cfg, link, control) = {
             let guard = self.state.lock().unwrap();
-            (guard.config.clone(), guard.control.clone())
+            (
+                guard.config.clone(),
+                guard.agent_link.clone(),
+                guard.control.clone(),
+            )
         };
         if id == ServiceId::Worker {
             return self.start_workers(&cfg).await;
         }
 
-        let bind_host = if cfg.bind_all_interfaces {
-            "0.0.0.0"
-        } else {
+        let bind_host = if link.role == "remote" || !cfg.bind_all_interfaces {
             "127.0.0.1"
+        } else {
+            "0.0.0.0"
         };
         let data_dir = PathBuf::from(&cfg.data_dir);
         let sep = if cfg!(windows) { ";" } else { ":" };
@@ -629,11 +719,27 @@ impl ServerSupervisor {
                     )
                     .env("KADAN_TSUCHI_URL", format!("{local_base}/tsuchi"))
                     .env("KADAN_HIKARI_URL", format!("{local_base}/hikari"))
+                    .env("KADAN_LOCAL_API_URL", &local_base)
                     .env("KADAN_LOCAL_AUTH_TOKEN", &self.local_auth_token)
                     .env("KADAN_SERVER_PORT", cfg.server_port.to_string())
                     .env("KADAN_APP_VERSION", env!("CARGO_PKG_VERSION"))
                     .env("KADAN_RUNNER_ID", "runner-1")
+                    .env("KADAN_MACHINE_ROLE", &link.role)
                     .args(["-m", "kadan.runner"]);
+                if !link.machine_id.is_empty() {
+                    c.env("KADAN_MACHINE_ID", &link.machine_id);
+                }
+                if !link.computer_name.is_empty() {
+                    c.env("KADAN_COMPUTER_NAME", &link.computer_name);
+                }
+                if link.role == "remote" {
+                    if let Some(ref server_url) = link.server_url {
+                        c.env("KADAN_KADAN_SERVER_URL", server_url);
+                    }
+                    if let Some(ref device_token) = link.device_token {
+                        c.env("KADAN_DEVICE_TOKEN", device_token);
+                    }
+                }
                 if let Some(ref ctrl) = control {
                     c.env("KADAN_SERVER_CONTROL_URL", &ctrl.url)
                         .env("KADAN_SERVER_CONTROL_TOKEN", &ctrl.token);

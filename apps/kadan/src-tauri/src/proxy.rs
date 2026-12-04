@@ -3,7 +3,7 @@ use crate::config::{normalize_host, save_config, DesktopConfig, RunMode};
 use crate::hardware::collect_hardware;
 use crate::host_config::{save_config as save_host_config, ServerConfig};
 use crate::host_updater::AppUpdater;
-use crate::supervisor::{ServerSupervisor, ServiceId};
+use crate::supervisor::{AgentLinkConfig, ServerSupervisor, ServiceId};
 use crate::updater;
 use crate::work_computer::{
     WorkComputer, WorkComputerStatus, WorkTarget, LOGOUT_PATH, WORK_DEVICE_TOKEN_PATH,
@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::Message as TungMsg;
 const LOGIN_PATH: &str = "/kadan/api/auth/login";
 const AUTH_STATUS_PATH: &str = "/kadan/api/auth/status";
 const WORK_MODE_HEADER: &str = "x-kadan-work-mode";
+const TARGET_MACHINE_HEADER: &str = "x-kadan-target-machine";
 const CONNECTION_CACHE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,25 @@ struct DesktopConnectionStatus {
     work_local_ready: bool,
     local_active_runs: usize,
     dirty_sync_pending: bool,
+    machine_id: String,
+    local_agent_enabled: bool,
+    local_agent_ready: bool,
+}
+
+#[derive(Serialize)]
+struct LocalAgentStatus {
+    machine_id: String,
+    computer_name: String,
+    mode: RunMode,
+    local_agent_enabled: bool,
+    local_agent_ready: bool,
+    local_api_url: String,
+    has_existing_local_data: bool,
+}
+
+#[derive(Deserialize)]
+struct LocalAgentPreference {
+    enabled: bool,
 }
 
 struct ProxyConfig {
@@ -118,12 +138,63 @@ impl ProxyState {
         (mode == RunMode::Host).then(|| self.supervisor.local_auth_token())
     }
 
+    pub fn local_agent_enabled(&self) -> bool {
+        self.computer
+            .local_agent_enabled(self.mode(), self.supervisor.has_existing_local_agent_data())
+    }
+
+    fn local_loopback_base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.supervisor.config().server_port)
+    }
+
+    fn computer_name(&self) -> String {
+        let host = collect_hardware().hostname;
+        if host.trim().is_empty() {
+            "This computer".to_string()
+        } else {
+            host
+        }
+    }
+
+    pub fn build_agent_link(&self, device_token: Option<String>) -> AgentLinkConfig {
+        let (target, _) = self.request_target();
+        let enabled = self
+            .computer
+            .local_agent_enabled(target.mode, self.supervisor.has_existing_local_agent_data());
+        AgentLinkConfig {
+            machine_id: self.computer.machine_id.clone(),
+            role: target.mode.work_role().to_string(),
+            computer_name: self.computer_name(),
+            server_url: (target.mode == RunMode::Connect && !target.active_host.trim().is_empty())
+                .then_some(target.active_host),
+            device_token,
+            local_agent_enabled: enabled,
+        }
+    }
+
+    pub async fn sync_agent_link(&self) {
+        let token = self.work.lock().await.active_device_token();
+        let link = self.build_agent_link(token);
+        let changed = self.supervisor.set_agent_link(link.clone());
+        if changed && link.role == "remote" && link.local_agent_enabled {
+            if self.supervisor.is_api_running() {
+                let _ = self.supervisor.restart_service(ServiceId::Runner).await;
+            } else {
+                let sup = self.supervisor.clone();
+                tokio::spawn(async move {
+                    let _ = sup.start_all().await;
+                });
+            }
+        }
+    }
+
     pub fn hide_window_on_close(&self) -> bool {
         let config = self.config.read().unwrap();
+        let keep_bg = self.computer.keep_available_in_background() || self.local_agent_enabled();
         crate::tray::should_hide_to_tray_on_close(
             config.desktop.run_mode(),
             !config.desktop.active_host.trim().is_empty(),
-            self.computer.keep_available_in_background(),
+            keep_bg,
         )
     }
 
@@ -151,6 +222,7 @@ impl ProxyState {
         if let Err(error) = result {
             eprintln!("{error}");
         }
+        self.sync_agent_link().await;
         self.update_tray();
     }
 
@@ -355,6 +427,11 @@ fn proxy_router(state: ProxyState) -> Router {
             "/__kadan_desktop__/work-computer",
             get(get_work_computer).put(put_work_computer),
         )
+        .route(
+            "/__kadan_desktop__/local-agent",
+            get(get_local_agent).put(put_local_agent),
+        )
+        .route("/__kadan_local__/{*path}", any(proxy_local_agent_api))
         .route("/__kadan_desktop__/test", post(test_connection))
         .route("/__kadan_desktop__/pick-folder", post(pick_folder))
         .route(
@@ -431,6 +508,9 @@ async fn get_connection(
         }
     };
 
+    let local_agent_enabled = state.local_agent_enabled();
+    let local_agent_ready = local_agent_enabled && state.supervisor.is_api_running();
+
     Json(DesktopConnectionStatus {
         mode: target.mode,
         active_host: target.active_host,
@@ -440,7 +520,75 @@ async fn get_connection(
             || health.is_some(),
         local_active_runs: health.as_ref().map(|h| h.local_active_runs).unwrap_or(0),
         dirty_sync_pending: health.as_ref().is_some_and(|h| h.dirty_sync_pending),
+        machine_id: state.computer.machine_id.clone(),
+        local_agent_enabled,
+        local_agent_ready,
     })
+}
+
+async fn get_local_agent(State(state): State<ProxyState>) -> Json<LocalAgentStatus> {
+    let enabled = state.local_agent_enabled();
+    Json(LocalAgentStatus {
+        machine_id: state.computer.machine_id.clone(),
+        computer_name: state.computer_name(),
+        mode: state.mode(),
+        local_agent_enabled: enabled,
+        local_agent_ready: enabled && state.supervisor.is_api_running(),
+        local_api_url: state.local_loopback_base(),
+        has_existing_local_data: state.supervisor.has_existing_local_agent_data(),
+    })
+}
+
+async fn notify_agent_disabled_on_server(state: &ProxyState) {
+    let (target, _) = state.request_target();
+    let token = state.work.lock().await.active_device_token();
+    let payload = serde_json::json!({
+        "computer_name": state.computer_name(),
+        "role": target.mode.work_role(),
+        "agent_enabled": false,
+        "display_name": "Kadan Agent",
+        "online": true,
+        "model_readiness": "stopped",
+    });
+    let url = format!(
+        "{}/kadan/api/network/agents/{}/link/heartbeat",
+        target.active_host.trim_end_matches('/'),
+        state.computer.machine_id
+    );
+    let mut req = state.client.put(&url).json(&payload);
+    if target.mode == RunMode::Host {
+        req = req.header(LOCAL_AUTH_TOKEN_HEADER, state.supervisor.local_auth_token());
+    } else if let Some(tok) = token {
+        req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let _ = req.send().await;
+}
+
+async fn put_local_agent(
+    State(state): State<ProxyState>,
+    Json(pref): Json<LocalAgentPreference>,
+) -> Response {
+    if let Err(err) = state.computer.set_local_agent_enabled(pref.enabled) {
+        return host_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save local agent setting: {err}"),
+        );
+    }
+    let token = state.work.lock().await.active_device_token();
+    let link = state.build_agent_link(token);
+    state.supervisor.set_agent_link(link);
+    if !pref.enabled {
+        notify_agent_disabled_on_server(&state).await;
+    }
+    let sup = state.supervisor.clone();
+    let enabled = pref.enabled;
+    tokio::spawn(async move {
+        if let Err(err) = sup.apply_local_agent_enabled(enabled).await {
+            eprintln!("Could not apply local agent setting: {err}");
+        }
+    });
+    state.update_tray();
+    get_local_agent(State(state)).await.into_response()
 }
 
 async fn put_config(
@@ -472,6 +620,9 @@ async fn put_config(
         if let Err(error) = work.retarget(&state.client, &after).await {
             eprintln!("{error}");
         }
+        let device_token = work.active_device_token();
+        let next_link = state.build_agent_link(device_token);
+        state.supervisor.set_agent_link(next_link.clone());
         match (before.mode, after.mode) {
             (RunMode::Connect, RunMode::Host) => {
                 let supervisor = state.supervisor.clone();
@@ -479,8 +630,24 @@ async fn put_config(
                     let _ = supervisor.start_all().await;
                 });
             }
-            (RunMode::Host, RunMode::Connect) => state.supervisor.stop_all().await,
-            _ => {}
+            (RunMode::Host, RunMode::Connect) => {
+                if next_link.local_agent_enabled {
+                    let supervisor = state.supervisor.clone();
+                    tokio::spawn(async move {
+                        let _ = supervisor.start_all().await;
+                    });
+                } else {
+                    state.supervisor.stop_all().await;
+                }
+            }
+            _ => {
+                if after.mode == RunMode::Connect && next_link.local_agent_enabled {
+                    let supervisor = state.supervisor.clone();
+                    tokio::spawn(async move {
+                        let _ = supervisor.restart_service(ServiceId::Runner).await;
+                    });
+                }
+            }
         }
         let work_state = state.clone();
         tokio::spawn(async move { work_state.maintain_work().await });
@@ -1388,9 +1555,48 @@ async fn proxy_local_work_inner(state: ProxyState, req: Request, local_mode: boo
     }
 }
 
+async fn proxy_local_agent_api(State(state): State<ProxyState>, mut req: Request) -> Response {
+    let orig = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(req.uri().path())
+        .to_string();
+    let stripped = orig.strip_prefix("/__kadan_local__").unwrap_or(&orig);
+    let rewritten = if stripped.starts_with('/') {
+        stripped.to_string()
+    } else {
+        format!("/{stripped}")
+    };
+    if let Ok(uri) = rewritten.parse() {
+        *req.uri_mut() = uri;
+    }
+    if let Ok(val) = HeaderValue::from_str(&state.computer.machine_id) {
+        req.headers_mut()
+            .insert(HeaderName::from_static(TARGET_MACHINE_HEADER), val);
+    }
+    proxy_api(State(state), req).await
+}
+
 async fn proxy_api(State(state): State<ProxyState>, req: Request) -> Response {
     let (target, generation) = state.request_target();
-    let active_host = &target.active_host;
+    let targets_this_computer = req
+        .headers()
+        .get(TARGET_MACHINE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|mid| mid.eq_ignore_ascii_case(&state.computer.machine_id));
+    let route_to_local_loopback = targets_this_computer && state.local_agent_enabled();
+    let local_base = state.local_loopback_base();
+    let active_host: &str = if route_to_local_loopback {
+        &local_base
+    } else {
+        &target.active_host
+    };
+    let effective_mode = if route_to_local_loopback {
+        RunMode::Host
+    } else {
+        target.mode
+    };
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -1410,7 +1616,7 @@ async fn proxy_api(State(state): State<ProxyState>, req: Request) -> Response {
             .get(axum::http::header::ORIGIN)
             .and_then(|v| v.to_str().ok())
             .map(|v| rewrite_proxy_origin_header(v, &state.proxy_origin, active_host));
-        let ws_local_token = state.local_auth_token(target.mode).map(str::to_string);
+        let ws_local_token = state.local_auth_token(effective_mode).map(str::to_string);
         match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
             Ok(upgrade) => {
                 let upstream = build_upstream_url(active_host, &path_and_query, true);
@@ -1445,6 +1651,7 @@ async fn proxy_api(State(state): State<ProxyState>, req: Request) -> Response {
         if is_hop_by_hop(name)
             || name == axum::http::header::HOST
             || name.as_str().eq_ignore_ascii_case(LOCAL_AUTH_TOKEN_HEADER)
+            || name.as_str().eq_ignore_ascii_case(TARGET_MACHINE_HEADER)
         {
             continue;
         }
@@ -1457,11 +1664,11 @@ async fn proxy_api(State(state): State<ProxyState>, req: Request) -> Response {
         }
         builder = builder.header(name, value);
     }
-    if let Some(token) = state.local_auth_token(target.mode) {
+    if let Some(token) = state.local_auth_token(effective_mode) {
         builder = builder.header(LOCAL_AUTH_TOKEN_HEADER, token);
     }
     // Only a client of another computer is a separate app for that server to update.
-    if target.mode == RunMode::Connect {
+    if effective_mode == RunMode::Connect {
         builder = builder
             .header("X-Kadan-Desktop-Version", updater::current_version())
             .header(
@@ -1482,7 +1689,7 @@ async fn proxy_api(State(state): State<ProxyState>, req: Request) -> Response {
             let status = resp.status();
             let resp_headers = resp.headers().clone();
             let mut forward_session_cookie = true;
-            if target.mode == RunMode::Connect {
+            if effective_mode == RunMode::Connect {
                 forward_session_cookie = state.request_target() == (target.clone(), generation);
                 if forward_session_cookie && status.is_success() {
                     if method == Method::POST && route_path.as_deref() == Some(LOGOUT_PATH) {
@@ -2931,5 +3138,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_sync[0]["source"], "server");
+    }
+
+    #[tokio::test]
+    async fn local_agent_toggle_and_direct_loopback_routing_work_when_server_offline() {
+        let directory = TestDirectory::new();
+        let computer = Arc::new(ComputerConfig::load(&directory.0).unwrap());
+        let machine_id = computer.machine_id.clone();
+
+        // Mock local loopback agent API (stands in for this computer's local agent stack)
+        let local_agent_api = mock_service(Router::new().route(
+            "/kadan/api/agents",
+            get(|headers: HeaderMap| async move {
+                let has_local_tok = headers.contains_key(LOCAL_AUTH_TOKEN_HEADER);
+                Json(json!([{ "source": "local_agent", "authed": has_local_tok }]))
+            }),
+        ))
+        .await;
+
+        let server_cfg = ServerConfig {
+            server_port: local_agent_api.port(),
+            data_dir: directory.0.to_string_lossy().to_string(),
+            ..ServerConfig::default()
+        };
+
+        // Connect mode pointing at an unreachable remote server
+        let config = DesktopConfig {
+            mode: Some(RunMode::Connect),
+            active_host: "http://127.0.0.1:1".to_string(),
+            saved_servers: vec![],
+        };
+        let (proxy, _desktop) = start_loopback_proxy(
+            config,
+            directory.0.clone(),
+            None,
+            WorkSidecar::fixed_url("http://127.0.0.1:1".to_string()),
+            computer.clone(),
+            Arc::new(ServerSupervisor::new(server_cfg, None, None)),
+            Arc::new(AppUpdater::new(directory.0.clone())),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        // Default on a fresh Connect machine with no local data is false
+        let initial: Value = client
+            .get(format!("http://{proxy}/__kadan_desktop__/local-agent"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(initial["local_agent_enabled"], false);
+        assert_eq!(initial["machine_id"], machine_id);
+
+        // Enable local agent preference directly and verify direct loopback routing works offline
+        computer.set_local_agent_enabled(true).unwrap();
+        let via_header: Value = client
+            .get(format!("http://{proxy}/kadan/api/agents"))
+            .header(TARGET_MACHINE_HEADER, &machine_id)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(via_header[0]["source"], "local_agent");
+        assert_eq!(via_header[0]["authed"], true);
+
+        let via_prefix: Value = client
+            .get(format!("http://{proxy}/__kadan_local__/kadan/api/agents"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(via_prefix[0]["source"], "local_agent");
+        assert_eq!(via_prefix[0]["authed"], true);
     }
 }
