@@ -942,6 +942,59 @@ Engine::verify_greedy(std::span<const unsigned> tokens) {
     }
 }
 
+bool Engine::supports_mtp() const noexcept {
+    return impl_ && impl_->model && impl_->model->supports_mtp();
+}
+
+std::optional<Engine::MtpStepResult> Engine::step_mtp(
+    unsigned token, std::size_t n_max, float temperature, std::uint64_t rng_seed
+) {
+    auto& m = *impl_;
+    if (m.async_pending)
+        abort_step_async();
+    if (!m.active || m.poisoned || n_max == 0 || m.tokens + 1 + n_max > m.p.context)
+        return std::nullopt;
+    try {
+        const auto res =
+            m.model->forward_mtp(token, m.tokens, n_max, temperature, rng_seed);
+        if (!res || res->tokens.empty())
+            return std::nullopt;
+        const std::size_t committed = 1 + res->accepted;
+        std::vector<unsigned> committed_tokens;
+        committed_tokens.reserve(committed);
+        committed_tokens.push_back(token);
+        for (std::size_t i = 0; i < res->accepted; ++i)
+            committed_tokens.push_back(res->tokens[i]);
+        const std::size_t base_tokens = m.tokens;
+        m.weights->advance(committed);
+        m.tokens += committed;
+        m.prefix.commit(committed_tokens);
+        MtpStepResult out;
+        out.drafted = res->drafted;
+        out.accepted = res->accepted;
+        out.tokens.reserve(res->tokens.size());
+        for (std::size_t i = 0; i < res->tokens.size(); ++i) {
+            const unsigned id = res->tokens[i];
+            out.tokens.push_back(
+                serving::Token{id, m.model->eos(id), base_tokens + 1 + i}
+            );
+        }
+        return out;
+    } catch (...) {
+        m.poisoned = true;
+        m.prefix.clear();
+        m.live_images.clear();
+        throw;
+    }
+}
+
+Engine::MtpStats Engine::mtp_stats() const noexcept {
+    if (!impl_ || !impl_->model)
+        return {};
+    const auto s = impl_->model->mtp_stats();
+    return {s.rounds, s.drafted_tokens, s.accepted_tokens};
+}
+
 std::optional<std::vector<std::vector<float>>> Engine::evaluate_decisions(
     std::span<const unsigned> shared_prefix,
     std::span<const std::span<const unsigned>> suffixes,

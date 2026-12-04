@@ -240,6 +240,26 @@ public:
     // unsupported).
     bool supports_verify_greedy() const noexcept;
     std::optional<VerifyGreedyResult> verify_greedy(std::span<const unsigned> tokens);
+
+    struct MtpStepResult {
+        std::vector<serving::Token> tokens;
+        std::size_t drafted = 0;
+        std::size_t accepted = 0;
+    };
+
+    struct MtpStats {
+        std::uint64_t rounds = 0;
+        std::uint64_t drafted_tokens = 0;
+        std::uint64_t accepted_tokens = 0;
+    };
+
+    // Optional built-in blk.40 MTP speculative decoding (greedy when temperature <= 0,
+    // lossless Leviathan rejection sampling when temperature > 0).
+    bool supports_mtp() const noexcept;
+    std::optional<MtpStepResult> step_mtp(
+        unsigned token, std::size_t n_max, float temperature, std::uint64_t rng_seed
+    );
+    MtpStats mtp_stats() const noexcept;
     // Optional isolated GPU batch decision evaluation that preserves live chat
     // KV/boundaries/CUDA Graph without host D2H/H2D round-trips and projects
     // only the sparse candidate readout rows. Returns nullopt if unsupported.

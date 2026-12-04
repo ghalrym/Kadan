@@ -645,6 +645,25 @@ public:
         return std::nullopt;
     }
 
+    // Optional built-in blk.40 MTP speculative step (draft + verify + rollback).
+    virtual bool supports_mtp() const noexcept {
+        return false;
+    }
+
+    virtual std::optional<Qwen4MtpStepResult> forward_mtp(
+        unsigned /*input_token*/,
+        std::size_t /*position*/,
+        std::size_t /*n_max*/,
+        float /*temperature*/,
+        std::uint64_t /*rng_seed*/
+    ) {
+        return std::nullopt;
+    }
+
+    virtual Qwen4MtpStats mtp_stats() const noexcept {
+        return {};
+    }
+
     // Optional isolated GPU decision batch evaluation (leaves live chat KV,
     // GPU boundaries, and decode CUDA Graph untouched, projecting only the
     // sparse readout token rows). Returns std::nullopt if unsupported.

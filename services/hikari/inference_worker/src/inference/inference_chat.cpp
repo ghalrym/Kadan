@@ -631,6 +631,10 @@ public:
             return std::nullopt;
         };
 
+        std::uint64_t mtp_rounds = 0;
+        std::uint64_t mtp_drafted = 0;
+        std::uint64_t mtp_accepted = 0;
+
         {
             struct AsyncStepGuard {
                 text::Engine* engine = nullptr;
@@ -760,6 +764,9 @@ public:
                 }
             };
 
+            const auto mtp_before = model_->mtp_stats();
+            const bool can_mtp = is_qwen4_ && model_->supports_mtp();
+
             InferenceTrace tracing(request.trace, "decode");
             for (; generated < max_output_; ++generated) {
                 check_cancel(cancel);
@@ -791,6 +798,59 @@ public:
                     && can_force_close;
                 const bool valid_non_special =
                     sp.has_value() || !tokenizer_->is_special(selected.id);
+
+                // Built-in blk.40 MTP speculative decoding for Qwen4 (greedy or
+                // lossless Leviathan stochastic rejection sampling).
+                if (can_mtp && valid_non_special && !will_force_close
+                    && generated + 1 < max_output_) {
+                    const auto next_mode =
+                        text::select_decode_step_mode(sampling_, next_in_tool_json);
+                    if (next_mode == text::DecodeStepMode::greedy
+                        || next_mode == text::DecodeStepMode::gpu_temperature) {
+                        std::size_t n_max =
+                            std::min<std::size_t>(2, max_output_ - generated - 1);
+                        if (!forced_close_thinking && reasoning_tokens_.has_value()
+                            && next_in_thinking) {
+                            const std::size_t rem_think =
+                                (*reasoning_tokens_ > next_thinking_tokens)
+                                    ? (*reasoning_tokens_ - next_thinking_tokens)
+                                    : 0;
+                            n_max = std::min(n_max, rem_think > 1 ? rem_think - 1 : 0);
+                        }
+                        if (n_max >= 1) {
+                            const float mtp_temp =
+                                (next_mode == text::DecodeStepMode::gpu_temperature)
+                                    ? sampling_.temperature
+                                    : 0.0f;
+                            std::uint64_t mtp_seed = 0ULL;
+                            if (mtp_temp > 0.0f) {
+                                rng_state = text::splitmix64(rng_state);
+                                mtp_seed = rng_state;
+                            }
+                            if (const auto mres = model_->step_mtp(
+                                    selected.id, n_max, mtp_temp, mtp_seed
+                                )) {
+                                emit_token_body(selected.id, sp);
+                                bool hit_eos = false;
+                                for (std::size_t j = 0; j < mres->accepted; ++j) {
+                                    ++generated;
+                                    const auto& dt = mres->tokens[j];
+                                    if (dt.eos) {
+                                        reason = "stop";
+                                        hit_eos = true;
+                                        break;
+                                    }
+                                    emit_token_body(dt.id, match_special(dt.id));
+                                }
+                                steps += mres->accepted + 1;
+                                if (hit_eos)
+                                    break;
+                                selected = mres->tokens[mres->accepted];
+                                continue;
+                            }
+                        }
+                    }
+                }
 
                 // Lossless greedy speculative verification via prompt/context N-grams.
                 // Only proposes non-special/non-EOS continuation tokens when an exact
@@ -948,6 +1008,10 @@ public:
                     ++steps;
                 }
             }
+            const auto mtp_after = model_->mtp_stats();
+            mtp_rounds = mtp_after.rounds - mtp_before.rounds;
+            mtp_drafted = mtp_after.drafted_tokens - mtp_before.drafted_tokens;
+            mtp_accepted = mtp_after.accepted_tokens - mtp_before.accepted_tokens;
             tracing.text_metrics(phase_metrics(steps, model_->take_timing()));
         }
 
@@ -1017,6 +1081,13 @@ public:
               {"prefill_tokens", prompt_tokens_ - reused_tokens_},
               {"decode_tokens_per_second", decode_tps}}}
         };
+        if (mtp_drafted > 0) {
+            payload["timing"]["mtp_rounds"] = mtp_rounds;
+            payload["timing"]["mtp_drafted_tokens"] = mtp_drafted;
+            payload["timing"]["mtp_accepted_tokens"] = mtp_accepted;
+            payload["timing"]["mtp_acceptance_rate"] =
+                double(mtp_accepted) / double(mtp_drafted);
+        }
         if (stream_reasoning && !reasoning_text.empty())
             payload["reasoning_content"] = std::move(reasoning_text);
         return present_chat(request, std::move(payload));

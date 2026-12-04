@@ -716,6 +716,94 @@ public:
         return winner;
     }
 
+    bool supports_mtp() const noexcept override {
+        return gpu_ && gpu_->supports_mtp();
+    }
+
+    Qwen4MtpStats mtp_stats() const noexcept override {
+        return gpu_ ? gpu_->mtp_stats() : Qwen4MtpStats{};
+    }
+
+    std::optional<Qwen4MtpStepResult> forward_mtp(
+        unsigned input_token,
+        std::size_t position,
+        std::size_t n_max,
+        float temperature,
+        std::uint64_t rng_seed
+    ) override {
+        auto* gpu = ensure_gpu();
+        if (!gpu || !gpu->supports_mtp() || n_max == 0
+            || position + 1 + n_max > context_)
+            return std::nullopt;
+        need(input_token < n_vocab, "qwen4exp_token_range");
+        sync_gpu_state_if_needed(position);
+
+        // Snapshot Engram 3-gram token history before speculative verification so
+        // partial acceptance commits the exact accepted prefix (bit-identical to
+        // sequential single-token decoding).
+        auto& live_hist =
+            std::get<Qwen4TokenHistoryState>(state_.layers[n_main_layers]);
+        const Qwen4TokenHistoryState saved_hist = live_hist;
+
+        Vec input_emb(n_embd);
+        weights_.rows("token_embd.weight", input_token, input_emb);
+
+        Vec input_ple;
+        if (has_ple_table_) {
+            Qwen4TokenHistoryState one_hist = saved_hist;
+            const std::array<unsigned, 1> one_tok{input_token};
+            const auto row_indices =
+                qwen4exp_ple_row_indices(ple_spec_, one_tok, {}, &one_hist);
+            input_ple.resize(ple_emb_dim);
+            weights_.gather_rows("per_layer_token_embd.weight", row_indices, input_ple);
+            if (ple_scale_ != 1.0f) {
+                for (float& v : input_ple)
+                    v *= ple_scale_;
+            }
+        }
+
+        auto ple_gather_fn = [&](std::span<const unsigned> batch_tokens,
+                                 std::span<float> out_ple) {
+            if (!has_ple_table_)
+                return;
+            Qwen4TokenHistoryState batch_hist = saved_hist;
+            const auto row_indices =
+                qwen4exp_ple_row_indices(ple_spec_, batch_tokens, {}, &batch_hist);
+            weights_.gather_rows("per_layer_token_embd.weight", row_indices, out_ple);
+            if (ple_scale_ != 1.0f) {
+                for (float& v : out_ple)
+                    v *= ple_scale_;
+            }
+        };
+
+        auto res = gpu->step_mtp(
+            input_token,
+            input_emb,
+            input_ple,
+            position,
+            n_max,
+            temperature,
+            rng_seed,
+            std::move(ple_gather_fn),
+            weights_.cancel()
+        );
+        if (!res)
+            return std::nullopt;
+
+        // Commit exact accepted prefix [input_token, tokens[0..accepted-1]] to
+        // Engram token history (tokens[accepted] is the newly predicted next token).
+        std::vector<unsigned> committed;
+        committed.reserve(1 + res->accepted);
+        committed.push_back(input_token);
+        for (std::size_t i = 0; i < res->accepted; ++i)
+            committed.push_back(res->tokens[i]);
+        Qwen4TokenHistoryState committed_hist = saved_hist;
+        (void)qwen4exp_ple_row_indices(ple_spec_, committed, {}, &committed_hist);
+        live_hist = committed_hist;
+        gpu_valid_tokens_ = std::max(gpu_valid_tokens_, position + 1 + res->accepted);
+        return res;
+    }
+
     // Isolated single-forward-pass decision evaluation preserving live chat
     // state and projecting only the sparse candidate readout rows.
     std::optional<std::vector<std::vector<float>>> evaluate_decisions(

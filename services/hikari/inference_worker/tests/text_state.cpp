@@ -854,6 +854,165 @@ void qwen4_hybrid_strata_planner() {
         check(!plan.feasible, "qwen4_plan_infeasible_tiny_vram");
     }
 }
+
+void qwen4_mtp_speculative_verification_and_rollback() {
+    // 1. Greedy verification: full accept, partial accept, zero accept.
+    {
+        const std::array<unsigned, 2> drafts{10u, 20u};
+        const std::array<unsigned, 3> target_all{10u, 20u, 30u};
+        const auto r_all = kadan::qwen4_mtp_verify_greedy(drafts, target_all);
+        check(
+            r_all.drafted == 2 && r_all.accepted == 2
+                && r_all.tokens == std::vector<unsigned>({10u, 20u, 30u}),
+            "qwen4_mtp_greedy_full_accept"
+        );
+
+        const std::array<unsigned, 3> target_one{10u, 99u, 30u};
+        const auto r_one = kadan::qwen4_mtp_verify_greedy(drafts, target_one);
+        check(
+            r_one.drafted == 2 && r_one.accepted == 1
+                && r_one.tokens == std::vector<unsigned>({10u, 99u}),
+            "qwen4_mtp_greedy_partial_accept"
+        );
+
+        const std::array<unsigned, 3> target_zero{77u, 20u, 30u};
+        const auto r_zero = kadan::qwen4_mtp_verify_greedy(drafts, target_zero);
+        check(
+            r_zero.drafted == 2 && r_zero.accepted == 0
+                && r_zero.tokens == std::vector<unsigned>({77u}),
+            "qwen4_mtp_greedy_zero_accept"
+        );
+    }
+
+    // 2. Stochastic Leviathan rejection sampling: exact accept/residual/bonus and
+    //    lossless marginal distribution parity (emitted[0] ~ target_probs[0]).
+    {
+        const std::vector<float> q0{0.50f, 0.30f, 0.15f, 0.05f};
+        const std::vector<float> p0{0.20f, 0.45f, 0.25f, 0.10f};
+        const std::vector<float> p_bonus{0.10f, 0.20f, 0.30f, 0.40f};
+
+        // Deterministic check on rejection: draft = 0 (p0=0.20 < q0=0.50 -> accept prob
+        // 0.40). With u = 0.50 > 0.40, must reject and sample from residual
+        // max(0, p0 - q0) = [0, 0.15, 0.10, 0.05] -> normalized [0, 0.50, 0.333,
+        // 0.167].
+        {
+            const std::array<unsigned, 1> d{0u};
+            const std::vector<std::vector<float>> dp{q0};
+            const std::vector<std::vector<float>> tp{p0, p_bonus};
+            const std::array<float, 1> u_reject{0.50f};
+            const auto r1 =
+                kadan::qwen4_mtp_verify_stochastic(d, dp, tp, u_reject, 0.25f);
+            check(
+                r1.accepted == 0 && r1.tokens == std::vector<unsigned>({1u}),
+                "qwen4_mtp_stochastic_residual_tok1"
+            );
+            const auto r2 =
+                kadan::qwen4_mtp_verify_stochastic(d, dp, tp, u_reject, 0.70f);
+            check(
+                r2.accepted == 0 && r2.tokens == std::vector<unsigned>({2u}),
+                "qwen4_mtp_stochastic_residual_tok2"
+            );
+            // With u = 0.39 < 0.40, must accept draft 0 and draw bonus from p_bonus.
+            const std::array<float, 1> u_accept{0.39f};
+            const auto r3 =
+                kadan::qwen4_mtp_verify_stochastic(d, dp, tp, u_accept, 0.65f);
+            check(
+                r3.accepted == 1 && r3.tokens == std::vector<unsigned>({0u, 3u}),
+                "qwen4_mtp_stochastic_accept_bonus"
+            );
+        }
+
+        // Monte Carlo lossless marginal parity: draw d ~ q0, run Leviathan verify
+        // against p0, verify empirical frequencies of emitted[0] match p0!
+        std::uint64_t rng = 0x123456789abcdef0ULL;
+        auto next_u = [&]() -> float {
+            rng += 0x9e3779b97f4a7c15ULL;
+            std::uint64_t z = rng;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            return float(z >> 40) * (1.0f / 16777216.0f);
+        };
+        const std::vector<std::vector<float>> dp{q0};
+        const std::vector<std::vector<float>> tp{p0, p_bonus};
+        std::array<std::size_t, 4> counts{};
+        constexpr std::size_t N = 40000;
+        for (std::size_t i = 0; i < N; ++i) {
+            const float ud = next_u();
+            unsigned d_tok = 3u;
+            float acc = 0.0f;
+            for (unsigned v = 0; v < 4u; ++v) {
+                acc += q0[v];
+                if (ud <= acc) {
+                    d_tok = v;
+                    break;
+                }
+            }
+            const std::array<unsigned, 1> d_arr{d_tok};
+            const std::array<float, 1> u_arr{next_u()};
+            const auto res =
+                kadan::qwen4_mtp_verify_stochastic(d_arr, dp, tp, u_arr, next_u());
+            check(!res.tokens.empty() && res.tokens[0] < 4u, "qwen4_mtp_mc_range");
+            ++counts[res.tokens[0]];
+        }
+        for (std::size_t v = 0; v < 4; ++v) {
+            const double emp = double(counts[v]) / double(N);
+            check(
+                std::abs(emp - double(p0[v])) < 0.01,
+                "qwen4_mtp_stochastic_lossless_parity"
+            );
+        }
+    }
+
+    // 3. Engram 3-gram Qwen4TokenHistoryState rollback parity across partial MTP
+    // accept.
+    {
+        Qwen4PleHashSpec spec{};
+        spec.ngram_size = 3;
+        spec.heads_per_ngram = 8;
+        spec.eos_token_id = 248044;
+        spec.image_token_id = 248056;
+        spec.multipliers = {131ULL, 137ULL, 149ULL};
+        for (std::size_t h = 0; h < 16; ++h) {
+            spec.head_offsets[h] = std::uint32_t(h * 1000);
+            spec.head_vocab_sizes[h] = 997;
+        }
+        const std::array<unsigned, 3> prefix{11u, 22u, 33u};
+        Qwen4TokenHistoryState saved_hist{};
+        (void)qwen4exp_ple_row_indices(spec, prefix, {}, &saved_hist);
+
+        // Speculative verify batch: [input=44, d1=55, d2=66].
+        const std::array<unsigned, 3> batch{44u, 55u, 66u};
+        Qwen4TokenHistoryState batch_hist = saved_hist;
+        const auto batch_rows = qwen4exp_ple_row_indices(spec, batch, {}, &batch_hist);
+
+        // Sequential single-token reference for the same 3 tokens.
+        Qwen4TokenHistoryState seq_hist = saved_hist;
+        std::vector<std::uint64_t> seq_rows;
+        for (unsigned tok : batch) {
+            const std::array<unsigned, 1> one{tok};
+            const auto r = qwen4exp_ple_row_indices(spec, one, {}, &seq_hist);
+            seq_rows.insert(seq_rows.end(), r.begin(), r.end());
+        }
+        check(batch_rows == seq_rows, "qwen4_mtp_ple_batch_matches_sequential");
+
+        // Partial acceptance = 1 (committed [44, 55], rejected 66 -> correction 77):
+        // rolling back to saved_hist + advancing by [44, 55] must match sequential
+        // history before feeding 77!
+        Qwen4TokenHistoryState committed_hist = saved_hist;
+        const std::array<unsigned, 2> committed{44u, 55u};
+        (void)qwen4exp_ple_row_indices(spec, committed, {}, &committed_hist);
+
+        Qwen4TokenHistoryState ref_hist = saved_hist;
+        const std::array<unsigned, 1> t0{44u}, t1{55u}, t2{77u};
+        (void)qwen4exp_ple_row_indices(spec, t0, {}, &ref_hist);
+        (void)qwen4exp_ple_row_indices(spec, t1, {}, &ref_hist);
+        const auto rows_after_rollback =
+            qwen4exp_ple_row_indices(spec, t2, {}, &committed_hist);
+        const auto rows_ref = qwen4exp_ple_row_indices(spec, t2, {}, &ref_hist);
+        check(rows_after_rollback == rows_ref, "qwen4_mtp_ple_rollback_exact");
+    }
+}
 }  // namespace
 
 int main() {
@@ -866,6 +1025,7 @@ int main() {
         chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom();
         qwen4_state_memory_and_compact();
         qwen4_hybrid_strata_planner();
+        qwen4_mtp_speculative_verification_and_rollback();
         std::cout << "Same-instance text state round trips passed; no inference\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
