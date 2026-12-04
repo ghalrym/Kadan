@@ -470,8 +470,38 @@ class RunConversation:
             return UUID(str(trigger["participant_id"]))
         return (await self._group_chat_participant()).id
 
+    def _remote_group_chat_bridge(self):
+        trigger = group_chat_trigger(self.run)
+        bridge = getattr(self.runs.services, "network_bridge", None)
+        if (
+            bridge is not None
+            and getattr(bridge, "is_remote", False)
+            and trigger is not None
+            and trigger.get("source") == "remote_server"
+        ):
+            return bridge
+        return None
+
     async def group_chat_list_participants(self) -> dict:
         try:
+            bridge = self._remote_group_chat_bridge()
+            if bridge is not None:
+                snap = await bridge.read_remote_group_chat(limit=1)
+                return {
+                    "room_id": str(snap.room.id),
+                    "room_title": snap.room.title,
+                    "participants": [
+                        {
+                            "id": str(item.id),
+                            "handle": item.handle,
+                            "display_name": item.display_name,
+                            "kind": item.kind,
+                            "description": item.description,
+                            "active": item.enabled and item.revoked_at is None,
+                        }
+                        for item in snap.participants
+                    ],
+                }
             participant = await self._group_chat_participant()
             handler = GroupChatMcpHandler(self.runs.services)
             result, _ = await handler.call_tool(
@@ -487,6 +517,28 @@ class RunConversation:
         self, args: GroupChatReadMessagesArguments
     ) -> dict:
         try:
+            bridge = self._remote_group_chat_bridge()
+            if bridge is not None:
+                snap = await bridge.read_remote_group_chat(
+                    after_seq=args.after_seq, limit=args.limit
+                )
+                return {
+                    "room_id": str(snap.room.id),
+                    "latest_seq": snap.latest_seq,
+                    "has_more": snap.has_more,
+                    "turn_cap_reached": snap.turn_cap_reached,
+                    "messages": [
+                        {
+                            "id": str(m.id),
+                            "seq": m.seq,
+                            "sender_kind": m.sender_kind,
+                            "sender_name": m.sender_name,
+                            "content": m.content,
+                            "created_at": m.created_at.isoformat(),
+                        }
+                        for m in snap.messages
+                    ],
+                }
             participant = await self._group_chat_participant()
             handler = GroupChatMcpHandler(self.runs.services)
             result, _ = await handler.call_tool(
@@ -505,6 +557,21 @@ class RunConversation:
     ) -> dict:
         await self.runs.owned(self.run)
         try:
+            bridge = self._remote_group_chat_bridge()
+            if bridge is not None:
+                write_result = await bridge.send_remote_group_chat_message(
+                    content=args.content,
+                    handoff_to=args.handoff_to,
+                    reply_to_message_id=args.reply_to_message_id,
+                    client_request_id=str(self.action_id),
+                )
+                self.end_run = True
+                return {
+                    "delivered": True,
+                    "message_id": str(write_result.message.id),
+                    "seq": write_result.message.seq,
+                    "turn_cap_reached": write_result.turn_cap_reached,
+                }
             participant = await self._group_chat_participant()
             handler = GroupChatMcpHandler(self.runs.services)
             payload = args.model_dump(mode="json", exclude_none=True)
@@ -2123,6 +2190,91 @@ class AgentRuns(RunClient):
     async def _build_group_chat_event_data(self, run: AgentRun, detail: object) -> dict:
         group_chat = getattr(self.services, "group_chat", None)
         base: dict = dict(detail) if isinstance(detail, dict) else {"detail": detail}
+        bridge = getattr(self.services, "network_bridge", None)
+        if (
+            bridge is not None
+            and getattr(bridge, "is_remote", False)
+            and base.get("source") == "remote_server"
+        ):
+            try:
+                snap = await bridge.read_remote_group_chat(limit=100)
+                my_pid_raw = base.get("participant_id")
+                me = next(
+                    (
+                        item
+                        for item in snap.participants
+                        if my_pid_raw and str(item.id) == str(my_pid_raw)
+                    ),
+                    None,
+                )
+                if me is None:
+                    return base
+                unread_snap = await bridge.read_remote_group_chat(
+                    after_seq=me.cursor_seq, limit=100
+                )
+                by_id = {item.id: item for item in unread_snap.participants}
+                unread = [
+                    GroupChatMcpHandler.format_message(
+                        msg, participant=me, participants_by_id=by_id
+                    )
+                    for msg in unread_snap.messages
+                ]
+                addressed_by = [
+                    {
+                        "seq": msg["seq"],
+                        "sender_name": msg["sender_name"],
+                        "sender_kind": msg["sender_kind"],
+                    }
+                    for msg in unread
+                    if msg["addressed_to_me"]
+                ]
+                last_included_seq = (
+                    unread_snap.messages[-1].seq
+                    if unread_snap.messages
+                    else me.cursor_seq
+                )
+                return {
+                    "source": "remote_server",
+                    "room_id": str(unread_snap.room.id),
+                    "room_title": unread_snap.room.title,
+                    "my_participant_id": str(me.id),
+                    "my_handle": me.handle,
+                    "my_display_name": me.display_name,
+                    "cursor_seq": me.cursor_seq,
+                    "last_included_seq": last_included_seq,
+                    "latest_seq": unread_snap.latest_seq,
+                    "has_more": unread_snap.has_more,
+                    "trigger_seq": base.get("trigger_seq"),
+                    "addressed_by": addressed_by,
+                    "unread_messages": unread,
+                    "participants": [
+                        {
+                            "id": str(item.id),
+                            "handle": item.handle,
+                            "display_name": item.display_name,
+                            "kind": item.kind,
+                            "description": item.description,
+                            "active": item.enabled and item.revoked_at is None,
+                        }
+                        for item in unread_snap.participants
+                    ],
+                    "consecutive_agent_turns": unread_snap.room.consecutive_agent_turns,
+                    "max_consecutive_agent_turns": unread_snap.room.max_consecutive_agent_turns,
+                    "turn_cap_reached": unread_snap.turn_cap_reached,
+                    "instruction": (
+                        "You were woken for Group Chat. Reply in Group Chat using "
+                        "group_chat_send_message (pass handoff_to only to hand the turn "
+                        "to another agent, omit handoff_to to return the floor to the user), "
+                        "or call finish silently if no reply is needed."
+                    ),
+                }
+            except (ServiceError, ValueError, TypeError) as error:
+                logger.warning(
+                    "Could not hydrate remote Group Chat context for run=%s: %s",
+                    run.id,
+                    error,
+                )
+                return base
         if group_chat is None:
             return base
         try:
@@ -2241,6 +2393,20 @@ class AgentRuns(RunClient):
             or not isinstance(pid_raw, str)
             or consumed_seq <= 0
         ):
+            return
+        bridge = getattr(self.services, "network_bridge", None)
+        if (
+            bridge is not None
+            and getattr(bridge, "is_remote", False)
+            and obs.data.get("source") == "remote_server"
+        ):
+            try:
+                await bridge.advance_remote_group_chat_cursor(consumed_seq)
+            except ServiceError:
+                logger.debug(
+                    "Skipping transient remote Group Chat cursor update for run=%s",
+                    run.id,
+                )
             return
         try:
             await group_chat.touch_participant(

@@ -20,6 +20,7 @@ from .group_chat_events import GroupChatWebhookEvents
 from .heartbeat import AgentHeartbeat
 from .image_jobs import ImageJobs
 from .memory_queue import MemoryQueue
+from .network_bridge import NetworkAgentBridge
 from .pet_jobs import PetJobs
 from .plugin_events import PluginEvents
 from .plugin_jobs import PluginJobs
@@ -53,6 +54,7 @@ class RunnerServices(LocalServices):
         self.t3 = T3ThreadEvents(self)
         self.plugin_events = PluginEvents(self)
         self.group_chat_events = GroupChatWebhookEvents(self)
+        self.network_bridge = NetworkAgentBridge(self)
         self.work_runner = WorkRunner(self, resolve_host=True)
         self.work_reconciler = WorkCentralReconciler(self)
         self.compactor = IdleCompactor(self)
@@ -207,6 +209,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
     services.t3.start()
     services.plugin_events.start()
     services.group_chat_events.start()
+    services.network_bridge.start()
     services.routine_scheduler.start()
     services.routine_runs.start()
     services.heartbeat.start()
@@ -235,6 +238,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
         await services.images.close()
         await services.plugin_jobs.close()
         await services.pets.close()
+        await services.network_bridge.close()
         await services.group_chat_events.close()
         await services.plugin_events.close()
         await services.t3.close()
