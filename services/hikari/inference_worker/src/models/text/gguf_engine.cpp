@@ -12,6 +12,7 @@
 #include "kadan/inkling_adapter.hpp"
 #include "kadan/inkling_variant.hpp"
 #include "kadan/text_prefix.hpp"
+#include "qwen4_vision.hpp"
 
 namespace kadan::text {
 namespace {
@@ -139,6 +140,7 @@ struct Engine::Impl {
     std::unique_ptr<GgufWeights> weights;
     std::unique_ptr<Model> model;
     std::unique_ptr<InklingVision> vision;
+    std::unique_ptr<Qwen4Vision> qwen4_vision;
     const std::atomic_bool* cancel = nullptr;
     Prefix prefix;
     CheckpointPool pool;
@@ -279,6 +281,7 @@ struct Engine::Impl {
             execution.compute->prepare_weights(packed_target);
             execution.resources->loaded(memory);
         } catch (...) {
+            qwen4_vision.reset();
             vision.reset();
             model.reset();
             weights.reset();
@@ -291,6 +294,7 @@ struct Engine::Impl {
     }
 
     ~Impl() {
+        qwen4_vision.reset();
         vision.reset();
         model.reset();
         weights.reset();
@@ -337,6 +341,8 @@ void Engine::set_cancel(const std::atomic_bool& cancel) {
     impl_->weights->set_cancel(cancel);
     if (impl_->vision)
         impl_->vision->set_cancel(cancel);
+    if (impl_->qwen4_vision)
+        impl_->qwen4_vision->set_cancel(cancel);
 }
 
 bool Engine::switch_variant(
@@ -768,6 +774,7 @@ std::string_view Engine::prefix_reason() const {
 void Engine::park() {
     abort_step_async();
     need(!impl_->active, "gguf_text_active_park");
+    impl_->qwen4_vision.reset();
     impl_->vision.reset();
     impl_->execution.park();
     impl_->pool.clear();
@@ -778,9 +785,28 @@ void Engine::park() {
     impl_->retained_state.clear();
 }
 
+std::size_t Engine::image_token_count(std::span<const std::uint8_t> png_bytes) const {
+    if (impl_->arch_name == "qwen4exp")
+        return qwen4_image_token_count(png_bytes);
+    return text::image_token_count(png_bytes);
+}
+
 ImageSpan Engine::encode_image(std::span<const std::uint8_t> png_bytes) {
+    return encode_image(png_bytes, true);
+}
+
+ImageSpan
+Engine::encode_image(std::span<const std::uint8_t> png_bytes, bool allow_gpu) {
     auto& m = *impl_;
     m.execution.resume();
+    if (m.arch_name == "qwen4exp") {
+        if (!m.qwen4_vision) {
+            const auto mmproj = Qwen4Vision::find_mmproj(m.root_dir.c_str());
+            need(!mmproj.empty(), "qwen4v_missing_mmproj");
+            m.qwen4_vision = std::make_unique<Qwen4Vision>(mmproj, m.cancel);
+        }
+        return m.qwen4_vision->encode(png_bytes, *m.execution.compute, allow_gpu);
+    }
     if (!m.vision) {
         const auto mmproj = InklingVision::find_mmproj(m.root_dir.c_str());
         need(!mmproj.empty(), "inkling2v_missing_mmproj");
@@ -1197,6 +1223,7 @@ Engine::Timing Engine::take_timing() {
 void Engine::close() {
     auto owner = resources();
     impl_->active = false;
+    impl_->qwen4_vision.reset();
     impl_->vision.reset();
     impl_->model.reset();
     impl_->execution.park();

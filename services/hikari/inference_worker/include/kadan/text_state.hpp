@@ -121,6 +121,9 @@ struct Qwen4TokenHistoryState {
     // 3-gram hashing across prefix/checkpoint restores.
     std::array<std::uint32_t, 2> recent_tokens{0, 0};
     std::uint32_t recent_count = 0;
+    // Cumulative M-RoPE position compression from earlier 2D vision spans:
+    // linear KV index `pos` maps to 1D text RoPE coordinate `pos - rope_delta`.
+    std::uint32_t rope_delta = 0;
 };
 
 struct ModelState {

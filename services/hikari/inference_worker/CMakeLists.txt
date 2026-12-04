@@ -141,7 +141,7 @@ target_compile_options(kadan_inkling_trainer PRIVATE ${KADAN_STRICT_CXX_FLAGS} $
 add_library(kadan_gguf_text src/models/text/gguf_engine.cpp src/models/text/gguf_weights.cpp
   src/models/text/gguf_placement.cpp src/models/text/cpu_matvec.cpp
   src/models/text/inkling2_loop.cpp src/models/text/inkling2_vision.cpp
-  src/models/text/qwen4exp.cpp
+  src/models/text/qwen4exp.cpp src/models/text/qwen4_vision.cpp
   src/models/text/text_decision.cpp)
 target_link_libraries(kadan_gguf_text PUBLIC kadan_gguf_checkpoint kadan_metadata kadan_resources
   kadan_inkling_adapter kadan_inkling_trainer kadan_text_tokenizer

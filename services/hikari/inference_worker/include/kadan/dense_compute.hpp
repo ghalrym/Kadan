@@ -364,6 +364,15 @@ public:
         return false;
     }
 
+    // Optional GPU-resident Qwen 4 Vision (`mmproj-BF16.gguf`) encoder executing
+    // inside bounded workspace scratch with zero LLM weight eviction. Returns false
+    // when unsupported or under VRAM pressure so caller falls back cleanly to CPU.
+    virtual bool encode_qwen4_vision(
+        const Qwen4VisionEncodeDesc& /*desc*/, const std::atomic_bool& /*cancel*/
+    ) {
+        return false;
+    }
+
     // Optional host-memory pinning hooks for zero-copy H2D DMA from the hybrid
     // host expert cache. Returns false gracefully when unsupported or when OS
     // pinned-memory limits are reached.

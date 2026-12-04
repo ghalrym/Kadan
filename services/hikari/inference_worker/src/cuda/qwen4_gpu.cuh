@@ -72,7 +72,7 @@ struct Q4StepParams {
     unsigned position;
     unsigned sample_mode;  // 0 = greedy argmax, 1 = Gumbel-Max temperature
     float inv_temp;
-    unsigned pad;
+    unsigned rope_pos;  // M-RoPE 1D position = position - rope_delta
     std::uint64_t rng_seed;
 };
 
@@ -1900,15 +1900,20 @@ __global__ void q4_deltanet_norm_sigmoid_gate_kernel(
 // QSA (Qwen Sparse Attention) + Lightning Indexer + IMRoPE Kernels
 // ============================================================================
 
-// Interleaved M-RoPE (text-only path: pos_t == pos_h == pos_w == pos).
+// Interleaved M-RoPE (sections = [11, 11, 10, 0] over rotary_dim = 64 -> 32 pairs):
+//   d % 3 == 0 -> t (11 pairs: 0, 3, ..., 30)
+//   d % 3 == 1 -> h (11 pairs: 1, 4, ..., 31)
+//   d % 3 == 2 -> w (10 pairs: 2, 5, ..., 29)
 // Rotates pairs (d, d + 32) for d in 0..31; leaves dims 64..head_dim-1 intact.
-__device__ inline void q4_apply_rope_pair(
-    float* vec, unsigned d, unsigned pos, unsigned rotary_dim, float base
+__device__ inline void q4_apply_imrope_pair(
+    float* vec, unsigned d, kadan::Qwen4MropePos mp, unsigned rotary_dim, float base
 ) {
     const unsigned half = rotary_dim >> 1;
     if (d >= half)
         return;
-    const float theta = float(pos) * powf(base, -2.0f * float(d) / float(rotary_dim));
+    const unsigned rem = d % 3u;
+    const unsigned p = (rem == 1u) ? mp.h : ((rem == 2u) ? mp.w : mp.t);
+    const float theta = float(p) * powf(base, -2.0f * float(d) / float(rotary_dim));
     float s, c;
     __sincosf(theta, &s, &c);
     const float x0 = vec[d];
@@ -1918,8 +1923,8 @@ __device__ inline void q4_apply_rope_pair(
 }
 
 // Splits interleaved [q_h(256), gate_h(256)] from q_gate [rows, 8192], applies
-// RMSNorm + RoPE(64) to Q, RMSNorm + RoPE(64) to K, writes FP16 K/V to mirror,
-// applies RMSNorm + RoPE(64) to idx_q, and writes raw FP16 idx_k to mirror.
+// RMSNorm + IMRoPE(64) to Q, RMSNorm + IMRoPE(64) to K, writes FP16 K/V to mirror,
+// applies RMSNorm + IMRoPE(64) to idx_q, and writes raw FP16 idx_k to mirror.
 // Grid: dim3(22, rows) (0..15=Q, 16..17=KV, 18..21=idx_q; thread block 16 also
 // stores raw idx_k), Block: 256 threads.
 __global__ void q4_qsa_prep_qkv_idx_kernel(
@@ -1938,12 +1943,17 @@ __global__ void q4_qsa_prep_qkv_idx_kernel(
     __half* __restrict__ kv_v_mirror,       // [cap, 512]
     __half* __restrict__ idx_k_raw_mirror,  // [cap, 128]
     const Q4StepParams* __restrict__ step_params,
-    unsigned position_override
+    unsigned position_override,
+    const kadan::Qwen4MropePos* __restrict__ mrope_pos,
+    unsigned rope_pos_override
 ) {
     const unsigned kind = blockIdx.x;
     const unsigned t = blockIdx.y;
     const unsigned d = threadIdx.x;  // 0..255
     const unsigned pos = (step_params ? step_params->position : position_override) + t;
+    const unsigned rp = (step_params ? step_params->rope_pos : rope_pos_override) + t;
+    const kadan::Qwen4MropePos mp =
+        mrope_pos ? mrope_pos[t] : kadan::Qwen4MropePos{rp, rp, rp};
     __shared__ float smem[8];
 
     if (kind < 16u) {
@@ -1958,7 +1968,7 @@ __global__ void q4_qsa_prep_qkv_idx_kernel(
         dst_q[d] = v * scale * q_norm[d];
         dst_g[d] = src_g[d];
         __syncthreads();
-        q4_apply_rope_pair(dst_q, d, pos, unsigned(G::rope_dim), G::rope_base);
+        q4_apply_imrope_pair(dst_q, d, mp, unsigned(G::rope_dim), G::rope_base);
     } else if (kind < 18u) {
         const unsigned h = kind - 16u;
         const float* src_k = k_in + std::size_t(t) * G::n_embd_kv + h * 256u;
@@ -1969,7 +1979,7 @@ __global__ void q4_qsa_prep_qkv_idx_kernel(
         __shared__ float s_k[256];
         s_k[d] = v * scale * k_norm[d];
         __syncthreads();
-        q4_apply_rope_pair(s_k, d, pos, unsigned(G::rope_dim), G::rope_base);
+        q4_apply_imrope_pair(s_k, d, mp, unsigned(G::rope_dim), G::rope_base);
         __syncthreads();
         kv_k_mirror[std::size_t(pos) * G::n_embd_kv + h * 256u + d] =
             __float2half_rn(s_k[d]);
@@ -1995,11 +2005,11 @@ __global__ void q4_qsa_prep_qkv_idx_kernel(
             dst[d] = v * scale * idx_q_norm[d];
         __syncthreads();
         if (d < G::idx_dim)
-            q4_apply_rope_pair(dst, d, pos, unsigned(G::rope_dim), G::rope_base);
+            q4_apply_imrope_pair(dst, d, mp, unsigned(G::rope_dim), G::rope_base);
     }
 }
 
-// Pools newly completed 4-token blocks of raw idx_k -> RMSNorm -> RoPE(b*4) ->
+// Pools newly completed 4-token blocks of raw idx_k -> RMSNorm -> IMRoPE(rep_pos) ->
 // FP16 idx_k_pooled[b].
 // Grid: num_blocks_to_pool (or 1 during single-token decode), Block: 128 threads.
 __global__ void q4_qsa_pool_idx_k_kernel(
@@ -2008,7 +2018,9 @@ __global__ void q4_qsa_pool_idx_k_kernel(
     __half* __restrict__ idx_k_pooled,
     const Q4StepParams* __restrict__ step_params,
     unsigned first_pos_override,
-    unsigned rows
+    unsigned rows,
+    const kadan::Qwen4MropePos* __restrict__ mrope_pos,
+    unsigned rope_delta_override
 ) {
     const unsigned first_pos = step_params ? step_params->position : first_pos_override;
     const unsigned end_pos = first_pos + rows;
@@ -2030,7 +2042,17 @@ __global__ void q4_qsa_pool_idx_k_kernel(
     __shared__ float s_k[128];
     s_k[d] = mean * scale * idx_k_norm[d];
     __syncthreads();
-    q4_apply_rope_pair(s_k, d, p0, unsigned(G::rope_dim), G::rope_base);
+    kadan::Qwen4MropePos mp{};
+    if (!step_params && mrope_pos && p0 >= first_pos && (p0 - first_pos) < rows) {
+        mp = mrope_pos[p0 - first_pos];
+    } else {
+        const unsigned delta = step_params
+                                   ? (step_params->position - step_params->rope_pos)
+                                   : rope_delta_override;
+        const unsigned rp = p0 >= delta ? (p0 - delta) : 0u;
+        mp = kadan::Qwen4MropePos{rp, rp, rp};
+    }
+    q4_apply_imrope_pair(s_k, d, mp, unsigned(G::rope_dim), G::rope_base);
     __syncthreads();
     idx_k_pooled[std::size_t(b) * 128u + d] = __float2half_rn(s_k[d]);
 }
@@ -3050,7 +3072,9 @@ public:
         std::size_t position,
         std::span<float> out_logits,
         bool compute_argmax,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::span<const kadan::Qwen4MropePos> mrope_pos = {},
+        std::uint32_t rope_delta = 0
     ) override {
         unsigned winner = 0;
         run_on_device_(
@@ -3063,6 +3087,8 @@ public:
                     position,
                     out_logits,
                     compute_argmax,
+                    mrope_pos,
+                    rope_delta,
                     cancel,
                     failed
                 );
@@ -3076,7 +3102,8 @@ public:
         std::span<const float> embedding,
         std::span<const float> ple_emb,
         std::size_t position,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::uint32_t rope_delta = 0
     ) override {
         unsigned winner = 0;
         run_on_device_(
@@ -3087,6 +3114,7 @@ public:
                     embedding,
                     ple_emb,
                     position,
+                    rope_delta,
                     0u,
                     1.0f,
                     0ULL,
@@ -3106,7 +3134,8 @@ public:
         std::size_t position,
         float temperature,
         std::uint64_t rng_seed,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::uint32_t rope_delta = 0
     ) override {
         unsigned winner = 0;
         run_on_device_(
@@ -3118,6 +3147,7 @@ public:
                     embedding,
                     ple_emb,
                     position,
+                    rope_delta,
                     temperature > 0.0f ? 1u : 0u,
                     inv_t,
                     rng_seed,
@@ -3136,7 +3166,8 @@ public:
         std::span<const float> ple_emb,
         std::size_t position,
         std::span<float> out_logits,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::uint32_t rope_delta = 0
     ) override {
         run_on_device_(
             cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
@@ -3146,6 +3177,7 @@ public:
                     embedding,
                     ple_emb,
                     position,
+                    rope_delta,
                     0u,
                     1.0f,
                     0ULL,
@@ -3166,7 +3198,8 @@ public:
         float temperature,
         std::uint64_t rng_seed,
         std::function<void(std::span<const unsigned>, std::span<float>)> ple_gather_fn,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::uint32_t rope_delta = 0
     ) override {
         if (!supports_mtp() || !desc_.host_token_embedding || n_max == 0
             || n_max > mtp_snap_slots_ || position + 1 + n_max > desc_.context) {
@@ -3181,6 +3214,7 @@ public:
                     input_embedding,
                     input_ple_emb,
                     position,
+                    rope_delta,
                     n_max,
                     temperature,
                     rng_seed,
@@ -3258,6 +3292,7 @@ private:
         std::size_t w_fp16 = 0;
         std::size_t work = 0;  // phase-aliased work area
         std::size_t step_params = 0;
+        std::size_t mrope_pos = 0;
         std::size_t argmax_vals = 0;
         std::size_t argmax_ids = 0;
         std::size_t argmax_nf = 0;
@@ -3292,6 +3327,7 @@ private:
         l.x_fp16 = alloc(rows * 2u * G::hc_dim * sizeof(__half));
         l.w_fp16 = alloc(kGemmTileElems * sizeof(__half));
         l.step_params = alloc(sizeof(Q4StepParams));
+        l.mrope_pos = alloc(rows * sizeof(kadan::Qwen4MropePos));
         l.argmax_vals = alloc(kMaxBatchArgmaxRows * kMaxArgmaxBlocks * sizeof(float));
         l.argmax_ids = alloc(kMaxBatchArgmaxRows * kMaxArgmaxBlocks * sizeof(unsigned));
         l.argmax_nf = alloc(sizeof(unsigned));
@@ -4695,7 +4731,9 @@ private:
         float* block_out,
         const Q4StepParams* step_params_dev,
         unsigned first_pos,
-        unsigned rows
+        unsigned rows,
+        const kadan::Qwen4MropePos* mrope_pos_dev = nullptr,
+        unsigned rope_delta = 0u
     ) {
         const std::uint64_t kv_key =
             (decision_overlay ? kQwen4DecisionKvKeyBase : kQwen4QsaKvKeyBase)
@@ -4771,6 +4809,8 @@ private:
             arena, stream, sc, lg.idx_k_proj, cur, prep_q8, !prep_q8, idx_k, rows
         );
 
+        const unsigned first_rope_pos =
+            first_pos >= rope_delta ? (first_pos - rope_delta) : 0u;
         q4_qsa_prep_qkv_idx_kernel<<<dim3(22u, rows), 256, 0, stream>>>(
             q_gate,
             k_new,
@@ -4787,7 +4827,9 @@ private:
             v_mirror,
             idx_k_raw,
             step_params_dev,
-            first_pos
+            first_pos,
+            mrope_pos_dev,
+            first_rope_pos
         );
 
         // Pool any completed 4-token blocks into idx_k_pooled.
@@ -4796,7 +4838,14 @@ private:
                                        : (((first_pos + rows) >> 2) - (first_pos >> 2));
         if (pool_grid > 0u) {
             q4_qsa_pool_idx_k_kernel<<<pool_grid, 128, 0, stream>>>(
-                idx_k_raw, lg.idx_k_norm, idx_k_pooled, step_params_dev, first_pos, rows
+                idx_k_raw,
+                lg.idx_k_norm,
+                idx_k_pooled,
+                step_params_dev,
+                first_pos,
+                rows,
+                mrope_pos_dev,
+                rope_delta
             );
         }
 
@@ -5662,7 +5711,9 @@ private:
         unsigned first_pos,
         unsigned rows,
         bool capturing_graph,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        const kadan::Qwen4MropePos* mrope_pos_dev = nullptr,
+        unsigned rope_delta = 0u
     ) {
         auto* emb_in = arena.at<float>(sc.emb_in);
         auto* res_hc = arena.at<float>(sc.res_hc);
@@ -5943,7 +5994,9 @@ private:
                     block_out,
                     step_params_dev,
                     first_pos,
-                    rows
+                    rows,
+                    mrope_pos_dev,
+                    rope_delta
                 );
             }
 
@@ -5999,7 +6052,9 @@ private:
         bool compute_head,
         float* out_head_cur,
         bool capturing_graph,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        const kadan::Qwen4MropePos* mrope_pos_dev = nullptr,
+        unsigned rope_delta = 0u
     ) {
         auto* res_hc = arena.at<float>(sc.res_hc);
         auto* cur = arena.at<float>(sc.cur);
@@ -6043,7 +6098,9 @@ private:
             block_out,
             step_params_dev,
             first_pos,
-            rows
+            rows,
+            mrope_pos_dev,
+            rope_delta
         );
         q4_hc_combine_kernel<<<
             unsigned((rows * G::hc_dim + 255u) >> 8),
@@ -6320,6 +6377,8 @@ private:
         std::size_t position,
         std::span<float> out_logits,
         bool compute_argmax,
+        std::span<const kadan::Qwen4MropePos> mrope_pos,
+        std::uint32_t rope_delta,
         const std::atomic_bool& cancel,
         const std::atomic_bool& failed
     ) {
@@ -6330,6 +6389,8 @@ private:
         require(
             total_rows > 0 && position + total_rows <= desc_.context, "qwen4_gpu_pos"
         );
+        if (!mrope_pos.empty())
+            require(mrope_pos.size() == total_rows, "qwen4_gpu_mrope_size");
 
         if (ensure_qsa_mirrors(
                 arena, position + total_rows, mtp_.present, false, position == 0
@@ -6374,6 +6435,21 @@ private:
                     stream
                 ));
             }
+            const kadan::Qwen4MropePos* mrope_dev = nullptr;
+            unsigned chunk_rope_delta = rope_delta;
+            if (!mrope_pos.empty()) {
+                auto* dst_mp = arena.at<kadan::Qwen4MropePos>(sc.mrope_pos);
+                checked(cudaMemcpyAsync(
+                    dst_mp,
+                    mrope_pos.data() + off,
+                    rc * sizeof(kadan::Qwen4MropePos),
+                    cudaMemcpyHostToDevice,
+                    stream
+                ));
+                mrope_dev = dst_mp;
+                chunk_rope_delta =
+                    cur_pos >= mrope_pos[off].t ? (cur_pos - mrope_pos[off].t) : 0u;
+            }
 
             launch_main_trunk(
                 arena,
@@ -6387,7 +6463,9 @@ private:
                 cur_pos,
                 rc,
                 false,
-                cancel
+                cancel,
+                mrope_dev,
+                chunk_rope_delta
             );
 
             // Capture shifted h_nextn for blk.40 MTP catch-up entirely on GPU (zero
@@ -6444,7 +6522,9 @@ private:
                     false,
                     nullptr,
                     false,
-                    cancel
+                    cancel,
+                    mrope_dev,
+                    chunk_rope_delta
                 );
                 if (is_last && (!out_logits.empty() || compute_argmax)) {
                     winner = launch_final_head(
@@ -6521,6 +6601,7 @@ private:
         std::span<const float> embedding,
         std::span<const float> ple_emb,
         std::size_t position,
+        std::uint32_t rope_delta,
         unsigned sample_mode,
         float inv_temp,
         std::uint64_t rng_seed,
@@ -6561,7 +6642,11 @@ private:
                 stream
             ));
         }
-        const Q4StepParams sp{unsigned(position), sample_mode, inv_temp, 0u, rng_seed};
+        const unsigned rope_pos =
+            position >= rope_delta ? unsigned(position - rope_delta) : 0u;
+        const Q4StepParams sp{
+            unsigned(position), sample_mode, inv_temp, rope_pos, rng_seed
+        };
         auto* sp_dev = arena.at<Q4StepParams>(sc.step_params);
         checked(
             cudaMemcpyAsync(sp_dev, &sp, sizeof(sp), cudaMemcpyHostToDevice, stream)
@@ -6676,7 +6761,9 @@ private:
             unsigned(position),
             1u,
             false,
-            cancel
+            cancel,
+            nullptr,
+            rope_delta
         );
         if (mtp_.present) {
             // Update blk.40 with (token, old pending_h) and advance pending_h to
@@ -6725,7 +6812,9 @@ private:
                 false,
                 nullptr,
                 false,
-                cancel
+                cancel,
+                nullptr,
+                rope_delta
             );
             checked(cudaMemcpyAsync(
                 pending_h_nextn_dev_,
@@ -6762,6 +6851,7 @@ private:
         std::span<const float> input_embedding,
         std::span<const float> input_ple_emb,
         std::size_t position,
+        std::uint32_t rope_delta,
         std::size_t n_max,
         float temperature,
         std::uint64_t rng_seed,
@@ -6853,8 +6943,14 @@ private:
             ));
 
             unsigned drafted_tok = 0;
+            const unsigned step_rope_pos =
+                (position + step) >= rope_delta
+                    ? unsigned((position + step) - rope_delta)
+                    : 0u;
             if (!stochastic) {
-                const Q4StepParams dsp{unsigned(position + step), 0u, 1.0f, 0u, 0ULL};
+                const Q4StepParams dsp{
+                    unsigned(position + step), 0u, 1.0f, step_rope_pos, 0ULL
+                };
                 checked(cudaMemcpyAsync(
                     sp_dev, &dsp, sizeof(dsp), cudaMemcpyHostToDevice, stream
                 ));
@@ -6937,7 +7033,9 @@ private:
                         true,
                         cur_head,
                         false,
-                        cancel
+                        cancel,
+                        nullptr,
+                        rope_delta
                     );
                     auto* x_q8 = arena.at<Q4Q8Block>(sc.x_q8);
                     auto* bvals = arena.at<float>(sc.argmax_vals);
@@ -6997,7 +7095,9 @@ private:
                     true,
                     cur_head,
                     false,
-                    cancel
+                    cancel,
+                    nullptr,
+                    rope_delta
                 );
                 auto* logits_dev = arena.at<float>(sc.work);
                 launch_project_output_logits(arena, stream, sc, cur_head, logits_dev);
@@ -7065,10 +7165,14 @@ private:
         }
 
         kadan::Qwen4MtpStepResult result;
+        const unsigned verify_rope_pos =
+            position >= rope_delta ? unsigned(position - rope_delta) : 0u;
         if (!stochastic) {
             const bool can_verify_graph = can_mtp_graph && all_layers_gpu_addressable_;
             if (can_verify_graph) {
-                const Q4StepParams vsp{unsigned(position), 0u, 1.0f, 0u, 0ULL};
+                const Q4StepParams vsp{
+                    unsigned(position), 0u, 1.0f, verify_rope_pos, 0ULL
+                };
                 checked(cudaMemcpyAsync(
                     sp_dev, &vsp, sizeof(vsp), cudaMemcpyHostToDevice, stream
                 ));
@@ -7123,7 +7227,9 @@ private:
                     unsigned(position),
                     batch_m,
                     false,
-                    cancel
+                    cancel,
+                    nullptr,
+                    rope_delta
                 );
                 checked(cudaMemcpyAsync(
                     verify_h_nextn_dev_,
@@ -7166,7 +7272,9 @@ private:
                 unsigned(position),
                 batch_m,
                 false,
-                cancel
+                cancel,
+                nullptr,
+                rope_delta
             );
             checked(cudaMemcpyAsync(
                 verify_h_nextn_dev_,
@@ -7251,7 +7359,9 @@ private:
                 false,
                 nullptr,
                 false,
-                cancel
+                cancel,
+                nullptr,
+                rope_delta
             );
         }
         if (!hybrid_plan_.full_resident && all_layers_gpu_addressable_

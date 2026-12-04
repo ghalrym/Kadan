@@ -29,15 +29,21 @@ std::string validate_metadata(const checkpoint::GgufMetadata&);
 void validate_config(const char* root, std::shared_ptr<checkpoint::MemoryBudget>);
 
 // Pre-projected image embeddings that replace prompt tokens starting at `offset`
-// (absolute prompt position) without applying token_embd_norm.
+// (absolute prompt position) without applying token_embd_norm. For models with
+// 2D M-RoPE (Qwen4), `grid_w` and `grid_h` hold the post-merge spatial grid
+// dimensions (`grid_w * grid_h == tokens`).
 struct ImageSpan {
     std::size_t offset = 0;
     std::size_t tokens = 0;
     std::vector<float> embeddings;
+    std::size_t grid_w = 0;
+    std::size_t grid_h = 0;
 };
 
 // Returns the exact number of Inkling 2 vision tokens a PNG image produces.
 std::size_t image_token_count(std::span<const std::uint8_t> png_bytes);
+// Returns the exact number of Qwen 4 vision tokens a PNG image produces.
+std::size_t qwen4_image_token_count(std::span<const std::uint8_t> png_bytes);
 
 // host covers metadata, parameters, live state, checkpoint_pool, and scratch.
 // cache is host RAM for weight slices that do not win VRAM residency; zero
@@ -211,6 +217,9 @@ public:
     // Encodes a PNG image through the companion mmproj vision encoder into
     // [tokens * n_embd] projected embeddings ready for prefill().
     ImageSpan encode_image(std::span<const std::uint8_t> png_bytes);
+    ImageSpan encode_image(std::span<const std::uint8_t> png_bytes, bool allow_gpu);
+    // Returns the exact vision token count for the loaded model's architecture.
+    std::size_t image_token_count(std::span<const std::uint8_t> png_bytes) const;
     // false commits a token without computing the vocabulary projection.
     serving::Token step(unsigned token, bool logits) override;
     // Commits a single token and returns the full vocabulary logits for custom

@@ -1031,6 +1031,187 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         check(rows_after_rollback == rows_ref, "qwen4_mtp_ple_rollback_exact");
     }
 }
+
+void qwen4_vision_mrope_ple_and_fallback() {
+    using VG = kadan::Qwen4VisionGeometry;
+
+    // 1. Smart resize: factor-32 alignment, min/max token bounds, degenerate guard.
+    {
+        const auto s640 = kadan::qwen4_vision_smart_resize(640, 480);
+        check(
+            s640.width == 640 && s640.height == 480 && s640.grid_w == 20
+                && s640.grid_h == 15 && s640.n_tokens() == 300,
+            "qwen4_vision_resize_640x480"
+        );
+
+        const auto tiny = kadan::qwen4_vision_smart_resize(16, 16);
+        check(
+            tiny.width % VG::align == 0 && tiny.height % VG::align == 0
+                && tiny.n_tokens() >= VG::min_merged_tokens
+                && tiny.n_tokens() == tiny.grid_w * tiny.grid_h,
+            "qwen4_vision_resize_tiny_upscale"
+        );
+
+        const auto huge = kadan::qwen4_vision_smart_resize(4096, 4096);
+        check(
+            huge.width % VG::align == 0 && huge.height % VG::align == 0
+                && huge.n_tokens() >= VG::min_merged_tokens
+                && huge.n_tokens() <= VG::max_merged_tokens
+                && huge.n_tokens() == huge.grid_w * huge.grid_h,
+            "qwen4_vision_resize_4k_downscale"
+        );
+
+        const auto zero = kadan::qwen4_vision_smart_resize(0, 100);
+        check(
+            zero.n_tokens() == 0 && zero.width == 0 && zero.height == 0,
+            "qwen4_vision_zero"
+        );
+    }
+
+    // 2. M-RoPE 3D `(t, h, w)` layout, rope_delta compression, and chunk-split parity.
+    {
+        // Prompt: 3 text tokens, then 4x3 image (12 tokens) at offset 3, then 2 text
+        // tokens at offsets 15..16 -> total 17 tokens.
+        const std::array<kadan::Qwen4ImageGridSpan, 1> imgs{{{3, 12, 4, 3}}};
+        std::uint32_t delta_full = 0;
+        const auto full =
+            kadan::qwen4_build_mrope_positions(0, 17, 0, imgs, delta_full);
+        check(full.size() == 17, "qwen4_mrope_full_len");
+        // Prefix text 0..2
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            check(
+                full[i].t == i && full[i].h == i && full[i].w == i,
+                "qwen4_mrope_prefix_text"
+            );
+        }
+        // Image 4x3 at rp = 3
+        for (std::uint32_t r = 0; r < 3; ++r) {
+            for (std::uint32_t c = 0; c < 4; ++c) {
+                const auto& mp = full[3 + r * 4 + c];
+                check(
+                    mp.t == 3 && mp.h == 3 + r && mp.w == 3 + c,
+                    "qwen4_mrope_image_grid"
+                );
+            }
+        }
+        // Suffix text advances by max(grid_w=4, grid_h=3) = 4 -> rp = 7, 8.
+        check(
+            full[15].t == 7 && full[15].h == 7 && full[15].w == 7 && full[16].t == 8
+                && full[16].h == 8 && full[16].w == 8,
+            "qwen4_mrope_suffix_text"
+        );
+        // Cumulative compression: 17 linear tokens - 9 RoPE positions = 8 (12 - 4).
+        check(delta_full == 8u, "qwen4_mrope_delta");
+
+        // Split right in the middle of the image span (chunk 1: [0..8), chunk 2:
+        // [8..17)).
+        std::uint32_t delta_c1 = 0;
+        const auto c1 = kadan::qwen4_build_mrope_positions(0, 8, 0, imgs, delta_c1);
+        std::uint32_t delta_c2 = 0;
+        const auto c2 =
+            kadan::qwen4_build_mrope_positions(8, 9, delta_c1, imgs, delta_c2);
+        check(delta_c2 == delta_full, "qwen4_mrope_split_delta_exact");
+        for (std::size_t i = 0; i < 8; ++i) {
+            check(
+                c1[i].t == full[i].t && c1[i].h == full[i].h && c1[i].w == full[i].w,
+                "qwen4_mrope_split_c1_exact"
+            );
+        }
+        for (std::size_t i = 0; i < 9; ++i) {
+            check(
+                c2[i].t == full[8 + i].t && c2[i].h == full[8 + i].h
+                    && c2[i].w == full[8 + i].w,
+                "qwen4_mrope_split_c2_exact"
+            );
+        }
+
+        // Subsequent decode token at linear position 17 must get rp = 17 - 8 = 9.
+        std::uint32_t delta_dec = 0;
+        const auto dec =
+            kadan::qwen4_build_mrope_positions(17, 1, delta_full, {}, delta_dec);
+        check(
+            dec.size() == 1 && dec[0].t == 9 && dec[0].h == 9 && dec[0].w == 9
+                && delta_dec == delta_full,
+            "qwen4_mrope_decode_after_image"
+        );
+
+        // Verify rope_delta survives compact_state / restore_compact_state round-trip.
+        ModelState st{};
+        Qwen4TokenHistoryState hist{};
+        hist.recent_tokens = {11u, 22u};
+        hist.recent_count = 2;
+        hist.rope_delta = delta_full;
+        st.layers.push_back(hist);
+        const auto compacted = compact_state(st, 17, 64);
+        ModelState restored{};
+        restored.layers.push_back(Qwen4TokenHistoryState{});
+        restore_compact_state(compacted, restored, 17, 64);
+        const auto& rh = std::get<Qwen4TokenHistoryState>(restored.layers[0]);
+        check(
+            rh.rope_delta == delta_full && rh.recent_count == 2
+                && rh.recent_tokens[0] == 11u && rh.recent_tokens[1] == 22u,
+            "qwen4_rope_delta_compact_roundtrip"
+        );
+    }
+
+    // 3. `ple_image_token_id` masking in blk.1 Engram PLE n-gram hashing.
+    {
+        Qwen4PleHashSpec spec{};
+        spec.ngram_size = 3;
+        spec.heads_per_ngram = 8;
+        spec.eos_token_id = 248044;
+        spec.image_token_id = 248056;
+        spec.multipliers = {131ULL, 137ULL, 149ULL};
+        for (std::size_t h = 0; h < 16; ++h) {
+            spec.head_offsets[h] = std::uint32_t(h * 1000);
+            spec.head_vocab_sizes[h] = 997;
+        }
+        // Raw placeholder token ID differs (99999 vs 248056), but when marked as
+        // `is_image_token = 1`, both must hash identically to `spec.image_token_id`
+        // AND push `spec.image_token_id` into history for the following text token!
+        const std::array<unsigned, 3> seq_masked{10u, 99999u, 20u};
+        const std::array<std::uint8_t, 3> img_flags{0u, 1u, 0u};
+        const std::array<unsigned, 3> seq_explicit{10u, 248056u, 20u};
+        Qwen4TokenHistoryState h1{}, h2{};
+        const auto r1 = qwen4exp_ple_row_indices(spec, seq_masked, img_flags, &h1);
+        const auto r2 = qwen4exp_ple_row_indices(spec, seq_explicit, {}, &h2);
+        check(r1 == r2, "qwen4_ple_image_token_masking_exact");
+        check(h1.recent_tokens == h2.recent_tokens, "qwen4_ple_image_history_exact");
+    }
+
+    // 4. VRAM-pressure automatic CPU fallback decision logic.
+    {
+        const std::size_t scratch_300 =
+            kadan::qwen4_vision_scratch_bytes(300 * 4, true);
+        check(scratch_300 > 0 && scratch_300 < (256ULL << 20), "qwen4_vision_scratch");
+        check(
+            kadan::qwen4_vision_should_use_gpu(
+                scratch_300 + (256ULL << 20), 512ULL << 20, 300 * 4, true
+            ),
+            "qwen4_vision_gpu_with_headroom"
+        );
+        check(
+            !kadan::qwen4_vision_should_use_gpu(
+                scratch_300, 512ULL << 20, 300 * 4, true
+            ),
+            "qwen4_vision_cpu_fallback_when_tight"
+        );
+        check(
+            !kadan::qwen4_vision_should_use_gpu(
+                scratch_300 + (256ULL << 20), scratch_300 - 1, 300 * 4, true
+            ),
+            "qwen4_vision_cpu_fallback_scratch_limit"
+        );
+        check(
+            !kadan::qwen4_vision_should_use_gpu(0, 512ULL << 20, 300 * 4, true),
+            "qwen4_vision_cpu_fallback_zero_vram"
+        );
+        check(
+            !kadan::qwen4_vision_should_use_gpu(1ULL << 40, 1ULL << 40, 0, true),
+            "qwen4_vision_zero_patches_false"
+        );
+    }
+}
 }  // namespace
 
 int main() {
@@ -1044,6 +1225,7 @@ int main() {
         qwen4_state_memory_and_compact();
         qwen4_hybrid_strata_planner();
         qwen4_mtp_speculative_verification_and_rollback();
+        qwen4_vision_mrope_ple_and_fallback();
         std::cout << "Same-instance text state round trips passed; no inference\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

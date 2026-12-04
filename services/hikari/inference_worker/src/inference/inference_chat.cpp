@@ -320,9 +320,6 @@ public:
             if (static_raw_count > 0 && static_raw_count < prompt_.size())
                 static_boundary = static_raw_count;
         } else {
-            preparation_check(
-                !is_qwen4_, "Vision input is not yet enabled for Qwen4-35B-A3B.", 422
-            );
             require(
                 id_image_placeholder_.has_value(), "chat_missing_image_placeholder"
             );
@@ -341,7 +338,7 @@ public:
                         "chat_image_placeholder_count"
                     );
                     const auto& png = *message_images[img_index++];
-                    const auto n_img = text::image_token_count(png);
+                    const auto n_img = model_->image_token_count(png);
                     require(
                         prompt_.size() + n_img <= capacity_, "chat_context_exceeded"
                     );

@@ -640,15 +640,31 @@ public:
                 "qwen4exp_position"
             );
             sync_gpu_state_if_needed(position);
+            auto [mrope, start_delta] =
+                build_mrope_and_advance(position, tokens.size(), images);
             auto [emb, ple] = gather_embeddings_and_ple(tokens, position, images);
             Vec out_logits(logits ? n_vocab : 0);
-            if (tokens.size() == 1 && logits) {
+            if (tokens.size() == 1 && logits && mrope.empty()) {
                 gpu->step_logits(
-                    tokens[0], emb, ple, position, out_logits, weights_.cancel()
+                    tokens[0],
+                    emb,
+                    ple,
+                    position,
+                    out_logits,
+                    weights_.cancel(),
+                    start_delta
                 );
             } else {
                 (void)gpu->prefill(
-                    tokens, emb, ple, position, out_logits, false, weights_.cancel()
+                    tokens,
+                    emb,
+                    ple,
+                    position,
+                    out_logits,
+                    false,
+                    weights_.cancel(),
+                    mrope,
+                    start_delta
                 );
             }
             gpu_valid_tokens_ = std::max(gpu_valid_tokens_, position + tokens.size());
@@ -678,13 +694,26 @@ public:
             "qwen4exp_position"
         );
         sync_gpu_state_if_needed(position);
+        auto [mrope, start_delta] =
+            build_mrope_and_advance(position, tokens.size(), images);
         auto [emb, ple] = gather_embeddings_and_ple(tokens, position, images);
         unsigned winner = 0;
-        if (tokens.size() == 1) {
-            winner = gpu->step_greedy(tokens[0], emb, ple, position, weights_.cancel());
+        if (tokens.size() == 1 && mrope.empty()) {
+            winner = gpu->step_greedy(
+                tokens[0], emb, ple, position, weights_.cancel(), start_delta
+            );
         } else {
-            winner =
-                gpu->prefill(tokens, emb, ple, position, {}, true, weights_.cancel());
+            winner = gpu->prefill(
+                tokens,
+                emb,
+                ple,
+                position,
+                {},
+                true,
+                weights_.cancel(),
+                mrope,
+                start_delta
+            );
         }
         gpu_valid_tokens_ = std::max(gpu_valid_tokens_, position + tokens.size());
         if (progress)
@@ -706,9 +735,18 @@ public:
             return std::nullopt;
         need(position < context_, "qwen4exp_position");
         sync_gpu_state_if_needed(position);
+        const auto [mrope, start_delta] = build_mrope_and_advance(position, 1, {});
+        (void)mrope;
         auto [emb, ple] = gather_embeddings_and_ple(tokens, position, {});
         const unsigned winner = gpu->step_sample(
-            tokens[0], emb, ple, position, temperature, rng_seed, weights_.cancel()
+            tokens[0],
+            emb,
+            ple,
+            position,
+            temperature,
+            rng_seed,
+            weights_.cancel(),
+            start_delta
         );
         gpu_valid_tokens_ = std::max(gpu_valid_tokens_, position + 1);
         if (progress)
@@ -776,6 +814,7 @@ public:
             }
         };
 
+        const std::uint32_t rope_delta = position == 0 ? 0u : saved_hist.rope_delta;
         auto res = gpu->step_mtp(
             input_token,
             input_emb,
@@ -785,7 +824,8 @@ public:
             temperature,
             rng_seed,
             std::move(ple_gather_fn),
-            weights_.cancel()
+            weights_.cancel(),
+            rope_delta
         );
         if (!res)
             return std::nullopt;
@@ -1023,6 +1063,33 @@ private:
         out.encoding = m.encoding;
         out.source = m.source;
         return out;
+    }
+
+    std::pair<std::vector<Qwen4MropePos>, std::uint32_t> build_mrope_and_advance(
+        std::size_t position, std::size_t rows, std::span<const ImageSpan> images
+    ) {
+        auto& tok_hist = std::get<Qwen4TokenHistoryState>(state_.layers[n_main_layers]);
+        const std::uint32_t start_delta = position == 0 ? 0u : tok_hist.rope_delta;
+        std::vector<Qwen4ImageGridSpan> grid_spans;
+        grid_spans.reserve(images.size());
+        bool any_grid = false;
+        for (const auto& s : images) {
+            if (s.tokens > 0 && s.grid_w > 0 && s.grid_h > 0
+                && s.grid_w * s.grid_h == s.tokens) {
+                grid_spans.push_back({s.offset, s.tokens, s.grid_w, s.grid_h});
+                any_grid = true;
+            }
+        }
+        if (!any_grid) {
+            tok_hist.rope_delta = start_delta;
+            return {{}, start_delta};
+        }
+        std::uint32_t new_delta = start_delta;
+        auto coords = qwen4_build_mrope_positions(
+            position, rows, start_delta, grid_spans, new_delta
+        );
+        tok_hist.rope_delta = new_delta;
+        return {std::move(coords), start_delta};
     }
 
     std::pair<Vec, Vec> gather_embeddings_and_ple(
@@ -1818,7 +1885,9 @@ private:
         std::size_t il,
         std::span<const float> cur,
         std::size_t rows,
-        std::size_t position
+        std::size_t position,
+        std::span<const Qwen4MropePos> mrope_pos = {},
+        std::uint32_t start_rope_delta = 0
     ) {
         const auto& lp = layers_[il];
         auto& st = std::get<Qwen4QsaState>(state_.layers[il]);
@@ -1863,15 +1932,23 @@ private:
         rms_norm(idx_q, lp.idx_q_norm, rms_eps);
 
         for (std::size_t t = 0; t < rows; ++t) {
-            const std::int64_t p = std::int64_t(position + t);
+            const std::size_t abs_p = position + t;
+            const std::int64_t def_p =
+                abs_p >= start_rope_delta ? std::int64_t(abs_p - start_rope_delta) : 0;
+            const std::int64_t pt =
+                !mrope_pos.empty() ? std::int64_t(mrope_pos[t].t) : def_p;
+            const std::int64_t ph =
+                !mrope_pos.empty() ? std::int64_t(mrope_pos[t].h) : def_p;
+            const std::int64_t pw =
+                !mrope_pos.empty() ? std::int64_t(mrope_pos[t].w) : def_p;
             imrope(
                 std::span<float>(q_cur).subspan(t * n_embd_q, n_embd_q),
                 head_dim,
                 rope_dim,
-                p,
-                p,
-                p,
-                p,
+                pt,
+                ph,
+                pw,
+                pt,
                 rope_sections,
                 rope_base
             );
@@ -1879,10 +1956,10 @@ private:
                 std::span<float>(k_cur).subspan(t * n_embd_kv, n_embd_kv),
                 head_dim,
                 rope_dim,
-                p,
-                p,
-                p,
-                p,
+                pt,
+                ph,
+                pw,
+                pt,
                 rope_sections,
                 rope_base
             );
@@ -1892,10 +1969,10 @@ private:
                 ),
                 idx_dim,
                 rope_dim,
-                p,
-                p,
-                p,
-                p,
+                pt,
+                ph,
+                pw,
+                pt,
                 rope_sections,
                 rope_base
             );
@@ -1932,15 +2009,26 @@ private:
             for (float& v : pool_buf)
                 v *= inv_pool;
             rms_norm(pool_buf, lp.idx_k_norm, rms_eps);
-            const std::int64_t rep_pos = std::int64_t(start_tok);
+            std::int64_t rep_t = start_tok >= start_rope_delta
+                                     ? std::int64_t(start_tok - start_rope_delta)
+                                     : 0;
+            std::int64_t rep_h = rep_t;
+            std::int64_t rep_w = rep_t;
+            if (!mrope_pos.empty() && start_tok >= position
+                && (start_tok - position) < mrope_pos.size()) {
+                const auto& mp = mrope_pos[start_tok - position];
+                rep_t = std::int64_t(mp.t);
+                rep_h = std::int64_t(mp.h);
+                rep_w = std::int64_t(mp.w);
+            }
             imrope(
                 pool_buf,
                 idx_dim,
                 rope_dim,
-                rep_pos,
-                rep_pos,
-                rep_pos,
-                rep_pos,
+                rep_t,
+                rep_h,
+                rep_w,
+                rep_t,
                 rope_sections,
                 rope_base
             );
@@ -2185,6 +2273,10 @@ private:
             }
         }
 
+        // Build M-RoPE coordinates and advance cumulative compression delta.
+        const auto [mrope_pos, start_rope_delta] =
+            build_mrope_and_advance(position, rows, images);
+
         // Gather Engram/PLE 3-gram x 8-head embeddings before the layer loop.
         Vec ple_emb;
         if (has_ple_table_) {
@@ -2228,9 +2320,15 @@ private:
                 true,
                 rows
             );
-            const Vec attn_out = lp.recurrent
-                                     ? run_deltanet(il, attn_mix.mixed, rows)
-                                     : run_qsa(il, attn_mix.mixed, rows, position);
+            const Vec attn_out = lp.recurrent ? run_deltanet(il, attn_mix.mixed, rows)
+                                              : run_qsa(
+                                                    il,
+                                                    attn_mix.mixed,
+                                                    rows,
+                                                    position,
+                                                    mrope_pos,
+                                                    start_rope_delta
+                                                );
             hc_combine_in_place(res_hc, attn_out, attn_mix.inject, rows);
 
             auto ffn_mix = run_hc_mix(

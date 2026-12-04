@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -560,6 +561,269 @@ inline Qwen4MtpStepResult qwen4_mtp_verify_stochastic(
     return res;
 }
 
+// ============================================================================
+// Qwen 4 Vision (`mmproj-BF16.gguf` / `qwen3vl_merger`) & M-RoPE 3D Contracts
+// ============================================================================
+
+struct Qwen4VisionGeometry {
+    static constexpr std::size_t image_size = 768;
+    static constexpr std::size_t patch_size = 16;
+    static constexpr std::size_t spatial_merge_size = 2;
+    static constexpr std::size_t align = patch_size * spatial_merge_size;  // 32
+    static constexpr std::size_t grid_base = image_size / patch_size;      // 48
+    static constexpr std::size_t min_merged_tokens = 8;
+    static constexpr std::size_t max_merged_tokens = 4096;
+    static constexpr std::size_t min_pixels = min_merged_tokens * align * align;
+    static constexpr std::size_t max_pixels = max_merged_tokens * align * align;
+    static constexpr std::size_t layers = 27;
+    static constexpr std::size_t n_embd = 1152;
+    static constexpr std::size_t n_ff = 4304;
+    static constexpr std::size_t n_heads = 16;
+    static constexpr std::size_t head_dim = n_embd / n_heads;              // 72
+    static constexpr std::size_t rope_dims = head_dim / 2;                 // 36
+    static constexpr std::size_t proj_dim = Qwen4Geometry::n_embd;         // 2048
+    static constexpr std::size_t merged_dim = n_embd * 4;                  // 4608
+    static constexpr std::size_t patch_dim = 3 * patch_size * patch_size;  // 768
+    static constexpr float ln_eps = 1e-6f;
+    static constexpr float rope_theta = 10000.0f;
+    static constexpr float image_mean = 0.5f;
+    static constexpr float image_std = 0.5f;
+};
+
+struct Qwen4VisionSize {
+    std::size_t width = 0;
+    std::size_t height = 0;
+    std::size_t patches_x = 0;
+    std::size_t patches_y = 0;
+    std::size_t grid_w = 0;  // post-merge token columns (patches_x / 2)
+    std::size_t grid_h = 0;  // post-merge token rows (patches_y / 2)
+
+    std::size_t n_patches() const noexcept {
+        return patches_x * patches_y;
+    }
+
+    std::size_t n_tokens() const noexcept {
+        return grid_w * grid_h;
+    }
+};
+
+// Matches llama.cpp `mtmd_image_preprocessor_qwen3vl::smart_resize` and HF
+// Qwen3VLImageProcessor smart_resize (round-half-even to `factor = 32`, clamped to
+// `[min_pixels, max_pixels]`).
+inline Qwen4VisionSize qwen4_vision_smart_resize(
+    std::size_t width,
+    std::size_t height,
+    std::size_t min_pixels = Qwen4VisionGeometry::min_pixels,
+    std::size_t max_pixels = Qwen4VisionGeometry::max_pixels
+) {
+    if (width == 0 || height == 0)
+        return {};
+    constexpr double factor = double(Qwen4VisionGeometry::align);
+    const double h = double(std::max<std::size_t>(1, height));
+    const double w = double(std::max<std::size_t>(1, width));
+    double h_bar = std::nearbyint(h / factor) * factor;
+    double w_bar = std::nearbyint(w / factor) * factor;
+    if (h_bar * w_bar > double(max_pixels)) {
+        const double beta = std::sqrt((h * w) / double(max_pixels));
+        h_bar = std::floor(h / beta / factor) * factor;
+        w_bar = std::floor(w / beta / factor) * factor;
+    } else if (h_bar * w_bar < double(min_pixels)) {
+        const double beta = std::sqrt(double(min_pixels) / (h * w));
+        h_bar = std::ceil(h * beta / factor) * factor;
+        w_bar = std::ceil(w * beta / factor) * factor;
+    }
+    const std::size_t out_w =
+        std::max<std::size_t>(Qwen4VisionGeometry::align, std::size_t(w_bar));
+    const std::size_t out_h =
+        std::max<std::size_t>(Qwen4VisionGeometry::align, std::size_t(h_bar));
+    Qwen4VisionSize sz{};
+    sz.width = out_w;
+    sz.height = out_h;
+    sz.patches_x = out_w / Qwen4VisionGeometry::patch_size;
+    sz.patches_y = out_h / Qwen4VisionGeometry::patch_size;
+    sz.grid_w = sz.patches_x / Qwen4VisionGeometry::spatial_merge_size;
+    sz.grid_h = sz.patches_y / Qwen4VisionGeometry::spatial_merge_size;
+    return sz;
+}
+
+// Computes exact bounded DeviceWorkspace scratch required by the CUDA Qwen 4
+// vision encoder (streaming BF16 weights one matrix at a time — zero persistent VRAM).
+inline std::size_t qwen4_vision_scratch_bytes(std::size_t n_patches, bool use_bf16) {
+    using V = Qwen4VisionGeometry;
+    const auto align256 = [](std::size_t x) {
+        return (x + 255u) & ~std::size_t(255u);
+    };
+    const std::size_t n_tokens = n_patches / 4u;
+    const std::size_t params_floats =
+        V::n_embd * V::patch_dim                   // summed patch_embd (w0 + w1)
+        + V::n_embd                                // patch_embd.bias
+        + V::grid_base * V::grid_base * V::n_embd  // position_embd [48*48, 1152]
+        + V::layers * (V::n_embd * 9u + V::n_ff)   // block norms/biases
+        + V::n_embd * 2u                           // post_ln w, b
+        + V::merged_dim                            // mm.0 bias
+        + V::proj_dim;                             // mm.2 bias
+    const std::size_t max_w_elems = V::merged_dim * V::merged_dim;  // mm.0 [4608, 4608]
+    const std::size_t max_w_raw_bytes = max_w_elems * 2u;           // BF16 mmproj
+    const std::size_t max_act_elems = std::max(
+        {n_patches * V::n_ff, n_tokens * V::merged_dim, n_patches * V::patch_dim}
+    );
+    const std::size_t work_a_elems = std::max(
+        {n_patches * V::n_ff, n_patches * 3u * V::n_embd, n_tokens * V::merged_dim}
+    );
+    const std::size_t work_b_elems =
+        std::max(n_patches * V::n_embd, n_tokens * V::proj_dim);
+    std::size_t total = 0;
+    total += align256(params_floats * sizeof(float));
+    total += align256(n_patches * V::patch_dim * sizeof(float));  // pixels
+    total += align256(n_patches * V::n_embd * sizeof(float));     // cur
+    total += align256(work_a_elems * sizeof(float));              // work_a
+    total += align256(work_b_elems * sizeof(float));              // work_b
+    total += align256(max_act_elems * (use_bf16 ? 2u : 4u));      // act_buf
+    total += align256(max_w_raw_bytes);                           // w_raw
+    if (!use_bf16)
+        total += align256(max_w_elems * sizeof(float));  // w_f32
+    return total;
+}
+
+// Pure-C++ VRAM-pressure fallback decision for Qwen 4 Vision:
+// Uses GPU only when the bounded streaming scratch fits cleanly inside both
+// `scratch_limit` and `available_vram` (with headroom so pinned LLM weights are
+// never evicted). Otherwise returns false so the caller runs host CPU vision.
+inline bool qwen4_vision_should_use_gpu(
+    std::size_t available_vram_bytes,
+    std::size_t scratch_limit_bytes,
+    std::size_t n_patches,
+    bool use_bf16 = true
+) {
+    if (n_patches == 0 || (n_patches % 4u) != 0u)
+        return false;
+    const std::size_t need_bytes = qwen4_vision_scratch_bytes(n_patches, use_bf16);
+    constexpr std::size_t kMinVramHeadroom = 32ULL << 20;
+    if (need_bytes > scratch_limit_bytes)
+        return false;
+    if (available_vram_bytes < need_bytes + kMinVramHeadroom)
+        return false;
+    return true;
+}
+
+struct Qwen4VisionMatrixDesc {
+    std::uint32_t ggml_type = 30;  // 0=F32, 1=F16, 8=Q8_0, 30=BF16
+    std::size_t in = 0;
+    std::size_t out = 0;
+    std::size_t bytes = 0;
+    std::function<void(std::span<std::byte>)> read_raw;
+};
+
+struct Qwen4VisionBlockDesc {
+    std::span<const float> ln1_w, ln1_b, ln2_w, ln2_b;
+    std::span<const float> qkv_b, out_b, up_b, down_b;
+    Qwen4VisionMatrixDesc qkv_w, out_w, up_w, down_w;
+};
+
+struct Qwen4VisionEncodeDesc {
+    std::size_t patches_x = 0;
+    std::size_t patches_y = 0;
+    std::span<const float> pixels;                 // [aligned_h * aligned_w * 3] F32
+    std::span<const float> patch_embd_sum;         // [1152, 3, 16, 16] F32 (w0 + w1)
+    std::span<const float> patch_bias;             // [1152] F32
+    std::span<const float> position_embd;          // [48*48, 1152] F32
+    std::span<const Qwen4VisionBlockDesc> blocks;  // [27]
+    std::span<const float> post_ln_w;              // [1152] F32
+    std::span<const float> post_ln_b;              // [1152] F32
+    Qwen4VisionMatrixDesc mm0_w;                   // [4608 x 4608]
+    std::span<const float> mm0_b;                  // [4608] F32
+    Qwen4VisionMatrixDesc mm2_w;                   // [2048 x 4608]
+    std::span<const float> mm2_b;                  // [2048] F32
+    std::span<float> output;  // [(patches_x/2)*(patches_y/2) * 2048] F32
+};
+
+// 3D Interleaved M-RoPE coordinate for one Qwen 4 prompt/decode token.
+struct Qwen4MropePos {
+    std::uint32_t t = 0;
+    std::uint32_t h = 0;
+    std::uint32_t w = 0;
+
+    bool operator==(const Qwen4MropePos&) const = default;
+};
+
+struct Qwen4ImageGridSpan {
+    std::size_t offset = 0;
+    std::size_t tokens = 0;
+    std::size_t grid_w = 0;
+    std::size_t grid_h = 0;
+};
+
+// Builds exact Qwen 4 M-RoPE `(t, h, w)` coordinates for `count` tokens starting
+// at linear KV index `start_pos` with prior cumulative compression `rope_delta`.
+// Image spans with `grid_w > 0 && grid_h > 0 && grid_w * grid_h == tokens`
+// receive 2D spatial coordinates `(t = rp, h = rp + row, w = rp + col)` and
+// advance `rp` by `max(grid_w, grid_h)` (matching llama.cpp
+// `mtmd_helper_image_get_decoder_pos` + `mtmd_image_tokens_get_n_pos`).
+// Updates `out_rope_delta` to the cumulative compression after all `count` tokens.
+inline std::vector<Qwen4MropePos> qwen4_build_mrope_positions(
+    std::size_t start_pos,
+    std::size_t count,
+    std::uint32_t rope_delta,
+    std::span<const Qwen4ImageGridSpan> images,
+    std::uint32_t& out_rope_delta
+) {
+    std::vector<Qwen4MropePos> coords(count);
+    std::size_t rp = start_pos >= rope_delta ? (start_pos - rope_delta) : 0u;
+    std::size_t i = 0;
+    while (i < count) {
+        const std::size_t abs_pos = start_pos + i;
+        const Qwen4ImageGridSpan* hit = nullptr;
+        for (const auto& img : images) {
+            if (img.grid_w > 0 && img.grid_h > 0
+                && img.grid_w * img.grid_h == img.tokens && abs_pos >= img.offset
+                && abs_pos < img.offset + img.tokens) {
+                hit = &img;
+                break;
+            }
+        }
+        if (hit && abs_pos == hit->offset && i + hit->tokens <= count) {
+            for (std::size_t k = 0; k < hit->tokens; ++k) {
+                const std::size_t row = k / hit->grid_w;
+                const std::size_t col = k % hit->grid_w;
+                coords[i + k] = Qwen4MropePos{
+                    std::uint32_t(rp),
+                    std::uint32_t(rp + row),
+                    std::uint32_t(rp + col),
+                };
+            }
+            rp += std::max(hit->grid_w, hit->grid_h);
+            i += hit->tokens;
+        } else if (hit) {
+            // Partial chunk overlap inside an image span: derive the span's base `rp0`
+            // from its start so split-chunk prefill matches single-chunk prefill!
+            const std::size_t k0 = abs_pos - hit->offset;
+            const std::size_t span_rem = std::min(count - i, hit->tokens - k0);
+            // At the start of the span, `rp` was held constant at `rp`.
+            for (std::size_t s = 0; s < span_rem; ++s) {
+                const std::size_t k = k0 + s;
+                const std::size_t row = k / hit->grid_w;
+                const std::size_t col = k % hit->grid_w;
+                coords[i + s] = Qwen4MropePos{
+                    std::uint32_t(rp),
+                    std::uint32_t(rp + row),
+                    std::uint32_t(rp + col),
+                };
+            }
+            if (k0 + span_rem == hit->tokens)
+                rp += std::max(hit->grid_w, hit->grid_h);
+            i += span_rem;
+        } else {
+            coords[i] =
+                Qwen4MropePos{std::uint32_t(rp), std::uint32_t(rp), std::uint32_t(rp)};
+            ++rp;
+            ++i;
+        }
+    }
+    const std::size_t end_pos = start_pos + count;
+    out_rope_delta = end_pos >= rp ? std::uint32_t(end_pos - rp) : 0u;
+    return coords;
+}
+
 class Qwen4GpuExecutor {
 public:
     virtual ~Qwen4GpuExecutor() = default;
@@ -571,6 +835,8 @@ public:
 
     // Prefill `rows` tokens starting at `position`.
     // `embeddings`: [rows, 2048], `ple_emb`: [rows, 2048] (or empty if no PLE table).
+    // `mrope_pos`: optional per-token 3D `(t, h, w)` coordinates (when empty,
+    // defaults to 1D `(pos - rope_delta, pos - rope_delta, pos - rope_delta)`).
     // If `out_logits` is non-empty, writes the final row's [n_vocab] logits.
     // Returns argmax token of the final row when `compute_argmax` is true.
     virtual unsigned prefill(
@@ -580,7 +846,9 @@ public:
         std::size_t position,
         std::span<float> out_logits,
         bool compute_argmax,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::span<const Qwen4MropePos> mrope_pos = {},
+        std::uint32_t rope_delta = 0
     ) = 0;
 
     // Single-token decode (CUDA Graph accelerated when resident/piecewise).
@@ -589,7 +857,8 @@ public:
         std::span<const float> embedding,
         std::span<const float> ple_emb,
         std::size_t position,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::uint32_t rope_delta = 0
     ) = 0;
 
     virtual unsigned step_sample(
@@ -599,7 +868,8 @@ public:
         std::size_t position,
         float temperature,
         std::uint64_t rng_seed,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::uint32_t rope_delta = 0
     ) = 0;
 
     virtual void step_logits(
@@ -608,7 +878,8 @@ public:
         std::span<const float> ple_emb,
         std::size_t position,
         std::span<float> out_logits,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::uint32_t rope_delta = 0
     ) = 0;
 
     // Multi-token MTP speculative decode round (drafts `n_max` tokens with blk.40,
@@ -625,7 +896,8 @@ public:
         float temperature,
         std::uint64_t rng_seed,
         std::function<void(std::span<const unsigned>, std::span<float>)> ple_gather_fn,
-        const std::atomic_bool& cancel
+        const std::atomic_bool& cancel,
+        std::uint32_t rope_delta = 0
     ) = 0;
 
     // Isolated single-forward-pass decision readout without disturbing live chat state.

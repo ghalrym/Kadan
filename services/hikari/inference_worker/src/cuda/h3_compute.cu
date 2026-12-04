@@ -2113,6 +2113,7 @@ __global__ void narrow_bias(
 #include "inkling_train.cuh"
 #include "inkling_vision_gpu.cuh"
 #include "qwen4_gpu.cuh"
+#include "qwen4_vision_gpu.cuh"
 
 class Compute final : public DenseCompute {
     std::shared_ptr<Resources> resources_;
@@ -4659,6 +4660,38 @@ public:
             [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
                 ok = inkling_vision_gpu_detail::run_inkling_vision_gpu(
                     ws, desc, cancel, failed
+                );
+            },
+            false
+        );
+        return ok;
+    }
+
+    bool encode_qwen4_vision(
+        const Qwen4VisionEncodeDesc& desc, const std::atomic_bool& cancel
+    ) override {
+        require(!cancel.load(), "h3_cuda_cancelled");
+        if (threads_.empty() || workload_ != Workload::llm)
+            return false;
+        bool ok = false;
+        run_on_state_device(
+            cancel,
+            [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+                ws.activate();
+                auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+                int dev = 0;
+                const bool have_dev = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0);
+                const auto snap = resources_->snapshot();
+                const std::size_t idx = have_dev ? (std::size_t(dev) + 1u) : 0u;
+                const std::size_t free_bytes =
+                    (have_dev && idx < snap.capacity.size()
+                     && snap.capacity[idx] > snap.used[idx])
+                        ? (snap.capacity[idx] - snap.used[idx])
+                        : 0u;
+                const std::size_t available_for_scratch =
+                    free_bytes + arena.scratch_bytes;
+                ok = qwen4_vision_gpu_detail::run_qwen4_vision_gpu(
+                    ws, available_for_scratch, desc, cancel, failed
                 );
             },
             false
