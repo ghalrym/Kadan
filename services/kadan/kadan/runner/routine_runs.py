@@ -65,7 +65,13 @@ from .agent_runs import (
     MAX_COMMANDS,
     MAX_CONTEXT,
     MAX_ERROR_RETRIES,
+    QWEN4_CHAT_MIN_P,
+    QWEN4_CHAT_REASONING_EFFORT,
+    QWEN4_CHAT_TEMPERATURE,
+    QWEN4_CHAT_TOP_K,
+    QWEN4_CHAT_TOP_P,
     ArgumentRejection,
+    _is_qwen4_model,
     context_characters,
     is_lease_lost,
     validate,
@@ -1330,18 +1336,29 @@ class RoutineRuns:
             run.source,
             datetime.now(UTC).isoformat(),
         )
+        is_qwen4 = _is_qwen4_model(model_id)
         try:
-            call_kwargs: dict[str, Any] = {
-                "priority": "background",
-                "reasoning_effort": CHAT_REASONING_EFFORT,
-                "temperature": CHAT_TEMPERATURE,
-                "top_p": CHAT_TOP_P,
-                "min_p": CHAT_MIN_P,
-                "presence_penalty": CHAT_PRESENCE_PENALTY,
-                "dry_multiplier": CHAT_DRY_MULTIPLIER,
-                "dry_base": CHAT_DRY_BASE,
-                "dry_allowed_length": CHAT_DRY_ALLOWED_LENGTH,
-            }
+            if is_qwen4:
+                call_kwargs: dict[str, Any] = {
+                    "priority": "background",
+                    "reasoning_effort": QWEN4_CHAT_REASONING_EFFORT,
+                    "temperature": QWEN4_CHAT_TEMPERATURE,
+                    "top_p": QWEN4_CHAT_TOP_P,
+                    "top_k": QWEN4_CHAT_TOP_K,
+                    "min_p": QWEN4_CHAT_MIN_P,
+                }
+            else:
+                call_kwargs = {
+                    "priority": "background",
+                    "reasoning_effort": CHAT_REASONING_EFFORT,
+                    "temperature": CHAT_TEMPERATURE,
+                    "top_p": CHAT_TOP_P,
+                    "min_p": CHAT_MIN_P,
+                    "presence_penalty": CHAT_PRESENCE_PENALTY,
+                    "dry_multiplier": CHAT_DRY_MULTIPLIER,
+                    "dry_base": CHAT_DRY_BASE,
+                    "dry_allowed_length": CHAT_DRY_ALLOWED_LENGTH,
+                }
             if task_class is not None:
                 call_kwargs["task_class"] = task_class
             run_call, plain_text = await self.inference.call_step(
@@ -1437,10 +1454,15 @@ class RoutineRuns:
                     raise ServiceError(
                         "The routine run exceeded its context limit.", 422
                     )
-                abliterated_available = bool(
-                    getattr(status, "abliterated_available", False)
+                is_qwen4 = _is_qwen4_model(getattr(status, "model_id", None))
+                abliterated_available = (
+                    False
+                    if is_qwen4
+                    else bool(getattr(status, "abliterated_available", False))
                 )
-                use_base_for_web = transcript_has_web_content(run.transcript)
+                use_base_for_web = (
+                    False if is_qwen4 else transcript_has_web_content(run.transcript)
+                )
                 infer_model_id = (
                     None
                     if (use_base_for_web or abliterated_available)

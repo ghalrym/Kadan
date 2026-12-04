@@ -1,6 +1,8 @@
 """Project saved actions, observations and authored turns onto the model protocol."""
 
 import json
+from collections.abc import Mapping
+from uuid import UUID
 
 from langchain_core.messages import (
     AIMessage,
@@ -27,6 +29,7 @@ from ..api.pydantic_models.routines import (
     RoutineResultEntry,
     RoutineTranscriptEntry,
 )
+from .chat_images import user_message_content
 
 
 def entry_characters(item: TranscriptEntry | RoutineTranscriptEntry) -> int:
@@ -40,6 +43,8 @@ def entry_characters(item: TranscriptEntry | RoutineTranscriptEntry) -> int:
 
 def transcript_messages(
     transcript: list[TranscriptEntry] | list[RoutineTranscriptEntry],
+    *,
+    image_data_urls: Mapping[UUID, str] | None = None,
 ) -> list[BaseMessage]:
     messages: list[BaseMessage] = []
     pending: RunCall | RoutineCallEntry | None = None
@@ -89,7 +94,12 @@ def transcript_messages(
                 "assistant": AIMessage,
                 "system": SystemMessage,
             }
-            messages.append(author[item.role](content=item.content))
+            content = (
+                user_message_content(item.content, item.attachment_ids, image_data_urls)
+                if item.role == "user"
+                else item.content
+            )
+            messages.append(author[item.role](content=content))
             if not item.attachment_ids:
                 continue
             name = "message_attachments"

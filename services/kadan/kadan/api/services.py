@@ -413,7 +413,7 @@ class LocalServices:
                     else catalog.selected_model_id,
                     message="Chat isn’t running on Kadan Server right now. Check AI models in Kadan Server.",
                 )
-            abliterated_available = any(
+            abliterated_available = model.id.startswith("inkling-2-mini-") and any(
                 item.status == "complete"
                 and item.inference_available
                 and item.id

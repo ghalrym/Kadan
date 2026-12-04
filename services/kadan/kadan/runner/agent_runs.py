@@ -24,7 +24,7 @@ from langchain_core.messages import (
 from langchain_core.tools import StructuredTool
 from langgraph.errors import NodeCancelledError
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ..api.builtin_plugins import IMAGES_PLUGIN_SPEC
 from ..api.config import ServiceError
@@ -61,6 +61,7 @@ from .agent_inference import (
     ToolCommand,
     tool_characters,
 )
+from .chat_images import load_transcript_image_attachments
 from .compaction import (
     IN_RUN_RECENT_TAIL_MESSAGES,
     format_summary_section,
@@ -158,6 +159,18 @@ CHAT_PRESENCE_PENALTY = 0.2
 CHAT_DRY_MULTIPLIER = 0.8
 CHAT_DRY_BASE = 1.75
 CHAT_DRY_ALLOWED_LENGTH = 2
+# Qwen 4 35B-A3B uses truncated top-p/top-k sampling without Inkling's
+# full-softmax/DRY settings so its 248K vocabulary stays coherent for tool calls
+# and multi-turn chat, paired with low reasoning effort for snappy replies.
+QWEN4_CHAT_REASONING_EFFORT: Literal["low", "medium", "high"] = "low"
+QWEN4_CHAT_TEMPERATURE = 0.7
+QWEN4_CHAT_TOP_P = 0.8
+QWEN4_CHAT_TOP_K = 20
+QWEN4_CHAT_MIN_P = 0.0
+
+
+def _is_qwen4_model(model_id: str | None) -> bool:
+    return isinstance(model_id, str) and model_id.startswith("qwen4-")
 
 
 def is_lease_lost(error: BaseException) -> bool:
@@ -745,6 +758,8 @@ class RunState(BaseModel):
     command: ToolCommand | None = None
     # True when the command was read back from the transcript after a restart.
     replayed: bool = False
+    # Ephemeral per-run cache of hydrated chat image data URLs (never persisted).
+    image_cache: dict[UUID, str | None] = Field(default_factory=dict)
 
 
 class AgentRuns(RunClient):
@@ -1344,7 +1359,7 @@ class AgentRuns(RunClient):
                     role=item.role,
                     content=item.content,
                     attachment_ids=item.attachment_ids
-                    if item.id == run.trigger_message_id
+                    if item.role == "user" or item.id == run.trigger_message_id
                     else [],
                 )
             )
@@ -1454,7 +1469,7 @@ class AgentRuns(RunClient):
                 role=message.role,
                 content=message.content,
                 attachment_ids=message.attachment_ids
-                if message.id == run.trigger_message_id
+                if message.role == "user" or message.id == run.trigger_message_id
                 else [],
             )
             size = entry_characters(turn)
@@ -1825,33 +1840,46 @@ class AgentRuns(RunClient):
                 logger.debug("Skipping transient draft update for run=%s", run.id)
 
         command: ToolCommand | None = None
+        is_qwen4 = _is_qwen4_model(model_id)
         try:
-            call_kwargs: dict[str, Any] = {
-                "priority": "interactive",
-                "reasoning_effort": CHAT_REASONING_EFFORT,
-                "temperature": CHAT_TEMPERATURE,
-                "top_p": CHAT_TOP_P,
-                "min_p": CHAT_MIN_P,
-                "presence_penalty": CHAT_PRESENCE_PENALTY,
-                "dry_multiplier": CHAT_DRY_MULTIPLIER,
-                "dry_base": CHAT_DRY_BASE,
-                "dry_allowed_length": CHAT_DRY_ALLOWED_LENGTH,
-                "on_text_delta": publish_draft if can_stream_draft else None,
-            }
+            if is_qwen4:
+                call_kwargs: dict[str, Any] = {
+                    "priority": "interactive",
+                    "reasoning_effort": QWEN4_CHAT_REASONING_EFFORT,
+                    "temperature": QWEN4_CHAT_TEMPERATURE,
+                    "top_p": QWEN4_CHAT_TOP_P,
+                    "top_k": QWEN4_CHAT_TOP_K,
+                    "min_p": QWEN4_CHAT_MIN_P,
+                    "on_text_delta": publish_draft if can_stream_draft else None,
+                }
+            else:
+                call_kwargs = {
+                    "priority": "interactive",
+                    "reasoning_effort": CHAT_REASONING_EFFORT,
+                    "temperature": CHAT_TEMPERATURE,
+                    "top_p": CHAT_TOP_P,
+                    "min_p": CHAT_MIN_P,
+                    "presence_penalty": CHAT_PRESENCE_PENALTY,
+                    "dry_multiplier": CHAT_DRY_MULTIPLIER,
+                    "dry_base": CHAT_DRY_BASE,
+                    "dry_allowed_length": CHAT_DRY_ALLOWED_LENGTH,
+                    "on_text_delta": publish_draft if can_stream_draft else None,
+                }
             if task_class is not None:
                 call_kwargs["task_class"] = task_class
             if on_stream_open is not None:
                 call_kwargs["on_stream_open"] = on_stream_open
-            from .deep_dreaming import resolve_active_adapter_routing
+            if not is_qwen4:
+                from .deep_dreaming import resolve_active_adapter_routing
 
-            adapter_routing = await resolve_active_adapter_routing(
-                self.services,
-                run.agent_key,
-                domain="chat",
-                web_search_mode=web_search_mode,
-            )
-            if adapter_routing:
-                call_kwargs.update(adapter_routing)
+                adapter_routing = await resolve_active_adapter_routing(
+                    self.services,
+                    run.agent_key,
+                    domain="chat",
+                    web_search_mode=web_search_mode,
+                )
+                if adapter_routing:
+                    call_kwargs.update(adapter_routing)
             call = await self.inference.call(
                 messages,
                 model_id,
@@ -1913,7 +1941,15 @@ class AgentRuns(RunClient):
                 >= MAX_COMMANDS
             ):
                 raise ServiceError("The agent reached its 24-command run limit.", 422)
-            base_messages = transcript_messages(run.transcript)
+            image_data_urls = await load_transcript_image_attachments(
+                self.services,
+                run.agent_key,
+                run.transcript,
+                cache=state.image_cache,
+            )
+            base_messages = transcript_messages(
+                run.transcript, image_data_urls=image_data_urls
+            )
             retry_messages: list[BaseMessage] = []
             call: RunCall | None = None
             command = None
@@ -1949,10 +1985,17 @@ class AgentRuns(RunClient):
                         raise ServiceError(
                             "The agent run exceeded its context limit.", 422
                         )
-                    abliterated_available = bool(
-                        getattr(status, "abliterated_available", False)
+                    is_qwen4 = _is_qwen4_model(getattr(status, "model_id", None))
+                    abliterated_available = (
+                        False
+                        if is_qwen4
+                        else bool(getattr(status, "abliterated_available", False))
                     )
-                    use_base_for_web = transcript_has_web_content(run.transcript)
+                    use_base_for_web = (
+                        False
+                        if is_qwen4
+                        else transcript_has_web_content(run.transcript)
+                    )
                     infer_model_id = (
                         None
                         if (use_base_for_web or abliterated_available)

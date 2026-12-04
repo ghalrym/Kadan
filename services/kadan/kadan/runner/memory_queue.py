@@ -213,6 +213,29 @@ def parse_extraction_json(raw: str) -> ExtractionPayload:
     if start != -1 and end > start:
         text = text[start : end + 1]
     parsed = json.loads(text)
+    if isinstance(parsed, dict):
+        if parsed.get("memories") is None:
+            parsed["memories"] = []
+        if isinstance(parsed.get("memories"), list):
+            normalized_memories = []
+            for entry in parsed["memories"]:
+                if not isinstance(entry, dict):
+                    normalized_memories.append(entry)
+                    continue
+                item = dict(entry)
+                raw_id = item.get("memory_id")
+                if isinstance(raw_id, str) and raw_id.strip().lower() in {
+                    "",
+                    "null",
+                    "none",
+                }:
+                    item["memory_id"] = None
+                if item.get("tags") is None:
+                    item["tags"] = []
+                if item.get("markdown") is None:
+                    item["markdown"] = ""
+                normalized_memories.append(item)
+            parsed["memories"] = normalized_memories
     return ExtractionPayload.model_validate(parsed)
 
 
@@ -241,6 +264,8 @@ class MemoryQueue:
         self.runner: asyncio.Task | None = None
         self._active_work: asyncio.Task | None = None
         self._next_idle_wait: float | None = None
+        # Per-conversation backoff after repeated extraction failures on the same cursor.
+        self._failure_backoff: dict[UUID, tuple[UUID, int, datetime]] = {}
 
     def set_agent_keys_provider(self, provider: Callable[[], Sequence[str]]) -> None:
         self._agent_keys = provider
@@ -363,6 +388,20 @@ class MemoryQueue:
                         else min(soonest_wait, remaining)
                     )
                     continue
+                last_msg_id = new_messages[-1].id
+                backoff_entry = self._failure_backoff.get(conversation.id)
+                if backoff_entry is not None:
+                    failed_msg_id, _, retry_at = backoff_entry
+                    if failed_msg_id != last_msg_id:
+                        self._failure_backoff.pop(conversation.id, None)
+                    elif current_time < retry_at:
+                        remaining = (retry_at - current_time).total_seconds()
+                        soonest_wait = (
+                            remaining
+                            if soonest_wait is None
+                            else min(soonest_wait, remaining)
+                        )
+                        continue
                 if await self._has_active_image_jobs():
                     self._next_idle_wait = soonest_wait
                     return processed_count
@@ -380,6 +419,7 @@ class MemoryQueue:
                     did_process = await work
                     if did_process:
                         processed_count += 1
+                    self._failure_backoff.pop(conversation.id, None)
                 except asyncio.CancelledError:
                     current_task = asyncio.current_task()
                     if current_task is not None and current_task.cancelling():
@@ -402,6 +442,9 @@ class MemoryQueue:
                             conversation.id,
                         )
                     else:
+                        self._record_failure_backoff(
+                            conversation.id, last_msg_id, current_time
+                        )
                         logger.warning(
                             "Memory extraction failed for agent=%s conversation=%s: %s",
                             agent_key,
@@ -409,6 +452,9 @@ class MemoryQueue:
                             error,
                         )
                 except (ValidationError, ValueError, OSError) as error:
+                    self._record_failure_backoff(
+                        conversation.id, last_msg_id, current_time
+                    )
                     logger.warning(
                         "Memory extraction failed for agent=%s conversation=%s: %s",
                         agent_key,
@@ -589,6 +635,7 @@ class MemoryQueue:
             sections.append(f"Current persona Markdown:\n{persona.markdown}")
         sections.append(f"New conversation messages:\n{slice_text}")
 
+        is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
         raw = await self.inference.complete_text(
             [
                 SystemMessage(content=EXTRACTION_SYSTEM_PROMPT),
@@ -598,11 +645,23 @@ class MemoryQueue:
             conversation_key=None,
             priority="background",
             reuse_prefix=False,
-            max_tokens=1536,
-            reasoning_tokens=256,
+            max_tokens=2048 if is_qwen4 else 1536,
+            reasoning_tokens=512 if is_qwen4 else 256,
             reasoning_effort="low",
         )
         return parse_extraction_json(raw)
+
+    def _record_failure_backoff(
+        self, conversation_id: UUID, last_message_id: UUID, now: datetime
+    ) -> None:
+        prev = self._failure_backoff.get(conversation_id)
+        failures = prev[1] + 1 if prev is not None and prev[0] == last_message_id else 1
+        delay_seconds = min(600.0, 60.0 * (3 ** (failures - 1)))
+        self._failure_backoff[conversation_id] = (
+            last_message_id,
+            failures,
+            now + timedelta(seconds=delay_seconds),
+        )
 
     async def _apply_memory_updates(
         self,
