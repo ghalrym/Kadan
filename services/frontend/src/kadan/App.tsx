@@ -186,29 +186,96 @@ export default function App() {
     page.name === "chat",
   );
   const desktopMode = isDesktopApp();
+  const visibleNetworkAgents: NetworkAgentPublic[] = (() => {
+    if (!desktopMode || !localAgentEnabled || !serverConnection.machineId) {
+      return networkAgents;
+    }
+    if (networkAgents.some((a) => a.machine_id === serverConnection.machineId)) {
+      return networkAgents;
+    }
+    const localName =
+      (selectedMachineId === serverConnection.machineId ? agent?.name : null) ||
+      readRememberedAgentName() ||
+      "Kadan Agent";
+    const nowIso = new Date().toISOString();
+    const localEntry: NetworkAgentPublic = {
+      machine_id: serverConnection.machineId,
+      computer_name: "This computer",
+      role: serverConnection.mode === "connect" ? "remote" : "host",
+      agent_enabled: true,
+      display_name: localName,
+      effective_display_name: localName,
+      online: true,
+      last_seen_at: nowIso,
+      model_readiness: "unknown",
+      pet_id: null,
+      pet_name: null,
+      pet_hash: null,
+      has_cached_pet: false,
+      pet_url: null,
+      last_agent_seq: 0,
+      message_count: 0,
+      queued_count: 0,
+      group_chat_participant_id: null,
+      version: 1,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    return [localEntry, ...networkAgents];
+  })();
+
   const activeApiTarget = agentApiTargetForMachine({
     targetMachineId: selectedMachineId,
-    agents: networkAgents,
+    agents: visibleNetworkAgents,
     desktopMode,
     desktopRunMode: serverConnection.mode,
     thisMachineId: serverConnection.machineId,
     localAgentEnabled,
   });
   setAgentApiTarget(activeApiTarget);
+  const activeApiTargetKey =
+    activeApiTarget.kind === "relay"
+      ? `relay:${activeApiTarget.machineId}`
+      : activeApiTarget.kind;
+  const lastApiTargetKey = useRef(activeApiTargetKey);
+
+  const resetScopedAgentState = useCallback(() => {
+    ++refreshRevision.current;
+    ++petSelectionRevision.current;
+    pendingPetSelection.current = 0;
+    setSelection(null);
+    setChain(null);
+    setResourceOwner("");
+    setPets({});
+    setError("");
+    setPetError(null);
+    setRoutines([]);
+    setRoutinesLoaded(false);
+    setRoutinesProblem("");
+    setRunningRoutineRuns([]);
+    setSettledRoutineState(EMPTY_SETTLED_RUNS);
+    setUnreadFailedRoutineRuns(0);
+    setHeartbeatPulsing(false);
+  }, []);
+
+  useEffect(() => {
+    if (lastApiTargetKey.current === activeApiTargetKey) return;
+    lastApiTargetKey.current = activeApiTargetKey;
+    resetScopedAgentState();
+    setResourceRevision((rev) => rev + 1);
+    void refreshAgent();
+    void refreshStatus();
+  }, [activeApiTargetKey, resetScopedAgentState]);
 
   const refreshNetworkAgents = useCallback(async () => {
     try {
       const list = await listNetworkAgents();
       setNetworkAgents(list);
       setSelectedMachineId((current) => {
+        const ownId = serverConnectionRef.current.machineId;
         if (current && list.some((a) => a.machine_id === current)) return current;
-        if (
-          localAgentEnabled &&
-          serverConnectionRef.current.machineId &&
-          list.some((a) => a.machine_id === serverConnectionRef.current.machineId)
-        ) {
-          return serverConnectionRef.current.machineId;
-        }
+        if (localAgentEnabled && ownId && current === ownId) return current;
+        if (localAgentEnabled && ownId) return ownId;
         return list[0]?.machine_id ?? current;
       });
     } catch {
@@ -230,7 +297,12 @@ export default function App() {
       if (detail && typeof detail.local_agent_enabled === "boolean") {
         setLocalAgentOverride(detail.local_agent_enabled);
         if (detail.local_agent_enabled) {
+          setAgentApiTarget({ kind: "local" });
+          resetScopedAgentState();
           setSelectedMachineId(detail.machine_id);
+          setResourceRevision((rev) => rev + 1);
+          void refreshAgent();
+          void refreshStatus();
         }
       }
       void refreshNetworkAgents();
@@ -238,10 +310,10 @@ export default function App() {
     };
     window.addEventListener("kadan:local-agent-changed", onLocalAgentChanged);
     return () => window.removeEventListener("kadan:local-agent-changed", onLocalAgentChanged);
-  }, [refreshNetworkAgents]);
+  }, [refreshNetworkAgents, resetScopedAgentState]);
 
   const activeNetworkAgent =
-    networkAgents.find((a) => a.machine_id === selectedMachineId) ?? null;
+    visibleNetworkAgents.find((a) => a.machine_id === selectedMachineId) ?? null;
   const activeRemoteOffline =
     activeNetworkAgent !== null &&
     !activeNetworkAgent.online &&
@@ -249,22 +321,34 @@ export default function App() {
 
   const selectNetworkMachine = useCallback(
     (machineId: string) => {
-      setSelectedMachineId(machineId);
+      const changed = machineId !== selectedMachineId;
       const nextTarget = agentApiTargetForMachine({
         targetMachineId: machineId,
-        agents: networkAgents,
+        agents: visibleNetworkAgents,
         desktopMode,
         desktopRunMode: serverConnection.mode,
         thisMachineId: serverConnection.machineId,
         localAgentEnabled,
       });
       setAgentApiTarget(nextTarget);
-      const nextAgent = networkAgents.find((a) => a.machine_id === machineId);
+      if (changed) {
+        resetScopedAgentState();
+      }
+      setSelectedMachineId(machineId);
+      const nextAgent = visibleNetworkAgents.find((a) => a.machine_id === machineId);
       if (!nextAgent || nextAgent.online || nextAgent.machine_id === serverConnection.machineId) {
         setResourceRevision((rev) => rev + 1);
       }
     },
-    [networkAgents, desktopMode, serverConnection.mode, serverConnection.machineId, localAgentEnabled],
+    [
+      selectedMachineId,
+      visibleNetworkAgents,
+      desktopMode,
+      serverConnection.mode,
+      serverConnection.machineId,
+      localAgentEnabled,
+      resetScopedAgentState,
+    ],
   );
   const currentAgentKey = useRef(key);
   const agentKey = currentAgentKey;
@@ -593,7 +677,7 @@ export default function App() {
     let current = true;
     void refreshPetSelection(key, () => current, true).catch(() => {});
     return () => { current = false; };
-  }, [key, refreshPetSelection, petRetry]);
+  }, [key, selectedMachineId, refreshPetSelection, petRetry]);
 
   useEffect(() => {
     if (!key) return;
@@ -606,7 +690,7 @@ export default function App() {
           : 30000;
     const timer = setInterval(() => void refreshRoutines(key), pollMs);
     return () => clearInterval(timer);
-  }, [key, refreshRoutines, sidebarMode, page.name, runningRoutineRuns.length]);
+  }, [key, selectedMachineId, refreshRoutines, sidebarMode, page.name, runningRoutineRuns.length]);
 
   useEffect(() => {
     if (!key || page.name === "chat") return;
@@ -911,13 +995,13 @@ export default function App() {
           onServerSettings={desktopMode ? () => { setMenu(false); setServerSettingsOpen(true); } : undefined}
           serverConnection={agentDisconnected ? serverConnection : undefined}
           rememberedAgentName={readRememberedAgentName()}
-          networkAgents={networkAgents}
+          networkAgents={visibleNetworkAgents}
           activeMachineId={selectedMachineId}
           thisMachineId={serverConnection.machineId}
           localAgentEnabled={localAgentEnabled}
           onOpenNetworkAgent={(machineId) => {
             selectNetworkMachine(machineId);
-            const matched = networkAgents.find((a) => a.machine_id === machineId);
+            const matched = visibleNetworkAgents.find((a) => a.machine_id === machineId);
             const isOwnLocal =
               Boolean(serverConnection.machineId && machineId === serverConnection.machineId) ||
               (!serverConnection.machineId && matched?.role === "host");
@@ -926,6 +1010,7 @@ export default function App() {
               void refreshAgent();
               void refreshStatus();
             } else {
+              setError("");
               show({ name: "network-chat", machineId });
             }
           }}
@@ -945,7 +1030,7 @@ export default function App() {
         {updateNotice && (
           <Notice>{updateNotice}</Notice>
         )}
-        {key && (
+        {key && page.name !== "network-chat" && (
           <ProblemMessage error={error} onRetry={() => void refreshAgent()} retrying={disabled}
             actions={desktopMode && <button type="button" onClick={() => setServerSettingsOpen(true)}>Connection settings</button>} />
         )}
@@ -993,7 +1078,7 @@ export default function App() {
           />
         ) : page.name === "network-chat" ? (
           (() => {
-            const targetAgent = networkAgents.find((a) => a.machine_id === page.machineId);
+            const targetAgent = visibleNetworkAgents.find((a) => a.machine_id === page.machineId);
             if (!targetAgent) {
               return <Loading fill>Loading agent…</Loading>;
             }
@@ -1022,9 +1107,9 @@ export default function App() {
           })()
         ) : page.name === "settings" ? (
           <>
-            {(!page.section || page.section === "your-agent") && networkAgents.length > 1 && (
+            {(!page.section || page.section === "your-agent") && visibleNetworkAgents.length > 1 && (
               <NetworkAgentSwitcher
-                agents={networkAgents}
+                agents={visibleNetworkAgents}
                 selectedMachineId={selectedMachineId}
                 onSelect={selectNetworkMachine}
                 label="Agent"
@@ -1187,7 +1272,7 @@ export default function App() {
         ) : page.name === "plugins" ? (
           <>
             <NetworkAgentSwitcher
-              agents={networkAgents}
+              agents={visibleNetworkAgents}
               selectedMachineId={selectedMachineId}
               onSelect={selectNetworkMachine}
               label="Plugins on"
@@ -1207,7 +1292,7 @@ export default function App() {
         ) : page.name === "space" ? (
           <>
             <NetworkAgentSwitcher
-              agents={networkAgents}
+              agents={visibleNetworkAgents}
               selectedMachineId={selectedMachineId}
               onSelect={selectNetworkMachine}
               label="Space on"

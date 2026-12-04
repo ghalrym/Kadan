@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Clock, Cpu, LayoutGrid, Puzzle, Send, Settings } from "lucide-react";
 import Markdown from "./Markdown";
+import NetworkAgentPet from "./NetworkAgentPet";
 import ProblemMessage from "./ProblemMessage";
 import {
   getNetworkAgentChat,
@@ -100,19 +101,13 @@ export default function NetworkAgentChat({
     <section className="chat-view network-agent-chat" aria-label={agent.effective_display_name}>
       <header className="network-chat-header">
         <div className="network-chat-identity">
-          {agent.pet_url ? (
-            <img
-              src={agent.pet_url}
-              alt=""
-              className="network-chat-avatar"
-              width={32}
-              height={32}
+          <span className="network-chat-pet" aria-hidden="true">
+            <NetworkAgentPet
+              agent={agent}
+              state={agent.online ? "idle" : "waiting"}
+              size={36}
             />
-          ) : (
-            <span className="network-chat-avatar-fallback" aria-hidden="true">
-              {agent.display_name.slice(0, 1).toUpperCase()}
-            </span>
-          )}
+          </span>
           <div className="network-chat-titles">
             <h1>{agent.effective_display_name}</h1>
             <div className="network-chat-meta">

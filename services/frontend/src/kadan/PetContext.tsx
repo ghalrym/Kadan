@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
-import { agentPath } from "./api";
+import { agentPath, resolveKadanApiUrl } from "./api";
 import { agentPet } from "./Pet.tsx";
 import type { PetSheet } from "./pet";
 import { loadPetRef, petRefKey, type PetRef } from "./profile";
@@ -10,7 +10,9 @@ export const PetContext = createContext<Record<string, PetJob | null>>({});
 export function petSheet(job: PetJob | null): PetSheet | null {
   if (!job?.manifest || job.status !== "ready") return null;
   return {
-    url: `/kadan/api${agentPath(job.agent_key)}/assets/${encodeURIComponent(job.manifest.atlas_asset_id)}/content`,
+    url: resolveKadanApiUrl(
+      `${agentPath(job.agent_key)}/assets/${encodeURIComponent(job.manifest.atlas_asset_id)}/content`,
+    ),
     version: job.manifest.sprite_version,
     pixelated: job.manifest.pixelated,
     animations: job.manifest.animations,

@@ -38,7 +38,7 @@ const mocks = {
   react: reactUrl,
   "react/jsx-runtime": jsxUrl,
   "lucide-react": moduleUrl(icons.map((name) => `export const ${name} = '${name}';`).join("\n")),
-  "./api": moduleUrl("export const agentPath = key => '/agents/' + key; export const api = () => { throw Error('Unexpected request'); };"),
+  "./api": moduleUrl("export const agentPath = key => '/agents/' + key; export const resolveKadanApiUrl = path => '/kadan/api' + path; export const api = () => { throw Error('Unexpected request'); };"),
   "./uuid": moduleUrl("export const randomUuid = () => 'uuid';"),
   "./SpaceItemView": moduleUrl("export default 'SpaceItemView';"),
   "./SpaceIcon": moduleUrl("export const ItemIcon = 'ItemIcon'; export const contentUrl = () => '';"),

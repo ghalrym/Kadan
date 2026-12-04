@@ -17,7 +17,7 @@ runInNewContext(
   {
     exports: routinesExports,
     require: name => {
-      if (name === "./api") return { agentPath: key => `/agents/${key}`, api: async () => null };
+      if (name === "./api") return { agentPath: key => `/agents/${key}`, resolveKadanApiUrl: path => `/kadan/api${path}`, api: async () => null };
       throw new Error(`Unexpected import ${name}`);
     },
   },
@@ -86,6 +86,7 @@ async function chat(initialRuns, initialConversation = chain, storedPending = nu
   const recordReaction = reaction => reactions.push(reaction);
   const apiModule = {
     agentPath: key => `/agents/${key}`,
+    resolveKadanApiUrl: path => `/kadan/api${path}`,
     async api(path, body, method) {
       requests.push({ path, body, method });
       if (path === `/agents/guide/conversations/${selectedChain.id}/runs`) {

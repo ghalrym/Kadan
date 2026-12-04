@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Egg, FileArchive, FolderOpen, Plus, Sparkles, Upload, Wrench, X } from "lucide-react";
-import { agentPath, api, ApiError, upgradePet } from "./api";
+import { agentPath, api, ApiError, resolveKadanApiUrl, upgradePet } from "./api";
 import { retryable } from "./problem";
 import ProblemMessage from "./ProblemMessage";
 import { Button, Notice, StatusPill, type StatusTone } from "./ui";
@@ -101,7 +101,7 @@ function PetThumb({ job, agentKey }: { job: PetJob; agentKey: string }) {
   if (sheet) return <SheetThumb sheet={sheet} />;
   const base = job.steps.find((step) => step.name === "base");
   if (base) return <img className="pet-thumb-art" alt=""
-    src={`/kadan/api${agentPath(agentKey)}/assets/${encodeURIComponent(base.output_asset_id)}/content`} />;
+    src={resolveKadanApiUrl(`${agentPath(agentKey)}/assets/${encodeURIComponent(base.output_asset_id)}/content`)} />;
   return <Sparkles size={18} aria-hidden="true" />;
 }
 
@@ -553,7 +553,7 @@ export default function PetEditor({ agentKey, agentName, title, selected, onSele
           {candidate.origin === "imported" ? "Imported" : candidate.parent_pet_id ? "Edited version" : ""}
           {candidate.origin !== "imported" && candidate.parent_pet_id && characterSheet && " · "}
           {characterSheet && <a
-            href={`/kadan/api${agentPath(agentKey)}/assets/${encodeURIComponent(characterSheet.output_asset_id)}/content`}
+            href={resolveKadanApiUrl(`${agentPath(agentKey)}/assets/${encodeURIComponent(characterSheet.output_asset_id)}/content`)}
             target="_blank" rel="noreferrer">See original drawing</a>}
         </p>}
         {active(candidate) && <div className="pet-progress">
@@ -580,7 +580,7 @@ export default function PetEditor({ agentKey, agentName, title, selected, onSele
           <summary><Wrench size={14} aria-hidden="true" /> Fix something</summary>
           <div className="pet-repair-body">
             {frame.output_asset_id ? <img className="pet-repair-image" width={isStripMode ? 240 : 144} height={isStripMode ? 80 : 156}
-              src={`/kadan/api${agentPath(agentKey)}/assets/${encodeURIComponent(frame.output_asset_id)}/content`}
+              src={resolveKadanApiUrl(`${agentPath(agentKey)}/assets/${encodeURIComponent(frame.output_asset_id)}/content`)}
               alt={partLabel(frame.name)} />
               : sheet && <Pet sheet={sheet} size={72}
                 state={frame.name.startsWith("look-") ? "idle" : frame.name as PetState}

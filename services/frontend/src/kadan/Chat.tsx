@@ -10,7 +10,7 @@ import ChatMenu from "./ChatMenu";
 import ChatWelcome from "./ChatWelcome";
 import { activeLabel } from "./presence";
 import { useAgentPet } from "./PetContext";
-import { agentPath, api } from "./api";
+import { agentPath, api, resolveKadanApiUrl } from "./api";
 import { isRetryable, retryable } from "./problem";
 import type { PetState } from "./pet";
 import type { AgentRun, Asset, DreamStage, ImageJob, Message, PetExpressionState, PluginJob, Resource, RunSnapshot, SleepPhase, Status } from "./types";
@@ -95,7 +95,7 @@ function Attachment({ agentKey, id }: { agentKey: string; id: string }) {
   if (failed) return <span className="attachment-link">Can't load this file.
     <button type="button" className="text-link" onClick={() => setAttempt(attempt + 1)}>Try again</button></span>;
   if (!asset) return <span className="attachment-link">Loading file…</span>;
-  const content = `/kadan/api${path}/content`;
+  const content = resolveKadanApiUrl(`${path}/content`);
   return isImageAsset(asset) ? (
     <a className="message-image" href={content} target="_blank" rel="noreferrer">
       <img src={content} alt={asset.title || asset.filename} loading="lazy" onError={() => setFailed(true)} />

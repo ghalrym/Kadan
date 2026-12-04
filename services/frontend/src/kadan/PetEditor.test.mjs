@@ -88,6 +88,7 @@ async function editor(t, jobs = []) {
         return { ...jobs[0], id: body.id, status: "queued", stage: "queued", manifest: null };
       },
       agentPath: key => `/agents/${key}`,
+      resolveKadanApiUrl: path => `/kadan/api${path}`,
       ApiError: class extends Error {},
       async api(path, body) {
         requests.push({ path, body });

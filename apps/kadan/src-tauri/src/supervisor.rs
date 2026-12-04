@@ -306,8 +306,8 @@ impl ServerSupervisor {
     }
 
     pub fn has_existing_local_agent_data(&self) -> bool {
-        let data_dir = PathBuf::from(&self.state.lock().unwrap().config.data_dir);
-        data_dir.join("tsuchi").join("tsuchi.db").is_file()
+        let tsuchi_dir = PathBuf::from(&self.state.lock().unwrap().config.data_dir).join("tsuchi");
+        tsuchi_dir.join("tsuchi.sqlite3").is_file() || tsuchi_dir.join("tsuchi.db").is_file()
     }
 
     pub fn snapshot(&self) -> ServerStatusSnapshot {

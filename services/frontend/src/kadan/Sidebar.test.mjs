@@ -70,6 +70,7 @@ function renderSidebar(overrides = {}, stateOverrides = []) {
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
     "./Pet.tsx": { default: "Pet" },
+    "./NetworkAgentPet": { default: "NetworkAgentPet" },
     "./PetAvatar": { ParticipantAvatar: "ParticipantAvatar", UserAvatar: "UserAvatar" },
     "./NavTile": { NavTile: "NavTile", SpaceItemTile: "SpaceItemTile" },
     "./PluginIcon": { default: "PluginIcon" },

@@ -296,8 +296,11 @@ class NetworkAgentBridge:
                 if isinstance(pet, dict) and pet.get("manifest"):
                     pet_manifest = pet["manifest"]
                     pet_name = pet.get("name") or pet_manifest.get("name")
-                    asset_id = pet.get("sprite_asset_id") or pet_manifest.get(
-                        "sprite_asset_id"
+                    asset_id = (
+                        pet_manifest.get("atlas_asset_id")
+                        or pet.get("atlas_asset_id")
+                        or pet.get("sprite_asset_id")
+                        or pet_manifest.get("sprite_asset_id")
                     )
                     if asset_id:
                         resp = await self.services.request(

@@ -33,11 +33,25 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
   const checkRevision = useRef(0);
   const enteredApp = useRef(false);
   const forceSignIn = useRef(false);
+  const lastConnectionKey = useRef<string | null>(null);
 
   const checkAuth = useCallback(async () => {
     const rev = ++checkRevision.current;
     const connection = desktopMode ? await getDesktopConnection() : null;
     if (rev !== checkRevision.current) return;
+
+    const connectionKey = connection ? `${connection.mode}:${connection.active_host}` : null;
+    if (
+      connectionKey !== null &&
+      lastConnectionKey.current !== null &&
+      lastConnectionKey.current !== connectionKey
+    ) {
+      enteredApp.current = false;
+      forceSignIn.current = true;
+    }
+    if (connectionKey !== null) {
+      lastConnectionKey.current = connectionKey;
+    }
 
     if (desktopMode && connection?.server_state === "disconnected") {
       enteredApp.current = true;

@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { File, FileText, Folder, Presentation } from "lucide-react";
-import { agentPath } from "./api";
+import { agentPath, resolveKadanApiUrl } from "./api";
 import type { SpaceItem } from "./types";
 
 export function contentUrl(agentKey: string, id: string, download = false) {
-  return `/kadan/api${agentPath(agentKey)}/assets/${encodeURIComponent(id)}/content${download ? "?download=true" : ""}`;
+  return resolveKadanApiUrl(
+    `${agentPath(agentKey)}/assets/${encodeURIComponent(id)}/content${download ? "?download=true" : ""}`,
+  );
 }
 
 /** An item's type icon, or a thumbnail for images. */

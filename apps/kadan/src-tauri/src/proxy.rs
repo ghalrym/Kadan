@@ -2223,6 +2223,7 @@ mod tests {
         };
         let host_config = ServerConfig {
             server_port: upstream_addr.port(),
+            data_dir: tmp.to_string_lossy().to_string(),
             ..ServerConfig::default()
         };
         let computer = Arc::new(ComputerConfig::load(&tmp).unwrap());

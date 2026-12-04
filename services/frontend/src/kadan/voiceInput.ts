@@ -1,4 +1,4 @@
-import { ApiError } from "./api.ts";
+import { ApiError, resolveKadanApiUrl } from "./api.ts";
 import { PlainError } from "./problem.ts";
 
 export type VoiceState = "requesting" | "recording" | "transcribing";
@@ -111,7 +111,7 @@ export class VoiceInput {
       if (this.closed) return;
       const audio = await this.context.decodeAudioData(recording);
       if (this.closed) return;
-      const response = await fetch("/kadan/api/transcriptions", {
+      const response = await fetch(resolveKadanApiUrl("/transcriptions"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ audio: recognitionWav(audio.getChannelData(0), audio.sampleRate) }),

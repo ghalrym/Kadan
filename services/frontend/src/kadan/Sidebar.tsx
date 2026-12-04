@@ -40,6 +40,7 @@ import {
 } from "./routines";
 import { aroundLabel, backInLabel, failedRunsLabel } from "./sidebarLabels";
 import type { DesktopServerState } from "./desktop";
+import NetworkAgentPet from "./NetworkAgentPet";
 import type { NetworkAgentPublic } from "./networkAgents";
 import type { Agent, Status } from "./types";
 import { Button } from "./ui";
@@ -710,16 +711,12 @@ export default function Sidebar(props: Props) {
                       state={!isOnline || props.heartbeatPulsing ? "waiting" : "idle"}
                       size={28}
                     />
-                  ) : netAgent.pet_url ? (
-                    <img
-                      src={netAgent.pet_url}
-                      alt=""
-                      className="network-sidebar-avatar"
-                      width={28}
-                      height={28}
-                    />
                   ) : (
-                    <Pet sheet={sheet} state={isOnline ? "idle" : "waiting"} size={28} />
+                    <NetworkAgentPet
+                      agent={netAgent}
+                      state={isOnline ? "idle" : "waiting"}
+                      size={28}
+                    />
                   )}
                 </span>
                 <span className="agent-link-text">

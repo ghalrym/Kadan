@@ -2,6 +2,8 @@
 
 import { api, type AgentApiTarget } from "./api.ts";
 import type { RunMode } from "./desktop.ts";
+import type { PetSheet } from "./pet.ts";
+import type { PetManifest } from "./types.ts";
 
 export type NetworkAgentRole = "host" | "remote";
 export type NetworkAgentModelReadiness =
@@ -75,6 +77,52 @@ export async function listNetworkAgents(
 ): Promise<NetworkAgentPublic[]> {
   const qs = includeDisabled ? "?include_disabled=true" : "";
   return api<NetworkAgentPublic[]>(`/network/agents${qs}`);
+}
+
+export interface NetworkAgentPetRecord {
+  machine_id: string;
+  pet_hash: string;
+  manifest: PetManifest | null;
+  has_sprite: boolean;
+  updated_at: string;
+}
+
+const networkPetCache = new Map<string, Promise<NetworkAgentPetRecord | null>>();
+
+export function getNetworkAgentPet(
+  machineId: string,
+  petHash?: string | null,
+): Promise<NetworkAgentPetRecord | null> {
+  const cacheKey = `${machineId}:${petHash ?? ""}`;
+  const cached = networkPetCache.get(cacheKey);
+  if (cached) return cached;
+  const pending = api<NetworkAgentPetRecord>(
+    `/network/agents/${encodeURIComponent(machineId)}/pet`,
+  ).catch(() => {
+    networkPetCache.delete(cacheKey);
+    return null;
+  });
+  networkPetCache.set(cacheKey, pending);
+  return pending;
+}
+
+export function buildNetworkAgentPetSheet(
+  agent: Pick<NetworkAgentPublic, "pet_url" | "pet_hash" | "has_cached_pet">,
+  record: NetworkAgentPetRecord | null,
+): PetSheet | null {
+  if (!agent.has_cached_pet || !agent.pet_url || !record?.has_sprite || !record.manifest) {
+    return null;
+  }
+  const versionTag = agent.pet_hash || record.pet_hash;
+  const url = versionTag
+    ? `${agent.pet_url}?v=${encodeURIComponent(versionTag)}`
+    : agent.pet_url;
+  return {
+    url,
+    version: record.manifest.sprite_version,
+    pixelated: record.manifest.pixelated,
+    animations: record.manifest.animations,
+  };
 }
 
 export async function getNetworkAgent(machineId: string): Promise<NetworkAgentPublic> {

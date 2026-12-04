@@ -10371,7 +10371,8 @@ class Repository:
         mid = str(agent.machine_id)
         has_pet = (
             db.execute(
-                "SELECT 1 FROM network_agent_pets WHERE machine_id = ?", (mid,)
+                "SELECT 1 FROM network_agent_pets WHERE machine_id = ? AND sprite_png IS NOT NULL",
+                (mid,),
             ).fetchone()
             is not None
         )
