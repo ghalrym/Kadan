@@ -60,6 +60,13 @@ struct Plan {
 inline constexpr std::size_t kBaselineCheckpointPoolSlots = 4;
 inline constexpr std::size_t kMaxCheckpointPoolSlots = 8;
 inline constexpr std::size_t kChatHostHeadroomBytes = 4ULL * 1024 * 1024 * 1024;
+#ifdef KADAN_UNIFIED_MEMORY
+// Minimum host headroom required to admit a chat engine on unified-memory Metal
+// hosts (beside the OS probe margin and Metal device headroom).
+inline constexpr std::size_t kChatMinHostHeadroomBytes = 512ULL * 1024 * 1024;
+#else
+inline constexpr std::size_t kChatMinHostHeadroomBytes = kChatHostHeadroomBytes;
+#endif
 // Extra VRAM cushion above packed weights + full device state before treating
 // the model as fully GPU-resident (covers runtime scratch, vision & alignment).
 inline constexpr std::size_t kFullGpuResidencyCushionBytes = 1536ULL * 1024 * 1024;

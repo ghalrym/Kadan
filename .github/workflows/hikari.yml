@@ -132,6 +132,36 @@ jobs:
           $env:PATH = "$vcpkgRoot\installed\x64-windows-release\bin;$env:PATH"
           & $ctest --test-dir $buildDir --output-on-failure
           if ($LASTEXITCODE) { throw 'Windows C++ unit tests failed.' }
+  inference-worker-macos:
+    name: C++ unit tests (macOS Metal)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native worker dependencies (Homebrew)
+        run: |
+          brew install cmake ninja nlohmann-json libarchive libpng icu4c openssl@3 pcre2
+      - name: Build and run macOS Metal C++ unit tests
+        run: |
+          set -euo pipefail
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          cmake -S services/hikari/inference_worker -B /tmp/kadan-inference-worker-mac -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
+            -DKADAN_ENABLE_CUDA=OFF \
+            -DKADAN_ENABLE_METAL=ON \
+            -DKADAN_ENABLE_TTS_WORKER=ON \
+            -DKADAN_ENABLE_IMAGE_GENERATION=ON
+          cmake --build /tmp/kadan-inference-worker-mac --parallel
+          ctest --test-dir /tmp/kadan-inference-worker-mac --output-on-failure
+          /tmp/kadan-inference-worker-mac/kadan-worker --list-workloads | python3 -c '
+          import json, sys
+          caps = json.load(sys.stdin)
+          assert caps.get("metal") is True, caps
+          found = {w["id"] for w in caps.get("workloads", [])}
+          assert {"llm", "speech", "tts", "image"}.issubset(found), caps
+          '
   cpp-format:
     name: C++ format
     runs-on: ubuntu-latest

@@ -87,6 +87,9 @@ class Action:
 class MachineLedger:
     capacity: list[int]
     workers: dict[str, WorkerSlot]
+    # Apple Silicon and similar unified-memory hosts share one physical pool
+    # between host RAM (`capacity[0]`) and GPU working set (`capacity[1:]`).
+    unified_memory: bool = False
 
     @classmethod
     def from_machine(cls, machine: dict, workers: list[str]) -> "MachineLedger":
@@ -109,6 +112,7 @@ class MachineLedger:
                 for name in workers
                 if name in PRIORITY
             },
+            unified_memory=bool(machine.get("unified_memory", False)),
         )
 
     def add_gpu(self, free: int) -> int:
@@ -118,12 +122,49 @@ class MachineLedger:
             slot.budget.append(0)
         return len(self.capacity) - 1
 
-    def free(self) -> list[int]:
-        free = list(self.capacity)
-        for slot in self.workers.values():
-            for index, value in enumerate(slot.budget):
-                free[index] -= value
-        return free
+    def free(
+        self,
+        *,
+        reserve: list[int] | None = None,
+        overrides: dict[str, list[int]] | None = None,
+    ) -> list[int]:
+        if not self.unified_memory:
+            free = list(self.capacity)
+            for name, slot in self.workers.items():
+                budget = (
+                    overrides[name]
+                    if overrides is not None and name in overrides
+                    else slot.budget
+                )
+                for index, value in enumerate(budget):
+                    free[index] -= value
+            if reserve is not None:
+                for index, kept in enumerate(reserve):
+                    free[index] -= kept
+            return free
+        total_used = 0
+        gpu_used = [0] * len(self.capacity)
+        for name, slot in self.workers.items():
+            budget = (
+                overrides[name]
+                if overrides is not None and name in overrides
+                else slot.budget
+            )
+            total_used += sum(budget)
+            for index in range(1, len(budget)):
+                gpu_used[index] += budget[index]
+        if reserve is not None:
+            total_used += sum(reserve)
+            for index in range(1, len(reserve)):
+                gpu_used[index] += reserve[index]
+        shared_free = self.capacity[0] - total_used
+        return [
+            shared_free,
+            *(
+                min(self.capacity[index] - gpu_used[index], shared_free)
+                for index in range(1, len(self.capacity))
+            ),
+        ]
 
     def fit(
         self,
@@ -131,6 +172,8 @@ class MachineLedger:
         free: list[float],
         devices: list[int] | None = None,
         host_limit: int | None = None,
+        *,
+        existing_budget: bool = False,
     ) -> list[int] | None:
         """The largest budget up to preferred that meets the minimum.
 
@@ -145,6 +188,58 @@ class MachineLedger:
             requirement.preferred,
         )
         floor = requirement.device_floor
+        if self.unified_memory and not existing_budget:
+            shared = free[0]
+            if host_limit is not None and host_limit < host_min:
+                return None
+            if shared < host_min:
+                return None
+            budget = [0] * len(free)
+            if device_min == 0 and device_pref == 0:
+                host = min(host_pref, shared)
+                if host_limit is not None:
+                    host = min(host, host_limit)
+                budget[0] = int(host)
+                return budget
+            max_gpu_pool = shared - host_min
+            visible = range(1, len(free)) if devices is None else devices
+            order = sorted(visible, key=lambda index: -min(free[index], max_gpu_pool))
+            best = None
+            for count in range(1, len(order) + 1):
+                chosen = order[:count]
+                smallest = min(free[chosen[-1]], max_gpu_pool)
+                if smallest <= 0 or smallest < floor:
+                    break
+                extra = floor * (count - 1)
+                available = min(
+                    sum(min(free[index], max_gpu_pool) for index in chosen),
+                    max_gpu_pool,
+                )
+                if available < device_min + extra:
+                    continue
+                amount = min(device_pref + extra, available)
+                if best is None or amount - extra > best[1] - floor * (
+                    len(best[0]) - 1
+                ):
+                    best = (chosen, amount)
+            if best is None:
+                return None
+            chosen, amount = best
+            shares = {index: min(floor, free[index]) for index in chosen}
+            remaining = amount - sum(shares.values())
+            for index in chosen:
+                given = min(free[index] - shares[index], remaining)
+                shares[index] += given
+                remaining -= given
+            for index, share in shares.items():
+                budget[index] = int(share)
+            host = min(host_pref, shared - sum(budget[1:]))
+            if host_limit is not None:
+                host = min(host, host_limit)
+            if host < host_min:
+                return None
+            budget[0] = int(host)
+            return budget
         host = min(host_pref, free[0])
         if host_limit is not None:
             host = min(host, host_limit)
@@ -232,8 +327,7 @@ def _reserve(ledger: MachineLedger, target: WorkerSlot) -> list[int]:
     an image runs instead of queueing behind it. The minimum is placed
     by the same per-GPU rules as a real grant, so it may span GPUs.
     """
-    free = ledger.free()
-    reserve = [0] * len(free)
+    reserve = [0] * len(ledger.capacity)
     for slot in ledger.workers.values():
         if (
             slot.priority != TOP_PRIORITY
@@ -245,7 +339,7 @@ def _reserve(ledger: MachineLedger, target: WorkerSlot) -> list[int]:
         minimum = replace(slot.requirement, preferred=slot.requirement.minimum)
         placed = ledger.fit(
             minimum,
-            [room - kept for room, kept in zip(free, reserve)],
+            ledger.free(reserve=reserve),
             slot.devices,
             slot.host_limit,
         )
@@ -259,7 +353,8 @@ def _reserve(ledger: MachineLedger, target: WorkerSlot) -> list[int]:
 def _plan(
     ledger: MachineLedger, target: WorkerSlot, reserve: list[int]
 ) -> list[Action] | None:
-    free = [value - kept for value, kept in zip(ledger.free(), reserve)]
+    overrides: dict[str, list[int]] = {}
+    free = ledger.free(reserve=reserve, overrides=overrides)
     budget = ledger.fit(target.requirement, free, target.devices, target.host_limit)
     if budget is not None:
         return [Action("load", target.name, budget)]
@@ -278,10 +373,11 @@ def _plan(
     actions: list[Action] = []
     for slot in candidates:
         for option in [*(_shrink_options(slot) if slot.loaded else []), None]:
-            released = slot.budget if option is None else option
-            trial = list(free)
-            for index, value in enumerate(slot.budget):
-                trial[index] += value - (0 if option is None else released[index])
+            trial_overrides = {
+                **overrides,
+                slot.name: [0] * len(ledger.capacity) if option is None else option,
+            }
+            trial = ledger.free(reserve=reserve, overrides=trial_overrides)
             kind = "offload" if option is None else "load"
             step = Action(kind, slot.name, option)
             budget = ledger.fit(
@@ -292,7 +388,7 @@ def _plan(
             # A shrink that is not enough is superseded by the offload.
             if option is None:
                 actions.append(step)
-                free = trial
+                overrides = trial_overrides
     return None
 
 
@@ -328,7 +424,14 @@ def needs_grant(ledger: MachineLedger, slot: WorkerSlot) -> bool:
     if not slot.loaded:
         return True
     return slot.requirement is not None and (
-        ledger.fit(slot.requirement, slot.budget, slot.devices, slot.host_limit) is None
+        ledger.fit(
+            slot.requirement,
+            slot.budget,
+            slot.devices,
+            slot.host_limit,
+            existing_budget=True,
+        )
+        is None
     )
 
 
@@ -340,7 +443,17 @@ def _grown(ledger: MachineLedger, slot: WorkerSlot, free: list[float]) -> list[i
     never shrinks anywhere, so growth needs no release before it is granted.
     """
     requirement = slot.requirement
-    available = [room + held for room, held in zip(free, slot.budget)]
+    if ledger.unified_memory:
+        shared_available = free[0] + sum(slot.budget)
+        available = [
+            shared_available,
+            *(
+                min(free[i] + slot.budget[i], shared_available)
+                for i in range(1, len(free))
+            ),
+        ]
+    else:
+        available = [room + held for room, held in zip(free, slot.budget)]
     candidate = ledger.fit(requirement, available, slot.devices, slot.host_limit)
     if candidate is not None and all(
         new >= old for new, old in zip(candidate, slot.budget)
@@ -350,6 +463,22 @@ def _grown(ledger: MachineLedger, slot: WorkerSlot, free: list[float]) -> list[i
     if slot.host_limit is not None:
         host_pref = min(host_pref, slot.host_limit)
     budget = list(slot.budget)
+    if ledger.unified_memory:
+        shared_spare = max(0, int(free[0]))
+        devices = sorted(
+            (index for index, held in enumerate(slot.budget[1:], 1) if held),
+            key=lambda index: -free[index],
+        )
+        cap = device_pref + requirement.device_floor * max(0, len(devices) - 1)
+        remaining = max(0, cap - sum(slot.budget[index] for index in devices))
+        for index in devices:
+            given = max(0, min(int(free[index]), remaining, shared_spare))
+            budget[index] += given
+            remaining -= given
+            shared_spare -= given
+        host_gain = max(0, min(host_pref - budget[0], shared_spare))
+        budget[0] += int(host_gain)
+        return budget
     budget[0] = max(slot.budget[0], min(host_pref, available[0]))
     devices = sorted(
         (index for index, held in enumerate(slot.budget[1:], 1) if held),
@@ -385,9 +514,9 @@ def plan_growth(
         if not slot.loaded or slot.busy or slot.releasing or slot.requirement is None:
             continue
         # Growth never takes the room kept for the language model.
-        free = [
-            value - kept for value, kept in zip(ledger.free(), _reserve(ledger, slot))
-        ]
+        reserve = _reserve(ledger, slot)
+        overrides: dict[str, list[int]] = {}
+        free = ledger.free(reserve=reserve, overrides=overrides)
         target = _grown(ledger, slot, free)
         donors = []
         for donor in sorted(
@@ -413,23 +542,34 @@ def plan_growth(
             # Give up only what the grower would actually take, down to the
             # donor's minimum.
             releasable = [old - floor for old, floor in zip(donor.budget, shrunk)]
-            ideal = _grown(
-                ledger, slot, [room + spare for room, spare in zip(free, releasable)]
+            donor_free = ledger.free(
+                reserve=reserve, overrides={**overrides, donor.name: shrunk}
             )
-            given = [
-                max(0, min(spare, want - have))
-                for spare, want, have in zip(releasable, ideal, target)
-            ]
+            ideal = _grown(ledger, slot, donor_free)
+            if ledger.unified_memory:
+                need_total = sum(ideal) - sum(target)
+                if need_total <= 0:
+                    continue
+                given = [0] * len(releasable)
+                # Prefer taking spare GPU first, then host, up to need_total.
+                rem = need_total
+                for idx in range(len(releasable) - 1, -1, -1):
+                    take = min(releasable[idx], rem)
+                    given[idx] = take
+                    rem -= take
+            else:
+                given = [
+                    max(0, min(spare, want - have))
+                    for spare, want, have in zip(releasable, ideal, target)
+                ]
             if not any(given):
                 continue
-            free = [room + amount for room, amount in zip(free, given)]
-            donors.append(
-                Action(
-                    "load",
-                    donor.name,
-                    [old - amount for old, amount in zip(donor.budget, given)],
-                )
-            )
+            new_donor_budget = [
+                old - amount for old, amount in zip(donor.budget, given)
+            ]
+            overrides[donor.name] = new_donor_budget
+            free = ledger.free(reserve=reserve, overrides=overrides)
+            donors.append(Action("load", donor.name, new_donor_budget))
             target = _grown(ledger, slot, free)
         if not any(
             new - old >= GROWTH_THRESHOLD for new, old in zip(target, slot.budget)

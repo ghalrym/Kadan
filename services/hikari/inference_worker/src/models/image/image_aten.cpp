@@ -1417,10 +1417,19 @@ void AtenGenerator::generate_batch(
             std::fflush(stderr);
         };
         {
-            std::vector<std::jthread> threads;
-            threads.reserve(lanes.size());
+            struct JoinGroup {
+                std::vector<std::thread> threads;
+
+                ~JoinGroup() {
+                    for (auto& thread : threads)
+                        if (thread.joinable())
+                            thread.join();
+                }
+            } group;
+
+            group.threads.reserve(lanes.size());
             for (std::size_t i = 0; i < lanes.size(); ++i)
-                threads.emplace_back([&, i, phase = serving::cuda_phase] {
+                group.threads.emplace_back([&, i, phase = serving::cuda_phase] {
                     serving::CudaPhaseScope tracing(phase);
                     run_lane(i);
                 });

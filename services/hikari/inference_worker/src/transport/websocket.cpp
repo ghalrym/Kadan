@@ -7,6 +7,7 @@
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -100,7 +101,11 @@ int poll_socket(int s, short events, int timeout_ms, short* revents_out = nullpt
     return rc;
 }
 
+#ifdef __APPLE__
+constexpr int kSendFlags = 0;
+#else
 constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
 #endif
 void need(bool value, const char* message) {
     if (!value)
@@ -364,6 +369,18 @@ Client::Client(const Url& url, const std::string& token, std::size_t maximum)
         if (s == INVALID_SOCKET)
             continue;
         socket_ = static_cast<int>(s);
+#elif defined(__APPLE__)
+        socket_ =
+            ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (socket_ < 0)
+            continue;
+        if (fcntl(socket_, F_SETFD, FD_CLOEXEC) != 0) {
+            close_socket(socket_);
+            socket_ = -1;
+            continue;
+        }
+        const int no_sigpipe = 1;
+        setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
 #else
         socket_ = ::socket(
             address->ai_family,
@@ -399,9 +416,12 @@ Client::Client(const Url& url, const std::string& token, std::size_t maximum)
             auto* session = SSL_new(context);
             need(session, "websocket_tls_session");
             tls_ = session;
+            auto* verify_param = SSL_get0_param(session);
             need(
-                SSL_set_tlsext_host_name(session, url.host.c_str()) == 1
-                    && SSL_set1_host(session, url.host.c_str()) == 1
+                verify_param && SSL_set_tlsext_host_name(session, url.host.c_str()) == 1
+                    && X509_VERIFY_PARAM_set1_host(
+                           verify_param, url.host.c_str(), url.host.size()
+                       ) == 1
                     && SSL_set_fd(session, socket_) == 1,
                 "websocket_tls_host"
             );

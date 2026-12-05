@@ -236,7 +236,7 @@ void failed_read_drains_every_callback(const char* message) {
     std::condition_variable condition;
     unsigned entered = 0, completed = 0;
     bool release = false, returned = false, caught = false;
-    std::jthread caller([&] {
+    std::thread caller([&] {
         try {
             team.read(
                 [&](std::size_t begin, std::span<std::byte> destination) {
@@ -274,6 +274,16 @@ void failed_read_drains_every_callback(const char* message) {
         returned = true;
         condition.notify_all();
     });
+
+    struct JoinGuard {
+        std::thread& thread;
+
+        ~JoinGuard() {
+            if (thread.joinable())
+                thread.join();
+        }
+    } join_caller{caller};
+
     bool all_entered = false, returned_early = false;
     {
         std::unique_lock lock(mutex);

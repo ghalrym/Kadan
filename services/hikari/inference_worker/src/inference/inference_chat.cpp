@@ -94,11 +94,16 @@ public:
         const auto root = request.configuration.checkpoint.string();
         capacity_ = request.configuration.context_limit;
         require(capacity_ > 0 && capacity_ <= 1048576, "chat_context_limit");
-        if (available[0] < 2ULL * 1024 * 1024 * 1024)
+#ifdef KADAN_UNIFIED_MEMORY
+        constexpr Bytes kMinChatHostBudget = 512ULL * 1024 * 1024;
+#else
+        constexpr Bytes kMinChatHostBudget = 2ULL * 1024 * 1024 * 1024;
+#endif
+        if (available[0] < kMinChatHostBudget)
             throw AdmissionWait("chat_host_headroom");
         const auto plan = media_plan(available);
         auto layout = text::plan(root.c_str(), capacity_, &cancel);
-        if (layout.host + text::kChatHostHeadroomBytes > available[0])
+        if (layout.host + text::kChatMinHostHeadroomBytes > available[0])
             throw AdmissionWait("text_host_headroom");
         Bytes available_gpu = 0;
         for (int device : plan.devices) {

@@ -9,9 +9,9 @@ namespace kadan::serving {
 namespace {
 constexpr Bytes gib = 1024ULL * 1024 * 1024;
 // Media engines admit a device only with this much headroom (media_plan).
-constexpr Bytes device_headroom = compute_context_bytes + 2 * gib;
+constexpr Bytes device_headroom = kMediaDeviceHeadroom;
 // ChatEngine keeps this much host memory free beside its plan.
-constexpr Bytes text_host_headroom = 4 * gib;
+constexpr Bytes text_host_headroom = text::kChatMinHostHeadroomBytes;
 
 std::string default_model(Workload workload, const ModelStore& store) {
     switch (workload) {
@@ -165,8 +165,15 @@ Json worker_requirement(
             vision_bytes += item.file_size();
     }
     const Bytes off_gpu = experts + cpu_only_tables;
+#ifdef KADAN_UNIFIED_MEMORY
+    // Unified-memory Metal hosts share one physical pool, and Qwen 4's mmproj
+    // falls back to host CPU when GPU memory is tight; host_min already counts
+    // vision_bytes so do not charge it twice in device_min.
+    const Bytes pinned = layout.packed > off_gpu ? layout.packed - off_gpu : 0;
+#else
     const Bytes pinned =
         (layout.packed > off_gpu ? layout.packed - off_gpu : 0) + vision_bytes;
+#endif
     const Bytes device_state = layout.device_state ? layout.device_state : layout.host;
     auto sat_add = [](Bytes a, Bytes b) {
         return a > std::numeric_limits<Bytes>::max() - b

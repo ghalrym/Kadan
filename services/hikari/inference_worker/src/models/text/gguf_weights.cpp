@@ -1465,15 +1465,13 @@ void imrope(
         float theta_e = float(pos_e);
         for (std::size_t i = 0; i < half; ++i) {
             const int sector = int(i) % sect_dims;
-            float theta = theta_t;
+            float theta = theta_e;
             if (sector % 3 == 1 && sector < 3 * sections[1])
                 theta = theta_h;
             else if (sector % 3 == 2 && sector < 3 * sections[2])
                 theta = theta_w;
             else if (sector % 3 == 0 && sector < 3 * sections[0])
                 theta = theta_t;
-            else
-                theta = theta_e;
             const float c = std::cos(theta), s = std::sin(theta);
             const float a = x[at + i], b = x[at + i + half];
             x[at + i] = a * c - b * s;

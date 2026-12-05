@@ -427,4 +427,6 @@ public:
 
 std::shared_ptr<DenseCompute>
     cuda_dense_compute(std::shared_ptr<Resources>, std::vector<int>, Workload);
+std::shared_ptr<DenseCompute>
+    metal_dense_compute(std::shared_ptr<Resources>, std::vector<int>, Workload);
 }  // namespace kadan
