@@ -25,7 +25,7 @@ When requests compete for memory, Hikari uses this priority order, highest first
 3. Transcription and transcription formatting.
 4. Image generation.
 
-A higher-priority request does not interrupt inference already running. For example, chat and image generation can overlap when both fit. If an image generation is already running and occupies the memory chat needs, chat waits rather than cancelling the image generation. Within queued language requests, interactive chat replies take priority over background computer work between turns, while ensuring waiting background work still makes progress.
+A higher-priority request does not interrupt inference already running for a different model type. For example, chat and image generation can overlap when both fit. If an image generation is already running and occupies the memory chat needs, chat waits rather than cancelling the image generation. Within language requests on the active language model, interactive chat replies take priority over background computer work—cooperatively pausing an in-progress background turn at a token boundary when needed and resuming it seamlessly once the interactive reply finishes, while still ensuring waiting background work makes progress.
 
 Hikari tries to keep room for chat while other work runs, but chat has no unconditional immediate-start guarantee. Sustained higher-priority demand can delay lower-priority work.
 

@@ -40,18 +40,19 @@ The message box shows the AI model you're using, with its thinking level, next t
 
 - **Left column:** Coding tools, with **Favorites** at the top. Tools that aren't ready are dimmed; clicking one explains what it needs and offers **Open Coding tools**.
 - **Middle list:** Searchable models reported by each coding tool on the chosen computer (search spans all tools). Star any model to add it to **Favorites** (remembered per browser). You can pick the first nine with **Ctrl+1**–**Ctrl+9**, or navigate with arrow keys and **Enter**.
-- **Thinking level column:** Lists the levels supported by that model, marking its default as **Default** (**Inkling** defaults to **High**). Models without thinking levels say so.
+- **Thinking level column:** Lists the levels supported by that model, marking its default as **Default** (**Kadan** defaults to **High**). Models without thinking levels say so.
 - **Bottom link:** **Manage coding tools** opens Coding tools in Settings.
 
 Your chosen AI model and thinking level save with the task and become the default for your next new task. You can't change them while a step is running. If you switch to a computer where the selected coding tool isn't installed or signed in, Kadan keeps it selected, states what's needed (such as "Codex on Work Laptop: Not installed."), offers **Open Coding tools**, and disables **Send** until you pick a ready tool or make that one available.
 
 ## Coding tools
 
-**Settings › Coding tools** manages **Inkling**, **Codex**, **Claude Code**, **Antigravity**, and **Grok**.
+**Settings › Coding tools** manages **Kadan**, **Codex**, **Claude Code**, **Antigravity**, and **Grok**.
 
 - **Ask me before making changes:** This switch at the top sets the default for new tasks, including tasks your chat agent starts. When enabled, coding tools ask before editing files or running commands. It is off by default.
 - **Clear status and next step:** Each coding tool shows one status and at most one action: **Ready**, **Sign in needed** (with **Sign in**), **Couldn't sign in** (with **Try again**), or **Not installed** (with a note to install it on this computer so Kadan can find it). Tools that aren't ready recheck automatically every few seconds and when you return to the window. When something fails, the tool's message appears under **Details**.
-- **Inkling:** Ready on every online computer once its AI model is downloaded on the computer running Kadan. Because Hikari runs the model there, other computers need no separate download or outside account. Until the download completes, Inkling shows **AI model needed** with **Open AI models**, linking to [Settings › AI models](../settings/ai-models.md). Whenever Kadan or its AI models are stopped or unreachable, Inkling shows **Not connected** and returns to **Ready** automatically once they are back.
+- **Kadan:** Ready on every online computer once its local AI model (**Inkling 2 Mini** or **Qwen 4 35B**) is downloaded on the computer running Kadan. Because Hikari runs the model there, other computers need no separate download or outside account. Until the download completes, Kadan shows **AI model needed** with **Open AI models**, linking to [Settings › AI models](../settings/ai-models.md). Whenever Kadan or its AI models are stopped or unreachable, it shows **Not connected** and returns to **Ready** automatically once they are back.
+- **Parallel helpers in Kadan tasks:** When a **Kadan** task has multiple parts, Kadan can split the work across focused helpers in ordered waves (with non-overlapping file scopes so parallel edits never collide), answer helper questions automatically or ask you when a decision is needed, and show each helper's live progress under a collapsible **Helpers** section. Background helpers yield to your live Kadan chat so chatting stays responsive while work runs.
 - **Other coding tools:** Must be installed on the computer doing the work. They can use a sign-in saved in Kadan or an existing sign-in already on that computer. **Sign in** opens the sign-in flow (**Open sign-in**) and shows any code to enter with a **Copy** button; key-based tools offer **Get a key** and a labelled field. **Sign out** asks for confirmation first, since tasks can't use that tool until you sign in again. Kadan keeps saved sign-in details private.
 
 ## Computers & folders
