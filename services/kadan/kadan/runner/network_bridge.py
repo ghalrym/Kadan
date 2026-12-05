@@ -350,10 +350,10 @@ class NetworkAgentBridge:
         )
         return created.id
 
-    async def sync_heartbeat_and_chat(self) -> None:
+    async def sync_heartbeat_and_chat(self) -> bool:
         mid = self.machine_id
         if mid is None:
-            return
+            return False
         (
             display_name,
             pet_id,
@@ -431,6 +431,7 @@ class NetworkAgentBridge:
         await self.sync_local_chat_to_server(
             since_seq=min(self._last_synced_seq, server_seq)
         )
+        return bool(llm_models)
 
     async def sync_local_chat_to_server(self, *, since_seq: int | None = None) -> int:
         mid = self.machine_id
@@ -800,14 +801,14 @@ class NetworkAgentBridge:
 
     async def _heartbeat_loop(self) -> None:
         while not self._stop.is_set():
+            has_ready_models = True
             try:
-                await self.sync_heartbeat_and_chat()
+                has_ready_models = await self.sync_heartbeat_and_chat()
             except Exception:
                 logger.warning("Network agent heartbeat failed", exc_info=True)
+            interval = 2.0 if (self.is_remote and not has_ready_models) else HEARTBEAT_INTERVAL_SECONDS
             try:
-                await asyncio.wait_for(
-                    self._stop.wait(), timeout=HEARTBEAT_INTERVAL_SECONDS
-                )
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
             except TimeoutError:
                 pass
 

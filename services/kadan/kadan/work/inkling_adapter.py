@@ -840,7 +840,10 @@ async def _fetch_network_model_pool(
             return None
     model_pool = getattr(services, "model_pool", None)
     broker = getattr(services, "network_agent_broker", None)
-    if model_pool is not None and model_pool.has_remote_members(broker=broker):
+    if model_pool is not None and (
+        model_pool.has_remote_members(broker=broker)
+        or model_pool.has_known_remote_models()
+    ):
         try:
             snap = await model_pool.snapshot(
                 services, broker=broker, force_host_refresh=True

@@ -1141,3 +1141,60 @@ def test_offline_list_machines_refreshes_local_kadan_harness(tmp_path: Path) -> 
         await services.client.aclose()
 
     asyncio.run(_run())
+
+
+def test_host_harness_keeps_offline_remote_model_greyed_out_after_disconnect() -> None:
+    async def _run() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/models":
+                return httpx.Response(
+                    200,
+                    json=_hikari_models_payload(
+                        selected="inkling-2-mini-iq4-nl",
+                        models=[_model_row("inkling-2-mini-iq4-nl")],
+                    ),
+                )
+            return httpx.Response(404)
+
+        services = _make_services(handler, machine_role="host")
+        remote_id = uuid4()
+        services.network_agent_broker.register_listener(remote_id)
+        services.model_pool.upsert_remote(
+            remote_id,
+            NetworkAgentUpsert(
+                computer_name="omarchy",
+                role="remote",
+                agent_enabled=True,
+                online=True,
+                llm_models=[
+                    FederatedModelEntry(
+                        id="qwen4-35b-q4-engram-q8",
+                        label="Qwen 4 35B",
+                        status="complete",
+                        inference_available=True,
+                        recommended_parallel_slots=1,
+                        max_concurrent_llm_slots=2,
+                    )
+                ],
+                selected_model_id="qwen4-35b-q4-engram-q8",
+                recommended_parallel_slots=1,
+                max_concurrent_llm_slots=2,
+            ),
+        )
+        # Disconnect the remote worker (e.g. while restarting).
+        services.model_pool.remove_remote(remote_id)
+        services.network_agent_broker.disconnect(remote_id, "offline")
+        assert not services.model_pool.has_remote_members(
+            broker=services.network_agent_broker
+        )
+        assert services.model_pool.has_known_remote_models()
+
+        avail = await KadanHarnessAdapter().check_availability(services)
+        assert avail.auth.status == "ready"
+        assert [(m.id, m.available, m.unavailable_reason) for m in avail.models] == [
+            ("inkling-2-mini-iq4-nl", True, None),
+            ("qwen4-35b-q4-engram-q8", False, "Offline"),
+        ]
+        await services.client.aclose()
+
+    asyncio.run(_run())

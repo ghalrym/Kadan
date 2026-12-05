@@ -349,6 +349,9 @@ class FederatedModelPool:
     def has_remote_members(self, *, broker: NetworkAgentBroker | None = None) -> bool:
         return bool(self._active_remote_members(broker=broker))
 
+    def has_known_remote_models(self) -> bool:
+        return bool(self._known_remote_models)
+
     def _active_remote_members(
         self,
         *,
