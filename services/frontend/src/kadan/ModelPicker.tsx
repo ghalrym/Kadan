@@ -5,6 +5,7 @@ import { Notice } from "./ui";
 import ProviderIcon from "./ProviderIcon";
 import { usePopover } from "./popover";
 import {
+  dedupeLocalHarnesses,
   describeHarnessUnavailableOnMachine,
   harnessMachineStatus,
   type WorkHarness,
@@ -96,7 +97,7 @@ interface Props {
 }
 
 export default function ModelPicker({
-  harnesses,
+  harnesses: rawHarnesses,
   harnessId,
   modelId,
   options,
@@ -107,6 +108,7 @@ export default function ModelPicker({
   open: openProp,
   onOpenChange,
 }: Props) {
+  const harnesses = useMemo(() => dedupeLocalHarnesses(rawHarnesses), [rawHarnesses]);
   const [openState, setOpenState] = useState(false);
   const [rail, setRail] = useState(harnessId);
   const [query, setQuery] = useState("");
@@ -129,7 +131,11 @@ export default function ModelPicker({
   const close = useCallback(() => setOpen(false), [setOpen]);
   const placement = usePopover(open, close, rootRef, 420);
 
-  const currentHarness = harnesses.find((h) => h.id === harnessId) ?? null;
+  const currentHarness =
+    harnesses.find((h) => h.id === harnessId) ??
+    ((harnessId === "inkling" || harnessId === "kadan")
+      ? harnesses.find((h) => h.id === "kadan" || h.id === "inkling") ?? null
+      : null);
   const currentModel =
     (currentHarness &&
       (harnessModels(currentHarness).find((m) => (m.id || null) === modelId) ??

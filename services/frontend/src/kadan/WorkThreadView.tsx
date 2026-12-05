@@ -412,6 +412,19 @@ function subagentStatusDisplay(
   }
 }
 
+function subagentModelLabel(modelId: string | null): string | null {
+  if (!modelId) return null;
+  if (modelId.startsWith("qwen4-")) {
+    if (modelId.includes("-q2-")) return "Qwen 4 35B (Compact)";
+    if (modelId.includes("-q8-")) return "Qwen 4 35B (Higher quality)";
+    return "Qwen 4 35B";
+  }
+  if (modelId.startsWith("inkling-")) {
+    return modelId.includes("q8-0") ? "Inkling 2 Mini (Q8)" : "Inkling 2 Mini";
+  }
+  return modelId;
+}
+
 function SubagentCards({ subagents, live }: { subagents: SubagentSnapshot[]; live: boolean }) {
   const activeCount = subagents.filter(
     (s) => s.status === "running" || s.status === "queued" || s.status === "waiting_for_parent",
@@ -440,6 +453,9 @@ function SubagentCards({ subagents, live }: { subagents: SubagentSnapshot[]; liv
               <summary>
                 <span className="work-subagent-name">{sub.id}</span>
                 <span className="work-subagent-role">{subagentRoleLabel(sub.role)}</span>
+                {sub.model && (
+                  <span className="work-subagent-wave">{subagentModelLabel(sub.model)}</span>
+                )}
                 {sub.wave > 0 && <span className="work-subagent-wave">Wave {sub.wave + 1}</span>}
                 <StatusPill tone={badge.tone}>{badge.label}</StatusPill>
                 <ChevronRight size={13} className="work-step-chevron" aria-hidden="true" />

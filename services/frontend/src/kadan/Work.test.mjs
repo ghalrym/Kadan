@@ -2188,6 +2188,7 @@ test("Kadan harness local status, subagent summaries, and nested helper extracti
           depth: 2,
           role: "researcher",
           wave: 0,
+          model: "inkling-2-mini-iq4-nl",
           status: "completed",
           summary: "Inspected schema.",
         },
@@ -2204,4 +2205,43 @@ test("Kadan harness local status, subagent summaries, and nested helper extracti
   assert.deepEqual(Array.from(turns[0].subagents[0].filesChanged), ["src/api/routes.py"]);
   assert.equal(turns[0].subagents[1].depth, 2);
   assert.equal(turns[0].subagents[1].parentId, "lead_a");
+  assert.equal(turns[0].subagents[1].model, "inkling-2-mini-iq4-nl");
+
+  const deduped = work.dedupeLocalHarnesses([
+    {
+      id: "inkling",
+      display_name: "Inkling",
+      description: "Kadan Server model.",
+      installed: true,
+      auth: { status: "ready", login_method: "local", message: "Ready." },
+      models: [{ id: "inkling-2-mini-iq4-nl", label: "Inkling 2 Mini" }],
+      default_model: "inkling-2-mini-iq4-nl",
+    },
+    {
+      id: "kadan",
+      display_name: "Kadan",
+      description: "Kadan Server model.",
+      installed: true,
+      auth: { status: "ready", login_method: "local", message: "Ready." },
+      models: [{ id: "qwen4-35b-q4-engram-q8", label: "Qwen 4 35B" }],
+      default_model: "qwen4-35b-q4-engram-q8",
+    },
+    {
+      id: "codex",
+      display_name: "Codex",
+      description: "Codex.",
+      installed: true,
+      auth: { status: "ready", login_method: "browser", message: "Ready." },
+      models: [{ id: "gpt-6.2-sol", label: "GPT-6.2 Sol" }],
+      default_model: "gpt-6.2-sol",
+    },
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].id, "kadan");
+  assert.equal(deduped[0].display_name, "Kadan");
+  assert.deepEqual(
+    Array.from(deduped[0].models.map((m) => m.id)),
+    ["qwen4-35b-q4-engram-q8", "inkling-2-mini-iq4-nl"],
+  );
+  assert.equal(deduped[1].id, "codex");
 });

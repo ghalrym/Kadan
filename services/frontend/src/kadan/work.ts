@@ -484,6 +484,7 @@ export interface SubagentSnapshot {
   role: string;
   wave: number;
   status: SubagentState;
+  model: string | null;
   ownedPaths: string[];
   dependsOn: string[];
   filesChanged: string[];
@@ -530,6 +531,7 @@ function extractTurnSubagents(items: WorkActivityItem[]): SubagentSnapshot[] {
         role: typeof raw.role === "string" && raw.role ? raw.role : "coder",
         wave: typeof raw.wave === "number" && raw.wave >= 0 ? raw.wave : 0,
         status: "queued",
+        model: typeof raw.model === "string" && raw.model ? raw.model : null,
         ownedPaths: [],
         dependsOn: [],
         filesChanged: [],
@@ -545,6 +547,7 @@ function extractTurnSubagents(items: WorkActivityItem[]): SubagentSnapshot[] {
     if (typeof raw.depth === "number" && raw.depth > 0) cur.depth = raw.depth;
     if (typeof raw.role === "string" && raw.role) cur.role = raw.role;
     if (typeof raw.wave === "number" && raw.wave >= 0) cur.wave = raw.wave;
+    if (typeof raw.model === "string" && raw.model) cur.model = raw.model;
     if (
       typeof raw.status === "string" &&
       ["queued", "running", "waiting_for_parent", "completed", "failed", "cancelled"].includes(raw.status)
@@ -996,6 +999,56 @@ export function parseWorkHash(hash: string): string | null {
   return match ? match[1] : null;
 }
 
+/** Collapse duplicate Kadan / legacy Inkling entries (e.g. mixed-version servers) into one Kadan harness. */
+export function dedupeLocalHarnesses(harnesses: WorkHarness[]): WorkHarness[] {
+  const localIndices: number[] = [];
+  for (let i = 0; i < harnesses.length; i++) {
+    if (harnesses[i].id === "kadan" || harnesses[i].id === "inkling") {
+      localIndices.push(i);
+    }
+  }
+  if (localIndices.length <= 1) return harnesses;
+
+  const locals = localIndices.map((idx) => harnesses[idx]);
+  const primary =
+    locals.find((h) => h.id === "kadan" && h.auth.status === "ready") ??
+    locals.find((h) => h.id === "kadan") ??
+    locals.find((h) => h.auth.status === "ready") ??
+    locals[0];
+
+  const mergedModels: WorkHarnessModel[] = [];
+  const seenModelIds = new Set<string>();
+  for (const h of [primary, ...locals.filter((x) => x !== primary)]) {
+    for (const m of h.models ?? []) {
+      if (!m?.id || seenModelIds.has(m.id)) continue;
+      seenModelIds.add(m.id);
+      mergedModels.push(m);
+    }
+  }
+
+  const readyAuth = locals.find((h) => h.auth.status === "ready")?.auth ?? primary.auth;
+  const merged: WorkHarness = {
+    ...primary,
+    id: "kadan",
+    display_name: "Kadan",
+    installed: locals.some((h) => h.installed),
+    auth: readyAuth,
+    models: mergedModels,
+    default_model: primary.default_model ?? mergedModels[0]?.id ?? null,
+  };
+
+  const firstIdx = localIndices[0];
+  const out: WorkHarness[] = [];
+  for (let i = 0; i < harnesses.length; i++) {
+    if (i === firstIdx) {
+      out.push(merged);
+    } else if (harnesses[i].id !== "kadan" && harnesses[i].id !== "inkling") {
+      out.push(harnesses[i]);
+    }
+  }
+  return out;
+}
+
 export const listWorkMachines = () => api<WorkMachine[]>("/work/machines");
 export const updateWorkMachine = (
   id: string,
@@ -1006,7 +1059,9 @@ export const deleteWorkMachine = (id: string) =>
 export const revokeWorkMachine = (id: string) =>
   api<{ revoked: number }>(`/work/machines/${encodeURIComponent(id)}/revoke`, {}, "POST");
 export const listWorkMachineHarnesses = (machineId: string) =>
-  api<WorkHarness[]>(`/work/machines/${encodeURIComponent(machineId)}/harnesses`);
+  api<WorkHarness[]>(`/work/machines/${encodeURIComponent(machineId)}/harnesses`).then(
+    dedupeLocalHarnesses,
+  );
 
 export const listWorkProjects = (machineId?: string) =>
   api<WorkProject[]>(
@@ -1037,7 +1092,7 @@ export const browseWorkFilesystem = (path?: string, machineId?: string) => {
 export const listWorkHarnesses = (machineId?: string) =>
   machineId
     ? listWorkMachineHarnesses(machineId)
-    : api<WorkHarness[]>("/work/harnesses");
+    : api<WorkHarness[]>("/work/harnesses").then(dedupeLocalHarnesses);
 export const startHarnessSignIn = (harnessId: string) =>
   api<WorkHarnessAuth>(`/work/harnesses/${encodeURIComponent(harnessId)}/sign-in`, {}, "POST");
 export const getHarnessSignIn = (harnessId: string) =>
