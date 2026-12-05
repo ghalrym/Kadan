@@ -442,3 +442,61 @@ class RamCachePressureTests(unittest.TestCase):
                 setattr(cache, attr, 1)
                 machine.workers["image"].requirement = requirement(6, 8)
                 self.assertIsNone(plan_load(machine, "image"))
+
+
+class UnifiedMemoryTests(unittest.TestCase):
+    def _unified(self, ram=24, gpu=18):
+        return MachineLedger.from_machine(
+            {
+                "ram_total": ram * GIB,
+                "ram_free": ram * GIB,
+                "unified_memory": True,
+                "devices": [{"vram_total": gpu * GIB, "vram_free": gpu * GIB}],
+            },
+            ["llm", "tts", "speech", "image"],
+        )
+
+    def test_host_and_gpu_share_physical_pool_without_double_counting(self):
+        machine = self._unified(ram=24, gpu=18)
+        # Asking for 10 GiB host + 16 GiB GPU = 26 GiB > 24 GiB total must fail.
+        machine.workers["llm"].requirement = requirement(10, 16)
+        self.assertIsNone(plan_load(machine, "llm"))
+
+        # Asking for 6 GiB host + 16 GiB GPU (pref 20 host, 18 gpu) fits within 24 GiB.
+        machine.workers["llm"].requirement = requirement(6, 16, 20, 18)
+        actions = plan_load(machine, "llm")
+        self.assertEqual(actions, [Action("load", "llm", [6 * GIB, 18 * GIB])])
+        machine.apply(actions[0])
+        self.assertEqual(machine.free(), [0, 0])
+
+    def test_offloads_idle_worker_to_reclaim_shared_pool(self):
+        machine = self._unified(ram=24, gpu=18)
+        load(machine, "image", [4, 12], need=requirement(4, 10, 8, 14))
+        self.assertEqual(machine.free(), [8 * GIB, 6 * GIB])
+        # LLM needs 4 host + 10 GPU = 14 GiB; shrinking image saves only 2 GiB,
+        # so image must be offloaded to free 16 GiB.
+        machine.workers["llm"].requirement = requirement(4, 10, 8, 16)
+        actions = plan_load(machine, "llm")
+        self.assertEqual(
+            actions,
+            [
+                Action("offload", "image"),
+                Action("load", "llm", [8 * GIB, 16 * GIB]),
+            ],
+        )
+
+    def test_loaded_unified_worker_does_not_retrigger_needs_grant(self):
+        from api.services.memory_scheduler import needs_grant
+
+        machine = self._unified(ram=24, gpu=18)
+        load(machine, "llm", [6, 16], pending=1, need=requirement(6, 16, 10, 18))
+        self.assertFalse(needs_grant(machine, machine.workers["llm"]))
+
+    def test_unified_growth_stays_within_shared_pool(self):
+        machine = self._unified(ram=24, gpu=18)
+        load(machine, "llm", [4, 10], need=requirement(4, 10, 10, 18))
+        actions = plan_growth(machine)
+        self.assertEqual(actions, [Action("load", "llm", [6 * GIB, 18 * GIB])])
+        machine.apply(actions[0])
+        self.assertEqual(sum(machine.workers["llm"].budget), 24 * GIB)
+        self.assertEqual(machine.free(), [0, 0])

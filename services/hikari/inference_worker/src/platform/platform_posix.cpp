@@ -1,6 +1,6 @@
 #include "kadan/platform.hpp"
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 
 #include <algorithm>
 #include <array>
@@ -187,4 +187,4 @@ std::filesystem::path default_model_dir() {
 
 }  // namespace kadan::platform
 
-#endif  // !_WIN32
+#endif  // !_WIN32 && !__APPLE__

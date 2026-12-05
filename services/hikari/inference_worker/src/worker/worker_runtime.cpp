@@ -17,6 +17,9 @@
 
 #include "kadan/platform.hpp"
 #include "kadan/websocket.hpp"
+#ifdef KADAN_WORKER_METAL
+#include "../metal/metal_device.hpp"
+#endif
 
 namespace kadan::serving {
 namespace {
@@ -35,6 +38,97 @@ BOOL WINAPI win32_ctrl_handler(DWORD) {
 
 class PhysicalMemory {
 public:
+#ifdef KADAN_WORKER_METAL
+    explicit PhysicalMemory(
+        bool uses_gpu, std::optional<int> selected_gpu = std::nullopt
+    )
+        : selected_gpu_(selected_gpu) {
+        const auto devices = kadan::metal::probe_devices();
+        if (devices.empty()) {
+            require(!uses_gpu, "metal_unavailable");
+            return;
+        }
+        require(devices.size() <= Resources::max_devices, "metal_device_count");
+        if (selected_gpu_) {
+            require(
+                *selected_gpu_ >= 0
+                    && static_cast<std::size_t>(*selected_gpu_) < devices.size(),
+                "invalid_gpu_index"
+            );
+            device_indices_.push_back(static_cast<unsigned>(*selected_gpu_));
+        } else {
+            for (unsigned i = 0; i < devices.size(); ++i)
+                device_indices_.push_back(i);
+        }
+    }
+
+    ~PhysicalMemory() = default;
+
+    Footprint probe(bool container_limit = true) const {
+        Footprint available(device_indices_.size() + 1);
+        const auto mem = platform::probe_memory(container_limit);
+        available[0] = mem.ram_free;
+        const auto devices = kadan::metal::probe_devices();
+        constexpr Bytes margin = 512ULL * 1024 * 1024;
+        for (std::size_t i = 0; i < device_indices_.size(); ++i) {
+            require(device_indices_[i] < devices.size(), "device_memory_probe");
+            const auto& dev = devices[device_indices_[i]];
+            Bytes free_bytes =
+                dev.total_bytes > dev.used_bytes ? dev.total_bytes - dev.used_bytes : 0;
+            if (dev.unified_memory)
+                free_bytes = std::min(free_bytes, mem.ram_free);
+            available[i + 1] = free_bytes > margin ? free_bytes - margin : 0;
+        }
+        return available;
+    }
+
+    std::size_t devices() const {
+        return device_indices_.size();
+    }
+
+    Json machine(const std::string& name, const std::filesystem::path& models) const {
+        const std::string boot = platform::machine_boot_id();
+        require(!boot.empty(), "computer_identity");
+        const auto label = name.empty() ? "computer-" + boot.substr(0, 8) : name;
+        const auto mem = platform::probe_memory(true);
+        const auto free = probe();
+        const auto probed = kadan::metal::probe_devices();
+        bool unified = false;
+        Json devices = Json::array();
+        for (std::size_t i = 0; i < device_indices_.size(); ++i) {
+            require(device_indices_[i] < probed.size(), "device_memory_probe");
+            const auto& dev = probed[device_indices_[i]];
+            if (dev.unified_memory)
+                unified = true;
+            devices.push_back(
+                {{"index", static_cast<unsigned>(i)},
+                 {"uuid", dev.uuid},
+                 {"name", dev.name},
+                 {"vram_total", dev.total_bytes},
+                 {"vram_used", dev.used_bytes},
+                 {"vram_free", free[i + 1]}}
+            );
+        }
+        const auto disk = platform::probe_disk(models);
+        return {
+            {"id", boot},
+            {"name", label},
+            {"ram_total", mem.ram_total},
+            {"ram_free", free[0]},
+            {"ram_limit", mem.ram_limit ? Json(*mem.ram_limit) : Json(nullptr)},
+            {"physical_ram_total", mem.physical_ram_total},
+            {"physical_ram_free", mem.physical_ram_free},
+            {"unified_memory", unified},
+            {"disk_total", disk.total},
+            {"disk_free", disk.available},
+            {"devices", devices}
+        };
+    }
+
+private:
+    std::optional<int> selected_gpu_;
+    std::vector<unsigned> device_indices_;
+#else
     // CPU-only programs run without an NVIDIA driver and report no GPUs.
     explicit PhysicalMemory(
         bool uses_gpu, std::optional<int> selected_gpu = std::nullopt
@@ -161,6 +255,7 @@ private:
     int (*memory_)(void*, Memory*) = nullptr;
     int (*uuid_)(void*, char*, unsigned) = nullptr;
     std::vector<unsigned> device_indices_;
+#endif
 };
 
 std::string environment(const char* name, std::string fallback = {}) {

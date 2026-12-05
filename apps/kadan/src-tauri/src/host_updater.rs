@@ -1092,14 +1092,19 @@ mod tests {
 
     #[test]
     fn matches_the_kadan_app_asset_not_old_server_ones() {
+        let arch = if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "amd64"
+        };
         let assets = vec![
             GithubAsset {
-                name: "Kadan_0.1.20261126_amd64.AppImage".to_string(),
+                name: format!("Kadan_0.1.20261126_{arch}.AppImage"),
                 browser_download_url: "https://example/desktop.AppImage".to_string(),
                 size: Some(100),
             },
             GithubAsset {
-                name: "Kadan Server_0.1.20261126_amd64.AppImage".to_string(),
+                name: format!("Kadan Server_0.1.20261126_{arch}.AppImage"),
                 browser_download_url: "https://example/server.AppImage".to_string(),
                 size: Some(200),
             },

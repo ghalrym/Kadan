@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -261,12 +262,23 @@ std::uint64_t Value::integer() const {
 double Value::number() const {
     require(kind == Kind::number, "metadata_expected_number");
     double out = 0;
+#ifdef __APPLE__
+    std::string copy(text.data(), text.size());
+    errno = 0;
+    char* end = nullptr;
+    out = std::strtod(copy.c_str(), &end);
+    require(
+        errno == 0 && end == copy.c_str() + copy.size() && std::isfinite(out),
+        "metadata_number"
+    );
+#else
     const auto [end, error] =
         std::from_chars(text.data(), text.data() + text.size(), out);
     require(
         error == std::errc{} && end == text.data() + text.size() && std::isfinite(out),
         "metadata_number"
     );
+#endif
     return out;
 }
 
@@ -339,12 +351,23 @@ Value read(
         offset += n;
     }
     struct stat after{};
+#ifdef __APPLE__
+    const auto& before_mtime = before.st_mtimespec;
+    const auto& after_mtime = after.st_mtimespec;
+    const auto& before_ctime = before.st_ctimespec;
+    const auto& after_ctime = after.st_ctimespec;
+#else
+    const auto& before_mtime = before.st_mtim;
+    const auto& after_mtime = after.st_mtim;
+    const auto& before_ctime = before.st_ctim;
+    const auto& after_ctime = after.st_ctim;
+#endif
     require(
         ::fstat(file.value, &after) == 0 && before.st_size == after.st_size
-            && before.st_mtim.tv_sec == after.st_mtim.tv_sec
-            && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec
-            && before.st_ctim.tv_sec == after.st_ctim.tv_sec
-            && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec,
+            && before_mtime.tv_sec == after_mtime.tv_sec
+            && before_mtime.tv_nsec == after_mtime.tv_nsec
+            && before_ctime.tv_sec == after_ctime.tv_sec
+            && before_ctime.tv_nsec == after_ctime.tv_nsec,
         "metadata_changed"
     );
     return Parser(text, budget.get()).parse();
