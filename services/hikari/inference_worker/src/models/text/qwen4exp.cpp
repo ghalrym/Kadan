@@ -69,7 +69,7 @@ constexpr std::size_t ple_conv_hist = (ple_conv_kernel - 1) * ple_ngram_size;  /
 constexpr float rms_eps = 1e-6f;
 constexpr unsigned default_eos_im_end = 248046;
 constexpr unsigned default_eos_endoftext = 248044;
-constexpr unsigned default_ple_image_token = 248056;
+[[maybe_unused]] constexpr unsigned default_ple_image_token = 248056;
 
 constexpr bool is_recurrent_layer(std::size_t il) {
     return il < n_main_layers && ((il + 1) % full_attn_interval != 0);

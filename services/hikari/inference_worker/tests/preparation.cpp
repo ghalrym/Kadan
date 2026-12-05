@@ -18,6 +18,7 @@
 
 #include "kadan/chat_prompt.hpp"
 #include "kadan/prompt_ngram_drafter.hpp"
+#include "kadan/worker_compute.hpp"
 
 using namespace kadan::serving;
 
@@ -42,6 +43,24 @@ struct MetadataReads {
 };
 }  // namespace
 
+#ifdef __APPLE__
+#include <dlfcn.h>
+
+extern "C" ssize_t pread(int fd, void* output, size_t count, off_t offset) {
+    static auto real_pread = reinterpret_cast<ssize_t (*)(int, void*, size_t, off_t)>(
+        dlsym(RTLD_NEXT, "pread")
+    );
+    if (metadata_reads && metadata_reads->present) {
+        const auto saved_errno = errno;
+        struct stat file{};
+        if (::fstat(fd, &file) == 0 && file.st_dev == metadata_reads->source.st_dev
+            && file.st_ino == metadata_reads->source.st_ino)
+            ++metadata_reads->calls;
+        errno = saved_errno;
+    }
+    return real_pread(fd, output, count, offset);
+}
+#else
 extern "C" ssize_t original_pread(int, void*, size_t, off_t) asm("__real_pread");
 extern "C" ssize_t observed_pread(int, void*, size_t, off_t) asm("__wrap_pread");
 
@@ -56,6 +75,7 @@ extern "C" ssize_t observed_pread(int fd, void* output, size_t count, off_t offs
     }
     return original_pread(fd, output, count, offset);
 }
+#endif
 
 namespace {
 const std::atomic_bool running{false};
@@ -152,7 +172,7 @@ void runtime_weight_requirement_units() {
     asr["kind"] = "transcription";
     asr["estimated_bytes"] = kadan::Bytes(0);
     constexpr kadan::Bytes gib = 1024ULL * 1024 * 1024;
-    constexpr kadan::Bytes floor = 384ULL * 1024 * 1024 + 2 * gib;
+    constexpr kadan::Bytes floor = kadan::kMediaDeviceHeadroom;
     constexpr kadan::Bytes runtime_bytes = 4703051961ULL;
     unsigned transfers = 0;
     auto fetch = [&](
@@ -1535,6 +1555,16 @@ void gguf_validation_changed_metadata_unit() {
     struct stat after{};
     assert(::stat(fixture.metadata.c_str(), &after) == 0);
     assert(after.st_size == before.st_size);
+#ifdef __APPLE__
+    assert(
+        after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec
+        && after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec
+    );
+    assert(
+        after.st_ctimespec.tv_sec != before.st_ctimespec.tv_sec
+        || after.st_ctimespec.tv_nsec != before.st_ctimespec.tv_nsec
+    );
+#else
     assert(
         after.st_mtim.tv_sec == before.st_mtim.tv_sec
         && after.st_mtim.tv_nsec == before.st_mtim.tv_nsec
@@ -1543,6 +1573,7 @@ void gguf_validation_changed_metadata_unit() {
         after.st_ctim.tv_sec != before.st_ctim.tv_sec
         || after.st_ctim.tv_nsec != before.st_ctim.tv_nsec
     );
+#endif
     rejects([&] { fixture.acquire_reads(); });
     // A failed validation must not prevent a corrected checkpoint from loading.
     bytes(fixture.metadata, fixture.valid_metadata);

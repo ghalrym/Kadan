@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
+#include <unistd.h>
 
 #include "kadan/inference_engines.hpp"
 #include "kadan/preparation.hpp"

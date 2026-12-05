@@ -361,12 +361,10 @@ private:
     std::unique_ptr<checkpoint::GgufCheckpoint> gguf_;
     std::unique_ptr<checkpoint::GgufCheckpoint> variant_gguf_;
     std::map<std::string, Matrix, std::less<>> matrices_;
-    std::uint32_t next_matrix_id_ = 0;
     std::map<std::string, std::size_t, std::less<>> vectors_;
     std::set<std::string, std::less<>> bound_;
     std::vector<std::string> skipped_;
     std::uint64_t packed_ = 0, execution_ = 0;
-    std::atomic_bool idle_cancel_{false};
     const std::atomic_bool* cancel_ = &idle_cancel_;
 
     struct ResidentTable {
@@ -382,7 +380,6 @@ private:
     // Projections run on one model thread; device reader callbacks only read
     // host slices, which change between projections.
     Bytes ram_budget_ = 0;
-    mutable bool budgeted_ = false;
     mutable Placement placement_;
     mutable std::map<SliceKey, std::vector<std::byte>> ram_;
 
@@ -399,24 +396,27 @@ private:
 
     mutable std::mutex hybrid_cache_mutex_;
     mutable Bytes hybrid_cache_used_ = 0;
-    mutable std::atomic<bool> hybrid_cache_evicting_{false};
     mutable DenseCompute* hybrid_pin_compute_ = nullptr;
     mutable Bytes hybrid_pin_budget_ = 0;
     mutable std::atomic<Bytes> hybrid_pinned_used_{0};
-    mutable std::atomic<bool> hybrid_pin_exhausted_{false};
     mutable std::list<std::uint64_t> hybrid_cache_lru_;
     mutable std::unordered_map<std::uint64_t, HybridCacheEntry> hybrid_cache_;
     // Identities derive from each file's opening stat; every projection batch
     // still checks the files before and after it runs.
     mutable std::map<SliceKey, WeightIdentity> identities_;
     mutable Timing timing_;
-    bool projection_timing_ = false;
     // Thread stacks are covered by the engine's fixed host allowance.
     mutable std::unique_ptr<Workers> workers_;
     // Measured bytes times input rows per second of host-executed experts, and
     // bytes per second of slices the device streams over PCIe; they split
     // misses so both sides finish together.
     mutable double host_rate_ = 3e9, stream_rate_ = 10e9;
+    std::uint32_t next_matrix_id_ = 0;
+    std::atomic_bool idle_cancel_{false};
+    mutable bool budgeted_ = false;
+    mutable std::atomic<bool> hybrid_cache_evicting_{false};
+    mutable std::atomic<bool> hybrid_pin_exhausted_{false};
+    bool projection_timing_ = false;
 
     void place(DenseCompute&, const SliceKey&, Bytes bytes, Placement::Decision&) const;
 

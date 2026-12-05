@@ -28,7 +28,7 @@ struct CompiledWorkload {
 
 std::vector<CompiledWorkload> compiled_workloads() {
     std::vector<CompiledWorkload> out;
-#ifdef KADAN_WORKER_CUDA
+#if defined(KADAN_WORKER_CUDA) || defined(KADAN_WORKER_METAL)
     out.push_back({"llm", "Language, Vision & Decisions (Inkling 2 Mini)", true});
     out.push_back({"speech", "Speech to Text (Qwen3-ASR 1.7B)", true});
 #ifdef KADAN_HAS_TTS_ENGINE
@@ -61,7 +61,7 @@ void print_help() {
 }
 
 std::optional<WorkerProgram> build_program(std::string_view workload) {
-#ifdef KADAN_WORKER_CUDA
+#if defined(KADAN_WORKER_CUDA) || defined(KADAN_WORKER_METAL)
     if (workload == "llm") {
         return WorkerProgram{
             kadan::Workload::llm, true, [](WorkerEnvironment& env) {
@@ -166,6 +166,11 @@ int main(int argc, char** argv) {
                 {"cuda", true},
 #else
                 {"cuda", false},
+#endif
+#ifdef KADAN_WORKER_METAL
+                {"metal", true},
+#else
+                {"metal", false},
 #endif
                 {"workloads", std::move(list)}
             };

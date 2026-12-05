@@ -30,6 +30,7 @@ pub fn detect_lan_ip() -> Option<String> {
     Some(ip.to_string())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn detect_nvidia_gpus() -> Vec<GpuInfo> {
     let Ok(output) = Command::new("nvidia-smi")
         .args([
@@ -60,6 +61,98 @@ fn detect_nvidia_gpus() -> Vec<GpuInfo> {
         .collect()
 }
 
+fn parse_macos_vram_mb(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_whitespace();
+    let value: u64 = parts.next()?.parse().ok()?;
+    match parts.next().map(|u| u.to_ascii_uppercase()).as_deref() {
+        Some("GB") => Some(value.saturating_mul(1024)),
+        Some("MB") | None => Some(value),
+        _ => None,
+    }
+}
+
+fn parse_macos_displays_json(
+    json: &str,
+    total_ram_mb: u64,
+    available_ram_mb: u64,
+) -> Vec<GpuInfo> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(entries) = root.get("SPDisplaysDataType").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    // Metal's recommendedMaxWorkingSetSize on Apple Silicon is typically ~67-75%
+    // of unified physical memory; estimate 75% when no discrete VRAM is reported.
+    let unified_total_mb = (total_ram_mb.saturating_mul(3)) / 4;
+    let unified_free_mb = available_ram_mb.min(unified_total_mb);
+
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let has_metal = entry
+                .get("spdisplays_mtlgpufamilysupport")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let is_gpu = entry
+                .get("sppci_device_type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s == "spdisplays_gpu");
+            if !has_metal && !is_gpu {
+                return None;
+            }
+            let name = entry
+                .get("sppci_model")
+                .or_else(|| entry.get("_name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let discrete_vram = entry
+                .get("spdisplays_vram")
+                .or_else(|| entry.get("spdisplays_vram_shared"))
+                .and_then(|v| v.as_str())
+                .and_then(parse_macos_vram_mb);
+            let (total_vram_mb, free_vram_mb) = match discrete_vram {
+                Some(vram) if vram > 0 => (vram, vram),
+                _ => (unified_total_mb, unified_free_mb),
+            };
+            Some(GpuInfo {
+                name,
+                total_vram_mb,
+                free_vram_mb,
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_gpus(total_ram_mb: u64, available_ram_mb: u64) -> Vec<GpuInfo> {
+    let Ok(output) = Command::new("system_profiler")
+        .args(["SPDisplaysDataType", "-json"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_macos_displays_json(&stdout, total_ram_mb, available_ram_mb)
+}
+
+fn detect_gpus(total_ram_mb: u64, available_ram_mb: u64) -> Vec<GpuInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_gpus(total_ram_mb, available_ram_mb)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (total_ram_mb, available_ram_mb);
+        detect_nvidia_gpus()
+    }
+}
+
 pub fn collect_hardware() -> HardwareSummary {
     let mut sys = System::new_all();
     sys.refresh_memory();
@@ -73,7 +166,7 @@ pub fn collect_hardware() -> HardwareSummary {
         cpu_cores,
         total_ram_mb,
         available_ram_mb,
-        gpus: detect_nvidia_gpus(),
+        gpus: detect_gpus(total_ram_mb, available_ram_mb),
     }
 }
 
@@ -86,5 +179,46 @@ mod tests {
         let hw = collect_hardware();
         assert!(hw.cpu_cores > 0);
         assert!(hw.total_ram_mb > 0);
+        #[cfg(target_os = "macos")]
+        assert!(!hw.gpus.is_empty());
+    }
+
+    #[test]
+    fn parses_apple_silicon_metal_gpu() {
+        let sample = r#"{
+            "SPDisplaysDataType": [
+                {
+                    "_name": "Apple M4",
+                    "spdisplays_mtlgpufamilysupport": "spdisplays_metal3",
+                    "spdisplays_vendor": "sppci_vendor_Apple",
+                    "sppci_bus": "spdisplays_builtin",
+                    "sppci_device_type": "spdisplays_gpu",
+                    "sppci_model": "Apple M4"
+                }
+            ]
+        }"#;
+        let gpus = parse_macos_displays_json(sample, 16384, 10000);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Apple M4");
+        assert_eq!(gpus[0].total_vram_mb, 12288);
+        assert_eq!(gpus[0].free_vram_mb, 10000);
+    }
+
+    #[test]
+    fn parses_discrete_macos_gpu_vram() {
+        let sample = r#"{
+            "SPDisplaysDataType": [
+                {
+                    "spdisplays_mtlgpufamilysupport": "spdisplays_metal3",
+                    "sppci_model": "AMD Radeon Pro 5500M",
+                    "spdisplays_vram": "8 GB"
+                }
+            ]
+        }"#;
+        let gpus = parse_macos_displays_json(sample, 16384, 9000);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "AMD Radeon Pro 5500M");
+        assert_eq!(gpus[0].total_vram_mb, 8192);
+        assert_eq!(gpus[0].free_vram_mb, 8192);
     }
 }

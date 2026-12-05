@@ -506,6 +506,15 @@ struct Shard::Impl {
                 && s.ctime_hi == identity.ctime_hi,
             "checkpoint_changed"
         );
+#elif defined(__APPLE__)
+        require(
+            s.st_size == identity.st_size
+                && s.st_mtimespec.tv_sec == identity.st_mtimespec.tv_sec
+                && s.st_mtimespec.tv_nsec == identity.st_mtimespec.tv_nsec
+                && s.st_ctimespec.tv_sec == identity.st_ctimespec.tv_sec
+                && s.st_ctimespec.tv_nsec == identity.st_ctimespec.tv_nsec,
+            "checkpoint_changed"
+        );
 #else
         require(
             s.st_size == identity.st_size && s.st_mtim.tv_sec == identity.st_mtim.tv_sec
@@ -654,6 +663,11 @@ WeightIdentity Shard::tensor_identity(std::string_view name) const {
         .modified_nanoseconds = s.mtime_lo,
         .changed_seconds = s.ctime_hi,
         .changed_nanoseconds = s.ctime_lo,
+#elif defined(__APPLE__)
+        .modified_seconds = std::uint64_t(s.st_mtimespec.tv_sec),
+        .modified_nanoseconds = std::uint64_t(s.st_mtimespec.tv_nsec),
+        .changed_seconds = std::uint64_t(s.st_ctimespec.tv_sec),
+        .changed_nanoseconds = std::uint64_t(s.st_ctimespec.tv_nsec),
 #else
         .modified_seconds = std::uint64_t(s.st_mtim.tv_sec),
         .modified_nanoseconds = std::uint64_t(s.st_mtim.tv_nsec),

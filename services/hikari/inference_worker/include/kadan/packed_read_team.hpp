@@ -57,7 +57,11 @@ public:
         const std::size_t guard = info.dwPageSize;
 #else
         pthread_attr_t attributes;
+#ifdef __APPLE__
+        checked(pthread_attr_init(&attributes));
+#else
         checked(pthread_getattr_default_np(&attributes));
+#endif
         std::size_t stack = 0, guard = 0;
         const auto stack_error = pthread_attr_getstacksize(&attributes, &stack);
         const auto guard_error = pthread_attr_getguardsize(&attributes, &guard);

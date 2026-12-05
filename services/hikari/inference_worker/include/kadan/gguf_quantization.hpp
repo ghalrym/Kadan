@@ -99,7 +99,6 @@ KADAN_GGUF_HD constexpr std::size_t block_bytes(Encoding encoding) {
     case Encoding::iq3_s:
         return 110;
     case Encoding::bf16:
-        return 2;
     case Encoding::f16:
         return 2;
     }

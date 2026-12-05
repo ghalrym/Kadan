@@ -24,6 +24,11 @@ int main() {
         std::string(nvml_library_name()) == "nvml.dll",
         "unexpected Windows NVML library name"
     );
+#elif defined(__APPLE__)
+    check(boot_id.starts_with("mac-"), "machine_boot_id missing mac- prefix");
+    check(
+        std::string(nvml_library_name()).empty(), "unexpected macOS NVML library name"
+    );
 #else
     check(
         std::string(nvml_library_name()) == "libnvidia-ml.so.1",

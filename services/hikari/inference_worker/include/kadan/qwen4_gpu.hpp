@@ -414,13 +414,12 @@ inline Qwen4HybridPlan plan_qwen4_hybrid_experts(
             }
         }
     }
+    static_assert(Qwen4HybridPlan::kMaxHotCacheExpertsPerLayer <= G::n_experts);
     for (std::size_t rev = G::n_main_layers; rev > 0; --rev) {
         const std::size_t il = G::kLayerEntropyOrder[rev - 1];
         const std::size_t cur = plan.layer_resident_experts[il];
-        if (cur == G::n_experts
-            || cur >= Qwen4HybridPlan::kMaxHotCacheExpertsPerLayer) {
+        if (cur >= Qwen4HybridPlan::kMaxHotCacheExpertsPerLayer)
             continue;
-        }
         const std::size_t exp_bytes = layer_expert_triple_bytes[il];
         if (exp_bytes == 0)
             continue;

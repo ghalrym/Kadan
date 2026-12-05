@@ -313,7 +313,7 @@ std::optional<fs::path> configured_llm_path_override() {
     const char* raw = std::getenv("HIKARI_LLM_PATH");
     if (!raw || !*raw)
         return std::nullopt;
-    const fs::path path(raw);
+    fs::path path(raw);
     preparation_check(
         !fs::is_symlink(path) && fs::is_directory(path),
         "HIKARI_LLM_PATH must point to an existing checkpoint directory.",
@@ -695,7 +695,7 @@ std::optional<fs::path> ModelStore::find_shared_file(
                 if (existing.algorithm != "sha256" || existing.size != item.size
                     || existing.digest != item.digest)
                     continue;
-                const auto candidate = dir / existing.name;
+                auto candidate = dir / existing.name;
                 std::error_code ec;
                 if (!has_no_symlink_ancestors(candidate, root_))
                     continue;
@@ -727,9 +727,8 @@ std::uint64_t ModelStore::remaining_download_bytes(const CatalogEntry& model) co
             && !ec) {
             const auto sz = fs::file_size(staged, ec);
             if (!ec && sz <= file.size) {
-                if (sz == file.size) {
-                    need_bytes = 0;
-                } else if (find_shared_file(file, destination).has_value()) {
+                if (sz == file.size
+                    || find_shared_file(file, destination).has_value()) {
                     need_bytes = 0;
                 } else {
                     need_bytes = file.size - sz;
@@ -1107,7 +1106,7 @@ std::string ModelStore::selected_llm_id() const {
         });
         return value;
     };
-    const auto explicit_model = lowercase_env("HIKARI_LLM_MODEL");
+    auto explicit_model = lowercase_env("HIKARI_LLM_MODEL");
     if (!explicit_model.empty()) {
         preparation_check(
             is_supported_llm_variant(explicit_model),
