@@ -209,6 +209,7 @@ class DesktopWorkPresence:
             await asyncio.wait_for(self.first_snapshot.wait(), timeout=2)
         except TimeoutError:
             pass
+        was_registered = False
         while not self.auth_revoked:
             try:
                 if not self.registered.is_set():
@@ -226,6 +227,9 @@ class DesktopWorkPresence:
                     if self.auth_revoked:
                         return
                     self.registered.set()
+                    if was_registered:
+                        self.refresh.set()
+                    was_registered = True
                     self.sync_now.set()
                     if self.start_runner:
                         self.runner.start()

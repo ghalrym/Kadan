@@ -499,7 +499,7 @@ async def link_post_group_chat_reply(
 @pool_router.get("/models", response_model=NetworkModelPoolSnapshot)
 async def list_network_models(request: Request) -> NetworkModelPoolSnapshot:
     """Return the unified pool of ready LLM models across the server and connected computers."""
-    await require_work_access(request)
+    await require_work_access(request, allow_any_device=True)
     services = request.app.state.services
     return await services.model_pool.snapshot(
         services, broker=services.network_agent_broker
@@ -509,7 +509,7 @@ async def list_network_models(request: Request) -> NetworkModelPoolSnapshot:
 @pool_router.post("/inference/chat/completions")
 async def route_network_chat_completion(request: Request) -> Response:
     """Route a chat completion across subscribed workers: split by worker first, then subagent."""
-    await require_work_access(request)
+    await require_work_access(request, allow_any_device=True)
     services = request.app.state.services
     raw_body = await request.body()
     try:

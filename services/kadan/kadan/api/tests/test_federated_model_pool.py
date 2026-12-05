@@ -818,3 +818,100 @@ def test_run_subagents_supports_per_subagent_model_selection_across_pool(
         await services.client.aclose()
 
     asyncio.run(_run())
+
+
+def test_work_device_bearer_token_can_read_network_models_and_route_inference() -> None:
+    """Remote computer `work_device` bearer token must not get 403 on pool/router routes."""
+
+    async def _run() -> None:
+        from kadan.api.owner_auth import hash_owner_session_token
+
+        device_token = "kdn_own_test_remote_device_token_123456"
+        device_hash = hash_owner_session_token(device_token)
+        remote_machine_id = uuid4()
+
+        server_app = create_app(
+            Settings(
+                tsuchi_url="http://tsuchi",
+                hikari_url="http://host-hikari",
+                machine_id=str(uuid4()),
+                machine_role="host",
+            )
+        )
+
+        def backend_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "tsuchi":
+                if request.url.path == "/api/owner-auth/status":
+                    return httpx.Response(
+                        200,
+                        json={"configured": True, "password_updated_at": None},
+                    )
+                if request.url.path == "/api/owner-auth/sessions/resolve":
+                    body = json.loads(request.content)
+                    if body.get("token_hash") == device_hash:
+                        return httpx.Response(
+                            200,
+                            json={
+                                "id": str(uuid4()),
+                                "kind": "work_device",
+                                "machine_id": str(remote_machine_id),
+                                "label": "omarchy",
+                                "revoked_at": None,
+                            },
+                        )
+                    return httpx.Response(404)
+            if request.url.host == "host-hikari":
+                if request.url.path == "/v1/models":
+                    return httpx.Response(
+                        200,
+                        json=_hikari_models_payload(
+                            selected="inkling-2-mini-iq4-nl",
+                            models=[_model_row("inkling-2-mini-iq4-nl")],
+                        ),
+                    )
+                if request.url.path == "/v1/chat/completions":
+                    return httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream"},
+                        content=_sse_reply("Served with device token!"),
+                    )
+            return httpx.Response(404)
+
+        async with server_app.router.lifespan_context(server_app):
+            await server_app.state.services.client.aclose()
+            server_app.state.services.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(backend_handler)
+            )
+            # Non-loopback client IP forces real owner/device-token authentication.
+            asgi_transport = httpx.ASGITransport(
+                app=server_app, client=("192.168.0.14", 54321)
+            )
+            async with httpx.AsyncClient(
+                transport=asgi_transport, base_url="http://192.168.0.19:8000"
+            ) as remote_client:
+                # Unauthenticated remote caller is rejected with 401.
+                unauth = await remote_client.get("/api/network/models")
+                assert unauth.status_code == 401
+
+                # Authenticated work_device bearer token succeeds (200, NOT 403!).
+                headers = {"Authorization": f"Bearer {device_token}"}
+                models_resp = await remote_client.get(
+                    "/api/network/models", headers=headers
+                )
+                assert models_resp.status_code == 200
+                snap = NetworkModelPoolSnapshot.model_validate(models_resp.json())
+                assert [m.id for m in snap.models] == ["inkling-2-mini-iq4-nl"]
+
+                infer_resp = await remote_client.post(
+                    "/api/network/inference/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": "inkling-2-mini-iq4-nl",
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "stream": True,
+                    },
+                )
+                assert infer_resp.status_code == 200
+                assert "Served with device token!" in infer_resp.text
+
+    asyncio.run(_run())
