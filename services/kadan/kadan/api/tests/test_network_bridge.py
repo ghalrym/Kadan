@@ -284,7 +284,10 @@ async def test_network_bridge_uploads_custom_pet_atlas_sprite(tmp_path):
         ) as http:
             agent = (await http.get(f"/kadan/api/network/agents/{host_id}")).json()
             assert agent["has_cached_pet"] is True
-            assert agent["pet_url"] == f"/kadan/api/network/agents/{host_id}/pet/sprite.png"
+            assert (
+                agent["pet_url"]
+                == f"/kadan/api/network/agents/{host_id}/pet/sprite.png"
+            )
 
             pet_record = (
                 await http.get(f"/kadan/api/network/agents/{host_id}/pet")

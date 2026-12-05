@@ -1976,11 +1976,15 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
     def mark_network_agent_offline(machine_id: UUID):
         return repository.mark_network_agent_offline(machine_id)
 
-    @router.put("/network-agents/{machine_id}/pet", response_model=NetworkAgentPetRecord)
+    @router.put(
+        "/network-agents/{machine_id}/pet", response_model=NetworkAgentPetRecord
+    )
     def put_network_agent_pet(machine_id: UUID, value: NetworkAgentPetUpload):
         return repository.put_network_agent_pet(machine_id, value)
 
-    @router.get("/network-agents/{machine_id}/pet", response_model=NetworkAgentPetRecord)
+    @router.get(
+        "/network-agents/{machine_id}/pet", response_model=NetworkAgentPetRecord
+    )
     def get_network_agent_pet(machine_id: UUID):
         record, _ = repository.get_network_agent_pet(machine_id)
         return record
@@ -2009,9 +2013,7 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         "/network-agents/{machine_id}/chat/sync",
         response_model=NetworkAgentChatSyncResult,
     )
-    def sync_network_agent_chat(
-        machine_id: UUID, value: NetworkAgentChatSyncRequest
-    ):
+    def sync_network_agent_chat(machine_id: UUID, value: NetworkAgentChatSyncRequest):
         return repository.sync_network_agent_chat_messages(machine_id, value)
 
     @router.post(
@@ -2032,9 +2034,7 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         machine_id: UUID,
         status: NetworkAgentQueuedStatus | None = "queued",
     ):
-        return repository.list_network_agent_queued_messages(
-            machine_id, status=status
-        )
+        return repository.list_network_agent_queued_messages(machine_id, status=status)
 
     @router.post(
         "/network-agents/{machine_id}/queue/{queued_id}/ack",
@@ -2045,8 +2045,6 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         queued_id: UUID,
         value: NetworkAgentQueuedMessageAck,
     ):
-        return repository.ack_network_agent_queued_message(
-            machine_id, queued_id, value
-        )
+        return repository.ack_network_agent_queued_message(machine_id, queued_id, value)
 
     return router
