@@ -100,7 +100,11 @@ int poll_socket(int s, short events, int timeout_ms, short* revents_out = nullpt
     return rc;
 }
 
+#ifdef __APPLE__
+constexpr int kSendFlags = 0;
+#else
 constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
 #endif
 void need(bool value, const char* message) {
     if (!value)
@@ -364,6 +368,18 @@ Client::Client(const Url& url, const std::string& token, std::size_t maximum)
         if (s == INVALID_SOCKET)
             continue;
         socket_ = static_cast<int>(s);
+#elif defined(__APPLE__)
+        socket_ =
+            ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (socket_ < 0)
+            continue;
+        if (fcntl(socket_, F_SETFD, FD_CLOEXEC) != 0) {
+            close_socket(socket_);
+            socket_ = -1;
+            continue;
+        }
+        const int no_sigpipe = 1;
+        setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
 #else
         socket_ = ::socket(
             address->ai_family,

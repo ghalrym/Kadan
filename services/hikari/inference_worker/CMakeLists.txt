@@ -10,8 +10,21 @@ if(KADAN_TRACE_WEIGHT_CACHE)
   add_compile_definitions(KADAN_TRACE_WEIGHT_CACHE)
 endif()
 option(KADAN_ENABLE_CUDA "Build native CUDA inference engines (LLM, Speech, TTS, Image)" OFF)
+option(KADAN_ENABLE_METAL "Build native Apple Metal inference engines (LLM, Speech, TTS, Image)" OFF)
 option(KADAN_ALLOW_MULTI_ARCH "Allow multi-architecture CUDA builds for release packaging" ON)
-option(KADAN_ENABLE_IMAGE_GENERATION "Build native CUDA image generation (enabled automatically with CUDA)" ON)
+option(KADAN_ENABLE_IMAGE_GENERATION "Build native GPU image generation (enabled automatically with CUDA or Metal)" ON)
+if(KADAN_ENABLE_CUDA AND KADAN_ENABLE_METAL)
+  message(FATAL_ERROR "KADAN_ENABLE_CUDA and KADAN_ENABLE_METAL cannot both be enabled.")
+endif()
+if(KADAN_ENABLE_METAL)
+  if(NOT APPLE)
+    message(FATAL_ERROR "KADAN_ENABLE_METAL is only supported on macOS.")
+  endif()
+  enable_language(OBJCXX)
+  find_library(KADAN_METAL_FRAMEWORK Metal REQUIRED)
+  find_library(KADAN_MPS_FRAMEWORK MetalPerformanceShaders REQUIRED)
+  find_library(KADAN_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+endif()
 if(KADAN_ENABLE_CUDA)
   set(_KADAN_DEFAULT_CUDA_ARCHS OFF)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -37,9 +50,23 @@ else()
   set(KADAN_STRICT_CXX_FLAGS)
 endif()
 
+if(APPLE)
+  foreach(_brew_prefix "/opt/homebrew" "/usr/local")
+    if(EXISTS "${_brew_prefix}")
+      list(APPEND CMAKE_PREFIX_PATH
+        "${_brew_prefix}"
+        "${_brew_prefix}/opt/openssl@3"
+        "${_brew_prefix}/opt/libarchive"
+        "${_brew_prefix}/opt/icu4c")
+    endif()
+  endforeach()
+endif()
 if(WIN32)
   add_library(kadan_platform src/platform/platform_win32.cpp)
   target_link_libraries(kadan_platform PUBLIC kadan_resources PRIVATE psapi ws2_32)
+elseif(APPLE)
+  add_library(kadan_platform src/platform/platform_macos.cpp)
+  target_link_libraries(kadan_platform PUBLIC kadan_resources PRIVATE ${CMAKE_DL_LIBS})
 else()
   add_library(kadan_platform src/platform/platform_posix.cpp)
   target_link_libraries(kadan_platform PUBLIC kadan_resources PRIVATE ${CMAKE_DL_LIBS})
@@ -91,6 +118,15 @@ add_library(kadan_worker_runtime src/worker/worker_runtime.cpp)
 target_link_libraries(kadan_worker_runtime PUBLIC kadan_worker_host kadan_preparation kadan_platform
   PRIVATE kadan_transport ${CMAKE_DL_LIBS})
 target_compile_options(kadan_worker_runtime PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+if(KADAN_ENABLE_METAL)
+  add_library(kadan_metal_device src/metal/metal_device.mm)
+  target_include_directories(kadan_metal_device PUBLIC include PRIVATE src/metal)
+  target_compile_features(kadan_metal_device PUBLIC cxx_std_20)
+  target_compile_options(kadan_metal_device PRIVATE -fobjc-arc ${KADAN_STRICT_CXX_FLAGS})
+  target_link_libraries(kadan_metal_device PUBLIC ${KADAN_METAL_FRAMEWORK} ${KADAN_FOUNDATION_FRAMEWORK})
+  target_compile_definitions(kadan_worker_runtime PRIVATE KADAN_WORKER_METAL=1)
+  target_link_libraries(kadan_worker_runtime PRIVATE kadan_metal_device)
+endif()
 
 add_library(kadan_media_residency src/media/media_residency.cpp)
 target_link_libraries(kadan_media_residency PUBLIC kadan_resources)
@@ -131,11 +167,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_library(kadan_inkling_adapter src/models/text/inkling_adapter.cpp)
 target_link_libraries(kadan_inkling_adapter PUBLIC kadan_resources)
-target_compile_options(kadan_inkling_adapter PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+target_compile_options(kadan_inkling_adapter PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 
 add_library(kadan_inkling_trainer src/models/text/inkling_trainer.cpp)
 target_link_libraries(kadan_inkling_trainer PUBLIC kadan_inkling_adapter)
-target_compile_options(kadan_inkling_trainer PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+target_compile_options(kadan_inkling_trainer PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 
 # Retained native GGUF text + vision models (Inkling 2 Mini and Qwen4-35B-A3B) and single-pass decisions.
 add_library(kadan_gguf_text src/models/text/gguf_engine.cpp src/models/text/gguf_weights.cpp
@@ -147,7 +183,7 @@ target_link_libraries(kadan_gguf_text PUBLIC kadan_gguf_checkpoint kadan_metadat
   kadan_inkling_adapter kadan_inkling_trainer kadan_text_tokenizer
   PRIVATE ggml-base ggml-cpu PNG::PNG)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(kadan_gguf_text PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  target_compile_options(kadan_gguf_text PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -179,7 +215,7 @@ add_library(kadan_stt src/models/speech/stt.cpp)
 target_link_libraries(kadan_stt PUBLIC kadan_resources)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(kadan_stt PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(kadan_stt PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 endif()
 
 if(KADAN_ENABLE_CUDA)
@@ -190,6 +226,31 @@ if(KADAN_ENABLE_CUDA)
   target_link_libraries(kadan_h3_cuda PUBLIC kadan_resources kadan_checkpoint kadan_inkling_adapter CUDA::cudart CUDA::cublas CUDA::cuda_driver)
   set_target_properties(kadan_h3_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   target_compile_options(kadan_h3_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--ftz=false>)
+elseif(KADAN_ENABLE_METAL)
+  set(_KADAN_METAL_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/metal_generated")
+  file(MAKE_DIRECTORY "${_KADAN_METAL_GEN_DIR}")
+  set(_KADAN_METAL_KERNELS_HDR "${_KADAN_METAL_GEN_DIR}/metal_kernels_source.hpp")
+  add_custom_command(
+    OUTPUT "${_KADAN_METAL_KERNELS_HDR}"
+    COMMAND ${CMAKE_COMMAND}
+      -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/src/metal/metal_kernels.metal
+      -DOUTPUT=${_KADAN_METAL_KERNELS_HDR}
+      -DSYMBOL=kMetalKernelsSource
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/embed_metal.cmake
+    DEPENDS
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/metal_kernels.metal
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/embed_metal.cmake
+    COMMENT "Embedding Metal compute kernels")
+
+  add_library(kadan_metal_compute src/metal/metal_compute.mm "${_KADAN_METAL_KERNELS_HDR}")
+  target_include_directories(kadan_metal_compute PUBLIC include PRIVATE src/metal "${_KADAN_METAL_GEN_DIR}")
+  target_compile_features(kadan_metal_compute PUBLIC cxx_std_20)
+  target_compile_options(kadan_metal_compute PRIVATE -fobjc-arc ${KADAN_STRICT_CXX_FLAGS})
+  target_link_libraries(kadan_metal_compute PUBLIC kadan_resources kadan_checkpoint kadan_metal_device
+    ${KADAN_METAL_FRAMEWORK} ${KADAN_MPS_FRAMEWORK} ${KADAN_FOUNDATION_FRAMEWORK})
+
+  target_compile_definitions(kadan_gguf_text PRIVATE KADAN_WORKER_METAL=1)
+  target_link_libraries(kadan_gguf_text PUBLIC kadan_metal_compute)
 endif()
 
 # Native Qwen3-ASR 1.7B speech recognition engine (AuT audio encoder + Qwen3 decoder).
@@ -197,7 +258,7 @@ add_library(kadan_qwen3_asr src/models/speech/qwen3_asr.cpp)
 target_link_libraries(kadan_qwen3_asr PUBLIC kadan_checkpoint kadan_metadata kadan_layer_math
   kadan_resources kadan_stt kadan_text_tokenizer)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(kadan_qwen3_asr PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(kadan_qwen3_asr PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 endif()
 
 option(KADAN_ENABLE_WHISPER_BLAS "Accelerate CPU speech projections with single-thread OpenBLAS" OFF)
@@ -210,13 +271,13 @@ endif()
 add_library(kadan_tts_audio src/models/speech/tts_audio.cpp)
 target_link_libraries(kadan_tts_audio PUBLIC kadan_checkpoint kadan_resources)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(kadan_tts_audio PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(kadan_tts_audio PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 endif()
 
 add_library(kadan_tts_generator src/models/speech/tts_generator.cpp)
 target_link_libraries(kadan_tts_generator PUBLIC kadan_checkpoint kadan_resources)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(kadan_tts_generator PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(kadan_tts_generator PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 endif()
 
 option(KADAN_ENABLE_TTS_WORKER "Build native custom-voice speech worker (enabled automatically with CUDA)" ON)
@@ -224,7 +285,7 @@ option(KADAN_ENABLE_TTS_WORKER "Build native custom-voice speech worker (enabled
 # Decoder-boundary helpers remain for shared CUDA utilities and CPU unit checks.
 add_library(kadan_image_vae src/models/image/image_vae.cpp)
 target_link_libraries(kadan_image_vae PUBLIC kadan_checkpoint kadan_resources kadan_media_session)
-target_compile_options(kadan_image_vae PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+target_compile_options(kadan_image_vae PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 
 # The text tokenizer serves several worker programs.
 find_package(nlohmann_json 3.10 REQUIRED)
@@ -235,23 +296,46 @@ add_library(kadan_text_tokenizer src/tokenization/text_tokenizer.cpp)
 target_link_libraries(kadan_text_tokenizer PUBLIC kadan_resources PRIVATE nlohmann_json::nlohmann_json ICU::uc ICU::i18n ${KADAN_TEXT_PCRE2})
 target_compile_options(kadan_text_tokenizer PRIVATE ${KADAN_STRICT_CXX_FLAGS})
 
-if(KADAN_ENABLE_CUDA AND KADAN_ENABLE_IMAGE_GENERATION)
-  add_library(kadan_flux2_cuda src/cuda/flux2_cuda.cu)
-  target_link_libraries(kadan_flux2_cuda PUBLIC kadan_resources CUDA::cudart CUDA::cublas)
-  set_target_properties(kadan_flux2_cuda PROPERTIES
-    CUDA_STANDARD 20
-    CUDA_STANDARD_REQUIRED YES
-    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
-  target_compile_options(kadan_flux2_cuda PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--ftz=false>)
+if((KADAN_ENABLE_CUDA OR KADAN_ENABLE_METAL) AND KADAN_ENABLE_IMAGE_GENERATION)
+  if(KADAN_ENABLE_CUDA)
+    add_library(kadan_flux2_cuda src/cuda/flux2_cuda.cu)
+    target_link_libraries(kadan_flux2_cuda PUBLIC kadan_resources CUDA::cudart CUDA::cublas)
+    set_target_properties(kadan_flux2_cuda PROPERTIES
+      CUDA_STANDARD 20
+      CUDA_STANDARD_REQUIRED YES
+      CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+    target_compile_options(kadan_flux2_cuda PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--ftz=false>)
+    set(_KADAN_FLUX2_BACKEND kadan_flux2_cuda CUDA::cudart)
+  else()
+    set(_KADAN_FLUX2_KERNELS_HDR "${_KADAN_METAL_GEN_DIR}/flux2_kernels_source.hpp")
+    add_custom_command(
+      OUTPUT "${_KADAN_FLUX2_KERNELS_HDR}"
+      COMMAND ${CMAKE_COMMAND}
+        -DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/src/metal/flux2_kernels.metal
+        -DOUTPUT=${_KADAN_FLUX2_KERNELS_HDR}
+        -DSYMBOL=kFlux2KernelsSource
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/embed_metal.cmake
+      DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/flux2_kernels.metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/embed_metal.cmake
+      COMMENT "Embedding Metal FLUX.2 kernels")
+    add_library(kadan_flux2_metal src/metal/flux2_metal.mm "${_KADAN_FLUX2_KERNELS_HDR}")
+    target_include_directories(kadan_flux2_metal PUBLIC include PRIVATE src/metal "${_KADAN_METAL_GEN_DIR}")
+    target_compile_features(kadan_flux2_metal PUBLIC cxx_std_20)
+    target_compile_options(kadan_flux2_metal PRIVATE -fobjc-arc ${KADAN_STRICT_CXX_FLAGS})
+    target_link_libraries(kadan_flux2_metal PUBLIC kadan_resources kadan_metal_device
+      ${KADAN_METAL_FRAMEWORK} ${KADAN_MPS_FRAMEWORK} ${KADAN_FOUNDATION_FRAMEWORK})
+    set(_KADAN_FLUX2_BACKEND kadan_flux2_metal)
+  endif()
 
   add_library(kadan_image_aten src/models/image/image_aten.cpp src/models/image/image_checkpoint_config.cpp)
-  target_link_libraries(kadan_image_aten PRIVATE kadan_flux2_cuda CUDA::cudart
+  target_link_libraries(kadan_image_aten PRIVATE ${_KADAN_FLUX2_BACKEND}
     PUBLIC kadan_checkpoint kadan_resources kadan_text_tokenizer)
   target_compile_options(kadan_image_aten PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_library(kadan_image_generation src/models/image/image_generation.cpp src/models/image/image_png.cpp)
   target_link_libraries(kadan_image_generation PUBLIC kadan_image_aten PRIVATE nlohmann_json::nlohmann_json)
-  target_compile_options(kadan_image_generation PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(kadan_image_generation PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 endif()
 
 if(BUILD_TESTING)
@@ -317,7 +401,7 @@ if(BUILD_TESTING)
   add_test(NAME quantization COMMAND quantization-tests)
   add_executable(image-activation-tests tests/image_activation.cpp)
   target_compile_features(image-activation-tests PRIVATE cxx_std_20)
-  target_compile_options(image-activation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(image-activation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME image-activation COMMAND image-activation-tests)
   if(NOT WIN32)
     add_executable(image-checkpoint-config-tests tests/image_checkpoint_config.cpp src/models/image/image_checkpoint_config.cpp)
@@ -330,7 +414,7 @@ if(BUILD_TESTING)
   add_executable(image-schedule-tests tests/image_schedule.cpp)
   target_compile_features(image-schedule-tests PRIVATE cxx_std_20)
   target_include_directories(image-schedule-tests PRIVATE include)
-  target_compile_options(image-schedule-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(image-schedule-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME image-schedule COMMAND image-schedule-tests)
   add_executable(image-timing-tests tests/image_timing.cpp)
   target_link_libraries(image-timing-tests PRIVATE kadan_media_session)
@@ -338,7 +422,7 @@ if(BUILD_TESTING)
   add_test(NAME image-timing COMMAND image-timing-tests)
   add_executable(image-decoder-input-tests tests/image_decoder_input.cpp)
   target_link_libraries(image-decoder-input-tests PRIVATE kadan_image_vae)
-  target_compile_options(image-decoder-input-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(image-decoder-input-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME image-decoder-input COMMAND image-decoder-input-tests)
   add_executable(image-convolution-tests tests/image_convolution.cpp)
   target_link_libraries(image-convolution-tests PRIVATE kadan_resources)
@@ -391,7 +475,9 @@ if(BUILD_TESTING)
     add_executable(preparation-tests tests/preparation.cpp)
     target_link_libraries(preparation-tests PRIVATE kadan_preparation LibArchive::LibArchive)
     target_compile_options(preparation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-    target_link_options(preparation-tests PRIVATE -Wl,--wrap=pread)
+    if(NOT APPLE)
+      target_link_options(preparation-tests PRIVATE -Wl,--wrap=pread)
+    endif()
     add_test(NAME preparation COMMAND preparation-tests)
   endif()
   if(NOT WIN32)
@@ -410,11 +496,11 @@ if(BUILD_TESTING)
   add_test(NAME text-prefix COMMAND text-prefix-tests)
   add_executable(inkling-adapter-tests tests/inkling_adapter.cpp)
   target_link_libraries(inkling-adapter-tests PRIVATE kadan_inkling_adapter)
-  target_compile_options(inkling-adapter-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(inkling-adapter-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME inkling-adapter COMMAND inkling-adapter-tests)
   add_executable(inkling-trainer-tests tests/inkling_trainer.cpp)
   target_link_libraries(inkling-trainer-tests PRIVATE kadan_inkling_trainer)
-  target_compile_options(inkling-trainer-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+  target_compile_options(inkling-trainer-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME inkling-trainer COMMAND inkling-trainer-tests)
   add_executable(text-sampling-tests tests/text_sampling.cpp)
   target_link_libraries(text-sampling-tests PRIVATE kadan_resources)
@@ -436,11 +522,13 @@ if(BUILD_TESTING)
   add_test(NAME gguf_quantization COMMAND gguf-quantization-tests)
   add_executable(gguf-text-tests tests/gguf_text.cpp)
   target_link_libraries(gguf-text-tests PRIVATE kadan_gguf_text ggml-base)
-  target_compile_options(gguf-text-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  target_compile_options(gguf-text-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME gguf_text COMMAND gguf-text-tests)
   if(NOT WIN32)
     add_executable(gguf-checkpoint-tests tests/gguf_checkpoint.cpp)
-    target_link_options(gguf-checkpoint-tests PRIVATE -Wl,--wrap=pread)
+    if(NOT APPLE)
+      target_link_options(gguf-checkpoint-tests PRIVATE -Wl,--wrap=pread)
+    endif()
     target_link_libraries(gguf-checkpoint-tests PRIVATE kadan_gguf_checkpoint ggml-base)
     target_compile_options(gguf-checkpoint-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
     add_test(NAME gguf_checkpoint COMMAND gguf-checkpoint-tests)
@@ -484,6 +572,15 @@ function(kadan_install_worker target)
       RUNTIME DESTINATION bin COMPONENT ${target}
       LIBRARY DESTINATION bin COMPONENT ${target})
     install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} DESTINATION bin COMPONENT ${target})
+  elseif(APPLE)
+    install(TARGETS ${target}
+      RUNTIME_DEPENDENCIES
+        PRE_EXCLUDE_REGEXES "^/System/Library/.*" "^/usr/lib/.*" "^@executable_path/.*"
+        POST_EXCLUDE_REGEXES "^/System/Library/.*" "^/usr/lib/.*"
+      RUNTIME DESTINATION libexec COMPONENT ${target}
+      LIBRARY DESTINATION lib COMPONENT ${target}
+      FRAMEWORK DESTINATION lib COMPONENT ${target})
+    install(PROGRAMS packaging/run_worker.sh DESTINATION bin RENAME ${target} COMPONENT ${target})
   else()
     install(TARGETS ${target}
       RUNTIME_DEPENDENCIES
@@ -499,28 +596,34 @@ function(kadan_install_worker target)
     DESTINATION share/kadan/licenses RENAME ggml-LICENSE.txt COMPONENT ${target})
 endfunction()
 
-if(KADAN_ENABLE_CUDA)
+if(KADAN_ENABLE_CUDA OR KADAN_ENABLE_METAL)
+  if(KADAN_ENABLE_CUDA)
+    set(_KADAN_GPU_DEF KADAN_WORKER_CUDA=1)
+    set(_KADAN_GPU_LIB kadan_h3_cuda)
+  else()
+    set(_KADAN_GPU_DEF KADAN_WORKER_METAL=1)
+    set(_KADAN_GPU_LIB kadan_metal_compute)
+  endif()
+
   add_executable(kadan-worker-llm workers/llm/main.cpp src/inference/inference_chat.cpp)
-  target_compile_definitions(kadan-worker-llm PRIVATE KADAN_WORKER_CUDA=1)
+  target_compile_definitions(kadan-worker-llm PRIVATE ${_KADAN_GPU_DEF})
   target_link_libraries(kadan-worker-llm PRIVATE kadan_worker_runtime kadan_gguf_text
-    kadan_text_tokenizer kadan_h3_cuda)
+    kadan_text_tokenizer ${_KADAN_GPU_LIB})
   kadan_install_worker(kadan-worker-llm)
-endif()
 
-if(KADAN_ENABLE_CUDA AND KADAN_ENABLE_TTS_WORKER)
-  add_executable(kadan-worker-tts workers/tts/main.cpp src/inference/inference_speech.cpp)
-  target_compile_definitions(kadan-worker-tts PRIVATE KADAN_WORKER_CUDA=1)
-  target_link_libraries(kadan-worker-tts PRIVATE kadan_worker_runtime kadan_tts_generator
-    kadan_tts_audio kadan_text_tokenizer kadan_h3_cuda)
-  kadan_install_worker(kadan-worker-tts)
-endif()
+  if(KADAN_ENABLE_TTS_WORKER)
+    add_executable(kadan-worker-tts workers/tts/main.cpp src/inference/inference_speech.cpp)
+    target_compile_definitions(kadan-worker-tts PRIVATE ${_KADAN_GPU_DEF})
+    target_link_libraries(kadan-worker-tts PRIVATE kadan_worker_runtime kadan_tts_generator
+      kadan_tts_audio kadan_text_tokenizer ${_KADAN_GPU_LIB})
+    kadan_install_worker(kadan-worker-tts)
+  endif()
 
-if(KADAN_ENABLE_CUDA)
   add_executable(kadan-worker-speech workers/speech/main.cpp
     src/inference/inference_qwen3_asr.cpp)
-  target_compile_definitions(kadan-worker-speech PRIVATE KADAN_WORKER_CUDA=1)
+  target_compile_definitions(kadan-worker-speech PRIVATE ${_KADAN_GPU_DEF})
   target_link_libraries(kadan-worker-speech PRIVATE kadan_worker_runtime kadan_qwen3_asr
-    kadan_stt kadan_text_tokenizer kadan_h3_cuda)
+    kadan_stt kadan_text_tokenizer ${_KADAN_GPU_LIB})
   kadan_install_worker(kadan-worker-speech)
 endif()
 
@@ -529,13 +632,13 @@ endif()
 add_executable(kadan-worker workers/unified/main.cpp)
 target_link_libraries(kadan-worker PRIVATE kadan_worker_runtime)
 target_compile_options(kadan-worker PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-if(KADAN_ENABLE_CUDA)
+if(KADAN_ENABLE_CUDA OR KADAN_ENABLE_METAL)
   target_sources(kadan-worker PRIVATE
     src/inference/inference_chat.cpp
     src/inference/inference_qwen3_asr.cpp)
-  target_compile_definitions(kadan-worker PRIVATE KADAN_WORKER_CUDA=1)
+  target_compile_definitions(kadan-worker PRIVATE ${_KADAN_GPU_DEF})
   target_link_libraries(kadan-worker PRIVATE kadan_gguf_text kadan_qwen3_asr
-    kadan_stt kadan_text_tokenizer kadan_h3_cuda)
+    kadan_stt kadan_text_tokenizer ${_KADAN_GPU_LIB})
   if(KADAN_ENABLE_TTS_WORKER)
     target_sources(kadan-worker PRIVATE src/inference/inference_speech.cpp)
     target_compile_definitions(kadan-worker PRIVATE KADAN_HAS_TTS_ENGINE=1)
@@ -549,12 +652,22 @@ if(KADAN_ENABLE_CUDA)
 endif()
 kadan_install_worker(kadan-worker)
 
-if(KADAN_ENABLE_CUDA AND KADAN_ENABLE_IMAGE_GENERATION)
+if((KADAN_ENABLE_CUDA OR KADAN_ENABLE_METAL) AND KADAN_ENABLE_IMAGE_GENERATION)
   add_executable(kadan-worker-image workers/image/main.cpp src/inference/inference_image.cpp)
-  target_compile_definitions(kadan-worker-image PRIVATE KADAN_WORKER_CUDA=1)
+  target_compile_definitions(kadan-worker-image PRIVATE ${_KADAN_GPU_DEF})
   target_link_libraries(kadan-worker-image PRIVATE kadan_worker_runtime
-    kadan_image_generation kadan_h3_cuda)
+    kadan_image_generation ${_KADAN_GPU_LIB})
   kadan_install_worker(kadan-worker-image)
+endif()
+
+if(BUILD_TESTING AND KADAN_ENABLE_METAL)
+  add_executable(metal-compute-tests tests/metal_compute.cpp)
+  target_compile_definitions(metal-compute-tests PRIVATE KADAN_WORKER_METAL=1)
+  target_link_libraries(metal-compute-tests PRIVATE kadan_metal_compute kadan_metal_device
+    $<$<BOOL:${KADAN_ENABLE_IMAGE_GENERATION}>:kadan_flux2_metal>)
+  target_include_directories(metal-compute-tests PRIVATE src/metal src/cuda)
+  target_compile_options(metal-compute-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  add_test(NAME metal-compute COMMAND metal-compute-tests)
 endif()
 
 if(BUILD_TESTING)
@@ -594,7 +707,7 @@ if(BUILD_TESTING)
     if(kadan_target MATCHES "-tests$")
       target_compile_options(${kadan_target} PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-UNDEBUG>)
     endif()
   endforeach()
 endif()

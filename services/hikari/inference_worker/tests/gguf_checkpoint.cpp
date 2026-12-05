@@ -29,10 +29,20 @@ struct MetadataReads {
 thread_local MetadataReads* active_metadata_reads = nullptr;
 }  // namespace
 
+#ifdef __APPLE__
+#include <dlfcn.h>
+
+extern "C" ssize_t pread(int fd, void* output, size_t count, off_t offset) {
+    static auto original_pread =
+        reinterpret_cast<ssize_t (*)(int, void*, size_t, off_t)>(
+            dlsym(RTLD_NEXT, "pread")
+        );
+#else
 extern "C" ssize_t original_pread(int, void*, size_t, off_t) asm("__real_pread");
 extern "C" ssize_t observed_pread(int, void*, size_t, off_t) asm("__wrap_pread");
 
 extern "C" ssize_t observed_pread(int fd, void* output, size_t count, off_t offset) {
+#endif
     auto* observed = active_metadata_reads;
     if (!observed)
         return original_pread(fd, output, count, offset);

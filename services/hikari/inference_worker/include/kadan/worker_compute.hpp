@@ -59,7 +59,7 @@ inline ComputePlan compute_plan(
 inline ComputePlan worker_compute_plan(Bytes host, const char* selection_name) {
     const char* s = std::getenv(selection_name);
     const char* b = std::getenv("KADAN_NATIVE_GPU_BUDGET_BYTES");
-#ifdef KADAN_WORKER_CUDA
+#if defined(KADAN_WORKER_CUDA) || defined(KADAN_WORKER_METAL)
     constexpr bool available = true;
 #else
     constexpr bool available = false;
@@ -87,7 +87,7 @@ struct WorkerCompute {
               owner ? std::move(owner) : std::make_shared<Resources>(plan.capacity)
           ),
           context(plan.capacity.size()), workload(kind), devices(plan.devices) {
-#ifdef KADAN_WORKER_CUDA
+#if defined(KADAN_WORKER_CUDA) || defined(KADAN_WORKER_METAL)
         if (!plan.devices.empty()) {
             for (int d : plan.devices)
                 context[d + 1] = compute_context_bytes;
@@ -95,7 +95,11 @@ struct WorkerCompute {
             // these contexts, or the child has been reaped during cancellation.
             context_handle = resources->reserve(workload, context);
             try {
+#ifdef KADAN_WORKER_METAL
+                compute = metal_dense_compute(resources, plan.devices, workload);
+#else
                 compute = cuda_dense_compute(resources, plan.devices, workload);
+#endif
             } catch (...) {
                 resources->released(context_handle);
                 context_handle = 0;

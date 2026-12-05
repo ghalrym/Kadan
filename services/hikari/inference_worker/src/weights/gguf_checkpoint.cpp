@@ -273,26 +273,42 @@ struct File {
 
     void unchanged() const {
         struct stat now{};
+#ifdef __APPLE__
+        const auto& now_m = now.st_mtimespec;
+        const auto& init_m = initial.st_mtimespec;
+        const auto& now_c = now.st_ctimespec;
+        const auto& init_c = initial.st_ctimespec;
+#else
+        const auto& now_m = now.st_mtim;
+        const auto& init_m = initial.st_mtim;
+        const auto& now_c = now.st_ctim;
+        const auto& init_c = initial.st_ctim;
+#endif
         require(
             !::fstat(fd, &now) && now.st_size == initial.st_size
-                && now.st_mtim.tv_sec == initial.st_mtim.tv_sec
-                && now.st_mtim.tv_nsec == initial.st_mtim.tv_nsec
-                && now.st_ctim.tv_sec == initial.st_ctim.tv_sec
-                && now.st_ctim.tv_nsec == initial.st_ctim.tv_nsec,
+                && now_m.tv_sec == init_m.tv_sec && now_m.tv_nsec == init_m.tv_nsec
+                && now_c.tv_sec == init_c.tv_sec && now_c.tv_nsec == init_c.tv_nsec,
             "gguf_checkpoint_changed"
         );
     }
 
     WeightIdentity identity() const {
         const auto& s = initial;
+#ifdef __APPLE__
+        const auto& m = s.st_mtimespec;
+        const auto& c = s.st_ctimespec;
+#else
+        const auto& m = s.st_mtim;
+        const auto& c = s.st_ctim;
+#endif
         return {
             std::uint64_t(s.st_dev),
             std::uint64_t(s.st_ino),
             std::uint64_t(s.st_size),
-            std::uint64_t(s.st_mtim.tv_sec),
-            std::uint64_t(s.st_mtim.tv_nsec),
-            std::uint64_t(s.st_ctim.tv_sec),
-            std::uint64_t(s.st_ctim.tv_nsec),
+            std::uint64_t(m.tv_sec),
+            std::uint64_t(m.tv_nsec),
+            std::uint64_t(c.tv_sec),
+            std::uint64_t(c.tv_nsec),
             0,
             0
         };
@@ -924,14 +940,21 @@ GgufCheckpoint::identity(std::string_view name, std::size_t expert) const {
     const auto& s = file.initial;
     const auto bytes = t.bytes / t.shape[2];
     const auto begin = add(entry.begin, mul(expert, bytes));
+#ifdef __APPLE__
+    const auto& m = s.st_mtimespec;
+    const auto& c = s.st_ctimespec;
+#else
+    const auto& m = s.st_mtim;
+    const auto& c = s.st_ctim;
+#endif
     return {
         std::uint64_t(s.st_dev),
         std::uint64_t(s.st_ino),
         std::uint64_t(s.st_size),
-        std::uint64_t(s.st_mtim.tv_sec),
-        std::uint64_t(s.st_mtim.tv_nsec),
-        std::uint64_t(s.st_ctim.tv_sec),
-        std::uint64_t(s.st_ctim.tv_nsec),
+        std::uint64_t(m.tv_sec),
+        std::uint64_t(m.tv_nsec),
+        std::uint64_t(c.tv_sec),
+        std::uint64_t(c.tv_nsec),
         begin,
         add(begin, bytes)
     };
@@ -964,7 +987,8 @@ void GgufCheckpoint::read_rows(
     const auto first = add(mul(expert, t.shape[1]), first_row);
     for (std::size_t begin = 0; begin < rows; begin += batch_rows) {
         stop(cancel);
-        const auto count = std::min(batch_rows, rows - begin);
+        const auto count =
+            std::min<std::size_t>(batch_rows, static_cast<std::size_t>(rows - begin));
         file.read(
             add(entry.begin, mul(add(first, begin), row_bytes)),
             std::span(packed).first(count * row_bytes),
