@@ -7,6 +7,7 @@
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -415,9 +416,12 @@ Client::Client(const Url& url, const std::string& token, std::size_t maximum)
             auto* session = SSL_new(context);
             need(session, "websocket_tls_session");
             tls_ = session;
+            auto* verify_param = SSL_get0_param(session);
             need(
-                SSL_set_tlsext_host_name(session, url.host.c_str()) == 1
-                    && SSL_set1_host(session, url.host.c_str()) == 1
+                verify_param && SSL_set_tlsext_host_name(session, url.host.c_str()) == 1
+                    && X509_VERIFY_PARAM_set1_host(
+                           verify_param, url.host.c_str(), url.host.size()
+                       ) == 1
                     && SSL_set_fd(session, socket_) == 1,
                 "websocket_tls_host"
             );

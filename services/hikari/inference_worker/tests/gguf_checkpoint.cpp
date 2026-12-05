@@ -818,7 +818,8 @@ void companion_ple_and_q5k_f16() {
         );
         for (std::size_t k = 0; k < indices.size(); ++k) {
             for (std::size_t c = 0; c < 128; ++c) {
-                const float expected = float(indices[k] * 10 + c / 32 + 1);
+                const std::uint64_t expected_int = indices[k] * 10 + (c / 32) + 1;
+                const float expected = static_cast<float>(expected_int);
                 check(gathered[k * 128 + c] == expected);
             }
         }

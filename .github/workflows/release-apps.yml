@@ -168,9 +168,11 @@ jobs:
       - name: Build unified C++ kadan-worker (macOS Metal)
         if: matrix.platform == 'macos'
         run: |
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
           cmake -S services/hikari/inference_worker -B build-worker -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
             -DKADAN_ENABLE_CUDA=OFF \
             -DKADAN_ENABLE_METAL=ON \
             -DKADAN_ENABLE_TTS_WORKER=ON \

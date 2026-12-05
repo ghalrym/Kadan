@@ -63,7 +63,7 @@ std::filesystem::path executable_path() {
     if (_NSGetExecutablePath(buffer.data(), &size) != 0)
         return {};
     std::error_code ec;
-    const auto resolved = std::filesystem::weakly_canonical(buffer.data(), ec);
+    auto resolved = std::filesystem::weakly_canonical(buffer.data(), ec);
     if (!ec && !resolved.empty())
         return resolved;
     return std::filesystem::path(buffer.data());

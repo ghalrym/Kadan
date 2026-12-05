@@ -1190,10 +1190,10 @@ void qwen4_vision_mrope_ple_and_fallback() {
         hist.recent_tokens = {11u, 22u};
         hist.recent_count = 2;
         hist.rope_delta = delta_full;
-        st.layers.push_back(hist);
+        st.layers.emplace_back(hist);
         const auto compacted = compact_state(st, 17, 64);
         ModelState restored{};
-        restored.layers.push_back(Qwen4TokenHistoryState{});
+        restored.layers.emplace_back(Qwen4TokenHistoryState{});
         restore_compact_state(compacted, restored, 17, 64);
         const auto& rh = std::get<Qwen4TokenHistoryState>(restored.layers[0]);
         check(

@@ -144,9 +144,11 @@ jobs:
       - name: Build and run macOS Metal C++ unit tests
         run: |
           set -euo pipefail
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
           cmake -S services/hikari/inference_worker -B /tmp/kadan-inference-worker-mac -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=ON \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
             -DKADAN_ENABLE_CUDA=OFF \
             -DKADAN_ENABLE_METAL=ON \
             -DKADAN_ENABLE_TTS_WORKER=ON \

@@ -54,10 +54,10 @@ if(APPLE)
   foreach(_brew_prefix "/opt/homebrew" "/usr/local")
     if(EXISTS "${_brew_prefix}")
       list(APPEND CMAKE_PREFIX_PATH
-        "${_brew_prefix}"
         "${_brew_prefix}/opt/openssl@3"
         "${_brew_prefix}/opt/libarchive"
-        "${_brew_prefix}/opt/icu4c")
+        "${_brew_prefix}/opt/icu4c"
+        "${_brew_prefix}")
     endif()
   endforeach()
 endif()
