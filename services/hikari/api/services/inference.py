@@ -226,11 +226,7 @@ class InferenceService:
                     setattr(model, field, getattr(observation, field))
         return snapshot
 
-    async def download(self, model_id: str, license_acknowledged: bool):
-        if not license_acknowledged:
-            raise InferenceFailure(
-                "Review and acknowledge model licenses before downloading.", 422
-            )
+    async def download(self, model_id: str):
         if not any(model.id == model_id for model in self.models_status().models):
             raise InferenceFailure(
                 "The checkpoint is unavailable from connected workers.", 422
@@ -247,9 +243,7 @@ class InferenceService:
         self._download_admissions.add(model_id)
         try:
             _, completion = await self._submit(
-                DownloadTask(
-                    model_id=model_id, license_acknowledged=license_acknowledged
-                ),
+                DownloadTask(model_id=model_id),
                 "models",
                 "download",
             )

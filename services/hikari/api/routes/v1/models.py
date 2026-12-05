@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel
 
 from api.pydantic_models.model_store import CheckpointStatus
 from api.services.inference import inference
@@ -13,11 +13,6 @@ class ModelsResponse(BaseModel):
     selected_model_id: str | None
     recommended_parallel_slots: int | None = None
     max_concurrent_llm_slots: int | None = None
-
-
-class DownloadRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    license_acknowledged: StrictBool = False
 
 
 @router.get("", response_model=ModelsResponse)
@@ -36,12 +31,10 @@ def list_models() -> ModelsResponse:
 
 
 @router.post("/{model_id}/download", response_model=ModelsResponse, status_code=202)
-async def download_model(
-    model_id: str, body: DownloadRequest | None = None
-) -> ModelsResponse:
+async def download_model(model_id: str) -> ModelsResponse:
     """Queue a worker download; poll model status for progress and completion."""
     try:
-        await inference.download(model_id, bool(body and body.license_acknowledged))
+        await inference.download(model_id)
         return list_models()
     except InferenceFailure as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc

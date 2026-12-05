@@ -10341,9 +10341,7 @@ class Repository:
         return NetworkAgent.model_validate_json(row[0])
 
     @staticmethod
-    def _save_network_agent_tx(
-        db: sqlite3.Connection, agent: NetworkAgent
-    ) -> None:
+    def _save_network_agent_tx(db: sqlite3.Connection, agent: NetworkAgent) -> None:
         db.execute(
             """INSERT INTO network_agents (
                 machine_id, agent_enabled, online, last_seen_at, updated_at, data
@@ -10960,7 +10958,9 @@ class Repository:
                     ),
                     "delivered_at": (
                         value.delivered_at
-                        or (now if value.status == "delivered" else current.delivered_at)
+                        or (
+                            now if value.status == "delivered" else current.delivered_at
+                        )
                     ),
                     "error": value.error,
                     "updated_at": now,

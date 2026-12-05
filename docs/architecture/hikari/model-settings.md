@@ -8,9 +8,9 @@ Worker protocol 5 rejects older workers whose settings and preparation still dep
 
 `llm_model` selection writes and synchronization target all connected native persistence stores (`llm`, `tts`, `speech`, `image`). With no native persistence owner, saving fails explicitly. Model files, volume identity, normal request admission and inference routing are unchanged.
 
-`POST /v1/models/{model_id}/download` requires explicit `license_acknowledged: true` and queues acquisition. `DELETE` on the same path requests cancellation. HTTP 202 acknowledges the operation rather than completion or immediate resource release. Clients poll model status for the outcome. A second active download for the same checkpoint, or cancellation with no active download, is a conflict. Cancellation does not delete a completed checkpoint. Unknown or unavailable checkpoints fail before queueing.
+`POST /v1/models/{model_id}/download` queues acquisition without requiring a license-acknowledgement payload. `DELETE` on the same path requests cancellation. HTTP 202 acknowledges the operation rather than completion or immediate resource release. Clients poll model status for the outcome. A second active download for the same checkpoint, or cancellation with no active download, is a conflict. Cancellation does not delete a completed checkpoint. Unknown or unavailable checkpoints fail before queueing.
 
-Settings starts downloads either for every capability (the summary button) or for one row, and submits only the idle, incomplete checkpoints among them through the per-model download endpoint. Confirmation sizes and license notices use that same set. Other active downloads do not block starting additional checkpoints; failed submissions require a fresh status read before retrying because earlier requests may have been accepted.
+Settings starts downloads immediately either for every capability (the summary button) or for one row, and submits only the idle, incomplete checkpoints among them through the per-model download endpoint. Other active downloads do not block starting additional checkpoints; failed submissions require a fresh status read before retrying because earlier requests may have been accepted.
 
 Inference preparation requires a verified local checkpoint and never initiates acquisition. GGUF preparation retains its metadata validation and derived-asset checks; image encoders/tokenizers, Qwen3-TTS and Qwen3-ASR tokenizer assets, and the native image runtime remain in place. Missing or unusable files produce an error.
 
@@ -24,7 +24,7 @@ The catalog (`services/hikari/inference_worker/catalog.json`) pins revisions and
 Kadan stores downloaded models inside `<data_dir>/models` (or `KADAN_MODEL_DIR`).
 The six Qwen 4 35B manifests share base weight shards, `mmproj-BF16.gguf`, and Engram companion shards (`engram-Q4_K.gguf` / `engram-Q8_0.gguf`) across variants. During acquisition, `ModelStore` deduplicates already-verified sibling files matching the exact expected SHA-256 and byte length using `std::filesystem::create_hard_link` with an atomic copy fallback across filesystems (zero symlinks for Windows and Linux parity), reports exact `remaining_download_bytes` excluding already-present verified siblings, and preserves shared inodes safely in `ModelStore::remove(...)`.
 Do not modify completed checkpoints externally or share a store between
-independent API servers. Review the catalog model cards and licenses before use.
+independent API servers.
 
 Cancellation joins checkpoint preparation and native cleanup. Memory reservations
 are conservative admission estimates, not physical hard limits; other programs

@@ -19,7 +19,7 @@ From the Kadan repository, build and install all four native workloads:
 
 The first script builds the worker and Windows unit tests, runs the CTest suite, installs its executable, catalog, dependencies and available license notices, and checks its compiled workload list without inference. `-CudaArchitectures` can restrict compilation to the intended deployment hardware. The existing Tauri packaging flow must include the staged runtime resources. The runtime bundler replaces its staging directory, so run it in a build checkout, never against an installation currently in use.
 
-Windows installation places the worker and dependent DLLs together in `bin`; the POSIX shell launcher and `libexec` layout remain exclusive to non-Windows builds. System DLLs and the NVIDIA driver are supplied by the operating system and installed driver. The desktop supervisor launches the worker once per ability. Model downloads remain separate and require license acknowledgement.
+Windows installation places the worker and dependent DLLs together in `bin`; the POSIX shell launcher and `libexec` layout remain exclusive to non-Windows builds. System DLLs and the NVIDIA driver are supplied by the operating system and installed driver. The desktop supervisor launches the worker once per ability. Model downloads remain separate and start only when requested.
 
 ## Validation scope and remaining work
 

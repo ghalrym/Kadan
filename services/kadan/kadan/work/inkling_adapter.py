@@ -2913,9 +2913,7 @@ class KadanHarnessAdapter(HarnessAdapter):
             else (catalog.selected_model_id or INKLING_DEFAULT_MODEL_ID)
         )
         local_ready = bool(
-            ckpt is not None
-            and ckpt.status == "complete"
-            and ckpt.inference_available
+            ckpt is not None and ckpt.status == "complete" and ckpt.inference_available
         )
         local_model_info = HarnessModelInfo(
             id=model_id,

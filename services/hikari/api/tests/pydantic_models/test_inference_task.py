@@ -42,7 +42,6 @@ class InferenceTaskTests(unittest.TestCase):
             input={
                 "feature": "models",
                 "model_id": "small",
-                "license_acknowledged": True,
             },
         )
         self.assertEqual(

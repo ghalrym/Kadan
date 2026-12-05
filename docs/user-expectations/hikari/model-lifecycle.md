@@ -1,6 +1,6 @@
 # Language-model loading and context
 
-Hikari runs the active local language model — **Inkling 2 Mini** by default, or **Qwen 4 35B** when chosen under **More options** in **Settings › AI models** — on its native language worker. It loads on demand when a chat, screenshot, or decision request runs, stays resident while memory permits, and yields or unloads automatically when idle or when another ability needs graphics memory. Users do not preload it manually or edit context limits in Kadan. Download the verified model after reviewing its license before submitting inference.
+Hikari runs the active local language model — **Inkling 2 Mini** by default, or **Qwen 4 35B** when chosen under **More options** in **Settings › AI models** — on its native language worker. It loads on demand when a chat, screenshot, or decision request runs, stays resident while memory permits, and yields or unloads automatically when idle or when another ability needs graphics memory. Users do not preload it manually or edit context limits in Kadan. Download the verified model before submitting inference.
 
 Status reads do not load the model. They distinguish an idle, unloaded worker from active or resident language work and report unavailable workers, incomplete downloads and unconfirmed cleanup as errors. A completed download establishes file readiness, not successful inference or physical fit.
 

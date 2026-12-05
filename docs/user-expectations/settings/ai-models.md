@@ -21,8 +21,7 @@ If a download stops before finishing, the row shows "The download didn't finish.
 
 ## Downloading
 
-- **Download everything** downloads all missing AI models at once and shows overall progress while running.
-- Before any download begins, a confirmation dialog lists how many AI models will download, how much disk space they need, and each license notice. **Accept and download** unlocks once you check "I've read and accept each license shown."
+- **Download everything** starts downloading all missing AI models right away and shows overall progress while running; each missing ability's **Download** button starts that model directly without an extra confirmation popup.
 - Downloads continue in the background if you close Settings or use other parts of Kadan. Progress percentages are estimates until a download finishes.
 - Finishing a download saves the AI model to disk. Kadan still loads the model on demand, and each request requires enough free memory.
 - If starting a download fails or times out, the page says "Some downloads may have started." and offers **Try again**, which rechecks current status before retrying.
@@ -40,4 +39,4 @@ Collapsed by default, **More options** lets you adjust the **Chat & thinking** m
   - **Built-in knowledge:** **Balanced** uses a smaller built-in facts table (separate from Kadan Memories) that takes less disk space and system RAM; **Higher accuracy** improves built-in facts accuracy and uses more disk space and system RAM.
   - Inkling-only features (**Content filter** here and overnight **Deep Dreaming** adaptation controls under **Your agent**) are hidden while **Qwen 4 35B** is active. **Light Dreaming** schedules and the **Dream journal** remain available.
 
-Changing options may require downloading missing files. Shared files already on your computer are reused automatically, so the ability row and download dialog show only the remaining size to download. Earlier downloads stay on disk. See [Model settings and downloads](../hikari/model-settings.md) for storage and verification details.
+Changing options may require downloading missing files. Shared files already on your computer are reused automatically, so the ability row shows only the remaining size to download. Earlier downloads stay on disk. See [Model settings and downloads](../hikari/model-settings.md) for storage and verification details.
