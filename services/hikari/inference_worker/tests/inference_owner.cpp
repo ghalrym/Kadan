@@ -58,10 +58,22 @@ struct FakeEngine : InferenceEngine {
             throw RequestError("Image mask must be opaque", 422);
     }
 
-    Json execute(const InferenceRequest&, const std::atomic_bool&) override {
+    void set_preempt_hooks(PreemptHooks hooks) override {
+        preempt_hooks = std::move(hooks);
+    }
+
+    PreemptHooks preempt_hooks;
+
+    Json execute(const InferenceRequest& request, const std::atomic_bool&) override {
         state.events.push_back("execute:" + name);
         if (state.during_execute)
             state.during_execute();
+        if (request.priority == Priority::background && preempt_hooks.should_yield
+            && preempt_hooks.should_yield()) {
+            state.events.push_back("yield:" + request.id);
+            const bool ran = preempt_hooks.run_interactive();
+            state.events.push_back(ran ? "resumed:" + request.id : "no_preempt");
+        }
         return name;
     }
 
@@ -1957,7 +1969,74 @@ void hot_swap_reuses_resident_engine_without_reloading() {
     );
 }
 
+void cooperative_interactive_preemption_runs_mid_background() {
+    FakeState state;
+    std::vector<std::tuple<std::string, JobState, Json>> published;
+    auto probe = [] {
+        return Footprint{100};
+    };
+    InferenceOwner owner(
+        Footprint{100},
+        [&](Workload, std::shared_ptr<Resources> r) {
+            return std::make_unique<FakeEngine>(state, std::move(r));
+        },
+        probe,
+        [&](const std::string& id, JobState s, const Json& r) {
+            published.emplace_back(id, s, r);
+        }
+    );
+
+    auto make_llm = [](std::string id, Priority prio) {
+        InferenceRequest r;
+        r.id = std::move(id);
+        r.model = "qwen4-35b-q4-engram-q4";
+        r.workload = Workload::llm;
+        r.operation = Operation::generate;
+        r.priority = prio;
+        r.prepared = true;
+        return r;
+    };
+
+    // Submit a background subagent job; halfway through its execute(), an
+    // interactive Kadan chat job arrives and must preempt immediately.
+    bool injected = false;
+    state.during_execute = [&]() {
+        if (!injected) {
+            injected = true;
+            owner.submit(make_llm("chat-1", Priority::interactive));
+        }
+    };
+    owner.submit(make_llm("sub-bg", Priority::background));
+    assert(owner.advance());
+    assert(owner.pending() == 0);
+
+    // Verify cooperative yield -> interactive completion -> background resume!
+    std::vector<std::string> terminal_order;
+    bool re_published_bg_running = false;
+    bool saw_chat_succeeded = false;
+    for (const auto& [id, st, _] : published) {
+        if (st == JobState::succeeded) {
+            terminal_order.push_back(id);
+            if (id == "chat-1")
+                saw_chat_succeeded = true;
+        }
+        if (saw_chat_succeeded && id == "sub-bg" && st == JobState::running)
+            re_published_bg_running = true;
+    }
+    assert((terminal_order == std::vector<std::string>{"chat-1", "sub-bg"}));
+    assert(re_published_bg_running);
+    assert(
+        std::find(state.events.begin(), state.events.end(), "yield:sub-bg")
+        != state.events.end()
+    );
+    assert(
+        std::find(state.events.begin(), state.events.end(), "resumed:sub-bg")
+        != state.events.end()
+    );
+}
+
 int main() {
+    cooperative_interactive_preemption_runs_mid_background();
     hot_swap_reuses_resident_engine_without_reloading();
     interactive_priority_with_fairness_and_admission_guard();
     resized_budget_drops_snapshot_it_cannot_cover();

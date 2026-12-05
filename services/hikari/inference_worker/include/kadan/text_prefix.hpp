@@ -264,11 +264,25 @@ public:
         }
 
         while (used_bytes_ + entry.bytes > budget_bytes_ && !entries_.empty()) {
-            auto victim = std::min_element(
-                entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
-                    return a.last_used < b.last_used;
-                }
-            );
+            // Prefer evicting the oldest non-static conversation entry before
+            // evicting shared static-prefix checkpoints so multi-agent switches
+            // keep the shared system+tools prefix warm.
+            auto victim = entries_.end();
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->is_static)
+                    continue;
+                if (victim == entries_.end() || it->last_used < victim->last_used)
+                    victim = it;
+            }
+            if (victim == entries_.end()) {
+                victim = std::min_element(
+                    entries_.begin(),
+                    entries_.end(),
+                    [](const Entry& a, const Entry& b) {
+                        return a.last_used < b.last_used;
+                    }
+                );
+            }
             used_bytes_ -= victim->bytes;
             entries_.erase(victim);
         }
@@ -279,6 +293,30 @@ public:
         used_bytes_ += entry.bytes;
         entries_.push_back(std::move(entry));
         return true;
+    }
+
+    const Entry* find_exact(
+        std::span<const unsigned> tokens,
+        std::string_view conversation,
+        std::span<const ImageTag> prompt_images = {},
+        std::string_view variant = {}
+    ) {
+        if (tokens.empty() || conversation.empty())
+            return nullptr;
+        for (auto& entry : entries_) {
+            if (entry.is_static || entry.variant != variant
+                || entry.conversation != conversation)
+                continue;
+            if (entry.tokens.size() != tokens.size())
+                continue;
+            if (!std::equal(entry.tokens.begin(), entry.tokens.end(), tokens.begin()))
+                continue;
+            if (!images_match_prefix(entry.images, prompt_images, tokens.size()))
+                continue;
+            entry.last_used = ++clock_;
+            return &entry;
+        }
+        return nullptr;
     }
 
     const Entry* find_best(

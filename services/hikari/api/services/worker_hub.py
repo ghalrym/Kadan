@@ -264,6 +264,44 @@ class Worker:
         return free[0] + max((free[index] for index in self.devices), default=0)
 
 
+def recommended_llm_parallel_slots(
+    selected_model_id: str | None, llm_workers: list[Worker]
+) -> tuple[int, int] | tuple[None, None]:
+    """Compute optimal background parallel subagent slots and total LLM slots.
+
+    Based on each connected LLM worker's physical GPU VRAM relative to the active
+    checkpoint's full-resident vs. hybrid-offload envelope, reserving 1 slot for
+    interactive Kadan agent chat.
+    """
+    if not llm_workers:
+        return None, None
+    model_id = selected_model_id or "inkling-2-mini-iq4-nl"
+    total_bg = 0
+    for worker in llm_workers:
+        computer = getattr(worker, "computer", None)
+        devices = getattr(worker, "devices", ()) or ()
+        ledger = getattr(computer, "ledger", None)
+        capacity = getattr(ledger, "capacity", None) or ()
+        vram_gib = (
+            sum(capacity[index] for index in devices if index < len(capacity)) / GIB
+        )
+        if model_id.startswith("qwen4-"):
+            if "-q8-" in model_id:
+                per_worker = 3 if vram_gib >= 48 else 2 if vram_gib >= 24 else 1
+            elif "-q4-" in model_id:
+                per_worker = 3 if vram_gib >= 32 else 2 if vram_gib >= 20 else 1
+            else:  # q2 compact
+                per_worker = 3 if vram_gib >= 20 else 2 if vram_gib >= 10 else 1
+        elif "q8-0" in model_id:
+            per_worker = 3 if vram_gib >= 32 else 2 if vram_gib >= 20 else 1
+        else:  # inkling iq4-nl
+            per_worker = 3 if vram_gib >= 20 else 2 if vram_gib >= 12 else 1
+        total_bg += per_worker
+    recommended = max(1, min(8, total_bg))
+    max_concurrent = max(2, min(8, recommended + 1))
+    return recommended, max_concurrent
+
+
 class WorkerHub:
     """The API's view of every worker container."""
 
@@ -328,6 +366,16 @@ class WorkerHub:
                 if kind == worker.kind:
                     snapshot.models.append(model.model_copy(deep=True))
                     known.add(model.id)
+        llm_workers = [
+            worker
+            for worker in self.workers.values()
+            if worker.kind == "llm" and worker.models is not None
+        ]
+        recommended_slots, max_slots = recommended_llm_parallel_slots(
+            snapshot.selected_model_id, llm_workers
+        )
+        snapshot.recommended_parallel_slots = recommended_slots
+        snapshot.max_concurrent_llm_slots = max_slots
         self.models = snapshot if base is not None or snapshot.models else None
 
     async def start(self):
@@ -681,6 +729,17 @@ class WorkerHub:
         with suppress(Exception):
             await asyncio.shield(job.result)
 
+    def _worker_has_active_job(self, worker: Worker) -> bool:
+        for jid in worker.jobs:
+            active = self.jobs.get(jid)
+            if active is not None and active.state in (
+                JobState.PREPARING,
+                JobState.LOADING,
+                JobState.RUNNING,
+            ):
+                return True
+        return False
+
     def _release(self, job: InferenceJob, worker_id: str | None = None):
         for current in [worker_id] if worker_id else tuple(job.machines):
             worker = self.workers.get(current)
@@ -690,7 +749,7 @@ class WorkerHub:
             if job.worker is not None:
                 slot = worker.slot
                 slot.pending = max(0, slot.pending - 1)
-                slot.busy = False
+                slot.busy = self._worker_has_active_job(worker)
                 slot.last_used = time.monotonic()
         self.wake.set()
 
@@ -797,7 +856,11 @@ class WorkerHub:
             )
         job.state = JobState(event.state)
         if job.worker is not None:
-            worker.slot.busy = event.state in ("preparing", "loading", "running")
+            worker.slot.busy = event.state in (
+                "preparing",
+                "loading",
+                "running",
+            ) or self._worker_has_active_job(worker)
         # Acceptance is the first queue; downloads may take far longer to finish.
         if event.state == "queued" and not job.accepted.done():
             job.accepted.set_result(None)

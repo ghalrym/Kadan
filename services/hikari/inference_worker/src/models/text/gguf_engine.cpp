@@ -672,6 +672,77 @@ void Engine::end_request() {
     m.active = false;
 }
 
+Engine::SuspendedRequest Engine::suspend_live_request(std::string_view conversation) {
+    auto& m = *impl_;
+    abort_step_async();
+    SuspendedRequest saved;
+    if (!m.active || m.poisoned || m.tokens == 0)
+        return saved;
+    saved.conversation = conversation.empty() ? std::string("__kadan_suspended__")
+                                              : std::string(conversation);
+    saved.variant = m.active_cache_tag;
+    const auto committed = m.prefix.committed();
+    if (committed.size() == m.tokens) {
+        saved.tokens.assign(committed.begin(), committed.end());
+        saved.images = m.live_images;
+        m.save_pool_entry(
+            saved.conversation,
+            false,
+            committed,
+            m.live_images,
+            false,
+            m.active_cache_tag
+        );
+    }
+    m.retained_state = m.execution.idle({}, m.prefix.retaining());
+    m.prefix.complete();
+    m.boundary = 0;
+    m.static_boundary = 0;
+    m.save_static = false;
+    m.pending_images.clear();
+    m.static_tokens.clear();
+    m.active = false;
+    return saved;
+}
+
+bool Engine::resume_suspended_request(const SuspendedRequest& saved) {
+    auto& m = *impl_;
+    need(!m.active, "gguf_text_request_state");
+    if (saved.tokens.empty())
+        return false;
+    m.weights->check_unchanged();
+    m.execution.resume();
+    m.cache_restore_ms = 0.0;
+    // Fast path: if the engine still holds the exact live state, resume in place.
+    if (!m.poisoned && m.tokens == saved.tokens.size()
+        && m.prefix.stored() == saved.tokens.size()
+        && m.prefix.variant() == m.active_cache_tag
+        && std::equal(
+            m.prefix.committed().begin(),
+            m.prefix.committed().end(),
+            saved.tokens.begin()
+        )) {
+        m.active = true;
+        return true;
+    }
+    const auto* entry = m.pool.find_exact(
+        saved.tokens, saved.conversation, saved.images, m.active_cache_tag
+    );
+    if (!entry)
+        return false;
+    m.execution.idle();
+    m.model->reset();
+    m.tokens = 0;
+    m.poisoned = false;
+    m.retained_state.clear();
+    m.live_images.clear();
+    m.prefix.clear();
+    m.prefix.begin(saved.tokens, saved.conversation, true, m.active_cache_tag);
+    m.restore_pool_entry(*entry);
+    m.active = true;
+    return true;
+}
+
 void Engine::abort_request() {
     auto& m = *impl_;
     m.execution.idle();

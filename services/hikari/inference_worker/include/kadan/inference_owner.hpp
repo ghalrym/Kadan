@@ -113,6 +113,14 @@ public:
     virtual void discard_cache() {
     }
 
+    struct PreemptHooks {
+        std::function<bool()> should_yield;
+        std::function<bool()> run_interactive;
+    };
+
+    virtual void set_preempt_hooks(PreemptHooks) {
+    }
+
     virtual std::size_t batch_capacity(const InferenceRequest&, const Footprint&) {
         return 1;
     }
@@ -252,6 +260,9 @@ public:
         for (const auto& job : queue_)
             if (job->request.id == request.id)
                 throw std::runtime_error("duplicate_request");
+        const bool wake_interactive = executing_
+                                      && executing_priority_ == Priority::background
+                                      && request.priority == Priority::interactive;
         queue_.push_back(std::make_shared<Job>(std::move(request), clock_()));
         // Keep acceptance and admission under the same lock: advance() must not
         // publish preparation or completion before the queued acknowledgement.
@@ -261,6 +272,8 @@ public:
             queue_.pop_back();
             throw PublicationFailure("acceptance_publication_failed");
         }
+        if (wake_interactive)
+            interactive_waiting_.store(true, std::memory_order_release);
     }
 
     bool cancel(const std::string& id) {
@@ -335,6 +348,11 @@ public:
                 }
                 job = queue_.front();
                 executing_ = true;
+                executing_priority_ = job->request.priority;
+                // Queued interactive work is already governed by the fairness
+                // streak above; mid-execution preemption wakes only when a new
+                // interactive request arrives while this background job runs.
+                interactive_waiting_.store(false, std::memory_order_release);
             }
         }
         if (idle)
@@ -568,6 +586,26 @@ public:
             execution_started = true;
             std::vector<InferenceBatchResult> results;
             {
+                struct PreemptHookGuard {
+                    InferenceEngine* engine = nullptr;
+
+                    ~PreemptHookGuard() {
+                        if (engine)
+                            engine->set_preempt_hooks({});
+                    }
+                } hook_guard;
+
+                if (jobs.size() == 1 && request.priority == Priority::background) {
+                    hook_guard.engine = engine_.get();
+                    engine_->set_preempt_hooks(
+                        {[this]() -> bool {
+                             return interactive_waiting_.load(std::memory_order_acquire)
+                                    && preempt_depth_ == 0
+                                    && interactive_streak_ < max_priority_streak_;
+                         },
+                         [this]() -> bool { return run_preempting_interactive(); }}
+                    );
+                }
                 CudaPhaseScope shared_cuda(
                     std::any_of(
                         batch.begin(),
@@ -873,15 +911,9 @@ private:
         }
     }
 
-    void finish(const std::shared_ptr<Job>& job, JobState state, const Json& result) {
-        {
-            std::lock_guard guard(mutex_);
-            if (queue_.empty() || queue_.front() != job)
-                throw std::runtime_error("fifo_ownership");
-            queue_.pop_front();  // Terminal execution is committed before transport
-                                 // delivery.
-            waiting_admission_ = false;
-        }
+    void publish_terminal(
+        const std::shared_ptr<Job>& job, JobState state, const Json& result
+    ) {
         try {
             if (state == JobState::failed && !result.is_object())
                 publish_(
@@ -894,6 +926,151 @@ private:
             poisoned_ = true;
             throw PublicationFailure("terminal_publication_failed");
         }
+    }
+
+    // Runs waiting interactive jobs compatible with the currently resident
+    // engine while a background job has cooperatively suspended its state.
+    bool run_preempting_interactive() {
+        if (preempt_depth_ > 0 || !engine_)
+            return false;
+
+        struct DepthGuard {
+            std::size_t& depth;
+
+            ~DepthGuard() {
+                --depth;
+            }
+        } guard{++preempt_depth_};
+
+        bool ran_any = false;
+        while (interactive_streak_ < max_priority_streak_) {
+            std::shared_ptr<Job> interactive;
+            {
+                std::lock_guard lock(mutex_);
+                if (!loaded_ || release_requested_ || queue_.size() < 2) {
+                    interactive_waiting_.store(false, std::memory_order_release);
+                    break;
+                }
+                const auto it = std::find_if(
+                    std::next(queue_.begin()), queue_.end(), [this](const auto& item) {
+                        return item->request.priority == Priority::interactive
+                               && !item->cancel.load()
+                               && item->request.workload == resident_workload_
+                               && item->request.operation != Operation::unload;
+                    }
+                );
+                if (it == queue_.end()) {
+                    interactive_waiting_.store(false, std::memory_order_release);
+                    break;
+                }
+                interactive = *it;
+                queue_.erase(it);
+                ++interactive_streak_;
+            }
+
+            prepare_job(interactive);
+            if (interactive->cancel.load()) {
+                publish_terminal(interactive, JobState::cancelled, "");
+                continue;
+            }
+            if (!interactive->error.is_null()) {
+                publish_terminal(interactive, JobState::failed, interactive->error);
+                continue;
+            }
+
+            const auto& req = interactive->request;
+            auto available = bounded_probe();
+            resources_->refresh_available(available);
+            const bool same_loaded = req.model == resident_model_
+                                     && req.configuration == resident_configuration_
+                                     && req.workload == resident_workload_;
+            if (!same_loaded) {
+                bool swapped = false;
+                if (req.configuration == resident_configuration_
+                    && req.workload == resident_workload_) {
+                    try {
+                        swapped =
+                            engine_->try_hot_swap(req, available, interactive->cancel);
+                    } catch (...) {
+                        swapped = false;
+                    }
+                }
+                if (!swapped) {
+                    // Incompatible model requiring full reload: put back behind head
+                    // so normal between-request scheduling handles it cleanly.
+                    std::lock_guard lock(mutex_);
+                    queue_.insert(std::next(queue_.begin()), interactive);
+                    interactive_waiting_.store(false, std::memory_order_release);
+                    break;
+                }
+                resident_model_ = req.model;
+                {
+                    std::lock_guard lock(mutex_);
+                    model_ = resident_model_;
+                }
+            }
+
+            ran_any = true;
+            try {
+                engine_->prepare(req, available, interactive->cancel);
+                if (interactive->cancel.load()) {
+                    publish_terminal(interactive, JobState::cancelled, "");
+                    continue;
+                }
+                publish_(req.id, JobState::running, "");
+                auto result = engine_->execute(req, interactive->cancel);
+                if (interactive->cancel.load()) {
+                    publish_terminal(interactive, JobState::cancelled, "");
+                } else {
+                    if (req.workload == Workload::llm
+                        && (req.operation == Operation::completion
+                            || req.operation == Operation::generate))
+                        cache_used_ = clock_();
+                    publish_terminal(interactive, JobState::succeeded, result);
+                }
+            } catch (const RequestError& error) {
+                publish_terminal(
+                    interactive,
+                    JobState::failed,
+                    {{"error", error.what()}, {"status_code", error.status}}
+                );
+            } catch (const std::exception& error) {
+                publish_terminal(interactive, JobState::failed, error.what());
+            }
+        }
+        std::string bg_id;
+        {
+            std::lock_guard lock(mutex_);
+            if (!queue_.empty())
+                bg_id = queue_.front()->request.id;
+            const bool more =
+                queue_.size() >= 2
+                && std::any_of(
+                    std::next(queue_.begin()), queue_.end(), [](const auto& item) {
+                        return item->request.priority == Priority::interactive
+                               && !item->cancel.load();
+                    }
+                );
+            interactive_waiting_.store(more, std::memory_order_release);
+        }
+        if (ran_any && !bg_id.empty()) {
+            // Re-bind streaming callbacks (`WorkerHost::channel.active`) back to
+            // the resumed background request before it emits its next token.
+            publish_(bg_id, JobState::running, "");
+        }
+        return ran_any;
+    }
+
+    void finish(const std::shared_ptr<Job>& job, JobState state, const Json& result) {
+        {
+            std::lock_guard guard(mutex_);
+            if (queue_.empty() || queue_.front() != job)
+                throw std::runtime_error("fifo_ownership");
+            queue_.pop_front();  // Terminal execution is committed before transport
+                                 // delivery.
+            waiting_admission_ = false;
+        }
+        publish_terminal(job, state, result);
     }
 
     static constexpr std::size_t max_priority_streak_ = 3;
@@ -913,6 +1090,9 @@ private:
     Clock clock_;
     std::size_t limit_;
     std::size_t interactive_streak_ = 0;
+    std::size_t preempt_depth_ = 0;
+    Priority executing_priority_ = Priority::interactive;
+    std::atomic_bool interactive_waiting_{false};
     bool waiting_admission_ = false;
     mutable std::mutex mutex_;
     std::deque<std::shared_ptr<Job>> queue_;

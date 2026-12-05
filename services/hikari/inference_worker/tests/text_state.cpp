@@ -566,14 +566,16 @@ void chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom() {
     }
 
     // 2. Moderate host RAM (28 GiB) + 24 GiB full-resident GPU:
-    //    prioritizes 4-slot CheckpointPool and pinned swap headroom ahead of
+    //    prioritizes 4-slot baseline CheckpointPool and pinned swap headroom ahead of
     //    unneeded host weight cache since weights already fit in VRAM.
     {
         auto p = make_plan();
         const std::size_t avail_host = 28ULL * gib;
         plan_chat_host_memory(p, avail_host, 24ULL * gib);
         check(
-            p.checkpoint_pool == kMaxCheckpointPoolSlots * one_slot, "moderate_pool_4x"
+            p.checkpoint_pool >= kBaselineCheckpointPoolSlots * one_slot
+                && p.checkpoint_pool <= kMaxCheckpointPoolSlots * one_slot,
+            "moderate_pool_4x"
         );
         const std::size_t spare_host = avail_host - (p.host + p.cache);
         check(

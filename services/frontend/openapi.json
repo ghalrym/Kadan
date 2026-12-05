@@ -2520,12 +2520,34 @@
       },
       "ModelsResponse": {
         "properties": {
+          "max_concurrent_llm_slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent Llm Slots"
+          },
           "models": {
             "items": {
               "$ref": "#/components/schemas/CheckpointStatus"
             },
             "title": "Models",
             "type": "array"
+          },
+          "recommended_parallel_slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recommended Parallel Slots"
           },
           "selected_model_id": {
             "anyOf": [

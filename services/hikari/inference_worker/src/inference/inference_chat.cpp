@@ -82,6 +82,10 @@ public:
           content_(std::move(content)), reasoning_(std::move(reasoning)) {
     }
 
+    void set_preempt_hooks(PreemptHooks hooks) override {
+        preempt_hooks_ = std::move(hooks);
+    }
+
     void load(
         const InferenceRequest& request,
         const Footprint& available,
@@ -765,11 +769,95 @@ public:
             const bool can_mtp = is_qwen4_ && model_->supports_mtp();
 
             InferenceTrace tracing(request.trace, "decode");
+            const std::string suspend_conv =
+                chat_input.conversation_id.value_or("__kadan_bg__:" + request.id);
             for (; generated < max_output_; ++generated) {
                 check_cancel(cancel);
                 if (selected.eos) {
                     reason = "stop";
                     break;
+                }
+                // Cooperatively yield at token boundaries whenever an interactive
+                // Kadan chat request is waiting behind a background Work turn.
+                if (request.priority == Priority::background
+                    && preempt_hooks_.should_yield && preempt_hooks_.run_interactive
+                    && preempt_hooks_.should_yield()) {
+                    const auto suspended = model_->suspend_live_request(suspend_conv);
+                    if (!suspended.tokens.empty()) {
+                        const auto saved_model_id = model_id_;
+                        const auto saved_checkpoint = checkpoint_;
+                        const auto saved_prompt = prompt_;
+                        const auto saved_prompt_tokens = prompt_tokens_;
+                        const auto saved_reused_tokens = reused_tokens_;
+                        const auto saved_images = scheduled_images_;
+                        const auto saved_max_output = max_output_;
+                        const auto saved_history_start = history_start_;
+                        const auto saved_reasoning_tokens = reasoning_tokens_;
+                        const auto saved_sampling = sampling_;
+                        const auto saved_dry_breakers = dry_breakers_;
+                        const auto saved_qwen4_thinking = qwen4_starts_in_thinking_;
+                        auto saved_req_mem = std::move(request_memory_);
+
+                        const bool ran = preempt_hooks_.run_interactive();
+
+                        prompt_ = saved_prompt;
+                        prompt_tokens_ = saved_prompt_tokens;
+                        reused_tokens_ = saved_reused_tokens;
+                        scheduled_images_ = saved_images;
+                        max_output_ = saved_max_output;
+                        history_start_ = saved_history_start;
+                        reasoning_tokens_ = saved_reasoning_tokens;
+                        sampling_ = saved_sampling;
+                        dry_breakers_ = saved_dry_breakers;
+                        qwen4_starts_in_thinking_ = saved_qwen4_thinking;
+                        request_memory_ = std::move(saved_req_mem);
+
+                        if (ran) {
+                            if (checkpoint_ != saved_checkpoint) {
+                                const std::string target_variant =
+                                    saved_model_id.find("abliterated")
+                                            != std::string::npos
+                                        ? "abliterated"
+                                        : "base";
+                                if (model_->switch_variant(
+                                        saved_checkpoint.string().c_str(),
+                                        target_variant,
+                                        cancel
+                                    )) {
+                                    model_id_ = saved_model_id;
+                                    checkpoint_ = saved_checkpoint;
+                                }
+                            }
+                            apply_request_adapters(chat_input, cancel);
+                            model_->set_cancel(cancel);
+                            if (!model_->resume_suspended_request(suspended)) {
+                                // Lossless fallback if CheckpointPool evicted the
+                                // suspended entry under extreme RAM pressure.
+                                std::vector<text::ImageSpan> re_imgs;
+                                for (const auto& img : scheduled_images_) {
+                                    auto sp_img = model_->encode_image(img.png);
+                                    sp_img.offset = img.offset;
+                                    re_imgs.push_back(std::move(sp_img));
+                                }
+                                const auto resumed = model_->begin_request(
+                                    suspended.tokens,
+                                    suspend_conv,
+                                    true,
+                                    suspended.images
+                                );
+                                if (resumed < suspended.tokens.size()) {
+                                    const auto tail =
+                                        std::span<const unsigned>(suspended.tokens)
+                                            .subspan(resumed);
+                                    (void)model_->prefill(tail, re_imgs, progress_);
+                                }
+                            }
+                        } else {
+                            model_->set_cancel(cancel);
+                            (void)model_->resume_suspended_request(suspended);
+                        }
+                        check_cancel(cancel);
+                    }
                 }
 
                 const auto sp = match_special(selected.id);
@@ -1814,6 +1902,7 @@ private:
     std::optional<std::uint32_t> id_tool_call_end_;
     std::optional<std::uint32_t> id_image_placeholder_;
     std::map<std::string, std::shared_ptr<const InklingAdapter>> adapter_file_cache_;
+    PreemptHooks preempt_hooks_;
 };
 }  // namespace
 

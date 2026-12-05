@@ -57,7 +57,8 @@ struct Plan {
         cache = 0, device_state = 0, checkpoint_pool = 0, variant_delta = 0;
 };
 
-inline constexpr std::size_t kMaxCheckpointPoolSlots = 4;
+inline constexpr std::size_t kBaselineCheckpointPoolSlots = 4;
+inline constexpr std::size_t kMaxCheckpointPoolSlots = 8;
 inline constexpr std::size_t kChatHostHeadroomBytes = 4ULL * 1024 * 1024 * 1024;
 // Extra VRAM cushion above packed weights + full device state before treating
 // the model as fully GPU-resident (covers runtime scratch, vision & alignment).
@@ -67,12 +68,14 @@ inline constexpr std::size_t kFullGpuResidencyCushionBytes = 1536ULL * 1024 * 10
 // worker's available host RAM and GPU VRAM budgets:
 //  1. Small-VRAM hybrid systems keep priority host RAM (`layout.cache`) for
 //     weights that do not fit in VRAM.
-//  2. Concurrent conversations get up to `kMaxCheckpointPoolSlots` full-context
-//     state slots in CheckpointPool instead of evicting each other at 1 slot.
+//  2. Concurrent conversations get up to `kBaselineCheckpointPoolSlots` (4)
+//     full-context state slots in CheckpointPool ahead of optional swap reserve.
 //  3. Variant hot-swaps retain `2 * variant_delta` unreserved host RAM above
 //     headroom so `select_inkling_swap_tier()` picks `pinned_host_ram` rather
 //     than falling back to slow disk `stream_repack`.
-//  4. Remaining host RAM goes to `layout.cache` (capped at `layout.packed`).
+//  4. Roomy hosts expand CheckpointPool up to `kMaxCheckpointPoolSlots` (8) for
+//     parallel subagent swarms without sacrificing pinned swap headroom.
+//  5. Remaining host RAM goes to `layout.cache` (capped at `layout.packed`).
 inline void plan_chat_host_memory(
     Plan& layout, std::size_t available_host_bytes, std::size_t available_gpu_bytes
 ) {
@@ -98,10 +101,10 @@ inline void plan_chat_host_memory(
     const std::size_t base_cache = std::min(priority_weight_cache, excess);
     excess -= base_cache;
 
-    // 2. Expand CheckpointPool up to kMaxCheckpointPoolSlots (base already has 1).
+    // 2. Expand CheckpointPool up to kBaselineCheckpointPoolSlots (base already has 1).
     const std::size_t one_slot = layout.checkpoint_pool;
-    if (one_slot > 0 && kMaxCheckpointPoolSlots > 1) {
-        const std::size_t extra_slots = kMaxCheckpointPoolSlots - 1;
+    if (one_slot > 0 && kBaselineCheckpointPoolSlots > 1) {
+        const std::size_t extra_slots = kBaselineCheckpointPoolSlots - 1;
         const std::size_t max_extra_pool =
             one_slot > std::numeric_limits<std::size_t>::max() / extra_slots
                 ? std::numeric_limits<std::size_t>::max()
@@ -122,7 +125,22 @@ inline void plan_chat_host_memory(
     const std::size_t reserved_for_swap = std::min(swap_reserve, excess);
     excess -= reserved_for_swap;
 
-    // 4. Give any remaining host RAM to the weight cache (capped at packed).
+    // 4. On roomy hosts, expand CheckpointPool further up to kMaxCheckpointPoolSlots
+    //    so parallel subagent swarms keep more conversations warm in RAM.
+    if (one_slot > 0 && kMaxCheckpointPoolSlots > kBaselineCheckpointPoolSlots) {
+        const std::size_t burst_slots =
+            kMaxCheckpointPoolSlots - kBaselineCheckpointPoolSlots;
+        const std::size_t max_burst_pool =
+            one_slot > std::numeric_limits<std::size_t>::max() / burst_slots
+                ? std::numeric_limits<std::size_t>::max()
+                : one_slot * burst_slots;
+        const std::size_t burst_pool = std::min(max_burst_pool, excess);
+        layout.checkpoint_pool += burst_pool;
+        layout.host += burst_pool;
+        excess -= burst_pool;
+    }
+
+    // 5. Give any remaining host RAM to the weight cache (capped at packed).
     const std::size_t extra_cache =
         layout.packed > base_cache ? std::min(layout.packed - base_cache, excess) : 0;
     layout.cache = base_cache + extra_cache;
@@ -190,7 +208,22 @@ public:
         bool reuse_prefix,
         std::span<const ImageTag> prompt_images
     );
+
+    struct SuspendedRequest {
+        std::string conversation;
+        std::vector<unsigned> tokens;
+        std::vector<ImageTag> images;
+        std::string variant;
+    };
+
     void end_request() override;
+    // Cooperatively suspends an active request (e.g. a background subagent
+    // yielding to an interactive Kadan chat turn) by saving its exact committed
+    // KV/recurrent state into CheckpointPool and marking the engine idle.
+    SuspendedRequest suspend_live_request(std::string_view conversation);
+    // Resumes a previously suspended request from CheckpointPool at its exact
+    // committed token length (no extra prompt tokens required).
+    bool resume_suspended_request(const SuspendedRequest& saved);
     // Clears transient active/poisoned request state without wiping the
     // cross-conversation CheckpointPool (used when aborting a transient run
     // such as a cancelled decision evaluation).

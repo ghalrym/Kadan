@@ -1078,6 +1078,25 @@ public:
         const std::atomic_bool& cancel
     ) = 0;
 
+    // Optional GPU-resident DeltaNet/PLE boundary snapshots for zero-KV-copy
+    // prefix rewinds (QSA KV/indexer caches are strictly append-only).
+    virtual void save_boundary(
+        unsigned /*slot_idx*/,
+        std::size_t /*valid_tokens*/,
+        std::uint64_t /*cache_tag_id*/,
+        const std::atomic_bool& /*cancel*/
+    ) {
+    }
+
+    virtual bool restore_boundary(
+        unsigned /*slot_idx*/,
+        std::size_t /*boundary_tokens*/,
+        std::uint64_t /*cache_tag_id*/,
+        const std::atomic_bool& /*cancel*/
+    ) {
+        return false;
+    }
+
     virtual void reset(const std::atomic_bool& cancel) = 0;
 };
 

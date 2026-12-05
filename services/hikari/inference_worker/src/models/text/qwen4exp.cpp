@@ -546,6 +546,8 @@ public:
         }
         gpu_valid_tokens_ = 0;
         gpu_state_dirty_ = false;
+        gpu_boundary_tokens_ = {0, 0};
+        gpu_boundary_tag_ = {0, 0};
         if (gpu_)
             gpu_->reset(weights_.cancel());
     }
@@ -557,6 +559,8 @@ public:
         allocate_state();
         gpu_valid_tokens_ = 0;
         gpu_state_dirty_ = false;
+        gpu_boundary_tokens_ = {0, 0};
+        gpu_boundary_tag_ = {0, 0};
         if (gpu_)
             gpu_->reset(weights_.cancel());
         return out;
@@ -623,6 +627,36 @@ public:
         } else {
             gpu_state_dirty_ = true;
         }
+        return true;
+    }
+
+    void save_gpu_boundary(
+        unsigned slot_idx, std::size_t tokens, std::uint64_t cache_tag_id
+    ) override {
+        if (!gpu_ || gpu_state_dirty_ || gpu_valid_tokens_ != tokens || !tokens
+            || slot_idx >= 2u)
+            return;
+        gpu_->save_boundary(slot_idx, tokens, cache_tag_id, weights_.cancel());
+        gpu_boundary_history_[slot_idx] =
+            std::get<Qwen4TokenHistoryState>(state_.layers[n_main_layers]);
+        gpu_boundary_tokens_[slot_idx] = tokens;
+        gpu_boundary_tag_[slot_idx] = cache_tag_id;
+    }
+
+    bool try_rewind_gpu_boundary(
+        unsigned slot_idx, std::size_t boundary_tokens, std::uint64_t cache_tag_id
+    ) override {
+        if (!gpu_ || gpu_state_dirty_ || !boundary_tokens || slot_idx >= 2u
+            || gpu_valid_tokens_ < boundary_tokens
+            || gpu_boundary_tokens_[slot_idx] != boundary_tokens
+            || gpu_boundary_tag_[slot_idx] != cache_tag_id)
+            return false;
+        if (!gpu_->restore_boundary(
+                slot_idx, boundary_tokens, cache_tag_id, weights_.cancel()
+            ))
+            return false;
+        state_.layers[n_main_layers] = gpu_boundary_history_[slot_idx];
+        gpu_valid_tokens_ = boundary_tokens;
         return true;
     }
 
@@ -2403,6 +2437,9 @@ private:
     bool gpu_attempted_ = false;
     bool gpu_state_dirty_ = false;
     std::size_t gpu_valid_tokens_ = 0;
+    std::array<Qwen4TokenHistoryState, 2> gpu_boundary_history_{};
+    std::array<std::size_t, 2> gpu_boundary_tokens_{0, 0};
+    std::array<std::uint64_t, 2> gpu_boundary_tag_{0, 0};
 };
 }  // namespace
 

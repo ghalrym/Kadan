@@ -186,5 +186,19 @@ int main() {
     // Asking for an unknown variant gets zero hits (no cross-variant leak).
     assert(var_pool.find_best(chat_turn2, "conv-v", {}, "other") == nullptr);
 
+    // Static-prefix eviction protection & find_exact() for suspended preemption.
+    CheckpointPool multi_pool(one_entry_bytes * 3);
+    assert(multi_pool.save("", true, sys_prefix, {}, dummy_state(16), "base"));
+    assert(multi_pool.save("sub-1", false, chat_turn1, {}, dummy_state(16), "base"));
+    assert(multi_pool.save("sub-2", false, comp_turn1, {}, dummy_state(16), "base"));
+    // Saving sub-3 must evict sub-1 (oldest non-static), NOT the shared static prefix!
+    assert(multi_pool.save("sub-3", false, chat_turn2, {}, dummy_state(16), "base"));
+    const auto* static_still_warm =
+        multi_pool.find_best(fresh_chat, "sub-4", {}, "base");
+    assert(static_still_warm && static_still_warm->is_static);
+    const auto* exact_hit = multi_pool.find_exact(chat_turn2, "sub-3", {}, "base");
+    assert(exact_hit && exact_hit->tokens.size() == chat_turn2.size());
+    assert(multi_pool.find_exact(chat_turn1, "sub-3", {}, "base") == nullptr);
+
     std::cout << "Resident prefix and checkpoint pool units passed; no inference\n";
 }

@@ -28,6 +28,7 @@ using G = kadan::Qwen4Geometry;
 constexpr std::uint64_t kQwen4ParamsKey = 0x5157340000000001ULL;
 constexpr std::uint64_t kQwen4DeltaStateKey = 0x5157340000000002ULL;
 constexpr std::uint64_t kQwen4DecisionStateKey = 0x5157340000000003ULL;
+constexpr std::uint64_t kQwen4BoundaryStateKey = 0x5157340000000004ULL;
 constexpr std::uint64_t kQwen4HotCacheKeyBase = 0x5157340000000100ULL;
 constexpr std::uint64_t kQwen4QsaKvKeyBase = 0x5157340000001000ULL;
 constexpr std::uint64_t kQwen4QsaIdxKeyBase = 0x5157340000002000ULL;
@@ -3645,7 +3646,88 @@ public:
         });
     }
 
+    void save_boundary(
+        unsigned slot_idx,
+        std::size_t valid_tokens,
+        std::uint64_t cache_tag_id,
+        const std::atomic_bool& cancel
+    ) override {
+        if (slot_idx >= 2u || !valid_tokens || is_hybrid())
+            return;
+        run_on_device_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
+            ws.activate();
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            if (!ensure_runtime_state(arena))
+                return;
+            const std::size_t one_delta_floats = delta_state_floats();
+            auto* brec = arena.recurrent_state(
+                kQwen4BoundaryStateKey, 2u * one_delta_floats, true
+            );
+            if (!brec || !brec->data)
+                return;
+            delta_boundary_dev_ = brec->data;
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            checked(cudaMemcpyAsync(
+                delta_boundary_dev_ + slot_idx * one_delta_floats,
+                delta_live_dev_,
+                one_delta_floats * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            ));
+            checked(cudaStreamSynchronize(stream));
+            boundary_tokens_[slot_idx] = valid_tokens;
+            boundary_tag_[slot_idx] = cache_tag_id;
+        });
+    }
+
+    bool restore_boundary(
+        unsigned slot_idx,
+        std::size_t boundary_tokens,
+        std::uint64_t cache_tag_id,
+        const std::atomic_bool& cancel
+    ) override {
+        if (slot_idx >= 2u || !boundary_tokens || !delta_boundary_dev_
+            || boundary_tokens_[slot_idx] != boundary_tokens
+            || boundary_tag_[slot_idx] != cache_tag_id)
+            return false;
+        bool restored = false;
+        run_on_device_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
+            ws.activate();
+            auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+            if (!ensure_runtime_state(arena))
+                return;
+            const std::size_t one_delta_floats = delta_state_floats();
+            auto* brec = arena.recurrent_state(
+                kQwen4BoundaryStateKey, 2u * one_delta_floats, false
+            );
+            if (!brec || !brec->data) {
+                delta_boundary_dev_ = nullptr;
+                boundary_tokens_ = {0, 0};
+                boundary_tag_ = {0, 0};
+                return;
+            }
+            delta_boundary_dev_ = brec->data;
+            cudaStream_t stream = arena.ensure_inkling_stream();
+            checked(cudaMemcpyAsync(
+                delta_live_dev_,
+                delta_boundary_dev_ + slot_idx * one_delta_floats,
+                one_delta_floats * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream
+            ));
+            checked(cudaMemsetAsync(
+                pending_h_nextn_dev_, 0, G::hc_dim * sizeof(float), stream
+            ));
+            set_qsa_mirrors_valid(arena, boundary_tokens, mtp_.present, false);
+            checked(cudaStreamSynchronize(stream));
+            restored = true;
+        });
+        return restored;
+    }
+
     void reset(const std::atomic_bool& cancel) override {
+        boundary_tokens_ = {0, 0};
+        boundary_tag_ = {0, 0};
         run_on_device_(cancel, [&](DeviceWorkspace& ws, const std::atomic_bool&) {
             reset_on_device(ws);
         });
@@ -8610,6 +8692,9 @@ private:
 
     float* delta_live_dev_ = nullptr;
     float* delta_snaps_dev_ = nullptr;
+    float* delta_boundary_dev_ = nullptr;
+    std::array<std::size_t, 2> boundary_tokens_{0, 0};
+    std::array<std::uint64_t, 2> boundary_tag_{0, 0};
     float* pending_h_nextn_dev_ = nullptr;
     float* verify_h_nextn_dev_ = nullptr;
     unsigned mtp_snap_slots_ = 0;

@@ -11,6 +11,8 @@ router = APIRouter(prefix="/v1/models", tags=["models"])
 class ModelsResponse(BaseModel):
     models: list[CheckpointStatus]
     selected_model_id: str | None
+    recommended_parallel_slots: int | None = None
+    max_concurrent_llm_slots: int | None = None
 
 
 class DownloadRequest(BaseModel):
@@ -26,6 +28,8 @@ def list_models() -> ModelsResponse:
         return ModelsResponse(
             models=snapshot.models,
             selected_model_id=snapshot.selected_model_id,
+            recommended_parallel_slots=snapshot.recommended_parallel_slots,
+            max_concurrent_llm_slots=snapshot.max_concurrent_llm_slots,
         )
     except InferenceFailure as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc

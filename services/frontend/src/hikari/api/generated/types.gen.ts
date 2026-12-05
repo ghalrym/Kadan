@@ -1291,9 +1291,17 @@ export type ModelLifecycleStatus = {
  */
 export type ModelsResponse = {
   /**
+   * Max Concurrent Llm Slots
+   */
+  max_concurrent_llm_slots?: number | null
+  /**
    * Models
    */
   models: Array<CheckpointStatus>
+  /**
+   * Recommended Parallel Slots
+   */
+  recommended_parallel_slots?: number | null
   /**
    * Selected Model Id
    */

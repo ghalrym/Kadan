@@ -58,3 +58,5 @@ class ModelStoreStatus(BaseModel):
     models: list[CheckpointStatus]
     defaults: ModelAssignments = Field(default_factory=ModelAssignments)
     selected_model_id: LlmModel = "inkling-2-mini-iq4-nl"
+    recommended_parallel_slots: int | None = None
+    max_concurrent_llm_slots: int | None = None
