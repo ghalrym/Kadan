@@ -30,6 +30,7 @@ pub struct WorkComputer {
     config: Arc<ComputerConfig>,
     sidecar: WorkSidecar,
     local_auth_token: String,
+    local_api_url: Option<String>,
     target: Option<WorkTarget>,
     credential: Option<DeviceCredential>,
     session_cookie: Option<String>,
@@ -43,11 +44,13 @@ impl WorkComputer {
         config: Arc<ComputerConfig>,
         sidecar: WorkSidecar,
         local_auth_token: String,
+        local_api_url: Option<String>,
     ) -> Self {
         Self {
             config,
             sidecar,
             local_auth_token,
+            local_api_url,
             target: None,
             credential: None,
             session_cookie: None,
@@ -106,6 +109,11 @@ impl WorkComputer {
                 .unwrap_or("remote"),
             app_version: APP_VERSION,
             local_auth_token: None,
+            local_api_url: self.local_api_url.clone(),
+            local_host_auth_token: self
+                .local_api_url
+                .as_ref()
+                .map(|_| self.local_auth_token.clone()),
             device_token: None,
             session_cookie: None,
         });
@@ -383,6 +391,11 @@ impl WorkComputer {
             machine_role: target.mode.work_role(),
             app_version: APP_VERSION,
             local_auth_token: (target.mode == RunMode::Host).then(|| self.local_auth_token.clone()),
+            local_api_url: self.local_api_url.clone(),
+            local_host_auth_token: self
+                .local_api_url
+                .as_ref()
+                .map(|_| self.local_auth_token.clone()),
             device_token,
             session_cookie,
         })

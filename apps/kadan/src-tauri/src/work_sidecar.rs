@@ -126,6 +126,8 @@ pub struct WorkUpstream {
     pub machine_role: &'static str,
     pub app_version: &'static str,
     pub local_auth_token: Option<String>,
+    pub local_api_url: Option<String>,
+    pub local_host_auth_token: Option<String>,
     pub device_token: Option<String>,
     pub session_cookie: Option<String>,
 }
@@ -973,6 +975,8 @@ fn sidecar_command(
     }
     for (name, value) in [
         ("KADAN_LOCAL_AUTH_TOKEN", &upstream.local_auth_token),
+        ("KADAN_LOCAL_API_URL", &upstream.local_api_url),
+        ("KADAN_LOCAL_HOST_AUTH_TOKEN", &upstream.local_host_auth_token),
         ("KADAN_SESSION_COOKIE", &upstream.session_cookie),
         ("KADAN_WORK_DEVICE_TOKEN", &upstream.device_token),
     ] {
@@ -1045,6 +1049,8 @@ mod tests {
             machine_role: role.work_role(),
             app_version: APP_VERSION,
             local_auth_token: None,
+            local_api_url: None,
+            local_host_auth_token: None,
             device_token: Some("token".to_string()),
             session_cookie: None,
         }

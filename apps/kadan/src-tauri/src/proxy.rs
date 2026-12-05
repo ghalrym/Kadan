@@ -404,6 +404,7 @@ pub async fn start_loopback_proxy(
             computer.clone(),
             work_sidecar.clone(),
             supervisor.local_auth_token().to_string(),
+            Some(format!("http://127.0.0.1:{}", supervisor.config().server_port)),
         ))),
         work_sidecar,
         computer,
