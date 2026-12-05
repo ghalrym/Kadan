@@ -641,6 +641,7 @@ def _local_fallback_hikari_endpoint(
 
 
 _CACHED_POOL_MODELS: list[PooledModelSummary] = []
+_CACHED_LOCAL_MODELS: dict[str, HarnessModelInfo] = {}
 
 
 def _pool_cache_path(services: LocalServices) -> Path | None:
@@ -648,6 +649,83 @@ def _pool_cache_path(services: LocalServices) -> Path | None:
     if not raw_dir:
         return None
     return Path(raw_dir) / "kadan-pool-cache.json"
+
+
+def _local_model_cache_path(services: LocalServices) -> Path | None:
+    raw_dir = getattr(services.settings, "local_work_dir", None)
+    if not raw_dir:
+        return None
+    return Path(raw_dir) / "kadan-local-model.json"
+
+
+def _local_model_cache_key(services: LocalServices) -> str:
+    settings = services.settings
+    raw_dir = str(getattr(settings, "local_work_dir", "") or "")
+    local_api = str(getattr(settings, "local_api_url", "") or "")
+    hikari = str(getattr(settings, "hikari_url", "") or "")
+    return f"{raw_dir}|{local_api}|{hikari}"
+
+
+def _remember_local_model(services: LocalServices, info: HarnessModelInfo) -> None:
+    stored = HarnessModelInfo(
+        id=info.id,
+        label=info.label,
+        description=info.description,
+        options=dict(info.options),
+        default_options=dict(info.default_options),
+        available=True,
+        unavailable_reason=None,
+    )
+    _CACHED_LOCAL_MODELS[_local_model_cache_key(services)] = stored
+    path = _local_model_cache_path(services)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "id": stored.id,
+                    "label": stored.label,
+                    "description": stored.description,
+                    "options": stored.options,
+                    "default_options": stored.default_options,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _load_cached_local_model(services: LocalServices) -> HarnessModelInfo | None:
+    path = _local_model_cache_path(services)
+    if path is not None and path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("id"), str) and raw["id"]:
+                model_id = raw["id"]
+                return HarnessModelInfo(
+                    id=model_id,
+                    label=str(raw.get("label") or _model_label(model_id)),
+                    description=str(
+                        raw.get("description") or "Kadan Server coding model."
+                    ),
+                    options=(
+                        dict(raw["options"])
+                        if isinstance(raw.get("options"), dict)
+                        else {"reasoning_effort": _effort_levels_for_model(model_id)}
+                    ),
+                    default_options=(
+                        dict(raw["default_options"])
+                        if isinstance(raw.get("default_options"), dict)
+                        else {"reasoning_effort": INKLING_DEFAULT_EFFORT}
+                    ),
+                )
+        except (OSError, ValueError, TypeError):
+            pass
+    return _CACHED_LOCAL_MODELS.get(_local_model_cache_key(services))
 
 
 def _remember_pool_models(
@@ -671,18 +749,75 @@ def _remember_pool_models(
 
 
 def _load_cached_pool_models(services: LocalServices) -> list[PooledModelSummary]:
+    path = _pool_cache_path(services)
+    if path is not None:
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    return [PooledModelSummary.model_validate(item) for item in raw]
+            except (OSError, ValueError, ValidationError):
+                pass
+        return []
     if _CACHED_POOL_MODELS:
         return list(_CACHED_POOL_MODELS)
-    path = _pool_cache_path(services)
-    if path is None or not path.is_file():
-        return []
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return [PooledModelSummary.model_validate(item) for item in raw]
-    except (OSError, ValueError, ValidationError):
-        pass
     return []
+
+
+def _offline_fallback_models(services: LocalServices) -> list[HarnessModelInfo]:
+    """Build unavailable fallback model rows without blindly assuming Inkling 2 Mini."""
+    models: list[HarnessModelInfo] = []
+    seen: set[str] = set()
+    remembered_local = _load_cached_local_model(services)
+    if remembered_local is not None:
+        models.append(
+            HarnessModelInfo(
+                id=remembered_local.id,
+                label=remembered_local.label,
+                description=remembered_local.description,
+                options=dict(remembered_local.options),
+                default_options=dict(remembered_local.default_options),
+                available=False,
+                unavailable_reason="Offline",
+            )
+        )
+        seen.add(remembered_local.id)
+    for cached in _load_cached_pool_models(services):
+        if cached.id in seen:
+            continue
+        models.append(
+            HarnessModelInfo(
+                id=cached.id,
+                label=cached.label or _model_label(cached.id),
+                description="Kadan Server coding model.",
+                options=(
+                    dict(cached.options)
+                    if cached.options
+                    else {"reasoning_effort": _effort_levels_for_model(cached.id)}
+                ),
+                default_options=(
+                    dict(cached.default_options)
+                    if cached.default_options
+                    else {"reasoning_effort": INKLING_DEFAULT_EFFORT}
+                ),
+                available=False,
+                unavailable_reason="Offline",
+            )
+        )
+        seen.add(cached.id)
+    if models:
+        return models
+    return [
+        HarnessModelInfo(
+            id=INKLING_DEFAULT_MODEL_ID,
+            label="Inkling 2 Mini",
+            description="Kadan Server coding model.",
+            options={"reasoning_effort": list(INKLING_EFFORT_LEVELS)},
+            default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
+            available=False,
+            unavailable_reason="Offline",
+        )
+    ]
 
 
 async def _fetch_network_model_pool(
@@ -718,13 +853,15 @@ async def _fetch_network_model_pool(
     return None
 
 
-async def _fetch_local_hikari_models(services: LocalServices) -> HikariModels | None:
+async def _fetch_local_hikari_models(
+    services: LocalServices, *, local_only: bool = False
+) -> HikariModels | None:
     """Probe the local Hikari model store (preferring local loopback fallback when set)."""
     settings = services.settings
     local_api = getattr(settings, "local_api_url", None)
     server_url = getattr(settings, "kadan_server_url", None)
     offline = bool(getattr(settings, "offline_mode", False))
-    if local_api and (server_url or offline):
+    if local_api and (server_url or offline or local_only):
         base, headers = _local_fallback_hikari_endpoint(services)
         try:
             if offline:
@@ -743,7 +880,7 @@ async def _fetch_local_hikari_models(services: LocalServices) -> HikariModels | 
                 return HikariModels.model_validate(resp.json())
         except (httpx.HTTPError, ValidationError, ValueError):
             pass
-    if offline:
+    if offline or local_only:
         return None
     try:
         raw = await services.json_request("Hikari", "GET", "/v1/models")
@@ -2612,18 +2749,10 @@ class KadanHarnessAdapter(HarnessAdapter):
         self._thread_states.pop(thread_id, None)
 
     async def check_availability(self, services: LocalServices) -> HarnessAvailability:
-        default_models = [
-            HarnessModelInfo(
-                id=INKLING_DEFAULT_MODEL_ID,
-                label="Inkling 2 Mini",
-                description="Kadan Server coding model.",
-                options={"reasoning_effort": list(INKLING_EFFORT_LEVELS)},
-                default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
-            )
-        ]
         if getattr(services.settings, "offline_mode", False) and not getattr(
             services.settings, "local_api_url", None
         ):
+            fallback_models = _offline_fallback_models(services)
             return HarnessAvailability(
                 harness_id=self.harness_id,
                 display_name=self.display_name,
@@ -2635,8 +2764,8 @@ class KadanHarnessAdapter(HarnessAdapter):
                     login_method="local",
                     message="Not connected to Kadan Server.",
                 ),
-                models=default_models,
-                default_model=INKLING_DEFAULT_MODEL_ID,
+                models=fallback_models,
+                default_model=fallback_models[0].id,
                 supports_steer=True,
                 supports_resume=True,
                 supports_approvals=True,
@@ -2666,6 +2795,66 @@ class KadanHarnessAdapter(HarnessAdapter):
                 )
                 for m in pool.models
             ]
+            # If this client computer also runs a local Hikari model (e.g. Qwen 4 35B),
+            # remember it and merge it into the pool view even before the server's next
+            # heartbeat registration completes (for instance right after a server restart).
+            if getattr(services.settings, "local_api_url", None):
+                local_catalog = await _fetch_local_hikari_models(
+                    services, local_only=True
+                )
+                local_ckpt = (
+                    _select_local_checkpoint(local_catalog)
+                    if local_catalog is not None
+                    else None
+                )
+                if local_ckpt is not None:
+                    local_info = HarnessModelInfo(
+                        id=local_ckpt.id,
+                        label=_model_label(local_ckpt.id),
+                        description="Kadan Server coding model.",
+                        options={
+                            "reasoning_effort": _effort_levels_for_model(local_ckpt.id)
+                        },
+                        default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
+                        available=True,
+                    )
+                    _remember_local_model(services, local_info)
+                    if (
+                        local_ckpt.status == "complete"
+                        and local_ckpt.inference_available
+                    ):
+                        existing_idx = next(
+                            (
+                                idx
+                                for idx, item in enumerate(pool_models)
+                                if item.id == local_ckpt.id
+                            ),
+                            None,
+                        )
+                        if existing_idx is None:
+                            pool_models.append(local_info)
+                        elif not pool_models[existing_idx].available:
+                            pool_models[existing_idx] = local_info
+                        pool_models.sort(key=lambda item: not item.available)
+                        merged_summaries = list(pool.models)
+                        if not any(m.id == local_ckpt.id for m in merged_summaries):
+                            merged_summaries.append(
+                                PooledModelSummary(
+                                    id=local_ckpt.id,
+                                    label=local_info.label,
+                                    context_limit=local_ckpt.context_limit or 32768,
+                                    architecture_context_limit=(
+                                        local_ckpt.architecture_context_limit or 65536
+                                    ),
+                                    options=dict(local_info.options),
+                                    default_options=dict(local_info.default_options),
+                                    worker_count=1,
+                                    recommended_parallel_slots=1,
+                                    worker_names=[],
+                                    available=True,
+                                )
+                            )
+                            _remember_pool_models(services, merged_summaries)
             first_ready = next(
                 (m.id for m in pool_models if m.available), pool_models[0].id
             )
@@ -2693,6 +2882,7 @@ class KadanHarnessAdapter(HarnessAdapter):
         # 2. Fallback to local Hikari model store only.
         catalog = await _fetch_local_hikari_models(services)
         if catalog is None:
+            fallback_models = _offline_fallback_models(services)
             return HarnessAvailability(
                 harness_id=self.harness_id,
                 display_name=self.display_name,
@@ -2704,8 +2894,8 @@ class KadanHarnessAdapter(HarnessAdapter):
                     login_method="local",
                     message="Not connected to Kadan Server.",
                 ),
-                models=default_models,
-                default_model=INKLING_DEFAULT_MODEL_ID,
+                models=fallback_models,
+                default_model=fallback_models[0].id,
                 supports_steer=True,
                 supports_resume=True,
                 supports_approvals=True,
@@ -2719,16 +2909,23 @@ class KadanHarnessAdapter(HarnessAdapter):
             if ckpt is not None
             else (catalog.selected_model_id or INKLING_DEFAULT_MODEL_ID)
         )
-        models = [
-            HarnessModelInfo(
-                id=model_id,
-                label=_model_label(model_id),
-                description="Kadan Server coding model.",
-                options={"reasoning_effort": _effort_levels_for_model(model_id)},
-                default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
-                available=True,
-            )
-        ]
+        local_ready = bool(
+            ckpt is not None
+            and ckpt.status == "complete"
+            and ckpt.inference_available
+        )
+        local_model_info = HarnessModelInfo(
+            id=model_id,
+            label=_model_label(model_id),
+            description="Kadan Server coding model.",
+            options={"reasoning_effort": _effort_levels_for_model(model_id)},
+            default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
+            available=local_ready,
+            unavailable_reason=None if local_ready else "Offline",
+        )
+        if ckpt is not None or catalog.selected_model_id:
+            _remember_local_model(services, local_model_info)
+        models = [local_model_info]
         # When falling back to local-only while server is offline/unreachable,
         # keep previously known server models visible as greyed-out (unavailable).
         if getattr(services.settings, "offline_mode", False) or getattr(

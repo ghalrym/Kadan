@@ -82,6 +82,7 @@ def _make_services(
     kadan_server_url: str | None = None,
     local_api_url: str | None = None,
     local_host_auth_token: str | None = None,
+    local_work_dir: str | None = None,
     offline_mode: bool = False,
     machine_id: str | None = None,
     machine_role: str = "host",
@@ -93,6 +94,7 @@ def _make_services(
         kadan_server_url=kadan_server_url,
         local_api_url=local_api_url,
         local_host_auth_token=local_host_auth_token,
+        local_work_dir=local_work_dir,
         offline_mode=offline_mode,
         machine_id=machine_id,
         machine_role=machine_role,  # type: ignore[arg-type]
@@ -913,5 +915,229 @@ def test_work_device_bearer_token_can_read_network_models_and_route_inference() 
                 )
                 assert infer_resp.status_code == 200
                 assert "Served with device token!" in infer_resp.text
+
+    asyncio.run(_run())
+
+
+def test_local_qwen4_merged_when_server_pool_missing_it_and_no_inkling_fallback_when_offline(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        server_up = True
+        local_hikari_up = True
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if (
+                request.url.host == "server"
+                and request.url.path == "/kadan/api/network/models"
+            ):
+                if not server_up:
+                    raise httpx.ConnectError("server down")
+                # Server only knows about Inkling 2 Mini right after restart.
+                return httpx.Response(
+                    200,
+                    json={
+                        "models": [
+                            {
+                                "id": "inkling-2-mini-iq4-nl",
+                                "label": "Inkling 2 Mini",
+                                "context_limit": 131072,
+                                "architecture_context_limit": 1048576,
+                                "options": {
+                                    "reasoning_effort": [
+                                        "minimal",
+                                        "low",
+                                        "medium",
+                                        "high",
+                                        "xhigh",
+                                    ]
+                                },
+                                "default_options": {"reasoning_effort": "high"},
+                                "worker_count": 1,
+                                "recommended_parallel_slots": 3,
+                                "worker_names": ["Ai's Computer"],
+                                "available": True,
+                            }
+                        ],
+                        "default_model_id": "inkling-2-mini-iq4-nl",
+                        "total_recommended_parallel_slots": 3,
+                        "total_workers": 1,
+                    },
+                )
+            if (
+                request.url.host == "127.0.0.1"
+                and request.url.path == "/hikari/v1/models"
+            ):
+                if not local_hikari_up:
+                    raise httpx.ConnectError("local hikari starting")
+                return httpx.Response(
+                    200,
+                    json=_hikari_models_payload(
+                        selected="qwen4-35b-q4-engram-q8",
+                        models=[_model_row("qwen4-35b-q4-engram-q8")],
+                    ),
+                )
+            return httpx.Response(404)
+
+        work_dir = tmp_path / "work-local"
+        services = _make_services(
+            handler,
+            kadan_server_url="http://server/kadan",
+            local_api_url="http://127.0.0.1:9000",
+            local_host_auth_token="local-secret",
+            local_work_dir=str(work_dir),
+        )
+        adapter = KadanHarnessAdapter()
+
+        # 1. Server online without remote heartbeat yet: local Qwen 4 is still merged in.
+        online = await adapter.check_availability(services)
+        assert online.auth.status == "ready"
+        assert [m.id for m in online.models] == [
+            "inkling-2-mini-iq4-nl",
+            "qwen4-35b-q4-engram-q8",
+        ]
+        assert all(m.available for m in online.models)
+        assert (work_dir / "kadan-local-model.json").is_file()
+
+        # 2. Server goes down while local Qwen 4 is running: Qwen 4 selectable, Inkling greyed out.
+        server_up = False
+        offline = await adapter.check_availability(services)
+        assert offline.auth.status == "ready"
+        assert offline.default_model == "qwen4-35b-q4-engram-q8"
+        assert [(m.id, m.available, m.unavailable_reason) for m in offline.models] == [
+            ("qwen4-35b-q4-engram-q8", True, None),
+            ("inkling-2-mini-iq4-nl", False, "Offline"),
+        ]
+
+        # 3. Both server and local Hikari temporarily unreachable: remembers Qwen 4 (Offline),
+        # never falls back to pretending Inkling 2 Mini is selectable.
+        local_hikari_up = False
+        starting = await adapter.check_availability(services)
+        assert starting.auth.status == "not_connected"
+        assert starting.default_model == "qwen4-35b-q4-engram-q8"
+        assert [(m.id, m.available, m.unavailable_reason) for m in starting.models] == [
+            ("qwen4-35b-q4-engram-q8", False, "Offline"),
+            ("inkling-2-mini-iq4-nl", False, "Offline"),
+        ]
+        await services.client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_offline_list_machines_refreshes_local_kadan_harness(tmp_path: Path) -> None:
+    from kadan.work.contract import (
+        HarnessAuthStatus,
+        HarnessAvailability,
+        HarnessModelInfo,
+    )
+    from kadan.work.registry import HarnessRegistry
+
+    machine_id = uuid4()
+
+    class _FakeKadanAdapter:
+        harness_id = "kadan"
+
+        async def check_availability(self, services) -> HarnessAvailability:
+            return HarnessAvailability(
+                harness_id="kadan",
+                display_name="Kadan",
+                description="Kadan Server model.",
+                installed=True,
+                binary_path="hikari-worker-llm",
+                auth=HarnessAuthStatus(
+                    status="ready",
+                    login_method="local",
+                    account_label="Kadan Server",
+                    message="Ready on Kadan Server.",
+                ),
+                models=[
+                    HarnessModelInfo(
+                        id="qwen4-35b-q4-engram-q8",
+                        label="Qwen 4 35B",
+                        description="Kadan Server coding model.",
+                        available=True,
+                    ),
+                    HarnessModelInfo(
+                        id="inkling-2-mini-iq4-nl",
+                        label="Inkling 2 Mini",
+                        description="Kadan Server coding model.",
+                        available=False,
+                        unavailable_reason="Offline",
+                    ),
+                ],
+                default_model="qwen4-35b-q4-engram-q8",
+                supports_steer=True,
+                supports_resume=True,
+                supports_approvals=True,
+                supports_questions=True,
+                supports_images=True,
+            )
+
+    async def _run() -> None:
+        # Local SQLite mirror still holds stale server-online harnesses where Inkling 2 Mini was available.
+        stale_machine = {
+            "id": str(machine_id),
+            "display_name": "omarchy",
+            "role": "remote",
+            "os": "linux",
+            "hostname": "omarchy",
+            "app_version": "0.1.0",
+            "status": "online",
+            "online": True,
+            "last_seen_at": "2026-12-04T20:00:00Z",
+            "created_at": "2026-12-04T19:00:00Z",
+            "updated_at": "2026-12-04T20:00:00Z",
+            "version": 1,
+            "harnesses": [
+                {
+                    "id": "kadan",
+                    "display_name": "Kadan",
+                    "description": "Kadan Server model.",
+                    "installed": True,
+                    "auth_source": "server",
+                    "auth": {
+                        "status": "ready",
+                        "login_method": "local",
+                        "message": "Ready on Kadan Server.",
+                    },
+                    "models": [
+                        {
+                            "id": "inkling-2-mini-iq4-nl",
+                            "label": "Inkling 2 Mini",
+                            "description": "Kadan Server coding model.",
+                            "options": {},
+                            "default_options": {},
+                            "available": True,
+                        }
+                    ],
+                    "default_model": "inkling-2-mini-iq4-nl",
+                }
+            ],
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/work/machines":
+                return httpx.Response(200, json=[stale_machine])
+            return httpx.Response(404)
+
+        services = _make_services(
+            handler,
+            machine_id=str(machine_id),
+            offline_mode=True,
+            local_api_url="http://127.0.0.1:9000",
+            local_work_dir=str(tmp_path),
+        )
+        services.work.registry = HarnessRegistry([_FakeKadanAdapter()])  # type: ignore[list-item]
+        machines = await services.work.list_machines()
+        assert len(machines) == 1
+        kadan_harness = next(h for h in machines[0].harnesses if h.id == "kadan")
+        assert kadan_harness.default_model == "qwen4-35b-q4-engram-q8"
+        assert [
+            (m.id, m.available, m.unavailable_reason) for m in kadan_harness.models
+        ] == [
+            ("qwen4-35b-q4-engram-q8", True, None),
+            ("inkling-2-mini-iq4-nl", False, "Offline"),
+        ]
+        await services.client.aclose()
 
     asyncio.run(_run())

@@ -91,6 +91,7 @@ interface UnsentWorkMessage {
 interface Props {
   threadId: string | null;
   newThreadHeader?: React.ReactNode;
+  serverConnectionState?: string;
   agentName?: string;
   participantNames?: Record<string, string>;
   onThreadCreated?: (threadId: string) => void;
@@ -552,6 +553,7 @@ function TurnView({ turn, status }: { turn: WorkTurn; status: WorkRunStatus }) {
 export default function WorkThreadView({
   threadId,
   newThreadHeader,
+  serverConnectionState,
   agentName,
   participantNames,
   onThreadCreated,
@@ -655,9 +657,26 @@ export default function WorkThreadView({
           );
           const chosenProj = projList.find((p) => p.id === initialProject) ?? null;
           const targetMachineId = chosenProj?.machine_id ?? undefined;
-          const harnessList = await listWorkHarnesses(targetMachineId);
+          let harnessList: WorkHarness[];
+          try {
+            harnessList = await listWorkHarnesses(targetMachineId);
+          } catch {
+            harnessList = targetMachineId ? await listWorkHarnesses() : [];
+          }
           setHarnesses(harnessList);
-          setSelectedModelKey((prev) => prev || pickInitialModel(harnessList));
+          setSelectedModelKey((prev) => {
+            if (!prev) return pickInitialModel(harnessList);
+            const { harness, model } = decodeModelSelection(prev);
+            const match = harnessList.find(
+              (h) => h.id === harness || (harness === "inkling" && h.id === "kadan"),
+            );
+            if (!match) return pickInitialModel(harnessList);
+            const selectedEntry = model ? match.models.find((m) => m.id === model) : null;
+            if (selectedEntry && selectedEntry.available === false) {
+              return pickInitialModel(harnessList);
+            }
+            return prev;
+          });
           setError("");
         })
         .catch((err) => {
@@ -684,9 +703,57 @@ export default function WorkThreadView({
     : (detail?.thread.machine_id ?? detail?.project?.machine_id ?? null);
 
   const hasDetail = Boolean(detail);
+  const prevConnectionStateRef = useRef(serverConnectionState);
+
+  const applyHarnessList = useCallback(
+    (list: WorkHarness[]) => {
+      setHarnesses(list);
+      if (isNew) {
+        setSelectedModelKey((prev) => {
+          if (!prev) return pickInitialModel(list);
+          const { harness, model } = decodeModelSelection(prev);
+          const match = list.find(
+            (h) => h.id === harness || (harness === "inkling" && h.id === "kadan"),
+          );
+          if (!match) return pickInitialModel(list);
+          const selectedEntry = model ? match.models.find((m) => m.id === model) : null;
+          if (selectedEntry && selectedEntry.available === false) {
+            return pickInitialModel(list);
+          }
+          return prev;
+        });
+      }
+    },
+    [isNew],
+  );
+
+  const refreshProjectsAndMachines = useCallback(async () => {
+    try {
+      const [projList, machineList] = await Promise.all([
+        isNew ? listWorkProjects().catch(() => null) : Promise.resolve(null),
+        listWorkMachines().catch(() => null),
+      ]);
+      if (machineList) setMachines(machineList);
+      if (projList) {
+        setProjects(projList);
+        const firstOnline = projList.find((p) => {
+          if (!p.machine_id) return true;
+          const m = (machineList ?? []).find((item) => item.id === p.machine_id);
+          return m ? m.online : p.machine_online !== false;
+        });
+        const fallbackProject = firstOnline?.id ?? projList[0]?.id ?? "";
+        setSelectedProjectId((prev) =>
+          prev && projList.some((p) => p.id === prev) ? prev : fallbackProject,
+        );
+      }
+    } catch {
+      // Best-effort refresh when switching between server and local offline mirror.
+    }
+  }, [isNew]);
 
   const refreshHarnesses = useCallback(async () => {
     let list: WorkHarness[];
+    let fellBackToLocal = false;
     try {
       list = await listWorkHarnesses(activeMachineId ?? undefined);
     } catch {
@@ -695,35 +762,36 @@ export default function WorkThreadView({
         // Offline / server-unreachable fallback: load this computer's local harnesses
         // (local model selectable + cached server models greyed out as Offline).
         list = await listWorkHarnesses();
+        fellBackToLocal = true;
       } catch {
         return;
       }
     }
-    setHarnesses(list);
-    if (isNew) {
-      setSelectedModelKey((prev) => {
-        if (!prev) return pickInitialModel(list);
-        const { harness, model } = decodeModelSelection(prev);
-        const match = list.find(
-          (h) => h.id === harness || (harness === "inkling" && h.id === "kadan"),
-        );
-        if (!match) return pickInitialModel(list);
-        const selectedEntry = model ? match.models.find((m) => m.id === model) : null;
-        if (selectedEntry && selectedEntry.available === false) {
-          return pickInitialModel(list);
-        }
-        return prev;
-      });
+    applyHarnessList(list);
+    if (fellBackToLocal) {
+      void refreshProjectsAndMachines();
     }
-  }, [activeMachineId, isNew]);
+  }, [activeMachineId, applyHarnessList, refreshProjectsAndMachines]);
+
+  useEffect(() => {
+    if (prevConnectionStateRef.current === serverConnectionState) return;
+    prevConnectionStateRef.current = serverConnectionState;
+    if (isNew && loading) return;
+    if (!isNew && !hasDetail) return;
+    void (async () => {
+      await refreshProjectsAndMachines();
+      await refreshHarnesses();
+    })();
+  }, [serverConnectionState, isNew, loading, hasDetail, refreshProjectsAndMachines, refreshHarnesses]);
 
   useEffect(() => {
     if (isNew && loading) return;
     if (!isNew && !detail) return;
     let cancelled = false;
-    const cachedMachine = activeMachineId
-      ? machines.find((m) => m.id === activeMachineId)
-      : null;
+    const cachedMachine =
+      activeMachineId && serverConnectionState !== "disconnected"
+        ? machines.find((m) => m.id === activeMachineId)
+        : null;
     if (cachedMachine && cachedMachine.harnesses.length > 0) {
       setHarnesses(cachedMachine.harnesses);
     }
@@ -733,7 +801,7 @@ export default function WorkThreadView({
     return () => {
       cancelled = true;
     };
-  }, [activeMachineId, isNew, loading, hasDetail, refreshHarnesses]);
+  }, [activeMachineId, isNew, loading, hasDetail, serverConnectionState, refreshHarnesses]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

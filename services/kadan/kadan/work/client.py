@@ -106,7 +106,33 @@ class WorkClient:
 
     async def list_machines(self) -> list[WorkMachine]:
         rows = await self.services.json_request("Tsuchi", "GET", "/api/work/machines")
-        return [WorkMachine.model_validate(row) for row in rows]
+        machines = [WorkMachine.model_validate(row) for row in rows]
+        if getattr(self.services.settings, "offline_mode", False):
+            local_adapters = [
+                adapter
+                for adapter in self.registry.list()
+                if adapter.harness_id in ("kadan", "inkling")
+            ]
+            if local_adapters:
+                live_local = await self.probe_harnesses(local_adapters, snapshot=True)
+                machines = [
+                    machine.model_copy(
+                        update={
+                            "harnesses": [
+                                *live_local,
+                                *(
+                                    h
+                                    for h in machine.harnesses
+                                    if h.id not in ("kadan", "inkling")
+                                ),
+                            ]
+                        }
+                    )
+                    if self.is_local_machine(machine)
+                    else machine
+                    for machine in machines
+                ]
+        return machines
 
     async def get_machine(self, machine_id: UUID) -> WorkMachine:
         raw = await self.services.json_request(

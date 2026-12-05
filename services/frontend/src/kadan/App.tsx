@@ -1043,6 +1043,7 @@ export default function App() {
             key={page.name === "work-thread" ? page.threadId : "work-new"}
             threadId={page.name === "work-thread" ? page.threadId : null}
             newThreadHeader={page.name === "work-new" ? creationModeToggle : undefined}
+            serverConnectionState={serverConnection.state}
             agentName={agent?.name || key || readRememberedAgentName()}
             participantNames={
               groupChat.summary
