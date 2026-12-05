@@ -365,6 +365,26 @@ function classifyTool(toolName: string, args: Record<string, unknown>): ToolActi
 
 /** A plain summary of a finished tool step, such as "Ran a command" or "Read app.ts". */
 export function describeToolStep(toolName: string, args: Record<string, unknown> = {}): string {
+  const lower = toolName.trim().toLowerCase();
+  if (lower === "run_subagents") {
+    const tasks = Array.isArray(args.tasks) ? args.tasks : [];
+    return tasks.length === 1 ? "Started a helper" : `Started ${tasks.length || "parallel"} helpers`;
+  }
+  if (lower === "answer_subagents") {
+    const answers = Array.isArray(args.answers) ? args.answers : [];
+    return answers.length === 1 ? "Answered a helper" : `Answered ${answers.length || "paused"} helpers`;
+  }
+  if (lower === "message_subagent") {
+    const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : "";
+    return id ? `Followed up with ${id}` : "Messaged a helper";
+  }
+  if (lower === "cancel_subagent") {
+    const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : "";
+    return id ? `Stopped ${id}` : "Stopped a helper";
+  }
+  if (lower === "ask_parent") {
+    return "Asked coordinator";
+  }
   const file = fileNameOf(toolFilePath(args));
   switch (classifyTool(toolName, args)) {
     case "command":
@@ -448,6 +468,31 @@ export interface WorkStep {
   failed: boolean;
 }
 
+export type SubagentState =
+  | "queued"
+  | "running"
+  | "waiting_for_parent"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+/** Live status snapshot of one Kadan Harness subagent within a turn. */
+export interface SubagentSnapshot {
+  id: string;
+  parentId: string | null;
+  depth: number;
+  role: string;
+  wave: number;
+  status: SubagentState;
+  ownedPaths: string[];
+  dependsOn: string[];
+  filesChanged: string[];
+  question: string | null;
+  answer: string | null;
+  summary: string | null;
+  error: string | null;
+}
+
 /** One request and everything the coding tool did for it. */
 export interface WorkTurn {
   id: string;
@@ -458,9 +503,94 @@ export interface WorkTurn {
   steps: WorkStep[];
   /** Actions and file changes; thinking, notes and in-between messages are not counted. */
   stepCount: number;
+  /** Live and finished subagents launched during this turn. */
+  subagents: SubagentSnapshot[];
   /** The coding tool's closing messages, shown below the progress line. */
   replies: WorkActivityItem[];
   problems: WorkActivityItem[];
+}
+
+function asStringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.map((v) => String(v)).filter(Boolean) : [];
+}
+
+function extractTurnSubagents(items: WorkActivityItem[]): SubagentSnapshot[] {
+  const byId = new Map<string, SubagentSnapshot>();
+  const order: string[] = [];
+
+  const upsert = (raw: Record<string, unknown>) => {
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    if (!id) return;
+    let cur = byId.get(id);
+    if (!cur) {
+      cur = {
+        id,
+        parentId: typeof raw.parent_id === "string" && raw.parent_id ? raw.parent_id : null,
+        depth: typeof raw.depth === "number" && raw.depth > 0 ? raw.depth : 1,
+        role: typeof raw.role === "string" && raw.role ? raw.role : "coder",
+        wave: typeof raw.wave === "number" && raw.wave >= 0 ? raw.wave : 0,
+        status: "queued",
+        ownedPaths: [],
+        dependsOn: [],
+        filesChanged: [],
+        question: null,
+        answer: null,
+        summary: null,
+        error: null,
+      };
+      byId.set(id, cur);
+      order.push(id);
+    }
+    if (typeof raw.parent_id === "string" && raw.parent_id) cur.parentId = raw.parent_id;
+    if (typeof raw.depth === "number" && raw.depth > 0) cur.depth = raw.depth;
+    if (typeof raw.role === "string" && raw.role) cur.role = raw.role;
+    if (typeof raw.wave === "number" && raw.wave >= 0) cur.wave = raw.wave;
+    if (
+      typeof raw.status === "string" &&
+      ["queued", "running", "waiting_for_parent", "completed", "failed", "cancelled"].includes(raw.status)
+    ) {
+      cur.status = raw.status as SubagentState;
+    }
+    const owned = asStringList(raw.owned_paths);
+    if (owned.length > 0) cur.ownedPaths = owned;
+    const deps = asStringList(raw.depends_on);
+    if (deps.length > 0) cur.dependsOn = deps;
+    for (const file of asStringList(raw.files_changed)) {
+      if (!cur.filesChanged.includes(file)) cur.filesChanged.push(file);
+    }
+    if (typeof raw.question === "string" && raw.question) cur.question = raw.question;
+    if (typeof raw.answer === "string" && raw.answer) cur.answer = raw.answer;
+    if (typeof raw.summary === "string" && raw.summary) cur.summary = raw.summary;
+    if (typeof raw.error === "string" && raw.error) cur.error = raw.error;
+  };
+
+  for (const item of items) {
+    const data = item.data;
+    if (!data || typeof data !== "object") continue;
+    const sub = data.subagent;
+    if (sub && typeof sub === "object" && !Array.isArray(sub)) {
+      upsert(sub as Record<string, unknown>);
+      if (item.kind === "file_change" && typeof data.file_path === "string" && data.file_path) {
+        const sid = typeof (sub as Record<string, unknown>).id === "string" ? String((sub as Record<string, unknown>).id) : "";
+        const existing = sid ? byId.get(sid) : undefined;
+        if (existing && !existing.filesChanged.includes(data.file_path)) {
+          existing.filesChanged.push(data.file_path);
+        }
+      }
+    }
+    const batch = data.subagent_batch;
+    if (batch && typeof batch === "object" && !Array.isArray(batch)) {
+      const results = (batch as Record<string, unknown>).results;
+      if (Array.isArray(results)) {
+        for (const entry of results) {
+          if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+            upsert(entry as Record<string, unknown>);
+          }
+        }
+      }
+    }
+  }
+  return order.map((id) => byId.get(id)!);
 }
 
 function isCounted(step: WorkStep): boolean {
@@ -513,6 +643,9 @@ function buildSteps(items: WorkActivityItem[]): WorkStep[] {
       step("thinking", item);
     } else if (item.kind === "assistant_message") {
       step("message", item);
+    } else if (item.kind === "status" && item.data?.subagent) {
+      // Rendered in the dedicated collapsible helpers tree instead of duplicating notes.
+      continue;
     } else {
       step("note", item);
     }
@@ -529,10 +662,12 @@ function finishTurn(turn: WorkTurn, items: WorkActivityItem[]): WorkTurn {
   let replyStart = rest.length;
   while (replyStart > 0 && rest[replyStart - 1].kind === "assistant_message") replyStart--;
   const steps = buildSteps(rest.slice(0, replyStart));
+  const subagents = extractTurnSubagents(items);
   return {
     ...turn,
     steps,
     stepCount: steps.filter(isCounted).length,
+    subagents,
     replies: rest.slice(replyStart),
     problems,
   };
@@ -554,6 +689,7 @@ export function groupWorkTurns(items: WorkActivityItem[]): WorkTurn[] {
         updates: [],
         steps: [],
         stepCount: 0,
+        subagents: [],
         replies: [],
         problems: [],
       } as WorkTurn,
@@ -811,7 +947,10 @@ export function projectHue(id: string): number {
 export function harnessMachineStatus(
   harness: WorkHarness,
 ): { label: string; tone: "ok" | "warn" | "muted" } {
-  const local = harness.auth.login_method === "local" || harness.id === "inkling";
+  const local =
+    harness.auth.login_method === "local" ||
+    harness.id === "kadan" ||
+    harness.id === "inkling";
   const status = harnessStatus(local ? { ...harness.auth, login_method: "local" } : harness.auth, harness.installed);
     if (status.kind === "offline") return { label: status.label, tone: "muted" };
   return { label: status.label, tone: status.tone === "ok" ? "ok" : "warn" };
@@ -823,7 +962,9 @@ export function describeHarnessUnavailableOnMachine(
   machineName?: string | null,
 ): string | null {
   if (!harness || harness.auth.status === "ready") return null;
-  const name = harness.display_name || (harness.id === "inkling" ? "Inkling" : "This coding tool");
+  const name =
+    harness.display_name ||
+    (harness.id === "kadan" || harness.id === "inkling" ? "Kadan" : "This coding tool");
   return `${name}${machineName ? ` on ${machineName}` : ""}: ${harnessMachineStatus(harness).label}.`;
 }
 

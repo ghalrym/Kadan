@@ -64,6 +64,7 @@ import {
   runStatusTone,
   workProgressStatus,
   workStatusLabel,
+  type SubagentSnapshot,
   type WorkActivityItem,
   type WorkHarness,
   type WorkMachine,
@@ -379,6 +380,107 @@ function StepRow({ step, live }: { step: WorkStep; live: boolean }) {
   );
 }
 
+function subagentRoleLabel(role: string): string {
+  switch (role) {
+    case "researcher":
+      return "Research";
+    case "reviewer":
+      return "Review";
+    case "lead":
+      return "Lead";
+    default:
+      return "Coding";
+  }
+}
+
+function subagentStatusDisplay(
+  status: SubagentSnapshot["status"],
+): { label: string; tone: "ok" | "busy" | "warn" | "problem" | "muted" } {
+  switch (status) {
+    case "running":
+      return { label: "Working", tone: "busy" };
+    case "waiting_for_parent":
+      return { label: "Asked coordinator", tone: "warn" };
+    case "completed":
+      return { label: "Done", tone: "ok" };
+    case "failed":
+      return { label: "Failed", tone: "problem" };
+    case "cancelled":
+      return { label: "Stopped", tone: "muted" };
+    default:
+      return { label: "Waiting", tone: "muted" };
+  }
+}
+
+function SubagentCards({ subagents, live }: { subagents: SubagentSnapshot[]; live: boolean }) {
+  const activeCount = subagents.filter(
+    (s) => s.status === "running" || s.status === "queued" || s.status === "waiting_for_parent",
+  ).length;
+  const heading =
+    activeCount > 0
+      ? `Helpers · ${activeCount} active of ${subagents.length}`
+      : `Helpers · ${subagents.length} ${subagents.length === 1 ? "helper" : "helpers"}`;
+  return (
+    <details className={`work-subagents ${live ? "is-live" : ""}`} open={activeCount > 0}>
+      <summary>
+        <span className="work-step-label">{heading}</span>
+        <ChevronRight size={13} className="work-step-chevron" aria-hidden="true" />
+      </summary>
+      <div className="work-subagents-list">
+        {subagents.map((sub) => {
+          const badge = subagentStatusDisplay(sub.status);
+          const indent = Math.min(3, Math.max(0, sub.depth - 1));
+          return (
+            <details
+              key={sub.id}
+              className="work-subagent-card"
+              style={{ marginLeft: indent * 16 }}
+              open={sub.status === "waiting_for_parent" || sub.status === "failed"}
+            >
+              <summary>
+                <span className="work-subagent-name">{sub.id}</span>
+                <span className="work-subagent-role">{subagentRoleLabel(sub.role)}</span>
+                {sub.wave > 0 && <span className="work-subagent-wave">Wave {sub.wave + 1}</span>}
+                <StatusPill tone={badge.tone}>{badge.label}</StatusPill>
+                <ChevronRight size={13} className="work-step-chevron" aria-hidden="true" />
+              </summary>
+              <div className="work-subagent-body">
+                {sub.ownedPaths.length > 0 && (
+                  <div className="work-subagent-meta">
+                    Scope: <code>{sub.ownedPaths.join(", ")}</code>
+                  </div>
+                )}
+                {sub.dependsOn.length > 0 && (
+                  <div className="work-subagent-meta">
+                    After: <code>{sub.dependsOn.join(", ")}</code>
+                  </div>
+                )}
+                {sub.filesChanged.length > 0 && (
+                  <div className="work-subagent-meta">
+                    Changed: <code>{sub.filesChanged.join(", ")}</code>
+                  </div>
+                )}
+                {sub.question && (
+                  <div className="work-subagent-qa">
+                    <strong>Question:</strong> {sub.question}
+                    {sub.answer && (
+                      <div>
+                        <strong>Answer:</strong> {sub.answer}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {sub.summary && <p className="work-subagent-summary">{sub.summary}</p>}
+                {sub.error && <p className="work-subagent-error">{sub.error}</p>}
+              </div>
+            </details>
+          );
+        })}
+      </div>
+    </details>
+  );
+}
+
 function TurnView({ turn, status }: { turn: WorkTurn; status: WorkRunStatus }) {
   const running = status === "preparing" || status === "queued" || status === "running";
   const lastStep = turn.steps[turn.steps.length - 1];
@@ -388,6 +490,7 @@ function TurnView({ turn, status }: { turn: WorkTurn; status: WorkRunStatus }) {
       {turn.updates.map((item) => (
         <UserMessage key={item.id} item={item} />
       ))}
+      {turn.subagents.length > 0 && <SubagentCards subagents={turn.subagents} live={running} />}
       {turn.steps.length > 0 && (
         <details className={`work-progress ${running ? "is-live" : ""}`}>
           <summary>
@@ -687,7 +790,7 @@ export default function WorkThreadView({
         return;
       }
       const chosen = decodeModelSelection(selectedModelKey || pickInitialModel(harnesses));
-      const harnessId = chosen.harness || harnesses[0]?.id || "inkling";
+      const harnessId = chosen.harness || harnesses[0]?.id || "kadan";
       const harnessInfo = harnesses.find((h) => h.id === harnessId) ?? null;
       const modelId = chosen.model || harnessInfo?.default_model || null;
       setBusy(true);

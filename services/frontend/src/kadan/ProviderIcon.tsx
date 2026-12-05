@@ -84,7 +84,7 @@ function Grok({ size }: { size: number }) {
 export default function ProviderIcon({ harness, size = 16, className, title }: Props) {
   const id = harness.toLowerCase();
   const mark =
-    id === "inkling" ? (
+    id === "kadan" || id === "inkling" ? (
       <Inkling size={size} />
     ) : id === "claude" ? (
       <Claude size={size} />

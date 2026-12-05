@@ -2098,3 +2098,110 @@ test("ModelPicker opens straight to every choice, with no shorter list in betwee
   elements(closed).find(n => n.props?.className?.startsWith?.("model-picker-trigger")).props.onClick();
   assert.deepEqual(opened, [true]);
 });
+
+test("Kadan harness local status, subagent summaries, and nested helper extraction", () => {
+  const kadanUnavailable = codingHarness("kadan", "Kadan", {
+    installed: true,
+    auth: { status: "unavailable", login_method: "local", message: "Download model" },
+  });
+  assert.equal(work.harnessMachineStatus(kadanUnavailable).label, "AI model needed");
+  assert.equal(
+    work.describeHarnessUnavailableOnMachine(kadanUnavailable, "Desk PC"),
+    "Kadan on Desk PC: AI model needed.",
+  );
+  assert.equal(
+    work.describeToolStep("run_subagents", { tasks: [{ id: "a" }, { id: "b" }] }),
+    "Started 2 helpers",
+  );
+  assert.equal(
+    work.describeToolStep("answer_subagents", { answers: [{ id: "a", answer: "yes" }] }),
+    "Answered a helper",
+  );
+  assert.equal(work.describeToolStep("message_subagent", { id: "api" }), "Followed up with api");
+  assert.equal(work.describeToolStep("cancel_subagent", { id: "ui" }), "Stopped ui");
+
+  const turns = work.groupWorkTurns([
+    {
+      id: "u1",
+      thread_id: "t1",
+      run_id: "r1",
+      position: 1,
+      kind: "user_message",
+      text: "Refactor module",
+      data: {},
+      created_at: "2026-12-04T00:00:00Z",
+    },
+    {
+      id: "s1",
+      thread_id: "t1",
+      run_id: "r1",
+      position: 2,
+      kind: "status",
+      text: "Started lead subagent 'lead_a' (wave 0).",
+      data: {
+        subagent: {
+          id: "lead_a",
+          parent_id: null,
+          depth: 1,
+          role: "lead",
+          wave: 0,
+          status: "waiting_for_parent",
+          owned_paths: ["src/api"],
+          depends_on: [],
+          files_changed: ["src/api/routes.py"],
+          question: "Keep legacy field?",
+        },
+      },
+      created_at: "2026-12-04T00:00:01Z",
+    },
+    {
+      id: "s2",
+      thread_id: "t1",
+      run_id: "r1",
+      position: 3,
+      kind: "status",
+      text: "Answered subagent 'lead_a'.",
+      data: {
+        subagent: {
+          id: "lead_a",
+          depth: 1,
+          role: "lead",
+          wave: 0,
+          status: "completed",
+          answer: "Yes, keep it.",
+          summary: "Updated routes cleanly.",
+        },
+      },
+      created_at: "2026-12-04T00:00:02Z",
+    },
+    {
+      id: "s3",
+      thread_id: "t1",
+      run_id: "r1",
+      position: 4,
+      kind: "status",
+      text: "Completed researcher subagent 'res_1'.",
+      data: {
+        subagent: {
+          id: "res_1",
+          parent_id: "lead_a",
+          depth: 2,
+          role: "researcher",
+          wave: 0,
+          status: "completed",
+          summary: "Inspected schema.",
+        },
+      },
+      created_at: "2026-12-04T00:00:03Z",
+    },
+  ]);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].subagents.length, 2);
+  assert.equal(turns[0].subagents[0].id, "lead_a");
+  assert.equal(turns[0].subagents[0].status, "completed");
+  assert.equal(turns[0].subagents[0].question, "Keep legacy field?");
+  assert.equal(turns[0].subagents[0].answer, "Yes, keep it.");
+  assert.deepEqual(Array.from(turns[0].subagents[0].filesChanged), ["src/api/routes.py"]);
+  assert.equal(turns[0].subagents[1].depth, 2);
+  assert.equal(turns[0].subagents[1].parentId, "lead_a");
+});

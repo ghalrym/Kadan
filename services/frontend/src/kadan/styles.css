@@ -4728,6 +4728,85 @@ dialog.server-settings {
   color: var(--faint);
   font-size: 12px;
 }
+.work-subagents {
+  margin: 4px 0 8px;
+}
+.work-subagents > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+.work-subagents[open] > summary .work-step-chevron {
+  transform: rotate(90deg);
+}
+.work-subagents-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 0 12px;
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+}
+.work-subagent-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface, transparent);
+  padding: 6px 10px;
+}
+.work-subagent-card > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12.5px;
+}
+.work-subagent-card[open] > summary .work-step-chevron {
+  transform: rotate(90deg);
+}
+.work-subagent-name {
+  font-weight: 600;
+  color: var(--text);
+}
+.work-subagent-role,
+.work-subagent-wave {
+  font-size: 11.5px;
+  color: var(--faint);
+}
+.work-subagent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.work-subagent-meta code {
+  font-size: 11.5px;
+  color: var(--text);
+}
+.work-subagent-qa {
+  padding: 4px 8px;
+  border-left: 2px solid var(--line);
+  color: var(--text);
+}
+.work-subagent-summary {
+  margin: 2px 0 0;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+.work-subagent-error {
+  margin: 2px 0 0;
+  color: var(--danger, #e5534b);
+}
 .work-working-row {
   display: flex;
   align-items: center;
