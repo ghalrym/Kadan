@@ -1033,6 +1033,44 @@ class WorkerHub:
             log.info("%s %s with %s GiB", action.kind, worker.name, gib(action.budget))
         return True
 
+    async def _refresh_unified_capacity(self, computer: Computer, worker: Worker):
+        """Re-probes idle unified-memory capacity so freed host RAM is visible."""
+        ledger = computer.ledger
+        if not ledger.unified_memory or any(
+            slot.loaded or slot.releasing for slot in ledger.workers.values()
+        ):
+            return
+        try:
+            reply = await asyncio.wait_for(worker.control("status"), timeout=2)
+        except (
+            InferenceFailure,
+            RuntimeError,
+            OSError,
+            TimeoutError,
+            WebSocketDisconnect,
+        ):
+            return
+        machine = reply.get("machine") if isinstance(reply, dict) else None
+        if not isinstance(machine, dict):
+            return
+        ram_free = machine.get("physical_ram_free", machine.get("ram_free"))
+        if isinstance(ram_free, int) and ram_free >= 0:
+            ledger.capacity[0] = ram_free
+        if (
+            machine.get("ram_limit") is None
+            and isinstance(ram_free, int)
+            and ram_free >= 0
+        ):
+            for slot in ledger.workers.values():
+                slot.host_limit = ram_free
+        for device in machine.get("devices") or ():
+            if not isinstance(device, dict):
+                continue
+            uuid = device.get("uuid")
+            vram_free = device.get("vram_free")
+            if uuid in computer.gpus and isinstance(vram_free, int) and vram_free >= 0:
+                ledger.capacity[computer.gpus[uuid]] = vram_free
+
     async def _reject_unfittable(self, worker: Worker, requirement: Requirement):
         """Fails jobs that need more memory than the worker's computer has."""
         host, device = (value / GIB for value in requirement.minimum)
@@ -1142,8 +1180,15 @@ class WorkerHub:
                 )
                 is None
             ):
-                await self._reject_unfittable(workers[slot.name], slot.requirement)
-                continue
+                await self._refresh_unified_capacity(computer, workers[slot.name])
+                if (
+                    ledger.fit(
+                        slot.requirement, ledger.capacity, slot.devices, slot.host_limit
+                    )
+                    is None
+                ):
+                    await self._reject_unfittable(workers[slot.name], slot.requirement)
+                    continue
             actions = plan_load(ledger, slot.name)
             if actions is None:
                 continue

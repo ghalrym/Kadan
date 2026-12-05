@@ -75,9 +75,10 @@ public:
             const auto& dev = devices[device_indices_[i]];
             Bytes free_bytes =
                 dev.total_bytes > dev.used_bytes ? dev.total_bytes - dev.used_bytes : 0;
+            free_bytes = free_bytes > margin ? free_bytes - margin : 0;
             if (dev.unified_memory)
                 free_bytes = std::min(free_bytes, mem.ram_free);
-            available[i + 1] = free_bytes > margin ? free_bytes - margin : 0;
+            available[i + 1] = free_bytes;
         }
         return available;
     }

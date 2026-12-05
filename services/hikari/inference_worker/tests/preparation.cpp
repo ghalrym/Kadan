@@ -18,6 +18,7 @@
 
 #include "kadan/chat_prompt.hpp"
 #include "kadan/prompt_ngram_drafter.hpp"
+#include "kadan/worker_compute.hpp"
 
 using namespace kadan::serving;
 
@@ -171,7 +172,7 @@ void runtime_weight_requirement_units() {
     asr["kind"] = "transcription";
     asr["estimated_bytes"] = kadan::Bytes(0);
     constexpr kadan::Bytes gib = 1024ULL * 1024 * 1024;
-    constexpr kadan::Bytes floor = 384ULL * 1024 * 1024 + 2 * gib;
+    constexpr kadan::Bytes floor = kadan::kMediaDeviceHeadroom;
     constexpr kadan::Bytes runtime_bytes = 4703051961ULL;
     unsigned transfers = 0;
     auto fetch = [&](

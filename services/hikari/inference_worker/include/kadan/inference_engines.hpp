@@ -19,10 +19,8 @@ inline void check_cancel(const std::atomic_bool& cancel) {
     require(!cancel.load(), "request_cancelled");
 }
 
-inline ComputePlan media_plan(
-    const Footprint& available,
-    Bytes minimum = compute_context_bytes + 2ULL * 1024 * 1024 * 1024
-) {
+inline ComputePlan
+media_plan(const Footprint& available, Bytes minimum = kMediaDeviceHeadroom) {
     ComputePlan plan{available, {}};
     for (std::size_t i = 1; i < available.size(); ++i)
         if (available[i] >= minimum)

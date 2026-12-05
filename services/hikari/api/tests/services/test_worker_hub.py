@@ -2431,3 +2431,56 @@ class LoadContextTests(HubTestCase):
         self.assertEqual(
             ids, {"inkling-2-mini-abliterated-iq4-nl", "inkling-2-mini-iq4-nl"}
         )
+
+    async def test_unified_memory_refreshes_idle_capacity_before_rejecting(self):
+        computer = Computer(
+            {
+                "id": "mac-boot-1",
+                "name": "MacBook",
+                "ram_free": 4 * GIB,
+                "physical_ram_free": 4 * GIB,
+                "unified_memory": True,
+                "devices": [],
+            }
+        )
+        gpu_idx = computer.gpu_index({"uuid": "metal-1", "vram_free": 4 * GIB})
+        slot = WorkerSlot(
+            name="llm@mac",
+            kind="llm",
+            devices=[gpu_idx],
+            budget=[0, 0],
+            host_limit=4 * GIB,
+        )
+        computer.ledger.workers[slot.name] = slot
+        worker = SimpleNamespace(
+            id=slot.name,
+            computer=computer,
+            control=AsyncMock(
+                return_value={
+                    "machine": {
+                        "ram_free": 10 * GIB,
+                        "physical_ram_free": 10 * GIB,
+                        "ram_limit": None,
+                        "devices": [{"uuid": "metal-1", "vram_free": 9 * GIB}],
+                    }
+                }
+            ),
+        )
+        await self.hub._refresh_unified_capacity(computer, worker)
+        self.assertEqual(computer.ledger.capacity, [10 * GIB, 9 * GIB])
+        self.assertEqual(slot.host_limit, 10 * GIB)
+        worker.control.assert_awaited_once_with("status")
+
+        # Discrete-GPU machines never invoke idle unified-memory refresh.
+        discrete = Computer(
+            {
+                "id": "linux-boot-1",
+                "name": "LinuxBox",
+                "ram_free": 4 * GIB,
+                "unified_memory": False,
+                "devices": [],
+            }
+        )
+        discrete_worker = SimpleNamespace(control=AsyncMock())
+        await self.hub._refresh_unified_capacity(discrete, discrete_worker)
+        discrete_worker.control.assert_not_awaited()
