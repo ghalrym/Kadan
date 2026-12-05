@@ -2383,7 +2383,7 @@ class AgentHeartbeatPulseUpdate(Model):
 
 # ── Sleep & Dreaming (v1) ────────────────────────────────────────────────────
 
-LOCAL_TRAINABLE_HARNESSES: frozenset[str] = frozenset({"inkling"})
+LOCAL_TRAINABLE_HARNESSES: frozenset[str] = frozenset({"kadan", "inkling"})
 DEFAULT_DREAM_DATASET_RETENTION_CAP = 500
 
 DreamDomain = Literal["cognitive", "chat", "harness"]
@@ -3850,7 +3850,9 @@ class NetworkAgentChatSyncItem(Model):
 
 
 class NetworkAgentChatSyncRequest(Model):
-    messages: list[NetworkAgentChatSyncItem] = Field(default_factory=list, max_length=500)
+    messages: list[NetworkAgentChatSyncItem] = Field(
+        default_factory=list, max_length=500
+    )
 
 
 class NetworkAgentChatSyncResult(Model):

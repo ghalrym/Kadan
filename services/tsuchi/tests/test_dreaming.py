@@ -407,7 +407,7 @@ def test_dream_run_lifecycle_checkpoints_lease_fencing_and_pagination(client):
 def test_dream_dataset_anti_distillation_and_cognitive_isolation_guardrails(client):
     test_client, _ = client
     _create_agent(test_client)
-    assert LOCAL_TRAINABLE_HARNESSES == frozenset({"inkling"})
+    assert LOCAL_TRAINABLE_HARNESSES == frozenset({"kadan", "inkling"})
 
     work_thread_id = str(uuid4())
     mem_id = str(uuid4())
