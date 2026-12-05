@@ -161,7 +161,9 @@ class Computer:
         self.name: str = info["name"]
         # Free memory when its first worker connects, before anything loads.
         self.ledger = MachineLedger(
-            capacity=[info.get("physical_ram_free", info["ram_free"])], workers={}
+            capacity=[info.get("physical_ram_free", info["ram_free"])],
+            workers={},
+            unified_memory=bool(info.get("unified_memory", False)),
         )
         self.gpus: dict[str, int] = {}
 
@@ -261,6 +263,8 @@ class Worker:
 
     def free_bytes(self) -> int:
         free = self.computer.ledger.free()
+        if self.computer.ledger.unified_memory:
+            return free[0]
         return free[0] + max((free[index] for index in self.devices), default=0)
 
 
