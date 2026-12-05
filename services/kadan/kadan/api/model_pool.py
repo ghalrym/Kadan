@@ -238,6 +238,9 @@ class FederatedModelPool:
         self._host_member: WorkerPoolMember | None = None
         self._host_refreshed_at: float = 0.0
         self._remote_members: dict[UUID, WorkerPoolMember] = {}
+        self._known_remote_models: dict[
+            UUID, tuple[str, list[FederatedModelEntry]]
+        ] = {}
         self._in_flight: dict[UUID, int] = {}
         self._last_affinity: dict[UUID, str] = {}
 
@@ -278,9 +281,11 @@ class FederatedModelPool:
         max_slots = body.max_concurrent_llm_slots or max(
             (e.max_concurrent_llm_slots for e in ready), default=max(2, rec_slots + 1)
         )
+        computer_name = body.computer_name.strip() or "Connected computer"
+        self._known_remote_models[machine_id] = (computer_name, list(ready))
         self._remote_members[machine_id] = WorkerPoolMember(
             machine_id=machine_id,
-            computer_name=body.computer_name.strip() or "Connected computer",
+            computer_name=computer_name,
             role="remote",
             models=ready,
             selected_model_id=body.selected_model_id or ready[0].id,
@@ -442,16 +447,57 @@ class FederatedModelPool:
                     if member.computer_name not in existing.worker_names:
                         existing.worker_names.append(member.computer_name)
 
+        # Include models known from currently offline computers as greyed-out/unavailable.
+        active_ids = {m.machine_id for m in members}
+        for remote_id, (
+            computer_name,
+            cached_entries,
+        ) in self._known_remote_models.items():
+            if remote_id in active_ids:
+                continue
+            for entry in cached_entries:
+                if entry.id in by_model:
+                    continue
+                options = (
+                    dict(entry.options)
+                    if entry.options
+                    else model_effort_options(entry.id)[0]
+                )
+                default_options = (
+                    dict(entry.default_options)
+                    if entry.default_options
+                    else model_effort_options(entry.id)[1]
+                )
+                by_model[entry.id] = PooledModelSummary(
+                    id=entry.id,
+                    label=entry.label or friendly_model_label(entry.id),
+                    context_limit=entry.context_limit,
+                    architecture_context_limit=entry.architecture_context_limit,
+                    options=options,
+                    default_options=default_options,
+                    worker_count=0,
+                    recommended_parallel_slots=0,
+                    worker_names=[computer_name],
+                    available=False,
+                    unavailable_reason="Offline",
+                )
+                order.append(entry.id)
+
         models = [by_model[mid] for mid in order]
         default_model_id: str | None = None
         if (
             self._host_member is not None
             and self._host_member.selected_model_id
             and self._host_member.selected_model_id in by_model
+            and by_model[self._host_member.selected_model_id].available
         ):
             default_model_id = self._host_member.selected_model_id
-        if default_model_id is None and models:
-            default_model_id = models[0].id
+        if default_model_id is None:
+            first_available = next((m for m in models if m.available), None)
+            if first_available is not None:
+                default_model_id = first_available.id
+            elif models:
+                default_model_id = models[0].id
 
         return NetworkModelPoolSnapshot(
             models=models,

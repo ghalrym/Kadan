@@ -72,6 +72,8 @@ class HarnessModelInfo:
     description: str = ""
     options: dict[str, list[str]] = field(default_factory=dict)
     default_options: dict[str, str] = field(default_factory=dict)
+    available: bool = True
+    unavailable_reason: str | None = None
 
 
 def fingerprint_secret(value: str | None) -> str:

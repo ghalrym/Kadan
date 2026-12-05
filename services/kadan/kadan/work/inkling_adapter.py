@@ -640,6 +640,51 @@ def _local_fallback_hikari_endpoint(
     return settings.hikari_url.rstrip("/"), (services.auth_headers() or None)
 
 
+_CACHED_POOL_MODELS: list[PooledModelSummary] = []
+
+
+def _pool_cache_path(services: LocalServices) -> Path | None:
+    raw_dir = getattr(services.settings, "local_work_dir", None)
+    if not raw_dir:
+        return None
+    return Path(raw_dir) / "kadan-pool-cache.json"
+
+
+def _remember_pool_models(
+    services: LocalServices, models: Sequence[PooledModelSummary]
+) -> None:
+    if not models:
+        return
+    global _CACHED_POOL_MODELS
+    _CACHED_POOL_MODELS = list(models)
+    path = _pool_cache_path(services)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps([m.model_dump(mode="json") for m in models], ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _load_cached_pool_models(services: LocalServices) -> list[PooledModelSummary]:
+    if _CACHED_POOL_MODELS:
+        return list(_CACHED_POOL_MODELS)
+    path = _pool_cache_path(services)
+    if path is None or not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [PooledModelSummary.model_validate(item) for item in raw]
+    except (OSError, ValueError, ValidationError):
+        pass
+    return []
+
+
 async def _fetch_network_model_pool(
     services: LocalServices,
 ) -> NetworkModelPoolSnapshot | None:
@@ -652,16 +697,22 @@ async def _fetch_network_model_pool(
             raw = await services.json_request(
                 "Kadan", "GET", "/api/network/models", timeout=5.0
             )
-            return NetworkModelPoolSnapshot.model_validate(raw)
+            snap = NetworkModelPoolSnapshot.model_validate(raw)
+            if snap.models:
+                _remember_pool_models(services, snap.models)
+            return snap
         except (ServiceError, ValidationError, httpx.HTTPError):
             return None
     model_pool = getattr(services, "model_pool", None)
     broker = getattr(services, "network_agent_broker", None)
     if model_pool is not None and model_pool.has_remote_members(broker=broker):
         try:
-            return await model_pool.snapshot(
+            snap = await model_pool.snapshot(
                 services, broker=broker, force_host_refresh=True
             )
+            if snap.models:
+                _remember_pool_models(services, snap.models)
+            return snap
         except (ServiceError, ValidationError, httpx.HTTPError):
             return None
     return None
@@ -704,18 +755,20 @@ async def _fetch_local_hikari_models(services: LocalServices) -> HikariModels | 
 def _match_pool_model(
     models: Sequence[PooledModelSummary], requested: str | None
 ) -> PooledModelSummary | None:
-    if not models:
+    available = [item for item in models if item.available]
+    candidates = available or list(models)
+    if not candidates:
         return None
     if requested:
-        for item in models:
+        for item in candidates:
             if item.id == requested:
                 return item
         if not is_qwen4_model_id(requested):
             base = _base_inkling_id(requested)
-            for item in models:
+            for item in candidates:
                 if _base_inkling_id(item.id) == base:
                     return item
-    return models[0]
+    return candidates[0]
 
 
 class KadanHarnessSession(HarnessSession):
@@ -2592,7 +2645,7 @@ class KadanHarnessAdapter(HarnessAdapter):
             )
         # 1. Server-first: ask Kadan Server for the unified multi-worker model pool.
         pool = await _fetch_network_model_pool(services)
-        if pool is not None and pool.models:
+        if pool is not None and any(m.available for m in pool.models):
             pool_models = [
                 HarnessModelInfo(
                     id=m.id,
@@ -2608,9 +2661,14 @@ class KadanHarnessAdapter(HarnessAdapter):
                         if m.default_options
                         else {"reasoning_effort": INKLING_DEFAULT_EFFORT}
                     ),
+                    available=m.available,
+                    unavailable_reason=m.unavailable_reason,
                 )
                 for m in pool.models
             ]
+            first_ready = next(
+                (m.id for m in pool_models if m.available), pool_models[0].id
+            )
             return HarnessAvailability(
                 harness_id=self.harness_id,
                 display_name=self.display_name,
@@ -2624,7 +2682,7 @@ class KadanHarnessAdapter(HarnessAdapter):
                     message="Ready on Kadan Server.",
                 ),
                 models=pool_models,
-                default_model=pool.default_model_id or pool_models[0].id,
+                default_model=pool.default_model_id or first_ready,
                 supports_steer=True,
                 supports_resume=True,
                 supports_approvals=True,
@@ -2668,8 +2726,38 @@ class KadanHarnessAdapter(HarnessAdapter):
                 description="Kadan Server coding model.",
                 options={"reasoning_effort": _effort_levels_for_model(model_id)},
                 default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
+                available=True,
             )
         ]
+        # When falling back to local-only while server is offline/unreachable,
+        # keep previously known server models visible as greyed-out (unavailable).
+        if getattr(services.settings, "offline_mode", False) or getattr(
+            services.settings, "kadan_server_url", None
+        ):
+            for cached in _load_cached_pool_models(services):
+                if cached.id == model_id:
+                    continue
+                models.append(
+                    HarnessModelInfo(
+                        id=cached.id,
+                        label=cached.label or _model_label(cached.id),
+                        description="Kadan Server coding model.",
+                        options=(
+                            dict(cached.options)
+                            if cached.options
+                            else {
+                                "reasoning_effort": _effort_levels_for_model(cached.id)
+                            }
+                        ),
+                        default_options=(
+                            dict(cached.default_options)
+                            if cached.default_options
+                            else {"reasoning_effort": INKLING_DEFAULT_EFFORT}
+                        ),
+                        available=False,
+                        unavailable_reason="Offline",
+                    )
+                )
 
         if (
             ckpt is not None

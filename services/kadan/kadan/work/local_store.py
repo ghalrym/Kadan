@@ -275,6 +275,7 @@ class LocalWorkStore:
             kadan_server_url=None,
             local_api_url=self.local_api_url,
             local_host_auth_token=self.local_host_auth_token,
+            local_work_dir=str(self.data_dir.parent),
             machine_id=str(self.machine_id),
             machine_role=self.machine_role,
             machine_hostname=self.hostname,

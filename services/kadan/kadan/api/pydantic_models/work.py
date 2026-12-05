@@ -203,6 +203,8 @@ class WorkHarnessModelInfo(BaseModel):
     description: str = ""
     options: dict[str, list[str]] = Field(default_factory=dict)
     default_options: dict[str, str] = Field(default_factory=dict)
+    available: bool = True
+    unavailable_reason: str | None = None
 
 
 class WorkHarnessAuthPublic(BaseModel):

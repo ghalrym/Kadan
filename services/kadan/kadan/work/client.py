@@ -396,6 +396,8 @@ class WorkClient:
                         description=m.description,
                         options=m.options,
                         default_options=m.default_options,
+                        available=m.available,
+                        unavailable_reason=m.unavailable_reason,
                     )
                     for m in avail.models
                 ],

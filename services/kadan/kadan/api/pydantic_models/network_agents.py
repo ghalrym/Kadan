@@ -70,9 +70,11 @@ class PooledModelSummary(BaseModel):
     architecture_context_limit: int = 65536
     options: dict[str, list[str]] = Field(default_factory=dict)
     default_options: dict[str, str] = Field(default_factory=dict)
-    worker_count: int = Field(default=1, ge=1)
-    recommended_parallel_slots: int = Field(default=1, ge=1)
+    worker_count: int = Field(default=1, ge=0)
+    recommended_parallel_slots: int = Field(default=1, ge=0)
     worker_names: list[str] = Field(default_factory=list)
+    available: bool = True
+    unavailable_reason: str | None = None
 
 
 class NetworkModelPoolSnapshot(BaseModel):

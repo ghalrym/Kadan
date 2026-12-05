@@ -167,11 +167,15 @@ def test_pool_aggregates_host_and_remote_models_and_removes_on_offline() -> None
             "xhigh",
         ]
 
-        # Removing the remote computer drops Qwen immediately.
+        # Removing the remote computer marks Qwen offline/unavailable while keeping Inkling online.
         pool.remove_remote(omarchy_id)
         snap2 = await pool.snapshot(services, broker=broker)
         assert snap2.total_workers == 1
-        assert [m.id for m in snap2.models] == ["inkling-2-mini-iq4-nl"]
+        assert snap2.default_model_id == "inkling-2-mini-iq4-nl"
+        by_id2 = {m.id: m for m in snap2.models}
+        assert by_id2["inkling-2-mini-iq4-nl"].available is True
+        assert by_id2["qwen4-35b-q4-engram-q8"].available is False
+        assert by_id2["qwen4-35b-q4-engram-q8"].unavailable_reason == "Offline"
         await services.client.aclose()
 
     asyncio.run(_run())
@@ -544,12 +548,20 @@ def test_kadan_harness_availability_prefers_server_pool_and_falls_back_to_local(
             "qwen4-35b-q4-engram-q8",
         ]
 
-        # Server offline: falls back to local loopback Hikari model only (Qwen 4 35B).
+        # Server offline: falls back to local loopback Hikari model (Qwen 4 35B) as selectable,
+        # while keeping previously seen server-only Inkling 2 Mini greyed out (available=False).
         server_up = False
         fallback_avail = await adapter.check_availability(services)
         assert fallback_avail.harness_id == "kadan"
         assert fallback_avail.auth.status == "ready"
-        assert [m.id for m in fallback_avail.models] == ["qwen4-35b-q4-engram-q8"]
+        assert fallback_avail.default_model == "qwen4-35b-q4-engram-q8"
+        assert [m.id for m in fallback_avail.models] == [
+            "qwen4-35b-q4-engram-q8",
+            "inkling-2-mini-iq4-nl",
+        ]
+        assert fallback_avail.models[0].available is True
+        assert fallback_avail.models[1].available is False
+        assert fallback_avail.models[1].unavailable_reason == "Offline"
         await services.client.aclose()
 
     asyncio.run(_run())
