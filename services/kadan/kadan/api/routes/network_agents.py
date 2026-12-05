@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import base64
+import json
+from collections.abc import AsyncIterator
 from typing import Annotated
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Query, Request, Response
+from fastapi.responses import StreamingResponse
 
 from ..config import ServiceError
 from ..network_agent_broker import validate_relay_path
@@ -32,15 +36,21 @@ from ..pydantic_models.network_agents import (
     NetworkAgentQueuedMessageInput,
     NetworkAgentRelayResponse,
     NetworkAgentUpsert,
+    NetworkModelPoolSnapshot,
     RelayHttpMethod,
 )
 
 router = APIRouter(prefix="/api/network/agents", tags=["network-agents"])
+pool_router = APIRouter(prefix="/api/network", tags=["network-models"])
 
 SAFE_RELAY_REQUEST_HEADERS = frozenset({"content-type", "accept", "if-none-match"})
 SAFE_RELAY_RESPONSE_HEADERS = frozenset(
     {"content-type", "cache-control", "etag", "content-disposition"}
 )
+SESSION_AFFINITY_HEADER = "x-kadan-session-affinity"
+RELAY_STATUS_HEADER = "x-relay-status"
+RELAY_CONTENT_TYPE_HEADER = "x-relay-content-type"
+RELAY_ERROR_HEADER = "x-relay-error"
 
 
 @router.get("", response_model=list[NetworkAgentPublic])
@@ -216,9 +226,11 @@ async def link_heartbeat(
             403,
             "machine_access_denied",
         )
-    return await request.app.state.services.network_agents.upsert_agent(
-        machine_id, body
-    )
+    services = request.app.state.services
+    agent = await services.network_agents.upsert_agent(machine_id, body)
+    if body.role == "remote":
+        services.model_pool.upsert_remote(machine_id, body)
+    return agent
 
 
 @router.post("/{machine_id}/link/offline", response_model=NetworkAgent)
@@ -226,6 +238,7 @@ async def link_offline(request: Request, machine_id: UUID) -> NetworkAgent:
     await require_work_access(request, machine_id=machine_id)
     services = request.app.state.services
     agent = await services.network_agents.mark_offline(machine_id)
+    services.model_pool.remove_remote(machine_id)
     services.network_agent_broker.disconnect(
         machine_id,
         f"{agent.computer_name} went offline.",
@@ -329,6 +342,57 @@ async def link_complete_relay(
     return Response(status_code=204)
 
 
+@router.post("/{machine_id}/link/relay/{request_id}/stream", status_code=204)
+async def link_stream_relay(
+    request: Request,
+    machine_id: UUID,
+    request_id: UUID,
+) -> Response:
+    """Receive a live streaming response body from a connected computer."""
+    await require_work_access(request, machine_id=machine_id)
+    broker = request.app.state.services.network_agent_broker
+    raw_status = request.headers.get(RELAY_STATUS_HEADER, "200")
+    try:
+        status_code = max(100, min(599, int(raw_status)))
+    except ValueError:
+        status_code = 502
+    relay_headers: dict[str, str] = {}
+    ct = request.headers.get(RELAY_CONTENT_TYPE_HEADER)
+    if ct:
+        relay_headers["content-type"] = ct
+    pending = broker.start_stream_relay(
+        machine_id, request_id, status=status_code, headers=relay_headers
+    )
+    err_header = request.headers.get(RELAY_ERROR_HEADER)
+    if err_header:
+        broker.finish_stream_relay(
+            pending,
+            error=ServiceError(err_header, status_code, "remote_stream_error"),
+        )
+        return Response(status_code=204)
+    try:
+        async for chunk in request.stream():
+            if not await broker.push_stream_chunk(pending, chunk):
+                break
+        broker.finish_stream_relay(pending)
+    except (OSError, RuntimeError, ValueError, ServiceError, httpx.HTTPError) as exc:
+        broker.finish_stream_relay(
+            pending,
+            error=ServiceError(
+                f"Remote stream interrupted: {exc}", 502, "remote_stream_interrupted"
+            ),
+        )
+    except BaseException:
+        broker.finish_stream_relay(
+            pending,
+            error=ServiceError(
+                "Remote stream was cancelled.", 499, "remote_stream_cancelled"
+            ),
+        )
+        raise
+    return Response(status_code=204)
+
+
 @router.get("/{machine_id}/link/group-chat", response_model=GroupChatRoomSnapshot)
 async def link_read_group_chat(
     request: Request,
@@ -427,3 +491,186 @@ async def link_post_group_chat_reply(
         cursor_seq=next_cursor,
     )
     return result
+
+
+# ── Unified Model Pool & Worker-First Federated Inference Router ──────────────
+
+
+@pool_router.get("/models", response_model=NetworkModelPoolSnapshot)
+async def list_network_models(request: Request) -> NetworkModelPoolSnapshot:
+    """Return the unified pool of ready LLM models across the server and connected computers."""
+    await require_work_access(request)
+    services = request.app.state.services
+    return await services.model_pool.snapshot(
+        services, broker=services.network_agent_broker
+    )
+
+
+@pool_router.post("/inference/chat/completions")
+async def route_network_chat_completion(request: Request) -> Response:
+    """Route a chat completion across subscribed workers: split by worker first, then subagent."""
+    await require_work_access(request)
+    services = request.app.state.services
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body) if raw_body else {}
+    except ValueError as exc:
+        raise ServiceError("Invalid JSON request body.", 400, "invalid_json") from exc
+    if not isinstance(payload, dict):
+        raise ServiceError("Request body must be a JSON object.", 400, "invalid_json")
+
+    raw_model = payload.get("model")
+    requested_model = (
+        raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+    )
+    affinity_key = request.headers.get(SESSION_AFFINITY_HEADER) or None
+    tried: set[UUID] = set()
+    last_error: ServiceError | None = None
+
+    for _attempt in range(3):
+        selected = await services.model_pool.select_worker(
+            services,
+            requested_model,
+            affinity_key=affinity_key,
+            exclude_machine_ids=tried,
+            broker=services.network_agent_broker,
+        )
+        if selected is None:
+            break
+        member, matched_entry = selected
+        tried.add(member.machine_id)
+
+        forward_payload = payload
+        if requested_model != matched_entry.id:
+            forward_payload = {**payload, "model": matched_entry.id}
+        forward_bytes = json.dumps(forward_payload).encode("utf-8")
+        worker_headers = {
+            "X-Kadan-Worker-Machine-Id": str(member.machine_id),
+            "X-Kadan-Worker-Name": member.computer_name,
+            "X-Kadan-Worker-Role": member.role,
+        }
+
+        lease_cm = services.model_pool.lease(member, affinity_key=affinity_key)
+        await lease_cm.__aenter__()
+        try:
+            if member.role == "host":
+                hikari_url = (
+                    f"{services.settings.hikari_url.rstrip('/')}/v1/chat/completions"
+                )
+                stream_cm = services.client.stream(
+                    "POST",
+                    hikari_url,
+                    content=forward_bytes,
+                    headers=services.auth_headers(
+                        {
+                            "Content-Type": "application/json",
+                            "Accept": "text/event-stream, application/json",
+                        }
+                    ),
+                    timeout=httpx.Timeout(None, connect=10.0),
+                )
+                try:
+                    upstream = await stream_cm.__aenter__()
+                except httpx.HTTPError as exc:
+                    await lease_cm.__aexit__(None, None, None)
+                    last_error = ServiceError(
+                        f"Local Hikari is unavailable: {exc}",
+                        503,
+                        "hikari_unavailable",
+                    )
+                    continue
+
+                if upstream.status_code >= 500:
+                    err_body = await upstream.aread()
+                    await stream_cm.__aexit__(None, None, None)
+                    await lease_cm.__aexit__(None, None, None)
+                    last_error = ServiceError(
+                        err_body.decode("utf-8", errors="replace").strip()
+                        or f"Hikari returned HTTP {upstream.status_code}.",
+                        upstream.status_code,
+                        "hikari_error",
+                    )
+                    continue
+
+                content_type = upstream.headers.get("content-type", "text/event-stream")
+                status_code = upstream.status_code
+
+                async def _stream_host(
+                    _upstream=upstream,
+                    _stream_cm=stream_cm,
+                    _lease_cm=lease_cm,
+                ) -> AsyncIterator[bytes]:
+                    try:
+                        async for chunk in _upstream.aiter_bytes():
+                            if chunk:
+                                yield chunk
+                    finally:
+                        await _stream_cm.__aexit__(None, None, None)
+                        await _lease_cm.__aexit__(None, None, None)
+
+                return StreamingResponse(
+                    _stream_host(),
+                    status_code=status_code,
+                    media_type=content_type,
+                    headers={
+                        **worker_headers,
+                        "Cache-Control": "no-cache",
+                    },
+                )
+
+            # Remote connected computer: stream via the authenticated outbound link.
+            try:
+                (
+                    _req_id,
+                    head,
+                    chunk_iter,
+                ) = await services.network_agent_broker.open_stream_relay(
+                    member.machine_id,
+                    "POST",
+                    "/hikari/v1/chat/completions",
+                    headers={
+                        "content-type": "application/json",
+                        "accept": "text/event-stream, application/json",
+                    },
+                    body=forward_bytes,
+                )
+            except ServiceError as exc:
+                await lease_cm.__aexit__(None, None, None)
+                last_error = exc
+                if exc.code in {"computer_offline", "computer_timeout"}:
+                    continue
+                raise
+
+            content_type = head.headers.get("content-type", "text/event-stream")
+
+            async def _stream_remote(
+                _chunk_iter=chunk_iter,
+                _lease_cm=lease_cm,
+            ) -> AsyncIterator[bytes]:
+                try:
+                    async for chunk in _chunk_iter:
+                        yield chunk
+                finally:
+                    await _lease_cm.__aexit__(None, None, None)
+
+            return StreamingResponse(
+                _stream_remote(),
+                status_code=head.status,
+                media_type=content_type,
+                headers={
+                    **worker_headers,
+                    "Cache-Control": "no-cache",
+                },
+            )
+        except BaseException:
+            await lease_cm.__aexit__(None, None, None)
+            raise
+
+    if last_error is not None:
+        raise last_error
+    detail = (
+        f"No connected Kadan worker currently serves model '{requested_model}'."
+        if requested_model
+        else "No connected Kadan language model worker is ready right now."
+    )
+    raise ServiceError(detail, 503, "no_worker_for_model")

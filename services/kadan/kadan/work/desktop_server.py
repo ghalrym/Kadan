@@ -80,6 +80,8 @@ class UpstreamUpdateRequest(BaseModel):
     active_host: str
     session_cookie: str | None = None
     local_auth_token: str | None = None
+    local_api_url: str | None = None
+    local_host_auth_token: str | None = None
     device_token: str | None = None
     machine_id: UUID | None = None
     machine_role: WorkMachineRole = "host"
@@ -371,6 +373,8 @@ def _open_local_store_config(
         or {"Windows": "windows", "Darwin": "macos"}.get(platform.system(), "linux"),
         app_version=settings.app_version,
         hikari_url=settings.hikari_url,
+        local_api_url=settings.local_api_url,
+        local_host_auth_token=settings.local_host_auth_token,
         start_runner=start_runner,
     )
 

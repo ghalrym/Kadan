@@ -109,6 +109,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         group_chat_oauth.router,
         work.router,
         network_agents.router,
+        network_agents.pool_router,
         transcriptions.router,
         agents.router,
         resources.router,

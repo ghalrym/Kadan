@@ -134,6 +134,7 @@ class ValidatedSubagentTask:
     owned_paths: tuple[str, ...]
     reasoning_effort: SubagentEffort
     wave: int
+    model: str | None = None
 
 
 def validate_subagent_dag(
@@ -323,6 +324,11 @@ def validate_subagent_dag(
             owned_paths=paths_by_id[tid],
             reasoning_effort=spec_by_id[tid].reasoning_effort,
             wave=waves[tid],
+            model=(
+                spec_by_id[tid].model.strip()
+                if spec_by_id[tid].model and spec_by_id[tid].model.strip()
+                else None
+            ),
         )
         for tid in ordered_ids
     ]
@@ -356,6 +362,11 @@ class ManagedSubagent:
             "owned_paths": list(self.spec.owned_paths),
             "depends_on": list(self.spec.depends_on),
         }
+        effective_model = self.spec.model or getattr(
+            self.session, "_active_model_id", None
+        )
+        if effective_model:
+            packet["model"] = effective_model
         if self.files_changed:
             packet["files_changed"] = list(dict.fromkeys(self.files_changed))
         if self.checks_run:
@@ -421,6 +432,11 @@ class SubagentManager:
             "depends_on": list(agent.spec.depends_on),
             "files_changed": list(dict.fromkeys(agent.files_changed)),
         }
+        effective_model = agent.spec.model or getattr(
+            agent.session, "_active_model_id", None
+        )
+        if effective_model:
+            payload["model"] = effective_model
         if agent.pending_question:
             payload["question"] = agent.pending_question
         if agent.summary:

@@ -172,6 +172,7 @@ class SubagentTaskSpec(_InklingToolArgs):
     depends_on: list[str] = Field(default_factory=list, max_length=16)
     owned_paths: list[str] = Field(default_factory=list, max_length=32)
     reasoning_effort: SubagentEffort = Field(default="auto")
+    model: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class RunSubagentsArgs(_InklingToolArgs):
@@ -468,6 +469,10 @@ SUBAGENT_PARENT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                                 "xhigh",
                             ],
                             "description": "Thinking effort ('auto' picks low for researcher, high for coder/lead/reviewer).",
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional model ID from available pool models (defaults to parent model).",
                         },
                     },
                 },

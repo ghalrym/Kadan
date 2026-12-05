@@ -104,7 +104,15 @@ class NetworkAgentClient:
             "Tsuchi",
             "PUT",
             f"/api/network-agents/{machine_id}",
-            json=payload.model_dump(mode="json"),
+            json=payload.model_dump(
+                mode="json",
+                exclude={
+                    "llm_models",
+                    "selected_model_id",
+                    "recommended_parallel_slots",
+                    "max_concurrent_llm_slots",
+                },
+            ),
         )
         return NetworkAgent.model_validate(data)
 

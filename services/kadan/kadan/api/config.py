@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     computer_name: str | None = None
     kadan_server_url: str | None = None
     local_api_url: str | None = None
+    local_host_auth_token: str | None = None
     device_token: str | None = Field(
         default=None,
         validation_alias=AliasChoices(

@@ -45,6 +45,45 @@ class NetworkAgentPublic(NetworkAgent):
     pet_url: str | None = None
 
 
+class FederatedModelEntry(BaseModel):
+    """One ready LLM model advertised by a Kadan host or connected computer."""
+
+    id: str = Field(min_length=1, max_length=200)
+    label: str = Field(min_length=1, max_length=200)
+    kind: str = "llm"
+    status: str = "complete"
+    inference_available: bool = True
+    context_limit: int = Field(default=32768, ge=1024)
+    architecture_context_limit: int = Field(default=65536, ge=1024)
+    recommended_parallel_slots: int = Field(default=1, ge=1, le=32)
+    max_concurrent_llm_slots: int = Field(default=2, ge=1, le=32)
+    options: dict[str, list[str]] = Field(default_factory=dict)
+    default_options: dict[str, str] = Field(default_factory=dict)
+
+
+class PooledModelSummary(BaseModel):
+    """One distinct model aggregated across all online workers in the Kadan pool."""
+
+    id: str
+    label: str
+    context_limit: int = 32768
+    architecture_context_limit: int = 65536
+    options: dict[str, list[str]] = Field(default_factory=dict)
+    default_options: dict[str, str] = Field(default_factory=dict)
+    worker_count: int = Field(default=1, ge=1)
+    recommended_parallel_slots: int = Field(default=1, ge=1)
+    worker_names: list[str] = Field(default_factory=list)
+
+
+class NetworkModelPoolSnapshot(BaseModel):
+    """Unified model list across the Kadan Server and all connected computers."""
+
+    models: list[PooledModelSummary] = Field(default_factory=list)
+    default_model_id: str | None = None
+    total_recommended_parallel_slots: int = Field(default=1, ge=0)
+    total_workers: int = Field(default=0, ge=0)
+
+
 class NetworkAgentUpsert(BaseModel):
     computer_name: str = Field(min_length=1, max_length=500)
     role: NetworkAgentRole = "remote"
@@ -56,6 +95,11 @@ class NetworkAgentUpsert(BaseModel):
     pet_name: str | None = Field(default=None, max_length=200)
     pet_hash: str | None = Field(default=None, max_length=128)
     last_seen_at: AwareDatetime | None = None
+    # Live federated LLM pool metadata (optional for backwards compatibility).
+    llm_models: list[FederatedModelEntry] | None = None
+    selected_model_id: str | None = Field(default=None, max_length=200)
+    recommended_parallel_slots: int | None = Field(default=None, ge=1, le=32)
+    max_concurrent_llm_slots: int | None = Field(default=None, ge=1, le=32)
 
     @field_validator("computer_name", "display_name")
     @classmethod
@@ -168,6 +212,7 @@ class NetworkAgentRelayRequest(BaseModel):
     query: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
     body_base64: str | None = None
+    stream: bool = False
 
 
 class NetworkAgentRelayResponse(BaseModel):

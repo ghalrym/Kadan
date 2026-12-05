@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import AsyncIterator, Sequence
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -42,7 +42,13 @@ import httpx
 from pydantic import ValidationError
 
 from ..api.config import ServiceError
+from ..api.model_pool import _base_inkling_id
+from ..api.owner_auth import LOCAL_AUTH_TOKEN_HEADER
 from ..api.pydantic_models.inference import Checkpoint, HikariModels
+from ..api.pydantic_models.network_agents import (
+    NetworkModelPoolSnapshot,
+    PooledModelSummary,
+)
 from ..runner.agent_inference import (
     INFERENCE_TIMEOUT,
     parse_call,
@@ -576,6 +582,142 @@ def _int_option(options: dict[str, Any], key: str, default: int) -> int:
     return default
 
 
+def _single_chunk_iter(data: bytes) -> AsyncIterator[bytes]:
+    async def _gen() -> AsyncIterator[bytes]:
+        if data:
+            yield data
+
+    return _gen()
+
+
+class _RelayedStreamResponse:
+    """Adapter presenting a NetworkAgentBroker stream relay like an httpx.Response."""
+
+    def __init__(
+        self,
+        status_code: int,
+        headers: dict[str, str],
+        chunks: AsyncIterator[bytes],
+    ):
+        self.status_code = status_code
+        self.headers = httpx.Headers(headers)
+        self._chunks = chunks
+
+    @property
+    def is_success(self) -> bool:
+        return 200 <= self.status_code < 300
+
+    async def aread(self) -> bytes:
+        buf = bytearray()
+        async for chunk in self._chunks:
+            buf.extend(chunk)
+        return bytes(buf)
+
+    async def aiter_lines(self) -> AsyncIterator[str]:
+        decoder = ""
+        async for chunk in self._chunks:
+            decoder += chunk.decode("utf-8", errors="replace")
+            while "\n" in decoder:
+                line, decoder = decoder.split("\n", 1)
+                yield line.rstrip("\r")
+        if decoder:
+            yield decoder.rstrip("\r")
+
+
+def _local_fallback_hikari_endpoint(
+    services: LocalServices,
+) -> tuple[str, dict[str, str] | None]:
+    """Return (hikari_base_url, headers) for direct local fallback inference."""
+    settings = services.settings
+    local_api = getattr(settings, "local_api_url", None)
+    server_url = getattr(settings, "kadan_server_url", None)
+    offline = bool(getattr(settings, "offline_mode", False))
+    if local_api and (server_url or offline):
+        base = f"{local_api.rstrip('/')}/hikari"
+        local_token = getattr(settings, "local_host_auth_token", None)
+        headers = {LOCAL_AUTH_TOKEN_HEADER: local_token} if local_token else None
+        return base, headers
+    return settings.hikari_url.rstrip("/"), (services.auth_headers() or None)
+
+
+async def _fetch_network_model_pool(
+    services: LocalServices,
+) -> NetworkModelPoolSnapshot | None:
+    """Query the Kadan Server's unified multi-worker model pool if reachable."""
+    settings = services.settings
+    if getattr(settings, "offline_mode", False):
+        return None
+    if getattr(settings, "kadan_server_url", None):
+        try:
+            raw = await services.json_request(
+                "Kadan", "GET", "/api/network/models", timeout=5.0
+            )
+            return NetworkModelPoolSnapshot.model_validate(raw)
+        except (ServiceError, ValidationError, httpx.HTTPError):
+            return None
+    model_pool = getattr(services, "model_pool", None)
+    broker = getattr(services, "network_agent_broker", None)
+    if model_pool is not None and model_pool.has_remote_members(broker=broker):
+        try:
+            return await model_pool.snapshot(
+                services, broker=broker, force_host_refresh=True
+            )
+        except (ServiceError, ValidationError, httpx.HTTPError):
+            return None
+    return None
+
+
+async def _fetch_local_hikari_models(services: LocalServices) -> HikariModels | None:
+    """Probe the local Hikari model store (preferring local loopback fallback when set)."""
+    settings = services.settings
+    local_api = getattr(settings, "local_api_url", None)
+    server_url = getattr(settings, "kadan_server_url", None)
+    offline = bool(getattr(settings, "offline_mode", False))
+    if local_api and (server_url or offline):
+        base, headers = _local_fallback_hikari_endpoint(services)
+        try:
+            if offline:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(5.0, connect=2.0), trust_env=False
+                ) as local_client:
+                    resp = await local_client.get(f"{base}/v1/models", headers=headers)
+            else:
+                resp = await services.client.request(
+                    "GET",
+                    f"{base}/v1/models",
+                    headers=headers,
+                    timeout=httpx.Timeout(5.0, connect=2.0),
+                )
+            if resp.is_success:
+                return HikariModels.model_validate(resp.json())
+        except (httpx.HTTPError, ValidationError, ValueError):
+            pass
+    if offline:
+        return None
+    try:
+        raw = await services.json_request("Hikari", "GET", "/v1/models")
+        return HikariModels.model_validate(raw)
+    except (ServiceError, ValidationError, httpx.HTTPError):
+        return None
+
+
+def _match_pool_model(
+    models: Sequence[PooledModelSummary], requested: str | None
+) -> PooledModelSummary | None:
+    if not models:
+        return None
+    if requested:
+        for item in models:
+            if item.id == requested:
+                return item
+        if not is_qwen4_model_id(requested):
+            base = _base_inkling_id(requested)
+            for item in models:
+                if _base_inkling_id(item.id) == base:
+                    return item
+    return models[0]
+
+
 class KadanHarnessSession(HarnessSession):
     """Live local coding session running Qwen 4 35B or Inkling 2 Mini on Hikari."""
 
@@ -598,6 +740,7 @@ class KadanHarnessSession(HarnessSession):
         pool: SubagentExecutionPool | None = None,
         enable_subagents: bool | None = None,
         active_model_id: str | None = None,
+        pool_models: Sequence[PooledModelSummary] | None = None,
     ):
         self.config = config
         self.services = services
@@ -704,6 +847,7 @@ class KadanHarnessSession(HarnessSession):
         self._context_limit_override = context_limit
         self._resolved_context_limit: int | None = context_limit
         self._active_model_id: str | None = active_model_id or config.model
+        self._pool_models: list[PooledModelSummary] = list(pool_models or [])
         self._weight_variant: Literal["base", "abliterated"] | None = (
             _checkpoint_weight_variant(self._active_model_id)
         )
@@ -741,12 +885,21 @@ class KadanHarnessSession(HarnessSession):
             spec.role,
             parent_effort=self._reasoning_effort(),
         )
+        child_model = spec.model or self._active_model_id or self.config.model
+        child_ctx = self._resolved_context_limit
+        if spec.model and self._pool_models:
+            matched = _match_pool_model(self._pool_models, spec.model)
+            if matched is not None:
+                child_model = matched.id
+                child_ctx = clamp_context_limit(
+                    matched.context_limit or matched.architecture_context_limit
+                )
         child_opts = dict(self.config.model_options)
         child_opts["reasoning_effort"] = resolved_effort
         child_config = SessionConfig(
             thread_id=self.config.thread_id,
             working_dir=self.config.working_dir,
-            model=self._active_model_id or self.config.model,
+            model=child_model,
             model_options=child_opts,
             harness_session_id=f"{self._session_id}:sub:{sub_id}",
             permission_mode=self.config.permission_mode,
@@ -756,7 +909,7 @@ class KadanHarnessSession(HarnessSession):
         return KadanHarnessSession(
             child_config,
             self.services,
-            context_limit=self._resolved_context_limit,
+            context_limit=child_ctx,
             max_steps=self._max_steps,
             depth=self._depth + 1,
             role=spec.role,
@@ -764,7 +917,8 @@ class KadanHarnessSession(HarnessSession):
             parent_id=self._subagent_id,
             owned_paths=spec.owned_paths,
             pool=self._pool,
-            active_model_id=self._active_model_id,
+            active_model_id=child_model,
+            pool_models=self._pool_models,
         )
 
     @property
@@ -813,9 +967,30 @@ class KadanHarnessSession(HarnessSession):
         # Subagents inherit the already-resolved model & context from their parent.
         if self._depth > 0 and self._resolved_context_limit is not None:
             return clamp_context_limit(self._resolved_context_limit)
-        try:
-            raw = await self.services.json_request("Hikari", "GET", "/v1/models")
-            catalog = HikariModels.model_validate(raw)
+        # 1. Server-first: fetch unified multi-worker model pool when connected.
+        pool = await _fetch_network_model_pool(self.services)
+        if pool is not None and pool.models:
+            self._pool_models = list(pool.models)
+            if (
+                not self._explicit_parallel_override
+                and pool.total_recommended_parallel_slots >= 1
+            ):
+                await self._pool.set_max_parallel(pool.total_recommended_parallel_slots)
+            matched = _match_pool_model(
+                pool.models, self._active_model_id or self.config.model
+            )
+            if matched is not None:
+                self._active_model_id = matched.id
+                self._weight_variant = _checkpoint_weight_variant(matched.id)
+                if self._context_limit_override is None:
+                    limit = clamp_context_limit(
+                        matched.context_limit or matched.architecture_context_limit
+                    )
+                    self._resolved_context_limit = limit
+                    return limit
+        # 2. Fallback to local Hikari model store only.
+        catalog = await _fetch_local_hikari_models(self.services)
+        if catalog is not None:
             if (
                 not self._explicit_parallel_override
                 and catalog.recommended_parallel_slots is not None
@@ -831,8 +1006,6 @@ class KadanHarnessSession(HarnessSession):
                     )
                     self._resolved_context_limit = limit
                     return limit
-        except (ServiceError, ValidationError, httpx.HTTPError):
-            logger.debug("Falling back to default Kadan context limit", exc_info=True)
         limit = (
             clamp_context_limit(self._context_limit_override)
             if self._context_limit_override is not None
@@ -1080,6 +1253,147 @@ class KadanHarnessSession(HarnessSession):
                 return text
         return ""
 
+    @asynccontextmanager
+    async def _open_inference_stream(
+        self, payload: dict[str, Any]
+    ) -> AsyncIterator[Any]:
+        """Route inference via Kadan Server when available, falling back to local Hikari."""
+        settings = self.services.settings
+        affinity_headers = {"X-Kadan-Session-Affinity": self._session_id}
+
+        # Path 1: Connected client computer -> send to Kadan Server router first.
+        if settings.kadan_server_url and not settings.offline_mode:
+            router_url = (
+                f"{settings.kadan_server_url.rstrip('/')}"
+                "/api/network/inference/chat/completions"
+            )
+            server_headers = self.services.auth_headers(affinity_headers) or None
+            try:
+                async with self.services.client.stream(
+                    "POST",
+                    router_url,
+                    json=payload,
+                    headers=server_headers,
+                    timeout=INFERENCE_TIMEOUT,
+                ) as resp:
+                    # Fall back to local Hikari if server lacks the federated route (404)
+                    # or cannot route the request right now (503) and local fallback exists.
+                    if resp.status_code not in (404, 503):
+                        yield resp
+                        return
+                    err_bytes = await resp.aread()
+                    fallback_allowed = bool(settings.local_api_url) or (
+                        resp.status_code == 404
+                    )
+                    if not fallback_allowed:
+                        yield _RelayedStreamResponse(
+                            resp.status_code,
+                            dict(resp.headers),
+                            _single_chunk_iter(err_bytes),
+                        )
+                        return
+            except httpx.HTTPError:
+                logger.info(
+                    "Kadan Server inference router unreachable; falling back to local Hikari"
+                )
+            base, headers = _local_fallback_hikari_endpoint(self.services)
+            async with self.services.client.stream(
+                "POST",
+                f"{base}/v1/chat/completions",
+                json=payload,
+                headers=headers,
+                timeout=INFERENCE_TIMEOUT,
+            ) as local_resp:
+                yield local_resp
+                return
+
+        # Path 2: Running directly inside Kadan Server with remote connected workers.
+        model_pool = getattr(self.services, "model_pool", None)
+        broker = getattr(self.services, "network_agent_broker", None)
+        if (
+            not settings.kadan_server_url
+            and not settings.offline_mode
+            and model_pool is not None
+            and broker is not None
+            and model_pool.has_remote_members(broker=broker)
+        ):
+            selected = await model_pool.select_worker(
+                self.services,
+                payload.get("model") if isinstance(payload.get("model"), str) else None,
+                affinity_key=self._session_id,
+                broker=broker,
+            )
+            if selected is not None:
+                member, matched_entry = selected
+                forward_payload = (
+                    {**payload, "model": matched_entry.id}
+                    if payload.get("model") != matched_entry.id
+                    else payload
+                )
+                async with model_pool.lease(member, affinity_key=self._session_id):
+                    if member.role == "remote":
+                        try:
+                            (
+                                _req_id,
+                                head,
+                                chunk_iter,
+                            ) = await broker.open_stream_relay(
+                                member.machine_id,
+                                "POST",
+                                "/hikari/v1/chat/completions",
+                                headers={
+                                    "content-type": "application/json",
+                                    "accept": "text/event-stream, application/json",
+                                },
+                                body=json.dumps(forward_payload).encode("utf-8"),
+                            )
+                            yield _RelayedStreamResponse(
+                                head.status, head.headers, chunk_iter
+                            )
+                            return
+                        except ServiceError:
+                            logger.warning(
+                                "Remote worker %s failed before stream start; falling back to local Hikari",
+                                member.computer_name,
+                            )
+                    else:
+                        async with self.services.client.stream(
+                            "POST",
+                            settings.hikari_url.rstrip("/") + "/v1/chat/completions",
+                            json=forward_payload,
+                            headers=self.services.auth_headers() or None,
+                            timeout=INFERENCE_TIMEOUT,
+                        ) as host_resp:
+                            yield host_resp
+                            return
+
+        # Path 3: Standalone local Hikari only.
+        base, headers = _local_fallback_hikari_endpoint(self.services)
+        if getattr(settings, "offline_mode", False) and getattr(
+            settings, "local_api_url", None
+        ):
+            async with (
+                httpx.AsyncClient(
+                    timeout=INFERENCE_TIMEOUT, follow_redirects=False, trust_env=False
+                ) as local_client,
+                local_client.stream(
+                    "POST",
+                    f"{base}/v1/chat/completions",
+                    json=payload,
+                    headers=headers,
+                ) as response,
+            ):
+                yield response
+            return
+        async with self.services.client.stream(
+            "POST",
+            f"{base}/v1/chat/completions",
+            json=payload,
+            headers=headers,
+            timeout=INFERENCE_TIMEOUT,
+        ) as response:
+            yield response
+
     async def _stream_hikari_step(
         self,
         *,
@@ -1128,6 +1442,8 @@ class KadanHarnessSession(HarnessSession):
                 "top_k": QWEN4_TOP_K if is_qwen4 else INKLING_TOP_K,
                 "min_p": QWEN4_MIN_P if is_qwen4 else INKLING_MIN_P,
             }
+            if self._active_model_id:
+                body["model"] = self._active_model_id
             if weight_variant is not None:
                 body["weight_variant"] = weight_variant
             if adapter_routing:
@@ -1163,14 +1479,7 @@ class KadanHarnessSession(HarnessSession):
                 retry_compat = False
                 async with (
                     self._pool.inference_slot(),
-                    self.services.client.stream(
-                        "POST",
-                        self.services.settings.hikari_url.rstrip("/")
-                        + "/v1/chat/completions",
-                        json=payload,
-                        headers=self.services.auth_headers() or None,
-                        timeout=INFERENCE_TIMEOUT,
-                    ) as response,
+                    self._open_inference_stream(payload) as response,
                 ):
                     if not response.is_success:
                         body_text = (await response.aread()).decode(
@@ -1514,6 +1823,15 @@ class KadanHarnessSession(HarnessSession):
                     f"max_active={self._pool.max_active_subagents}, "
                     f"remaining_depth={remaining_depth}"
                 )
+                if self._pool_models:
+                    model_bits = ", ".join(
+                        f"{m.id} ({m.label}, {m.recommended_parallel_slots} slot{'s' if m.recommended_parallel_slots != 1 else ''})"
+                        for m in self._pool_models
+                    )
+                    subagent_note += (
+                        f"; available_models=[{model_bits}]"
+                        " (pass optional `model` on any run_subagents task to run different models in parallel across workers)"
+                    )
             workspace_ctx = await asyncio.to_thread(
                 build_workspace_context,
                 self.config.working_dir,
@@ -2250,7 +2568,9 @@ class KadanHarnessAdapter(HarnessAdapter):
                 default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
             )
         ]
-        if services.settings.offline_mode:
+        if getattr(services.settings, "offline_mode", False) and not getattr(
+            services.settings, "local_api_url", None
+        ):
             return HarnessAvailability(
                 harness_id=self.harness_id,
                 display_name=self.display_name,
@@ -2270,10 +2590,51 @@ class KadanHarnessAdapter(HarnessAdapter):
                 supports_questions=True,
                 supports_images=True,
             )
-        try:
-            raw = await services.json_request("Hikari", "GET", "/v1/models")
-            catalog = HikariModels.model_validate(raw)
-        except (ServiceError, ValidationError):
+        # 1. Server-first: ask Kadan Server for the unified multi-worker model pool.
+        pool = await _fetch_network_model_pool(services)
+        if pool is not None and pool.models:
+            pool_models = [
+                HarnessModelInfo(
+                    id=m.id,
+                    label=m.label or _model_label(m.id),
+                    description="Kadan Server coding model.",
+                    options=(
+                        dict(m.options)
+                        if m.options
+                        else {"reasoning_effort": _effort_levels_for_model(m.id)}
+                    ),
+                    default_options=(
+                        dict(m.default_options)
+                        if m.default_options
+                        else {"reasoning_effort": INKLING_DEFAULT_EFFORT}
+                    ),
+                )
+                for m in pool.models
+            ]
+            return HarnessAvailability(
+                harness_id=self.harness_id,
+                display_name=self.display_name,
+                description=self.description,
+                installed=True,
+                binary_path=None,
+                auth=HarnessAuthStatus(
+                    status="ready",
+                    login_method="local",
+                    account_label="Kadan Server",
+                    message="Ready on Kadan Server.",
+                ),
+                models=pool_models,
+                default_model=pool.default_model_id or pool_models[0].id,
+                supports_steer=True,
+                supports_resume=True,
+                supports_approvals=True,
+                supports_questions=True,
+                supports_images=True,
+            )
+
+        # 2. Fallback to local Hikari model store only.
+        catalog = await _fetch_local_hikari_models(services)
+        if catalog is None:
             return HarnessAvailability(
                 harness_id=self.harness_id,
                 display_name=self.display_name,

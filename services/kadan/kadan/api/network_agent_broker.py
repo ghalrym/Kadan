@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
 from .config import ServiceError
@@ -22,6 +23,7 @@ ALLOWED_RELAY_PREFIXES = (
     "/kadan/api/runners",
     "/kadan/api/transcriptions",
     "/hikari/v1/models",
+    "/hikari/v1/chat/completions",
     "/hikari/v1/settings",
     "/hikari/model-lifecycle",
     "/hikari/v1/requests",
@@ -30,6 +32,25 @@ ALLOWED_RELAY_PREFIXES = (
 )
 
 MAX_RELAY_BODY_BYTES = 16 * 1024 * 1024
+STREAM_QUEUE_MAXSIZE = 128
+
+
+@dataclass
+class StreamRelayHead:
+    status: int
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class PendingStreamRelay:
+    machine_id: UUID
+    request: NetworkAgentRelayRequest
+    head: asyncio.Future[StreamRelayHead]
+    chunks: asyncio.Queue[bytes | Exception | None]
+    cancelled: asyncio.Event
+    dispatched: bool = False
+    started: bool = False
+    finished: bool = False
 
 
 def validate_relay_path(subpath: str) -> str:
@@ -61,6 +82,7 @@ class PendingRelay:
 class NetworkAgentBroker:
     def __init__(self):
         self._pending: dict[UUID, PendingRelay] = {}
+        self._pending_streams: dict[UUID, PendingStreamRelay] = {}
         self._events: dict[UUID, asyncio.Event] = {}
         self._listeners: dict[UUID, float] = {}
 
@@ -97,6 +119,33 @@ class NetworkAgentBroker:
                         error_code="computer_offline",
                     )
                 )
+        for stream_pending in list(self._pending_streams.values()):
+            if stream_pending.machine_id == machine_id:
+                self._terminate_stream(
+                    stream_pending,
+                    ServiceError(error, 409, "computer_offline"),
+                )
+
+    def _terminate_stream(
+        self, pending: PendingStreamRelay, exc: Exception | None
+    ) -> None:
+        pending.finished = True
+        if not pending.head.done():
+            pending.head.set_exception(
+                exc or ServiceError("Remote stream ended.", 502, "relay_stream_closed")
+            )
+        try:
+            pending.chunks.put_nowait(exc)
+        except asyncio.QueueFull:
+            # Make room for sentinel so consumer never hangs.
+            try:
+                pending.chunks.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                pending.chunks.put_nowait(exc)
+            except asyncio.QueueFull:
+                pass
 
     async def dispatch_relay(
         self,
@@ -159,8 +208,139 @@ class NetworkAgentBroker:
                 pending.dispatched = True
                 batch.append(pending.request)
                 if len(batch) >= limit:
-                    break
+                    return batch
+        for stream_pending in self._pending_streams.values():
+            if (
+                stream_pending.machine_id == machine_id
+                and not stream_pending.dispatched
+                and not stream_pending.finished
+                and not stream_pending.cancelled.is_set()
+            ):
+                stream_pending.dispatched = True
+                batch.append(stream_pending.request)
+                if len(batch) >= limit:
+                    return batch
         return batch
+
+    async def open_stream_relay(
+        self,
+        machine_id: UUID,
+        method: RelayHttpMethod,
+        path: str,
+        *,
+        query: str = "",
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        head_timeout: float = 45.0,
+    ) -> tuple[UUID, StreamRelayHead, AsyncIterator[bytes]]:
+        """Dispatch a streaming HTTP relay request and wait for response status/headers."""
+        safe_path = validate_relay_path(path)
+        if len(body) > MAX_RELAY_BODY_BYTES:
+            raise ServiceError(
+                "Request body is too large to relay.", 413, "relay_body_too_large"
+            )
+        body_b64 = base64.b64encode(body).decode("ascii") if body else None
+        req = NetworkAgentRelayRequest(
+            id=uuid4(),
+            method=method,
+            path=safe_path,
+            query=query,
+            headers=dict(headers or {}),
+            body_base64=body_b64,
+            stream=True,
+        )
+        loop = asyncio.get_running_loop()
+        pending = PendingStreamRelay(
+            machine_id=machine_id,
+            request=req,
+            head=loop.create_future(),
+            chunks=asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE),
+            cancelled=asyncio.Event(),
+        )
+        self._pending_streams[req.id] = pending
+        self._event_for(machine_id).set()
+        try:
+            head = await asyncio.wait_for(pending.head, head_timeout)
+        except TimeoutError as exc:
+            pending.cancelled.set()
+            pending.finished = True
+            self._pending_streams.pop(req.id, None)
+            raise ServiceError(
+                "This computer did not respond in time. Check that Kadan is open there and try again.",
+                504,
+                "computer_timeout",
+            ) from exc
+        except BaseException:
+            pending.cancelled.set()
+            pending.finished = True
+            self._pending_streams.pop(req.id, None)
+            raise
+
+        async def _iter_chunks() -> AsyncIterator[bytes]:
+            try:
+                while True:
+                    item = await pending.chunks.get()
+                    if item is None:
+                        return
+                    if isinstance(item, Exception):
+                        raise item
+                    yield item
+            finally:
+                pending.cancelled.set()
+                pending.finished = True
+                self._pending_streams.pop(req.id, None)
+
+        return req.id, head, _iter_chunks()
+
+    def start_stream_relay(
+        self,
+        machine_id: UUID,
+        request_id: UUID,
+        *,
+        status: int,
+        headers: dict[str, str] | None = None,
+    ) -> PendingStreamRelay:
+        pending = self._pending_streams.get(request_id)
+        if (
+            pending is None
+            or pending.machine_id != machine_id
+            or not pending.dispatched
+            or pending.finished
+        ):
+            raise ServiceError(
+                "That remote streaming request has already ended.",
+                404,
+                "relay_not_found",
+            )
+        pending.started = True
+        if not pending.head.done():
+            pending.head.set_result(
+                StreamRelayHead(status=status, headers=dict(headers or {}))
+            )
+        return pending
+
+    async def push_stream_chunk(
+        self, pending: PendingStreamRelay, chunk: bytes
+    ) -> bool:
+        """Push one chunk into the stream queue; returns False if caller cancelled."""
+        if not chunk:
+            return not pending.cancelled.is_set()
+        while not pending.cancelled.is_set() and not pending.finished:
+            try:
+                await asyncio.wait_for(pending.chunks.put(chunk), timeout=0.5)
+                return True
+            except TimeoutError:
+                continue
+        return False
+
+    def finish_stream_relay(
+        self,
+        pending: PendingStreamRelay,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        if not pending.finished:
+            self._terminate_stream(pending, error)
 
     def register_listener(
         self, machine_id: UUID, *, ttl: float = 35.0

@@ -214,6 +214,8 @@ class LocalWorkStore:
         os_name: str,
         app_version: str = "",
         hikari_url: str = "http://127.0.0.1:8000",
+        local_api_url: str | None = None,
+        local_host_auth_token: str | None = None,
         start_runner: bool = True,
         registry: HarnessRegistry | None = None,
     ) -> None:
@@ -227,6 +229,8 @@ class LocalWorkStore:
         )
         self.app_version = app_version
         self.hikari_url = hikari_url
+        self.local_api_url = local_api_url
+        self.local_host_auth_token = local_host_auth_token
         self.start_runner = start_runner
         self._registry = registry
         self.journal = WorkSyncJournal(self.data_dir / "sync-journal.json")
@@ -269,6 +273,8 @@ class LocalWorkStore:
             tsuchi_url="http://local-tsuchi",
             hikari_url=self.hikari_url,
             kadan_server_url=None,
+            local_api_url=self.local_api_url,
+            local_host_auth_token=self.local_host_auth_token,
             machine_id=str(self.machine_id),
             machine_role=self.machine_role,
             machine_hostname=self.hostname,

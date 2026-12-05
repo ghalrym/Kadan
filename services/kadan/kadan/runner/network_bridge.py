@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import socket
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid5
@@ -27,6 +28,7 @@ from uuid import UUID, uuid5
 import httpx
 
 from ..api.config import ServiceError
+from ..api.model_pool import extract_ready_llm_models
 from ..api.network_agent_broker import validate_relay_path
 from ..api.owner_auth import LOCAL_AUTH_TOKEN_HEADER, OWNER_SESSION_COOKIE
 from ..api.pydantic_models.group_chat import (
@@ -34,6 +36,7 @@ from ..api.pydantic_models.group_chat import (
     GroupChatRoomSnapshot,
 )
 from ..api.pydantic_models.network_agents import (
+    FederatedModelEntry,
     NetworkAgentChatSyncItem,
     NetworkAgentChatSyncRequest,
     NetworkAgentGroupChatReplyRequest,
@@ -231,14 +234,22 @@ class NetworkAgentBridge:
         else:
             await self.services.network_agents.mark_offline(mid)
 
-    async def _local_model_readiness(self) -> NetworkAgentModelReadiness:
+    async def _local_model_pool_info(
+        self,
+    ) -> tuple[
+        NetworkAgentModelReadiness,
+        list[FederatedModelEntry],
+        str | None,
+        int,
+        int,
+    ]:
         try:
             data = await self.services.json_request("Hikari", "GET", "/v1/models")
         except ServiceError:
-            return "stopped"
+            return "stopped", [], None, 1, 2
         models = data.get("models") if isinstance(data, dict) else None
         if not isinstance(models, list):
-            return "unknown"
+            return "unknown", [], None, 1, 2
         selected_id = data.get("selected_model_id") if isinstance(data, dict) else None
         llm_models = [
             m for m in models if isinstance(m, dict) and m.get("kind") == "llm"
@@ -247,16 +258,23 @@ class NetworkAgentBridge:
             (m for m in llm_models if m.get("id") == selected_id),
             llm_models[0] if llm_models else None,
         )
-        if target is None:
-            return "unknown"
-        status = str(target.get("status") or "").lower()
-        if status == "complete":
-            if target.get("inference_available") is False:
-                return "stopped"
-            return "ready"
-        if status in {"downloading", "verifying", "queued"}:
-            return "downloading"
-        return "needs_download"
+        readiness: NetworkAgentModelReadiness = "unknown"
+        if target is not None:
+            status = str(target.get("status") or "").lower()
+            if status == "complete":
+                readiness = (
+                    "stopped" if target.get("inference_available") is False else "ready"
+                )
+            elif status in {"downloading", "verifying", "queued"}:
+                readiness = "downloading"
+            else:
+                readiness = "needs_download"
+        entries, eff_selected, rec_slots, max_slots = extract_ready_llm_models(data)
+        return readiness, entries, eff_selected, rec_slots, max_slots
+
+    async def _local_model_readiness(self) -> NetworkAgentModelReadiness:
+        readiness, *_ = await self._local_model_pool_info()
+        return readiness
 
     async def _local_agent_info(
         self,
@@ -344,7 +362,13 @@ class NetworkAgentBridge:
             pet_manifest,
             sprite_png,
         ) = await self._local_agent_info()
-        readiness = await self._local_model_readiness()
+        (
+            readiness,
+            llm_models,
+            selected_model_id,
+            rec_slots,
+            max_slots,
+        ) = await self._local_model_pool_info()
         payload = NetworkAgentUpsert(
             computer_name=_normalized_computer_name(self.services),
             role=self.services.settings.machine_role,
@@ -355,6 +379,10 @@ class NetworkAgentBridge:
             pet_id=pet_id,
             pet_name=pet_name,
             pet_hash=pet_hash,
+            llm_models=llm_models,
+            selected_model_id=selected_model_id,
+            recommended_parallel_slots=rec_slots,
+            max_concurrent_llm_slots=max_slots,
         )
         if self.is_remote:
             resp = await self._remote_request(
@@ -607,6 +635,68 @@ class NetworkAgentBridge:
                 "Could not deliver relay reply for %s", req.id, exc_info=True
             )
 
+    async def _handle_stream_relay_request(self, req: NetworkAgentRelayRequest) -> None:
+        mid = self.machine_id
+        if mid is None:
+            return
+        stream_upload_url = f"{self._remote_base_url()}/api/network/agents/{mid}/link/relay/{req.id}/stream"
+        remote_client = self._get_remote_client()
+        try:
+            safe_path = validate_relay_path(req.path)
+            url = f"{self._local_api_base_url()}{safe_path}"
+            if req.query:
+                url = f"{url}?{req.query}"
+            body = base64.b64decode(req.body_base64) if req.body_base64 else None
+            local_client = self._get_local_relay_client()
+            async with local_client.stream(
+                req.method,
+                url,
+                headers=req.headers,
+                content=body,
+                timeout=httpx.Timeout(None, connect=5.0),
+            ) as resp:
+                upload_headers = {
+                    **self._remote_headers(),
+                    "x-relay-status": str(resp.status_code),
+                    "x-relay-content-type": resp.headers.get(
+                        "content-type", "text/event-stream"
+                    ),
+                }
+
+                async def _iter_upstream() -> AsyncIterator[bytes]:
+                    async for chunk in resp.aiter_bytes():
+                        if chunk:
+                            yield chunk
+
+                await remote_client.post(
+                    stream_upload_url,
+                    headers=upload_headers,
+                    content=_iter_upstream(),
+                    timeout=httpx.Timeout(None, connect=10.0),
+                )
+                return
+        except ServiceError as exc:
+            err_status, err_msg = exc.status, str(exc)
+        except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+            err_status = 502
+            err_msg = f"Local agent could not complete the request: {exc}"
+        try:
+            await remote_client.post(
+                stream_upload_url,
+                headers={
+                    **self._remote_headers(),
+                    "x-relay-status": str(err_status),
+                    "x-relay-error": err_msg[:500]
+                    .replace("\r", " ")
+                    .replace("\n", " "),
+                },
+                timeout=10.0,
+            )
+        except Exception:
+            logger.warning(
+                "Could not deliver stream relay error for %s", req.id, exc_info=True
+            )
+
     async def poll_once(self, *, timeout: float = POLL_TIMEOUT_SECONDS) -> None:
         mid = self.machine_id
         if mid is None:
@@ -628,7 +718,10 @@ class NetworkAgentBridge:
         )
         poll = NetworkAgentPollResult.model_validate(resp.json())
         for relay_req in poll.relay_requests:
-            asyncio.create_task(self._handle_relay_request(relay_req))
+            if relay_req.stream:
+                asyncio.create_task(self._handle_stream_relay_request(relay_req))
+            else:
+                asyncio.create_task(self._handle_relay_request(relay_req))
         for queued in poll.queued_messages:
             await self.ingest_queued_message(queued)
         if poll.group_chat_wakeup and poll.group_chat_participant_id is not None:
