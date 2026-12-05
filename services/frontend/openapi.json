@@ -1832,18 +1832,6 @@
         "title": "DecisionResponse",
         "type": "object"
       },
-      "DownloadRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "license_acknowledged": {
-            "default": false,
-            "title": "License Acknowledged",
-            "type": "boolean"
-          }
-        },
-        "title": "DownloadRequest",
-        "type": "object"
-      },
       "GeneratedSpeech": {
         "properties": {
           "audio_base64": {
@@ -4908,23 +4896,6 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/DownloadRequest"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
         "responses": {
           "202": {
             "content": {

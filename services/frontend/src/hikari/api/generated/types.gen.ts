@@ -881,16 +881,6 @@ export type DecisionResponse = {
 }
 
 /**
- * DownloadRequest
- */
-export type DownloadRequest = {
-  /**
-   * License Acknowledged
-   */
-  license_acknowledged?: boolean
-}
-
-/**
  * GeneratedSpeech
  */
 export type GeneratedSpeech = {
@@ -2692,10 +2682,7 @@ export type CancelDownloadV1ModelsModelIdDownloadDeleteResponse =
   CancelDownloadV1ModelsModelIdDownloadDeleteResponses[keyof CancelDownloadV1ModelsModelIdDownloadDeleteResponses]
 
 export type DownloadModelV1ModelsModelIdDownloadPostData = {
-  /**
-   * Body
-   */
-  body?: DownloadRequest | null
+  body?: never
   path: {
     /**
      * Model Id

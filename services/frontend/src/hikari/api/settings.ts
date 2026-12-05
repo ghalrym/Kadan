@@ -6,7 +6,6 @@ import {
 import type { CheckpointStatus } from './generated/types.gen'
 import { capabilities, type Capability } from '../data/models'
 import { ApiError } from '../../kadan/api'
-import { PlainError } from '../../kadan/problem'
 
 export type { CheckpointStatus }
 export type LlmModelId =
@@ -131,22 +130,17 @@ export async function updateLlmModel(
   return capabilityModels(result.data.models, result.data.defaults?.llm)
 }
 
-/**
- * Queue the selected incomplete, idle checkpoints in order. The caller has shown the
- * license notices and obtained explicit acknowledgement.
- */
+/** Queue the selected incomplete, idle checkpoints in order. */
 export async function downloadModels(
   rows: CapabilityModel[],
-  acknowledged: boolean,
   signal: AbortSignal,
   baseUrl: string = HIKARI_BASE_URL,
 ): Promise<CapabilityModel[]> {
-  if (!acknowledged) throw new PlainError('Review and acknowledge the model licenses before downloading.')
   let current = rows
   for (const { model } of rows) {
     if (!model || !canDownload(model)) continue
     const result = await downloadModelV1ModelsModelIdDownloadPost({
-      baseUrl, path: { model_id: model.id }, body: { license_acknowledged: true }, signal,
+      baseUrl, path: { model_id: model.id }, signal,
     })
     if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
     current = capabilityModels(result.data.models, result.data.selected_model_id)
@@ -206,9 +200,4 @@ export function modelsProgress(rows: CapabilityModel[]): number {
     done += model.status === 'complete' ? size : Math.min(model.downloaded_bytes, size)
   }
   return total ? Math.floor((done / total) * 100) : 0
-}
-
-/** License notices the user must read before downloads start. */
-export function licenseNotices(rows: CapabilityModel[]): CheckpointStatus[] {
-  return reported(rows).filter((model) => model.license_notice && model.status !== 'complete')
 }

@@ -48,7 +48,7 @@ The section imports `src/kadan/styles.css` and sets `html[data-app="kadan"]`, so
 
 | Where | Reads | Writes |
 | --- | --- | --- |
-| Settings › AI models | `GET /kadan/api/status`, Hikari's generated client via `src/hikari/api/settings.ts` | downloads with license acknowledgement, `llm_model` switches |
+| Settings › AI models | `GET /kadan/api/status`, Hikari's generated client via `src/hikari/api/settings.ts` | model downloads, `llm_model` switches |
 | Your agent (Settings and `/server/agent`) | Kadan `/agents`, `/agents/{key}/pet`, `/memories`, `/persona`, `/conversations`, `/resources/{id}`; Tsuchi `/resources/{id}/versions`, trashed `/resources` and `/assets` | memory `PUT` through Kadan (so its version checks apply), forgetting via Tsuchi `DELETE /resources/{id}`, persona `PUT` through Kadan, version restore and trash restore through Tsuchi |
 | Settings › Advanced | `GET /hikari/v1/requests` (paged, filtered by type), `/hikari/v1/metrics`, desktop host endpoints | desktop host start, stop, restart and settings |
 

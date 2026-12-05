@@ -5301,22 +5301,6 @@ dialog.server-settings {
 .models-option {
   flex-wrap: wrap;
 }
-.models-dialog {
-  width: min(520px, calc(100% - 32px));
-}
-.models-dialog h2 {
-  margin: 0;
-}
-.models-license {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-}
-.models-accept {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
 /* Settings: Advanced */
 .advanced-status {
   flex-wrap: wrap;

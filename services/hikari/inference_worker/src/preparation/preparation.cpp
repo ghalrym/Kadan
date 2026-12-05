@@ -68,11 +68,6 @@ void prepare_input(
     ModelStore& store,
     const std::atomic_bool& cancel
 ) {
-    preparation_check(
-        input.license_acknowledged,
-        "Read the model license notice and explicitly continue before downloading",
-        422
-    );
     request.model = input.model;
     request.configuration.checkpoint = store.acquire(input.model, cancel);
 }

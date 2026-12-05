@@ -530,7 +530,7 @@ void download_uses_fifo_without_loading_engine() {
     );
     auto download = request("download");
     download.operation = Operation::download;
-    download.input = DownloadRequest{"small", false};
+    download.input = DownloadRequest{"small"};
     download.prepared = false;
     owner.submit(download);
     owner.submit(request("inference"));

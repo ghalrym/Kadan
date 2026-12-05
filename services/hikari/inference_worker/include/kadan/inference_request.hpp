@@ -168,7 +168,6 @@ struct TranscriptionRequest {
 
 struct DownloadRequest {
     std::string model;
-    bool license_acknowledged = false;
 };
 
 struct ContextRequest {

@@ -911,9 +911,7 @@ InferenceRequest parse_request(const Json& envelope) {
     } else if (feature == "llm_selection") {
         request.input = LlmSelectionRequest{body.at("model_id")};
     } else if (feature == "models") {
-        request.input = DownloadRequest{
-            body.at("model_id"), body.value("license_acknowledged", false)
-        };
+        request.input = DownloadRequest{body.at("model_id")};
     } else
         throw RequestError("Invalid task feature", 422);
     const bool settings = feature == "model_context" || feature == "llm_selection";

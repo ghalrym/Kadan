@@ -53,7 +53,7 @@ const text = (node) => {
 
 const model = (id, status, extra = {}) => ({
   id, display_name: id, status, total_bytes: 0, estimated_bytes: 2 ** 30, downloaded_bytes: 0, error: null,
-  license: "Apache-2.0", license_notice: "Apache 2.0.", license_url: "https://example.com/license", license_acknowledgement_required: true,
+  license: "apache-2.0", license_notice: null, license_url: "https://example.com/license",
   ...extra,
 });
 const rows = [
@@ -61,12 +61,12 @@ const rows = [
   { capability: { id: "flux.2-klein-4b", label: "Image" }, model: model("flux.2-klein-4b", "not_downloaded") },
 ];
 
-function section(modelsState, serverConnection = { state: "connected", mode: null, retry() {}, openSignIn() {} }) {
+function section(modelsState, serverConnection = { state: "connected", mode: null, retry() {}, openSignIn() {} }, settingsOverrides = {}) {
   const runtime = hooks();
   const module = load("./AiModelsSection.tsx", {
     react: runtime.react,
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
-    "../../hikari/api/settings": settings,
+    "../../hikari/api/settings": { ...settings, ...settingsOverrides },
     "../../server/abilities": abilities,
     "../../server/api": { formatBytes: (bytes) => `${bytes} B` },
     "../../server/useModels": { useModels: () => modelsState },
@@ -89,7 +89,7 @@ function section(modelsState, serverConnection = { state: "connected", mode: nul
     runtime.reset();
     return module.default({ onOpenSection: () => {}, ...props });
   };
-  const all = (tree) => nodes(tree).flatMap((node) => (typeof node.type === "function" && node.type.name !== "DownloadDialog"
+  const all = (tree) => nodes(tree).flatMap((node) => (typeof node.type === "function"
     ? nodes(node.type(node.props)) : [node]));
   return { render, runtime, all, module };
 }
@@ -110,24 +110,36 @@ test("AI models shows each ability and offers the download for missing ones", ()
   assert.ok(view.some((node) => node.type === "StatusPill" && text(node) === "More downloads needed"));
 });
 
-test("downloads need the license accepted first", () => {
-  const { render, all } = section(models());
-  all(render()).find((node) => node.type === "button" && text(node) === "Download").props.onClick();
-  const dialog = nodes(render()).find((node) => node.type?.name === "DownloadDialog");
-  assert.ok(dialog, "the download dialog opens");
-  assert.equal(dialog.props.pending.length, 1);
+test("clicking Download or Download everything starts downloading directly with no license popup", async () => {
+  const downloaded = [];
+  const { render, all } = section(
+    models({
+      run: async (fn) => {
+        await fn(new AbortController().signal);
+        return true;
+      },
+    }),
+    undefined,
+    {
+      downloadModels: async (pending, _signal, baseUrl) => {
+        downloaded.push({ ids: Array.from(pending, (row) => row.model.id), baseUrl });
+        return pending;
+      },
+    },
+  );
+  const view = all(render());
+  assert.equal(view.some((node) => node.type === "dialog"), false);
+  assert.equal(text(view).includes("license"), false);
 
-  const own = section(models());
-  const show = () => { own.runtime.reset(); return all(own.module.DownloadDialog(dialog.props)); };
-  let view = show();
-  assert.match(text(view.find((node) => node.type === "h2")), /Download Images\?/);
-  assert.ok(view.some((node) => node.type === "a" && node.props.href === "https://example.com/license"));
-  const accept = () => view.find((node) => node.type === "button" && text(node) === "Accept and download");
-  assert.equal(accept().props.disabled, true);
+  view.find((node) => node.type === "button" && text(node) === "Download").props.onClick();
+  view.find((node) => node.type === "button" && text(node) === "Download everything").props.onClick();
+  await Promise.resolve();
 
-  view.find((node) => node.type === "input" && node.props.type === "checkbox").props.onChange({ target: { checked: true } });
-  view = show();
-  assert.equal(accept().props.disabled, false);
+  assert.deepEqual(downloaded, [
+    { ids: ["flux.2-klein-4b"], baseUrl: "/hikari" },
+    { ids: ["flux.2-klein-4b"], baseUrl: "/hikari" },
+  ]);
+  assert.equal(all(render()).some((node) => node.type === "dialog"), false);
 });
 
 test("a part of Kadan that isn't running points to Advanced", () => {
@@ -159,15 +171,12 @@ test("Qwen 4 35B controls use plain language, map all 6 variants, hide Inkling-o
         total_bytes: 25_000_000_000,
         estimated_bytes: 25_000_000_000,
         remaining_download_bytes: 4_800_000_000,
-        license: "Apache-2.0",
-        license_notice: "Qwen 4 35B is released under the Apache 2.0 License.",
-        license_url: "https://www.apache.org/licenses/LICENSE-2.0",
       }),
     },
     rows[1],
   ];
   const ran = [];
-  const { render, all, module } = section(models({
+  const { render, all } = section(models({
     rows: qwenRows,
     run: async (fn) => {
       ran.push(fn);
@@ -203,24 +212,4 @@ test("Qwen 4 35B controls use plain language, map all 6 variants, hide Inkling-o
   sizeChoice.props.onChange("q2");
   memoryChoice.props.onChange("q4");
   assert.equal(ran.length, 2);
-
-  // Download dialog shows exact remaining download bytes, shared-file reuse, and Apache 2.0 license link.
-  const dialogHost = section(models({ rows: qwenRows }));
-  dialogHost.runtime.reset();
-  const dialogView = dialogHost.all(module.DownloadDialog({
-    pending: [qwenRows[0]],
-    submitting: false,
-    blocked: false,
-    problem: null,
-    onDownload: () => {},
-    onClose: () => {},
-  }));
-  const dialogText = text(dialogView);
-  assert.match(dialogText, /Shared files already on this computer will be reused/);
-  assert.match(dialogText, /4800000000 B/);
-  assert.match(dialogText, /25000000000 B/);
-  assert.ok(dialogView.some((node) => node.type === "a" && node.props.href === "https://www.apache.org/licenses/LICENSE-2.0"));
-  for (const jargon of ["UD-Q4_K_XL", "Q8_0", "GGUF", "Engram"]) {
-    assert.equal(dialogText.includes(jargon), false, `Download dialog must not include ${jargon}`);
-  }
 });
