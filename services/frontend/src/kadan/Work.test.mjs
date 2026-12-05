@@ -2290,4 +2290,35 @@ test("Kadan harness local status, subagent summaries, and nested helper extracti
   assert.equal(picked, null);
   optionNodes[0].props.onClick();
   assert.equal(picked, "kadan:qwen4-35b-q4-engram-q8");
+
+  // When a thread's model (e.g. Qwen 4 35B) is temporarily absent from harnesses,
+  // ModelPicker keeps showing Qwen 4 35B instead of silently displaying Inkling 2 Mini.
+  const staleTree = loadModelPicker([false, "kadan", "", 0, new Set(), null, false]).default({
+    harnesses: [
+      {
+        id: "kadan",
+        display_name: "Kadan",
+        description: "Kadan Server model.",
+        installed: true,
+        auth: { status: "ready", login_method: "local", message: "Ready." },
+        default_model: "inkling-2-mini-iq4-nl",
+        models: [
+          {
+            id: "inkling-2-mini-iq4-nl",
+            label: "Inkling 2 Mini",
+            options: { reasoning_effort: ["minimal", "low", "medium", "high", "xhigh"] },
+            available: true,
+          },
+        ],
+      },
+    ],
+    harnessId: "kadan",
+    modelId: "qwen4-35b-q4-engram-q8",
+    options: { reasoning_effort: "high" },
+    onChange: () => {},
+  });
+  const staleTrigger = elements(staleTree).find((n) => n.type === "button" && n.props?.["aria-haspopup"] === "dialog");
+  assert.ok(textOf(staleTrigger).includes("Qwen 4 35B"));
+  assert.ok(!textOf(staleTrigger).includes("Inkling 2 Mini"));
+  assert.ok(String(staleTrigger.props.className).includes("is-unavailable"));
 });

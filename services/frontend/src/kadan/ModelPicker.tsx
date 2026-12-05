@@ -96,6 +96,18 @@ interface Props {
   onOpenChange?: (open: boolean) => void;
 }
 
+function fallbackModelLabel(modelId: string): string {
+  if (modelId.startsWith("qwen4-")) {
+    if (modelId.includes("-q2-")) return "Qwen 4 35B (Compact)";
+    if (modelId.includes("-q8-")) return "Qwen 4 35B (Higher quality)";
+    return "Qwen 4 35B";
+  }
+  if (modelId.startsWith("inkling-")) {
+    return modelId.includes("q8-0") ? "Inkling 2 Mini (Q8)" : "Inkling 2 Mini";
+  }
+  return modelId;
+}
+
 export default function ModelPicker({
   harnesses: rawHarnesses,
   harnessId,
@@ -136,11 +148,24 @@ export default function ModelPicker({
     ((harnessId === "inkling" || harnessId === "kadan")
       ? harnesses.find((h) => h.id === "kadan" || h.id === "inkling") ?? null
       : null);
-  const currentModel =
+  const matchedModel =
     (currentHarness &&
-      (harnessModels(currentHarness).find((m) => (m.id || null) === modelId) ??
-        harnessModels(currentHarness)[0])) ||
+      (modelId
+        ? harnessModels(currentHarness).find((m) => (m.id || null) === modelId)
+        : harnessModels(currentHarness)[0])) ||
     null;
+  const currentModel: WorkHarnessModel | null =
+    matchedModel ??
+    (modelId
+      ? {
+          id: modelId,
+          label: fallbackModelLabel(modelId),
+          description: "",
+          options: {},
+          available: false,
+          unavailable_reason: "Offline",
+        }
+      : null);
   const currentKey = currentHarness ? modelKey(currentHarness.id, currentModel?.id || null) : "";
   const currentEffortKey = effortKey(currentModel);
   const currentEffort =
@@ -192,7 +217,7 @@ export default function ModelPicker({
 
   function openPicker() {
     if (disabled) return;
-    const startRail = harnessId || harnesses[0]?.id || FAVORITES_RAIL;
+    const startRail = currentHarness?.id || harnessId || harnesses[0]?.id || FAVORITES_RAIL;
     setRail(startRail);
     setQuery("");
     const startItems = allItems.filter((i) => i.harness.id === startRail);
@@ -271,7 +296,9 @@ export default function ModelPicker({
   const statusHarness = activeItem?.harness ?? railHarness ?? currentHarness;
   const statusReady = statusHarness?.auth.status === "ready";
 
-  const currentUnavailable = Boolean(currentHarness && currentHarness.auth.status !== "ready");
+  const currentUnavailable = Boolean(
+    currentHarness && (currentHarness.auth.status !== "ready" || currentModel?.available === false),
+  );
   return (
     <div className="model-picker" ref={rootRef}>
       <button

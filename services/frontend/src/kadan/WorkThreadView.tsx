@@ -684,6 +684,39 @@ export default function WorkThreadView({
     : (detail?.thread.machine_id ?? detail?.project?.machine_id ?? null);
 
   const hasDetail = Boolean(detail);
+
+  const refreshHarnesses = useCallback(async () => {
+    let list: WorkHarness[];
+    try {
+      list = await listWorkHarnesses(activeMachineId ?? undefined);
+    } catch {
+      if (!activeMachineId) return;
+      try {
+        // Offline / server-unreachable fallback: load this computer's local harnesses
+        // (local model selectable + cached server models greyed out as Offline).
+        list = await listWorkHarnesses();
+      } catch {
+        return;
+      }
+    }
+    setHarnesses(list);
+    if (isNew) {
+      setSelectedModelKey((prev) => {
+        if (!prev) return pickInitialModel(list);
+        const { harness, model } = decodeModelSelection(prev);
+        const match = list.find(
+          (h) => h.id === harness || (harness === "inkling" && h.id === "kadan"),
+        );
+        if (!match) return pickInitialModel(list);
+        const selectedEntry = model ? match.models.find((m) => m.id === model) : null;
+        if (selectedEntry && selectedEntry.available === false) {
+          return pickInitialModel(list);
+        }
+        return prev;
+      });
+    }
+  }, [activeMachineId, isNew]);
+
   useEffect(() => {
     if (isNew && loading) return;
     if (!isNew && !detail) return;
@@ -694,20 +727,24 @@ export default function WorkThreadView({
     if (cachedMachine && cachedMachine.harnesses.length > 0) {
       setHarnesses(cachedMachine.harnesses);
     }
-    void listWorkHarnesses(activeMachineId ?? undefined)
-      .then((list) => {
-        if (!cancelled) {
-          setHarnesses(list);
-          if (isNew) {
-            setSelectedModelKey((prev) => prev || pickInitialModel(list));
-          }
-        }
-      })
-      .catch(() => {});
+    void (async () => {
+      if (!cancelled) await refreshHarnesses();
+    })();
     return () => {
       cancelled = true;
     };
-  }, [activeMachineId, isNew, loading, hasDetail]);
+  }, [activeMachineId, isNew, loading, hasDetail, refreshHarnesses]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocus = () => void refreshHarnesses();
+    window.addEventListener("focus", onFocus);
+    const timer = setInterval(() => void refreshHarnesses(), 15000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      clearInterval(timer);
+    };
+  }, [refreshHarnesses]);
 
   const active = detail ? isThreadActive(detail.thread.run_status) : false;
 
@@ -1207,6 +1244,9 @@ export default function WorkThreadView({
           machineName={targetMachineName}
           disabled={busy || active}
           onChange={(h, m, o) => void handleHarnessOrModelChange(h, m, o)}
+          onOpenChange={(nextOpen) => {
+            if (nextOpen) void refreshHarnesses();
+          }}
           onOpenSettings={onOpenSettings && (() => onOpenSettings("coding-tools"))}
         />
       }
