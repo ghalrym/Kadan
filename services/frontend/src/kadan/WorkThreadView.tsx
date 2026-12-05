@@ -139,24 +139,33 @@ function writeModelOptions(options: Record<string, unknown>): void {
 }
 
 function pickInitialModel(harnesses: WorkHarness[]): string {
+  const firstAvailableModel = (h: WorkHarness): string | null => {
+    const defaultEntry = h.default_model
+      ? h.models.find((m) => m.id === h.default_model && m.available !== false)
+      : undefined;
+    if (defaultEntry) return defaultEntry.id;
+    const avail = h.models.find((m) => m.available !== false);
+    return avail?.id ?? h.default_model ?? h.models[0]?.id ?? null;
+  };
   const saved = readStorage(LAST_MODEL_KEY);
   if (saved) {
     const { harness, model } = decodeModelSelection(saved);
-    const match = harnesses.find((h) => h.id === harness && h.auth.status === "ready");
+    const match = harnesses.find(
+      (h) =>
+        (h.id === harness || (harness === "inkling" && h.id === "kadan")) &&
+        h.auth.status === "ready",
+    );
     if (match) {
       const validModel =
-        model && match.models.some((m) => m.id === model)
+        model && match.models.some((m) => m.id === model && m.available !== false)
           ? model
-          : (match.default_model ?? match.models[0]?.id ?? null);
+          : firstAvailableModel(match);
       return encodeModelSelection(match.id, validModel);
     }
   }
   const preferred = harnesses.find((h) => h.auth.status === "ready") ?? harnesses[0];
   if (!preferred) return "";
-  return encodeModelSelection(
-    preferred.id,
-    preferred.default_model ?? preferred.models[0]?.id ?? null,
-  );
+  return encodeModelSelection(preferred.id, firstAvailableModel(preferred));
 }
 
 function PendingCard({

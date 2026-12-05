@@ -2244,4 +2244,50 @@ test("Kadan harness local status, subagent summaries, and nested helper extracti
     ["qwen4-35b-q4-engram-q8", "inkling-2-mini-iq4-nl"],
   );
   assert.equal(deduped[1].id, "codex");
+
+  // Unavailable (offline) models render greyed out and cannot be selected in ModelPicker.
+  let picked = null;
+  const offlinePicker = loadModelPicker([true, "kadan", "", 0, new Set(), null, true]).default({
+    harnesses: [
+      {
+        id: "kadan",
+        display_name: "Kadan",
+        description: "Kadan Server model.",
+        installed: true,
+        auth: { status: "ready", login_method: "local", message: "Ready." },
+        default_model: "qwen4-35b-q4-engram-q8",
+        models: [
+          {
+            id: "qwen4-35b-q4-engram-q8",
+            label: "Qwen 4 35B",
+            options: { reasoning_effort: ["none", "low", "high", "xhigh"] },
+            available: true,
+          },
+          {
+            id: "inkling-2-mini-iq4-nl",
+            label: "Inkling 2 Mini",
+            options: { reasoning_effort: ["minimal", "low", "medium", "high", "xhigh"] },
+            available: false,
+            unavailable_reason: "Offline",
+          },
+        ],
+      },
+    ],
+    harnessId: "kadan",
+    modelId: "qwen4-35b-q4-engram-q8",
+    options: { reasoning_effort: "high" },
+    onChange: (h, m) => {
+      picked = `${h}:${m}`;
+    },
+  });
+  const optionNodes = elements(offlinePicker).filter((n) => n.props?.role === "option");
+  assert.equal(optionNodes.length, 2);
+  assert.equal(optionNodes[0].props["aria-disabled"], false);
+  assert.equal(optionNodes[1].props["aria-disabled"], true);
+  assert.ok(String(optionNodes[1].props.className).includes("is-disabled"));
+  assert.ok(textOf(optionNodes[1]).includes("Offline"));
+  optionNodes[1].props.onClick();
+  assert.equal(picked, null);
+  optionNodes[0].props.onClick();
+  assert.equal(picked, "kadan:qwen4-35b-q4-engram-q8");
 });

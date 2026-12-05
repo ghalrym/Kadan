@@ -155,7 +155,7 @@ export default function ModelPicker({
           key: modelKey(h.id, m.id || null),
           harness: h,
           model: m,
-          ready: h.auth.status === "ready",
+          ready: h.auth.status === "ready" && m.available !== false,
         })),
       ),
     [harnesses],
@@ -418,7 +418,13 @@ export default function ModelPicker({
                           >
                             <Star size={14} fill={favorite ? "currentColor" : "none"} />
                           </button>
-                          {index < 9 && <kbd className="model-picker-kbd">Ctrl+{index + 1}</kbd>}
+                          {item.ready ? (
+                            index < 9 && <kbd className="model-picker-kbd">Ctrl+{index + 1}</kbd>
+                          ) : (
+                            <span className="model-picker-item-provider">
+                              {item.model.unavailable_reason || "Offline"}
+                            </span>
+                          )}
                         </span>
                       </div>
                     );

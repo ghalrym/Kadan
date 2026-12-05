@@ -148,6 +148,8 @@ export interface WorkHarnessModel {
   description: string;
   options: Record<string, string[]>;
   default_options?: Record<string, string>;
+  available?: boolean;
+  unavailable_reason?: string | null;
 }
 
 export interface WorkHarnessAuth {
@@ -1016,17 +1018,31 @@ export function dedupeLocalHarnesses(harnesses: WorkHarness[]): WorkHarness[] {
     locals.find((h) => h.auth.status === "ready") ??
     locals[0];
 
-  const mergedModels: WorkHarnessModel[] = [];
-  const seenModelIds = new Set<string>();
+  const mergedById = new Map<string, WorkHarnessModel>();
+  const order: string[] = [];
   for (const h of [primary, ...locals.filter((x) => x !== primary)]) {
     for (const m of h.models ?? []) {
-      if (!m?.id || seenModelIds.has(m.id)) continue;
-      seenModelIds.add(m.id);
-      mergedModels.push(m);
+      if (!m?.id) continue;
+      const existing = mergedById.get(m.id);
+      if (!existing) {
+        mergedById.set(m.id, m);
+        order.push(m.id);
+      } else if (existing.available === false && m.available !== false) {
+        mergedById.set(m.id, { ...m, available: true, unavailable_reason: null });
+      }
     }
   }
+  const mergedModels = order
+    .map((id) => mergedById.get(id)!)
+    .sort((a, b) => Number(a.available === false) - Number(b.available === false));
 
   const readyAuth = locals.find((h) => h.auth.status === "ready")?.auth ?? primary.auth;
+  const firstAvailable = mergedModels.find((m) => m.available !== false);
+  const preferredDefault =
+    primary.default_model &&
+    mergedById.get(primary.default_model)?.available !== false
+      ? primary.default_model
+      : (firstAvailable?.id ?? mergedModels[0]?.id ?? null);
   const merged: WorkHarness = {
     ...primary,
     id: "kadan",
@@ -1034,7 +1050,7 @@ export function dedupeLocalHarnesses(harnesses: WorkHarness[]): WorkHarness[] {
     installed: locals.some((h) => h.installed),
     auth: readyAuth,
     models: mergedModels,
-    default_model: primary.default_model ?? mergedModels[0]?.id ?? null,
+    default_model: preferredDefault,
   };
 
   const firstIdx = localIndices[0];
