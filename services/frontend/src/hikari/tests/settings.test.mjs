@@ -27,11 +27,9 @@ async function settingsApi(response = { ok: true }, data = { models: [] }, error
   await models.link(() => assert.fail('models.ts has no imports'))
   const kadanApi = await load('../../kadan/api.ts')
   await kadanApi.link(() => assert.fail('kadan/api.ts has no runtime imports'))
-  const problem = await load('../../kadan/problem.ts')
-  await problem.link(() => assert.fail('problem.ts has no imports'))
   const module = await load('../api/settings.ts')
   await module.link(specifier => ({
-    './generated/sdk.gen': sdk, '../data/models': models, '../../kadan/api': kadanApi, '../../kadan/problem': problem,
+    './generated/sdk.gen': sdk, '../data/models': models, '../../kadan/api': kadanApi,
   })[specifier])
   await module.evaluate()
   const capabilities = models.namespace.capabilities
@@ -85,16 +83,6 @@ test('overall progress weights each checkpoint by size', async () => {
   assert.equal(api.modelsComplete(rows({ 'qwen3-asr-1.7b': null })), false)
 })
 
-test('license notices are shown only for checkpoints still to download', async () => {
-  const { api, rows } = await settingsApi()
-  const notice = { license_notice: 'Apache 2.0 License', license_url: 'https://example.invalid' }
-  const notices = api.licenseNotices(rows({
-    'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl', notice),
-    'qwen3-asr-1.7b': checkpoint('qwen3-asr-1.7b', { ...notice, status: 'complete' }),
-  }))
-  assert.deepEqual(notices.map(model => model.id), ['inkling-2-mini-iq4-nl'])
-})
-
 test('downloads are offered for missing, failed or cancelled checkpoints but not active ones', async () => {
   const { api, rows } = await settingsApi()
   for (const status of ['not_downloaded', 'failed', 'cancelled'])
@@ -103,7 +91,7 @@ test('downloads are offered for missing, failed or cancelled checkpoints but not
     assert.equal(api.modelsCanDownload(rows({ 'qwen3-asr-1.7b': checkpoint('qwen3-asr-1.7b', { status }) })), false)
 })
 
-test('downloading requires acknowledgement and queues only idle incomplete checkpoints', async () => {
+test('downloading queues only idle incomplete checkpoints without a license body', async () => {
   const { api, calls, rows } = await settingsApi({ ok: true }, { models: [] })
   const signal = new AbortController().signal
   const pending = rows({
@@ -111,25 +99,21 @@ test('downloading requires acknowledgement and queues only idle incomplete check
     'flux.2-klein-4b': checkpoint('flux.2-klein-4b', { status: 'downloading' }),
     'qwen3-asr-1.7b': checkpoint('qwen3-asr-1.7b', { status: 'failed' }),
   })
-  await assert.rejects(api.downloadModels(pending, false, signal), /acknowledge the model licenses/)
-  assert.equal(calls.length, 0)
-  await api.downloadModels(pending, true, signal)
+  await api.downloadModels(pending, signal)
   assert.deepEqual(calls.map(call => call.args.path.model_id), ['inkling-2-mini-iq4-nl', 'qwen3-asr-1.7b'])
   for (const call of calls) {
     assert.equal(call.name, 'downloadModelV1ModelsModelIdDownloadPost')
-    assert.deepEqual(call.args.body, { license_acknowledged: true })
+    assert.equal('body' in call.args, false)
     assert.equal(call.args.signal, signal)
   }
 })
 
-test('the shared Inkling language checkpoint can be explicitly downloaded after acknowledgement', async () => {
+test('the shared Inkling language checkpoint downloads directly', async () => {
   const { api, calls, rows } = await settingsApi()
   const models = rows({ 'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl') })
-  await assert.rejects(api.downloadModels(models, false, new AbortController().signal), /acknowledge/)
-  assert.equal(calls.length, 0)
-  await api.downloadModels(models, true, new AbortController().signal)
+  await api.downloadModels(models, new AbortController().signal)
   assert.deepEqual(calls.map(call => call.args.path.model_id), ['inkling-2-mini-iq4-nl'])
-  assert.equal(calls[0].args.body.license_acknowledged, true)
+  assert.equal('body' in calls[0].args, false)
 })
 
 test('API details and missing responses become actionable errors', async () => {
@@ -137,26 +121,23 @@ test('API details and missing responses become actionable errors', async () => {
   await assert.rejects(rejected.api.fetchModels(new AbortController().signal), error => error.name === 'ApiError'
     && error.status === 409 && /Already downloading/.test(error.message))
   const failed = await settingsApi({ ok: false, status: 503 }, null)
-  await assert.rejects(failed.api.downloadModels(failed.rows({ 'qwen3-asr-1.7b': checkpoint('qwen3-asr-1.7b') }), true, new AbortController().signal), /HTTP 503/)
+  await assert.rejects(failed.api.downloadModels(failed.rows({ 'qwen3-asr-1.7b': checkpoint('qwen3-asr-1.7b') }), new AbortController().signal), /HTTP 503/)
   const offline = await settingsApi(null, null)
   await assert.rejects(offline.api.fetchModels(new AbortController().signal), error => error.status === 0
     && /Cannot reach the settings API/.test(error.message))
 })
 
-test('speech to text uses fixed Qwen3-ASR 1.7B checkpoint and requires acknowledged download', async () => {
-  const stt = checkpoint('qwen3-asr-1.7b', { license_notice: 'Apache 2.0 License' })
+test('speech to text uses fixed Qwen3-ASR 1.7B checkpoint and downloads directly', async () => {
+  const stt = checkpoint('qwen3-asr-1.7b')
   const { api, calls, capabilities } = await settingsApi({ ok: true }, { models: [stt] })
   const rows = api.capabilityModels([stt])
   assert.equal(rows.length, capabilities.length)
   assert.equal(rows[0].capability.id, 'inkling-2-mini')
   assert.equal(rows.find(row => row.capability.id === stt.id).capability.label, 'Speech to text')
-  assert.deepEqual(api.licenseNotices(rows).map(model => model.id), [stt.id])
   const signal = new AbortController().signal
-  await assert.rejects(api.downloadModels(rows, false, signal), /acknowledge/)
-  assert.equal(calls.length, 0)
-  await api.downloadModels(rows, true, signal)
+  await api.downloadModels(rows, signal)
   assert.deepEqual(calls.map(call => call.args.path.model_id), [stt.id])
-  assert.equal(calls[0].args.body.license_acknowledged, true)
+  assert.equal('body' in calls[0].args, false)
   assert.equal(api.capabilityModels([]).find(row => row.capability.id === stt.id).model, null)
 })
 
@@ -190,7 +171,7 @@ test('every Hikari settings request targets /hikari and rejects non-JSON fallbac
   const signal = new AbortController().signal
   await api.fetchModels(signal)
   await api.updateLlmModel('inkling-2-mini-iq4-nl', signal)
-  await api.downloadModels(rows({ 'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl') }), true, signal)
+  await api.downloadModels(rows({ 'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl') }), signal)
   assert.deepEqual(calls.map(call => call.args.baseUrl), ['/hikari', '/hikari', '/hikari'])
 
   const htmlFallback = await settingsApi({ ok: true, status: 200 }, '<!doctype html><html></html>')
@@ -203,7 +184,7 @@ test('every Hikari settings request targets /hikari and rejects non-JSON fallbac
     error => error.name === 'ApiError' && error.status === 200 && /Unexpected response/.test(error.message),
   )
   await assert.rejects(
-    htmlFallback.api.downloadModels(htmlFallback.rows({ 'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl') }), true, signal),
+    htmlFallback.api.downloadModels(htmlFallback.rows({ 'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl') }), signal),
     error => error.name === 'ApiError' && error.status === 200 && /Unexpected response/.test(error.message),
   )
 })

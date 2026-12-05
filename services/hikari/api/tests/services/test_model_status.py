@@ -59,10 +59,9 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.cancel.stop)
 
     async def test_download_uses_existing_queue_and_snapshot(self):
-        await self.service.download("small", True)
+        await self.service.download("small")
         job = next(iter(self.service.worker.jobs.values()))
         self.assertEqual(job.request.operation, "download")
-        self.assertTrue(job.request.input.license_acknowledged)
         self.service._observe(
             job, WorkerEvent(state="progress", phase="download", value=10, total=20)
         )
@@ -80,9 +79,9 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.service.worker.jobs)
 
     async def test_duplicate_and_cancel_use_outstanding_job(self):
-        await self.service.download("small", True)
+        await self.service.download("small")
         with self.assertRaises(InferenceFailure):
-            await self.service.download("small", True)
+            await self.service.download("small")
         await self.service.cancel_download("small")
         await asyncio.gather(*self.service.tasks.values())
         self.assertEqual(self.service.models_status().models[0].status, "cancelled")
@@ -107,10 +106,10 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
             ) as waiting,
             patch.object(service.worker, "_send_job", side_effect=accept) as sending,
         ):
-            first = asyncio.create_task(service.download("small", True))
+            first = asyncio.create_task(service.download("small"))
             await entered.wait()
             observation = service.downloads["small"]
-            second = asyncio.create_task(service.download("small", True))
+            second = asyncio.create_task(service.download("small"))
             try:
                 await asyncio.sleep(0)
                 self.assertTrue(second.done())
@@ -154,10 +153,10 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
             patch.object(service.worker, "_wait_for_worker", side_effect=wait),
             patch.object(service.worker, "_send_job", side_effect=accept),
         ):
-            first = asyncio.create_task(service.download("small", True))
+            first = asyncio.create_task(service.download("small"))
             await entered.wait()
             try:
-                await service.download("other", True)
+                await service.download("other")
                 self.assertFalse(first.done())
                 self.assertEqual(
                     [
@@ -185,7 +184,7 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(error=type(error).__name__):
                 self.service.worker.submit.side_effect = error
                 with self.assertRaises(type(error)):
-                    await self.service.download("small", True)
+                    await self.service.download("small")
                 self.assertEqual(
                     self.service.models_status().models[0].status, "failed"
                 )
@@ -196,7 +195,7 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
                     return job
 
                 self.service.worker.submit.side_effect = submit
-                await self.service.download("small", True)
+                await self.service.download("small")
                 job = next(iter(self.service.worker.jobs.values()))
                 self.service._observe(job, WorkerEvent(state="succeeded"))
                 job.result.set_result({})
@@ -219,14 +218,9 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
         await task
         self.assertIsNone(self.service.models_status().models[0].context_limit)
 
-    async def test_download_requires_explicit_license_acknowledgement(self):
-        with self.assertRaisesRegex(InferenceFailure, "acknowledge"):
-            await self.service.download("small", False)
-        self.assertFalse(self.service.worker.jobs)
-
     async def test_download_rejects_unreported_checkpoint(self):
         with self.assertRaisesRegex(InferenceFailure, "unavailable"):
-            await self.service.download("unknown", True)
+            await self.service.download("unknown")
         self.assertFalse(self.service.worker.jobs)
 
     async def test_missing_worker_status_is_unavailable(self):
@@ -235,7 +229,7 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
             self.service.models_status()
 
     async def test_worker_failure_is_presented_without_local_file_validation(self):
-        await self.service.download("small", True)
+        await self.service.download("small")
         job = next(iter(self.service.worker.jobs.values()))
         self.service._observe(
             job, WorkerEvent(state="failed", error="Integrity failure")
@@ -250,7 +244,7 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
     ):
         for active in ("downloading", "cancelling"):
             with self.subTest(status=active):
-                await self.service.download("small", True)
+                await self.service.download("small")
                 job = next(iter(self.service.worker.jobs.values()))
                 self.service.downloads["small"].status = active
                 job.result.set_exception(InferenceFailure("Worker disconnected.", 503))
@@ -264,7 +258,7 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (state.status, state.error), ("failed", "Worker disconnected.")
                 )
-                await self.service.download("small", True)
+                await self.service.download("small")
                 retry = next(iter(self.service.worker.jobs.values()))
                 self.assertNotEqual(retry.request.id, job.request.id)
                 self.assertEqual(
@@ -283,7 +277,7 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
     ):
         for terminal in ("failed", "cancelled", "succeeded"):
             with self.subTest(status=terminal):
-                await self.service.download("small", True)
+                await self.service.download("small")
                 job = next(iter(self.service.worker.jobs.values()))
                 observed_error = "" if terminal == "succeeded" else "Observed outcome"
                 self.service._observe(
@@ -302,7 +296,7 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def test_completed_worker_snapshot_survives_download_completion_failure(self):
-        await self.service.download("small", True)
+        await self.service.download("small")
         job = next(iter(self.service.worker.jobs.values()))
         self.service.worker.models.models[0].status = "complete"
         job.result.set_exception(InferenceFailure("Worker disconnected.", 503))
@@ -312,11 +306,11 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((state.status, state.error), ("complete", None))
 
     async def test_late_download_failure_does_not_mark_a_new_retry_failed(self):
-        await self.service.download("small", True)
+        await self.service.download("small")
         prior = next(iter(self.service.worker.jobs.values()))
         completion = self.service.tasks[prior.request.id]
         prior.result.set_exception(InferenceFailure("Worker disconnected.", 503))
-        await self.service.download("small", True)
+        await self.service.download("small")
         retry = next(
             job for job in self.service.worker.jobs.values() if job is not prior
         )

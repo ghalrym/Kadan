@@ -519,7 +519,6 @@ class TranscriptionTask(TaskInput):
 class DownloadTask(TaskInput):
     feature: Literal["models"] = "models"
     model_id: str
-    license_acknowledged: bool = False
 
 
 class ModelContextTask(TaskInput):

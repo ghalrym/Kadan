@@ -17,7 +17,7 @@ Existing installations keep working as before: a computer running Kadan keeps ru
 
 ## AI models and hardware
 
-Starting Kadan never downloads or runs AI models automatically. Open **Settings → AI models** to review licenses and download the AI models you want; each download waits for you to start it.
+Starting Kadan never downloads or runs AI models automatically. Open **Settings → AI models** to download the AI models you want; each download waits for you to start it.
 
 On Windows, Kadan runs as a native desktop app and manages its own background services. Running AI models locally on Windows requires a compatible NVIDIA graphics card and downloaded models. A finished download confirms the files are complete and verified, though each individual request still requires enough available memory.
 

@@ -1,7 +1,6 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import {
   downloadModels,
-  licenseNotices,
   llmFamily,
   llmModelId,
   llmVariantParts,
@@ -11,7 +10,6 @@ import {
   modelsProgress,
   qwen4ModelId,
   qwen4Parts,
-  remainingDownloadBytes,
   updateLlmModel,
   type CapabilityModel,
   type LlmFamily,
@@ -20,7 +18,7 @@ import {
   type Qwen4MemoryDetail,
   type Qwen4Size,
 } from "../../hikari/api/settings";
-import { modelName, modelSize, modelsSummary, STATE_LABEL, STATE_TONE, toAbility } from "../../server/abilities";
+import { modelsSummary, STATE_LABEL, STATE_TONE, toAbility } from "../../server/abilities";
 import { formatBytes } from "../../server/api";
 import { useModels } from "../../server/useModels";
 import ProblemMessage from "../ProblemMessage";
@@ -61,76 +59,6 @@ const FILTER_HINT: Record<Filter, string> = {
   standard: "The AI model may turn down some requests.",
   unfiltered: "The AI model replies more freely. You're responsible for how it's used.",
 };
-
-/** Asks before downloading: what, how big, and each license the person must accept. */
-export function DownloadDialog({ pending, submitting, blocked, problem, onDownload, onClose }: {
-  pending: CapabilityModel[];
-  submitting: boolean;
-  blocked: boolean;
-  problem: ReactNode;
-  onDownload: () => void;
-  onClose: () => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-  const [accepted, setAccepted] = useState(false);
-  const notices = licenseNotices(pending);
-  const totalBytes = pending.reduce((sum, row) => sum + modelSize(row.model), 0);
-  const downloadBytes = pending.reduce((sum, row) => sum + remainingDownloadBytes(row.model), 0);
-  const reusesShared = downloadBytes > 0 && downloadBytes < totalBytes;
-  const linkedLicenses = pending
-    .map((row) => row.model)
-    .filter((model): model is NonNullable<CapabilityModel["model"]> =>
-      Boolean(model && model.license_url && !model.license_notice),
-    );
-
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
-  }, []);
-
-  return (
-    <dialog ref={dialog} className="form-dialog models-dialog" aria-labelledby={titleId}
-      onCancel={(event) => { event.preventDefault(); if (!submitting) onClose(); }}>
-      <form onSubmit={(event) => { event.preventDefault(); onDownload(); }}>
-        <h2 id={titleId}>{pending.length === 1 ? `Download ${toAbility(pending[0]).name}?` : "Download AI models?"}</h2>
-        <p className="field-hint">
-          {reusesShared
-            ? `Shared files already on this computer will be reused, so this only downloads about ${formatBytes(downloadBytes)} (instead of ${formatBytes(totalBytes)}). You can keep using Kadan.`
-            : `This downloads ${pending.length} ${pending.length === 1 ? "AI model" : "AI models"} and uses about ${formatBytes(downloadBytes || totalBytes)} of disk space. You can keep using Kadan.`}
-        </p>
-        {notices.map((model) => (
-          <p key={model.id} className="models-license">
-            <strong>{modelName(model)}:</strong> {model.license_notice}{" "}
-            {model.license_url && <a href={model.license_url} target="_blank" rel="noreferrer">Read the license</a>}
-          </p>
-        ))}
-        {linkedLicenses.map((model) => (
-          <p key={model.id} className="models-license">
-            <strong>{modelName(model)}:</strong> Apache 2.0 license.{" "}
-            <a href={model.license_url!} target="_blank" rel="noreferrer">Read the license</a>
-          </p>
-        ))}
-        {notices.length > 0 && (
-          <label className="models-accept">
-            <input type="checkbox" checked={accepted} disabled={submitting}
-              onChange={(event) => setAccepted(event.target.checked)} />
-            I’ve read and accept each license shown.
-          </label>
-        )}
-        {problem}
-        <div className="form-actions">
-          <button type="button" autoFocus disabled={submitting} onClick={onClose}>Cancel</button>
-          <Button variant="primary" type="submit" busy={submitting} busyLabel="Starting download…"
-            disabled={blocked || pending.length === 0 || (notices.length > 0 && !accepted)}>
-            {notices.length ? "Accept and download" : "Download"}
-          </Button>
-        </div>
-      </form>
-    </dialog>
-  );
-}
 
 /** AI models: what the agent can do, the downloads behind it, and the chat model's size and filter. */
 export default function AiModelsSection({ desktopMode, onOpenSection }: SettingsSectionProps) {
@@ -188,7 +116,6 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
     !selectedRemoteOffline &&
     (serverConnection.state === "connected" || targetingOwnLocalOffline);
   const models = useModels(hikariBase, canPoll);
-  const [confirm, setConfirm] = useState<CapabilityModel[] | null>(null);
   const rows = models.rows;
 
   if (selectedRemoteOffline && activeNetAgent) {
@@ -237,8 +164,13 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
   const totalBytes = abilities.reduce((sum, ability) => sum + ability.sizeBytes, 0);
   const blocked = models.submitting || models.needsRefresh;
 
-  function ask(selection: CapabilityModel[]) {
-    setConfirm(selection.filter((row) => modelsCanDownload([row])));
+  function startDownload(selection: CapabilityModel[]) {
+    const pending = selection.filter((row) => modelsCanDownload([row]));
+    if (pending.length === 0) return;
+    void models.run(
+      (signal) => downloadModels(pending, signal, hikariBase),
+      "Couldn't start the download.",
+    );
   }
 
   const language = rows?.find((row) => row.capability.id === "inkling-2-mini")?.model ?? null;
@@ -283,7 +215,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
         onSelect={setSelectedMachineId}
         label="AI models on"
       />
-      {!confirm && problem}
+      {problem}
       {!rows && !models.error && <Loading>Loading AI models…</Loading>}
 
       {rows && summary && (
@@ -298,7 +230,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
               </span>
             </div>
             {!complete && (
-              <Button variant="primary" disabled={blocked || !canDownload} onClick={() => ask(rows)}>
+              <Button variant="primary" disabled={blocked || !canDownload} onClick={() => startDownload(rows)}>
                 {downloading ? `Downloading… ${modelsProgress(rows)}%` : canDownload ? "Download everything" : "Nothing to download"}
               </Button>
             )}
@@ -314,8 +246,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                       <strong>{ability.name}</strong>
                       <span className="field-hint">{ability.description}</span>
                       {ability.modelName && (
-                        <small className="models-name"
-                          title={ability.model?.license ? `License: ${ability.model.license}` : undefined}>
+                        <small className="models-name">
                           {ability.state === "needs_download" && ability.remainingBytes > 0 && ability.remainingBytes < ability.sizeBytes
                             ? `${ability.modelName} · ${formatBytes(ability.remainingBytes)} to download (shared files reused)`
                             : `${ability.modelName} · ${formatBytes(ability.sizeBytes)}`}
@@ -324,7 +255,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                     </div>
                     <div className="settings-row-actions">
                       {ability.state === "needs_download" || ability.state === "failed" ? (
-                        <Button disabled={blocked} onClick={() => ask([row])}>
+                        <Button disabled={blocked} onClick={() => startDownload([row])}>
                           {ability.state === "failed" ? "Try again" : "Download"}
                         </Button>
                       ) : (
@@ -446,18 +377,6 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
               : "You may need another download if you change these settings."}
           </p>
         </details>
-      )}
-
-      {confirm && (
-        <DownloadDialog
-          pending={confirm}
-          submitting={models.submitting}
-          blocked={blocked}
-          problem={problem}
-          onClose={() => !models.submitting && setConfirm(null)}
-          onDownload={() => void models.run((signal) => downloadModels(confirm, true, signal, hikariBase), "Couldn't start the download.")
-            .then((ok) => ok && setConfirm(null))}
-        />
       )}
     </>
   );

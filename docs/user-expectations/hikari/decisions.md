@@ -2,7 +2,7 @@
 
 Hikari's decisions capability evaluates supplied text against questions using the active local language model (**Inkling 2 Mini** or **Qwen 4 35B**) in a single forward pass without autoregressive reasoning. Kadan uses it internally, and other apps can call it through Hikari's API; Kadan has no page for trying it. Hikari keeps no record of inputs or answers. Running decisions preserves any active chat conversation's cached state rather than evicting it.
 
-Decisions share the active language model downloaded from **Settings › AI models** after reviewing and accepting its license; no separate decision model download is required. Evaluating a question does not start a model download. A connected language worker alone does not confirm that the checkpoint is available or that evaluation will succeed. Earlier d1 or Laya downloads may remain on disk, but neither model is offered or executed; there is no fallback model.
+Decisions share the active language model downloaded from **Settings › AI models**; no separate decision model download is required. Evaluating a question does not start a model download. A connected language worker alone does not confirm that the checkpoint is available or that evaluation will succeed. Earlier d1 or Laya downloads may remain on disk, but neither model is offered or executed; there is no fallback model.
 
 **Choice** selects one supplied option. **Score** evaluates an ordered rubric of two to ten levels and can return a value between levels. Rubrics outside that range are rejected. **Noul** estimates how likely a criterion is to be true. These are model judgments, not verified facts or measured real-world frequencies.
 
