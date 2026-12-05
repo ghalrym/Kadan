@@ -85,6 +85,7 @@ class NetworkAgentBridge:
         self._owns_local_relay_client = local_relay_client is None
         self._tasks: list[asyncio.Task] = []
         self._stop = asyncio.Event()
+        self._heartbeat_now = asyncio.Event()
         self._last_synced_seq = 0
         self._last_uploaded_pet_hash: str | None = None
         self._client_request_id_by_message_id: dict[UUID, str] = {}
@@ -202,14 +203,15 @@ class NetworkAgentBridge:
             asyncio.create_task(self._poll_loop(), name="network-agent-poll"),
         ]
 
-    async def close(self) -> None:
+    async def close(self, *, notify_offline: bool = True) -> None:
         self._stop.set()
+        self._heartbeat_now.set()
         for task in self._tasks:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
-        if self.enabled:
+        if self.enabled and notify_offline:
             try:
                 await self.mark_offline()
             except Exception:
@@ -801,24 +803,47 @@ class NetworkAgentBridge:
 
     async def _heartbeat_loop(self) -> None:
         while not self._stop.is_set():
+            self._heartbeat_now.clear()
             has_ready_models = True
             try:
                 has_ready_models = await self.sync_heartbeat_and_chat()
             except Exception:
                 logger.warning("Network agent heartbeat failed", exc_info=True)
-            interval = 2.0 if (self.is_remote and not has_ready_models) else HEARTBEAT_INTERVAL_SECONDS
+            interval = (
+                2.0
+                if (self.is_remote and not has_ready_models)
+                else HEARTBEAT_INTERVAL_SECONDS
+            )
+            stop_wait = asyncio.create_task(self._stop.wait())
+            wake_wait = asyncio.create_task(self._heartbeat_now.wait())
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=interval)
-            except TimeoutError:
-                pass
+                _, pending = await asyncio.wait(
+                    {stop_wait, wake_wait},
+                    timeout=interval,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                for task in (stop_wait, wake_wait):
+                    if not task.done():
+                        task.cancel()
 
     async def _poll_loop(self) -> None:
+        had_error = False
         while not self._stop.is_set():
             try:
                 await self.poll_once(
                     timeout=POLL_TIMEOUT_SECONDS if self.is_remote else 0.0
                 )
+                if had_error:
+                    had_error = False
+                    # Kadan Server just came back online: re-advertise local models right away.
+                    self._heartbeat_now.set()
             except Exception:
+                had_error = True
                 logger.warning("Network agent poll failed", exc_info=True)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=3.0)

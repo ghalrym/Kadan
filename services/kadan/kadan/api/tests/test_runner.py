@@ -331,3 +331,108 @@ def test_recovery_starts_only_expired_runs():
             await runner.close()
 
     asyncio.run(scenario())
+
+
+def test_startup_takes_over_stale_runner_lease_then_fences_later_conflicts():
+    async def scenario():
+        stale_owner = uuid4()
+        current_owner = stale_owner
+        calls: list[tuple[str, str, dict | None]] = []
+
+        class _TakeoverBoundary(Boundary):
+            async def json_request(self, service, method, path, **kwargs):
+                nonlocal current_owner
+                calls.append((method, path, kwargs.get("json")))
+                if method == "GET" and path == "/api/runners":
+                    return [
+                        Runner(
+                            runner_id="runner-1",
+                            worker_id=current_owner,
+                            capacity=5,
+                            lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+                            agent_keys=[],
+                        ).model_dump(mode="json")
+                    ]
+                if method == "PUT" and path == "/api/runners/runner-1":
+                    body = kwargs["json"]
+                    expected = body.get("expected_worker_id")
+                    if body["worker_id"] != str(current_owner) and expected != str(
+                        current_owner
+                    ):
+                        raise ServiceError(
+                            "Runner replacement requires its current worker ID", 409
+                        )
+                    current_owner = self.owner
+                    return Runner(
+                        runner_id="runner-1",
+                        worker_id=current_owner,
+                        capacity=5,
+                        lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+                        agent_keys=[],
+                    ).model_dump(mode="json")
+                if method == "POST" and path == "/api/runners/runner-1/assign":
+                    return Runner(
+                        runner_id="runner-1",
+                        worker_id=current_owner,
+                        capacity=5,
+                        lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+                        agent_keys=[],
+                    ).model_dump(mode="json")
+                if path == "/api/agent-runs":
+                    return []
+                raise AssertionError(f"Unexpected call {method} {path}")
+
+        boundary = _TakeoverBoundary()
+        runner = AgentRunner(boundary, RunnerSettings(_env_file=None))
+        # Startup takeover succeeds immediately via expected_worker_id.
+        await runner.reconcile()
+        assert current_owner == boundary.owner
+        put_calls = [c for c in calls if c[0] == "PUT"]
+        assert len(put_calls) == 2
+        assert put_calls[1][2]["expected_worker_id"] == str(stale_owner)
+
+        # Once claimed, a later 409 (another runner fenced us) MUST still raise!
+        current_owner = uuid4()
+        with pytest.raises(ServiceError) as exc_info:
+            await runner.reconcile()
+        assert exc_info.value.status == 409
+
+    asyncio.run(scenario())
+
+
+def test_network_bridge_close_skips_offline_on_crash():
+    import httpx
+
+    from kadan.api.config import Settings
+    from kadan.api.services import LocalServices
+    from kadan.runner.network_bridge import NetworkAgentBridge
+
+    async def scenario():
+        seen_paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
+            return httpx.Response(200, json={"ok": True})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        remote_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        settings = Settings(
+            tsuchi_url="http://127.0.0.1:9000/tsuchi",
+            hikari_url="http://127.0.0.1:9000/hikari",
+            kadan_server_url="http://server:8000",
+            machine_id=str(uuid4()),
+            machine_role="remote",
+        )
+        services = LocalServices(client, settings)
+        bridge = NetworkAgentBridge(services, remote_client=remote_client)
+
+        await bridge.close(notify_offline=False)
+        assert not any(p.endswith("/link/offline") for p in seen_paths)
+
+        await bridge.close(notify_offline=True)
+        assert any(p.endswith("/link/offline") for p in seen_paths)
+
+        await remote_client.aclose()
+        await client.aclose()
+
+    asyncio.run(scenario())

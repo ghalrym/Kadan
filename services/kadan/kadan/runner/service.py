@@ -72,16 +72,47 @@ class AgentRunner:
         self.owner = services.runs.owner
         self.work: dict[str, tuple[AgentRun, asyncio.Task]] = {}
         self.assigned_keys: tuple[str, ...] = ()
+        self._has_claimed = False
 
     async def assignments(self) -> Runner:
         path = f"/api/runners/{self.settings.id}"
         # This renews only infrastructure ownership. It never wakes an agent.
-        await self.services.json_request(
-            "Tsuchi",
-            "PUT",
-            path,
-            json={"worker_id": str(self.owner), "capacity": self.settings.capacity},
-        )
+        try:
+            await self.services.json_request(
+                "Tsuchi",
+                "PUT",
+                path,
+                json={"worker_id": str(self.owner), "capacity": self.settings.capacity},
+            )
+        except ServiceError as error:
+            if error.status != 409 or self._has_claimed:
+                raise
+            # On clean process startup (for instance right after a desktop restart
+            # killed the previous local runner with SIGKILL), take over the stale
+            # runner lease explicitly via expected_worker_id instead of crash-looping
+            # for the full 60-second lease TTL.
+            runners = await self.services.json_request("Tsuchi", "GET", "/api/runners")
+            existing = next(
+                (
+                    Runner.model_validate(item)
+                    for item in (runners or [])
+                    if isinstance(item, dict)
+                    and item.get("runner_id") == self.settings.id
+                ),
+                None,
+            )
+            if existing is None or existing.worker_id == self.owner:
+                raise
+            await self.services.json_request(
+                "Tsuchi",
+                "PUT",
+                path,
+                json={
+                    "worker_id": str(self.owner),
+                    "capacity": self.settings.capacity,
+                    "expected_worker_id": str(existing.worker_id),
+                },
+            )
         runner = Runner.model_validate(
             await self.services.json_request(
                 "Tsuchi", "POST", path + "/assign", json={"worker_id": str(self.owner)}
@@ -96,6 +127,7 @@ class AgentRunner:
             raise ServiceError(
                 "Runner ownership changed.", 409, "runner_ownership_lost"
             )
+        self._has_claimed = True
         return runner
 
     async def reconcile(self) -> None:
@@ -222,8 +254,12 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
         services.work_runner.start()
     services.compactor.start()
     services.memory_queue.start()
+    crashed = False
     try:
         await runner.run(stop)
+    except BaseException:
+        crashed = True
+        raise
     finally:
         await services.runs.expressions.close()
         await services.memory_queue.close()
@@ -238,7 +274,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
         await services.images.close()
         await services.plugin_jobs.close()
         await services.pets.close()
-        await services.network_bridge.close()
+        await services.network_bridge.close(notify_offline=not crashed)
         await services.group_chat_events.close()
         await services.plugin_events.close()
         await services.t3.close()
