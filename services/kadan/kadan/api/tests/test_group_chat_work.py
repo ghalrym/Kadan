@@ -356,7 +356,7 @@ def test_launch_attribution_and_idempotency_scope(mcp):
     (request,) = mcp.work.create_thread.await_args.args
     assert request.origin_participant_id == mcp.participant.id
     assert request.machine_id == mcp.machine.id
-    assert request.harness == "inkling"
+    assert request.harness == "kadan"
     assert request.model_options == {"effort": "high"}
     assert request.title is None
     assert (

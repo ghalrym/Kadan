@@ -10,7 +10,12 @@ from .contract import (
     NormalizedEvent,
     SessionConfig,
 )
-from .inkling_adapter import InklingHarnessAdapter, InklingHarnessSession
+from .inkling_adapter import (
+    InklingHarnessAdapter,
+    InklingHarnessSession,
+    KadanHarnessAdapter,
+    KadanHarnessSession,
+)
 from .registry import HarnessRegistry, default_registry
 
 __all__ = [
@@ -23,6 +28,8 @@ __all__ = [
     "HarnessSession",
     "InklingHarnessAdapter",
     "InklingHarnessSession",
+    "KadanHarnessAdapter",
+    "KadanHarnessSession",
     "NormalizedEvent",
     "SessionConfig",
     "default_registry",

@@ -262,7 +262,7 @@ async def test_offline_work_runs_locally_and_syncs_on_reconnect(tmp_path):
                     )
                 ).json()
                 by_id = {h["id"]: h for h in harnesses}
-                assert by_id["inkling"]["auth"]["status"] == "not_connected"
+                assert by_id["kadan"]["auth"]["status"] == "not_connected"
                 assert by_id["codex"]["auth"]["status"] == "ready"
 
                 # Local project creation works while Kadan Server is offline.

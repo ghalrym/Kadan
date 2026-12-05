@@ -36,13 +36,14 @@ from kadan.api.tests.work_fixtures import register_work_host
 from kadan.work.client import WorkClient
 from kadan.work.contract import HarnessError, SessionConfig
 from kadan.work.inkling_adapter import (
+    COORDINATOR_SYSTEM_PROMPT,
     INKLING_DEFAULT_EFFORT,
     INKLING_EFFORT_LEVELS,
-    INKLING_HARNESS_ID,
     INKLING_MIN_P,
     INKLING_TEMPERATURE,
     INKLING_TOP_K,
     INKLING_TOP_P,
+    KADAN_HARNESS_ID,
     STATIC_PREFIX_DIGEST,
     STATIC_SYSTEM_PROMPT,
     InklingHarnessAdapter,
@@ -66,6 +67,7 @@ from kadan.work.inkling_policy import (
     evaluate_loop_state,
 )
 from kadan.work.inkling_tools import (
+    COORDINATOR_TOOL_SCHEMAS,
     INKLING_TOOL_NAMES,
     INKLING_TOOL_SCHEMAS,
     EditFileArgs,
@@ -1014,7 +1016,7 @@ async def test_inkling_session_full_loop_uncapped_live_thinking_parallel_tools_a
         services = LocalServices(client, KadanSettings(hikari_url="http://hikari"))
         adapter = InklingHarnessAdapter()
         avail = await adapter.check_availability(services)
-        assert avail.harness_id == INKLING_HARNESS_ID
+        assert avail.harness_id == KADAN_HARNESS_ID
         assert avail.auth.status == "ready"
         assert avail.auth.login_method == "local"
         assert avail.default_model == "inkling-2-mini-iq4-nl"
@@ -1067,9 +1069,12 @@ async def test_inkling_session_full_loop_uncapped_live_thinking_parallel_tools_a
         assert req["weight_variant"] == "base"
         assert req["priority"] == "background"
         assert req["reuse_prefix"] is True
-        assert req["conversation_id"] == f"inkling:{config.thread_id}"
-        assert req["messages"][0] == {"role": "system", "content": STATIC_SYSTEM_PROMPT}
-        assert req["tools"] == list(INKLING_TOOL_SCHEMAS)
+        assert req["conversation_id"] == f"kadan:{config.thread_id}"
+        assert req["messages"][0] == {
+            "role": "system",
+            "content": COORDINATOR_SYSTEM_PROMPT,
+        }
+        assert req["tools"] == list(COORDINATOR_TOOL_SCHEMAS)
 
     # First user message has Turn-1 <workspace_context> AND multimodal image_url part.
     first_user_msg = chat_requests[0]["messages"][1]
@@ -1399,7 +1404,7 @@ async def test_inkling_availability_states_and_interrupt_during_pending_question
         services = LocalServices(client, KadanSettings(hikari_url="http://hikari"))
         avail = await InklingHarnessAdapter().check_availability(services)
         assert avail.installed is True
-        assert avail.display_name == "Inkling"
+        assert avail.display_name == "Kadan"
         assert avail.auth.status == "ready"
         assert avail.auth.login_method == "local"
         assert avail.default_model == "inkling-2-mini-abliterated-iq4-nl"
@@ -1487,8 +1492,9 @@ async def test_inkling_availability_states_and_interrupt_during_pending_question
 async def test_default_registry_and_work_runner_integration_with_inkling(tmp_path):
     reg = default_registry()
     ids = [adapter.harness_id for adapter in reg.list()]
-    assert "inkling" in ids
-    assert ids[0] == "inkling"
+    assert "kadan" in ids
+    assert ids[0] == "kadan"
+    assert reg.get("inkling").harness_id == "kadan"
 
     tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
     tsuchi_transport = httpx.ASGITransport(app=tsuchi_app)
@@ -1586,7 +1592,7 @@ async def test_default_registry_and_work_runner_integration_with_inkling(tmp_pat
 
     assert detail.thread.run_status == "completed"
     assert detail.thread.harness == "inkling"
-    assert detail.thread.harness_session_id == f"inkling:{thread.id}"
+    assert detail.thread.harness_session_id == f"kadan:{thread.id}"
     assert seen_variants == ["base"]
     assert seen_priorities == ["interactive"]
     assert isinstance(seen_images[0], list)

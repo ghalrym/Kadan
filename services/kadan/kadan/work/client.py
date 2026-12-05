@@ -357,10 +357,13 @@ class WorkClient:
         adapters = [
             adapter
             for adapter in self.registry.list()
-            if adapter.harness_id == "inkling"
+            if adapter.harness_id in ("kadan", "inkling")
         ]
-        inkling = await self.probe_harnesses(adapters)
-        return [*inkling, *(h for h in machine.harnesses if h.id != "inkling")]
+        local_harnesses = await self.probe_harnesses(adapters)
+        return [
+            *local_harnesses,
+            *(h for h in machine.harnesses if h.id not in ("kadan", "inkling")),
+        ]
 
     async def probe_harnesses(
         self, adapters: list[HarnessAdapter] | None = None, *, snapshot: bool = False
@@ -384,7 +387,7 @@ class WorkClient:
                     else _public_auth(avail.auth)
                 ),
                 auth_source="server"
-                if avail.harness_id == "inkling"
+                if avail.harness_id in ("kadan", "inkling")
                 else avail.auth_source,
                 models=[
                     WorkHarnessModelInfo(
@@ -520,9 +523,17 @@ class WorkClient:
             )
         harnesses = await self.machine_harnesses(machine)
         harness = next((item for item in harnesses if item.id == harness_id), None)
+        if harness is None and harness_id in ("kadan", "inkling"):
+            harness = next(
+                (item for item in harnesses if item.id in ("kadan", "inkling")), None
+            )
         name = harness.display_name if harness else harness_id
-        if harness_id == "inkling" and harness and harness.auth.status != "ready":
-            reason = f"{machine.display_name}: {harness.auth.message or 'Inkling is unavailable.'}"
+        if (
+            harness_id in ("kadan", "inkling")
+            and harness
+            and harness.auth.status != "ready"
+        ):
+            reason = f"{machine.display_name}: {harness.auth.message or 'Kadan is unavailable.'}"
         elif harness is None or not harness.installed:
             reason = f"{name} is not installed on {machine.display_name}."
         elif harness.auth.status != "ready":

@@ -21,6 +21,8 @@ class Checkpoint(BaseModel):
 class HikariModels(BaseModel):
     models: list[Checkpoint]
     selected_model_id: str | None = None
+    recommended_parallel_slots: int | None = None
+    max_concurrent_llm_slots: int | None = None
 
 
 class HikariInferenceProgress(BaseModel):

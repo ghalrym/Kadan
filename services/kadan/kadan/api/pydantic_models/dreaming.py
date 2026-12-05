@@ -18,7 +18,7 @@ from pydantic import (
 from ..routine_schedules import validate_time_of_day, validate_timezone
 from .resources import AgentKey
 
-LOCAL_TRAINABLE_HARNESSES: frozenset[str] = frozenset({"inkling"})
+LOCAL_TRAINABLE_HARNESSES: frozenset[str] = frozenset({"kadan", "inkling"})
 
 SleepPhase = Literal["awake", "drowsy", "sleeping"]
 DreamDomain = Literal["cognitive", "chat", "harness"]

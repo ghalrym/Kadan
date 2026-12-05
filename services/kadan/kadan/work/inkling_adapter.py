@@ -80,16 +80,33 @@ from .inkling_policy import (
     evaluate_loop_state,
 )
 from .inkling_tools import (
+    ALL_KADAN_TOOL_NAMES,
+    COORDINATOR_TOOL_SCHEMAS,
     IGNORED_DIRS,
-    INKLING_TOOL_NAMES,
     INKLING_TOOL_SCHEMAS,
     READ_ONLY_TOOLS,
+    SUBAGENT_LEAD_TOOL_SCHEMAS,
+    SUBAGENT_LEAF_TOOL_SCHEMAS,
+    AnswerSubagentsArgs,
+    AskParentArgs,
     AskUserArgs,
+    CancelSubagentArgs,
     InklingToolset,
+    MessageSubagentArgs,
     RunCommandArgs,
+    RunSubagentsArgs,
     ToolExecutionResult,
     canonical_tool_schemas_json,
     validate_tool_arguments,
+)
+from .kadan_subagents import (
+    DEFAULT_MAX_ACTIVE_SUBAGENTS,
+    DEFAULT_MAX_PARALLEL_SUBAGENTS,
+    DEFAULT_MAX_SUBAGENT_DEPTH,
+    SubagentExecutionPool,
+    SubagentManager,
+    ValidatedSubagentTask,
+    resolve_subagent_effort,
 )
 
 if TYPE_CHECKING:
@@ -97,7 +114,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+KADAN_HARNESS_ID = "kadan"
 INKLING_HARNESS_ID = "inkling"
+LOCAL_HARNESS_IDS: frozenset[str] = frozenset({KADAN_HARNESS_ID, INKLING_HARNESS_ID})
+
 INKLING_BASE_MODELS: tuple[str, ...] = (
     "inkling-2-mini-iq4-nl",
     "inkling-2-mini-q8-0",
@@ -110,6 +130,7 @@ INKLING_DEFAULT_MODEL_ID = "inkling-2-mini-iq4-nl"
 
 # Thinking Machines Lab's official Inkling 2 Mini effort & sampling defaults.
 INKLING_EFFORT_LEVELS: list[str] = ["minimal", "low", "medium", "high", "xhigh"]
+QWEN4_EFFORT_LEVELS: list[str] = ["none", "low", "high", "xhigh"]
 INKLING_VALID_EFFORTS = frozenset(
     {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
@@ -119,15 +140,21 @@ INKLING_TOP_P = 1.0
 INKLING_TOP_K = 0
 INKLING_MIN_P = 0.0
 
+# Tuned Qwen 4 35B coding-harness sampling defaults (no Inkling-only weight_variant/adapters).
+QWEN4_TEMPERATURE = 0.6
+QWEN4_TOP_P = 0.95
+QWEN4_TOP_K = 20
+QWEN4_MIN_P = 0.0
+
 MAX_CONSECUTIVE_VALIDATION_ERRORS = 4
 MAX_CONSECUTIVE_LENGTH_RECOVERIES = 2
 MAX_CONSECUTIVE_REPETITION_RECOVERIES = 2
 
-# Strictly static, byte-immutable system prompt shared across every step and thread.
+# Strictly static, byte-immutable system prompts shared across every step and thread.
 # Never interpolate timestamps, working directories, git state, or dynamic file trees here;
 # workspace orientation is prepended once to the first user message instead.
 STATIC_SYSTEM_PROMPT = (
-    "You are Inkling, a local coding assistant working from the user's project directory.\n"
+    "You are Kadan, a local coding assistant working from the user's project directory.\n"
     "Guidelines:\n"
     "- Work autonomously until the request is genuinely complete. Never stop after merely announcing a plan.\n"
     "- The first user message includes a workspace snapshot (path, top-level files, git state, available tools); do not waste turns re-running pwd or ls to rediscover it.\n"
@@ -138,8 +165,41 @@ STATIC_SYSTEM_PROMPT = (
     "- Never fabricate file contents, command outputs, or test results. Report concisely what you created or changed and what you verified."
 )
 
-_STATIC_TOOLS_JSON = canonical_tool_schemas_json()
+COORDINATOR_SYSTEM_PROMPT = (
+    STATIC_SYSTEM_PROMPT + "\n"
+    "Subagent coordination:\n"
+    "- For multi-part tasks, break the project into focused slices and delegate with run_subagents so each subagent works in a fresh, clean context.\n"
+    "- Use depends_on to enforce strict ordering between dependent changes (e.g. schema/types wave -> parallel backend + frontend wave -> verification wave).\n"
+    "- Assign strictly disjoint owned_paths to concurrent writers (use role='researcher' or 'reviewer' with empty owned_paths for read-only work).\n"
+    "- When a subagent pauses with ask_parent, answer it with answer_subagents (or call ask_user first if only the user can decide). Use message_subagent for targeted follow-ups so its context stays warm."
+)
+
+SUBAGENT_LEAF_SYSTEM_PROMPT = (
+    "You are a focused Kadan subagent working inside the project directory for your parent coordinator.\n"
+    "Guidelines:\n"
+    "- Complete your assigned slice thoroughly without expanding scope beyond your assignment.\n"
+    "- You may read any file in the project, but only edit or write files inside your assigned owned_paths.\n"
+    "- Batch independent read-only tool calls in parallel when useful, and verify your changes when appropriate.\n"
+    "- If blocked by a missing contract, ambiguity, or a needed edit outside your owned_paths, call ask_parent concisely instead of guessing.\n"
+    "- Return a concise, factual summary listing changed files, key symbols, checks run, and any open issues."
+)
+
+SUBAGENT_LEAD_SYSTEM_PROMPT = (
+    SUBAGENT_LEAF_SYSTEM_PROMPT + "\n"
+    "- As a lead subagent, you may further split work within your own owned_paths using run_subagents, depends_on, and answer_subagents."
+)
+
+_STATIC_TOOLS_JSON = canonical_tool_schemas_json(INKLING_TOOL_SCHEMAS)
 _STATIC_TOOLS_TOKENS = estimate_text_tokens(_STATIC_TOOLS_JSON)
+
+_COORDINATOR_TOOLS_JSON = canonical_tool_schemas_json(COORDINATOR_TOOL_SCHEMAS)
+_COORDINATOR_TOOLS_TOKENS = estimate_text_tokens(_COORDINATOR_TOOLS_JSON)
+
+_SUBAGENT_LEAF_TOOLS_JSON = canonical_tool_schemas_json(SUBAGENT_LEAF_TOOL_SCHEMAS)
+_SUBAGENT_LEAF_TOOLS_TOKENS = estimate_text_tokens(_SUBAGENT_LEAF_TOOLS_JSON)
+
+_SUBAGENT_LEAD_TOOLS_JSON = canonical_tool_schemas_json(SUBAGENT_LEAD_TOOL_SCHEMAS)
+_SUBAGENT_LEAD_TOOLS_TOKENS = estimate_text_tokens(_SUBAGENT_LEAD_TOOLS_JSON)
 
 _DETECTED_TOOLS_PROBE: tuple[str, ...] = (
     "git",
@@ -169,12 +229,46 @@ def compute_static_prefix_digest(
 
 
 STATIC_PREFIX_DIGEST = compute_static_prefix_digest()
+COORDINATOR_PREFIX_DIGEST = compute_static_prefix_digest(
+    COORDINATOR_SYSTEM_PROMPT, _COORDINATOR_TOOLS_JSON
+)
+SUBAGENT_LEAF_PREFIX_DIGEST = compute_static_prefix_digest(
+    SUBAGENT_LEAF_SYSTEM_PROMPT, _SUBAGENT_LEAF_TOOLS_JSON
+)
+SUBAGENT_LEAD_PREFIX_DIGEST = compute_static_prefix_digest(
+    SUBAGENT_LEAD_SYSTEM_PROMPT, _SUBAGENT_LEAD_TOOLS_JSON
+)
 
 
-def build_workspace_context(working_dir: str | Path) -> str:
+def is_qwen4_model_id(model_id: str | None) -> bool:
+    return isinstance(model_id, str) and model_id.startswith("qwen4-")
+
+
+def _effort_levels_for_model(model_id: str | None) -> list[str]:
+    if is_qwen4_model_id(model_id):
+        return list(QWEN4_EFFORT_LEVELS)
+    return list(INKLING_EFFORT_LEVELS)
+
+
+def _normalize_effort_for_model(effort: str, model_id: str | None) -> str:
+    if is_qwen4_model_id(model_id):
+        if effort == "minimal":
+            return "low"
+        if effort == "medium":
+            return "high"
+        if effort == "max":
+            return "xhigh"
+    return effort
+
+
+def build_workspace_context(
+    working_dir: str | Path,
+    *,
+    subagent_note: str | None = None,
+) -> str:
     """Build a compact Turn-1 workspace snapshot placed in the first user message.
 
-    Keeping this in `messages[1]` preserves `STATIC_PREFIX_DIGEST` across every thread
+    Keeping this in `messages[1]` preserves the static prefix digest across every thread
     while eliminating redundant Turn-1 `pwd`/`ls`/`which` orientation commands.
     """
     root = Path(working_dir).resolve()
@@ -223,15 +317,18 @@ def build_workspace_context(working_dir: str | Path) -> str:
         ", ".join(available_tools) if available_tools else "standard POSIX shell"
     )
 
-    return (
-        "<workspace_context>\n"
-        f"working_dir: {root}\n"
-        f"os: {platform.system().lower()}\n"
-        f"top_level: {listing}\n"
-        f"git: {git_summary}\n"
-        f"available_cli: {tools_line}\n"
-        "</workspace_context>"
-    )
+    lines = [
+        "<workspace_context>",
+        f"working_dir: {root}",
+        f"os: {platform.system().lower()}",
+        f"top_level: {listing}",
+        f"git: {git_summary}",
+        f"available_cli: {tools_line}",
+    ]
+    if subagent_note:
+        lines.append(f"subagents: {subagent_note}")
+    lines.append("</workspace_context>")
+    return "\n".join(lines)
 
 
 def _companion_base_model_id(selected_model_id: str | None) -> str:
@@ -252,13 +349,22 @@ def _select_base_checkpoint(catalog: HikariModels) -> Checkpoint | None:
     return None
 
 
-def _select_inkling_checkpoint(catalog: HikariModels) -> Checkpoint | None:
-    """Select the ready Inkling 2 Mini checkpoint on Kadan Server.
+def _select_local_checkpoint(catalog: HikariModels) -> Checkpoint | None:
+    """Select the active local LLM checkpoint on Kadan Server (Qwen 4 35B or Inkling 2 Mini).
 
-    Prefers a downloaded base checkpoint when present so coding runs use base weights,
-    and otherwise falls back to Kadan Server's active Inkling 2 Mini LLM checkpoint so
-    Inkling works out of the box against whatever variant the server is serving.
+    When Qwen 4 35B is selected on Kadan Server, returns that exact Qwen 4 checkpoint.
+    When Inkling 2 Mini is selected, prefers the same-precision standard (base) Inkling
+    checkpoint when downloaded and ready, falling back to the selected checkpoint.
     """
+    selected_id = catalog.selected_model_id
+    selected = (
+        next((item for item in catalog.models if item.id == selected_id), None)
+        if selected_id
+        else None
+    )
+    if selected is not None and is_qwen4_model_id(selected.id):
+        return selected
+
     base_ckpt = _select_base_checkpoint(catalog)
     if (
         base_ckpt is not None
@@ -266,36 +372,48 @@ def _select_inkling_checkpoint(catalog: HikariModels) -> Checkpoint | None:
         and base_ckpt.status == "complete"
     ):
         return base_ckpt
-    if catalog.selected_model_id:
-        selected = next(
-            (item for item in catalog.models if item.id == catalog.selected_model_id),
-            None,
-        )
-        if selected is not None and (
-            selected.kind == "llm" or selected.id.startswith("inkling-2-mini-")
-        ):
-            if selected.inference_available and selected.status == "complete":
-                return selected
-            if base_ckpt is None:
-                return selected
+    if selected is not None and (
+        selected.kind == "llm"
+        or selected.id.startswith("inkling-2-mini-")
+        or is_qwen4_model_id(selected.id)
+    ):
+        if selected.inference_available and selected.status == "complete":
+            return selected
+        if base_ckpt is None:
+            return selected
     llm_ckpt = next(
         (
             item
             for item in catalog.models
-            if item.kind == "llm" or item.id.startswith("inkling-2-mini-")
+            if item.kind == "llm"
+            or item.id.startswith("inkling-2-mini-")
+            or is_qwen4_model_id(item.id)
         ),
         None,
     )
     return base_ckpt or llm_ckpt
 
 
-def _checkpoint_weight_variant(model_id: str | None) -> Literal["base", "abliterated"]:
+_select_inkling_checkpoint = _select_local_checkpoint
+
+
+def _checkpoint_weight_variant(
+    model_id: str | None,
+) -> Literal["base", "abliterated"] | None:
+    if is_qwen4_model_id(model_id):
+        return None
     if model_id in INKLING_ABLITERATED_MODELS:
         return "abliterated"
     return resolve_task_weight_variant(task_class="harness") or "base"
 
 
 def _model_label(model_id: str) -> str:
+    if is_qwen4_model_id(model_id):
+        if "-q2-" in model_id:
+            return "Qwen 4 35B (Compact)"
+        if "-q8-" in model_id:
+            return "Qwen 4 35B (Higher quality)"
+        return "Qwen 4 35B"
     if model_id in ("inkling-2-mini-q8-0", "inkling-2-mini-abliterated-q8-0"):
         return "Inkling 2 Mini (Q8)"
     return "Inkling 2 Mini"
@@ -310,7 +428,7 @@ def _friendly_hikari_error(status_code: int, detail: str) -> str:
         or ("weight_variant" in lower and "download" in lower)
     ):
         return (
-            "The standard Inkling 2 Mini model is not downloaded yet. "
+            "The active Kadan AI model is not downloaded yet. "
             "Open Kadan Server, go to AI models, and download Chat & thinking to continue."
         )
     if "context" in lower and (
@@ -423,7 +541,7 @@ def _wire_messages(
 
 
 @dataclass
-class InklingSessionState:
+class KadanSessionState:
     """Durable-in-process conversation state preserving exact prefix byte identity."""
 
     messages: list[dict[str, Any]] = field(
@@ -441,8 +559,25 @@ class InklingSessionState:
     server_supports_tool_images: bool = True
 
 
-class InklingHarnessSession(HarnessSession):
-    """Live local coding session running Inkling 2 Mini directly on Hikari."""
+InklingSessionState = KadanSessionState
+
+
+def _int_option(options: dict[str, Any], key: str, default: int) -> int:
+    raw = options.get(key)
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return default
+    return default
+
+
+class KadanHarnessSession(HarnessSession):
+    """Live local coding session running Qwen 4 35B or Inkling 2 Mini on Hikari."""
 
     supports_images: bool = True
 
@@ -451,32 +586,193 @@ class InklingHarnessSession(HarnessSession):
         config: SessionConfig,
         services: LocalServices,
         *,
-        state: InklingSessionState | None = None,
+        state: KadanSessionState | None = None,
         context_limit: int | None = None,
         toolset: InklingToolset | None = None,
         max_steps: int | None = None,
+        depth: int = 0,
+        role: str = "coordinator",
+        subagent_id: str | None = None,
+        parent_id: str | None = None,
+        owned_paths: tuple[str, ...] | None = None,
+        pool: SubagentExecutionPool | None = None,
+        enable_subagents: bool | None = None,
+        active_model_id: str | None = None,
     ):
         self.config = config
         self.services = services
-        self._state = state if state is not None else InklingSessionState()
-        self._context_limit_override = context_limit
-        self._weight_variant: Literal["base", "abliterated"] = (
-            _checkpoint_weight_variant(config.model)
+        self._depth = max(0, int(depth))
+        self._role = role
+        self._subagent_id = subagent_id
+        self._parent_id = parent_id
+        self._owned_paths = owned_paths
+
+        opts = config.model_options if isinstance(config.model_options, dict) else {}
+        self._explicit_parallel_override = "max_parallel_subagents" in opts
+        if pool is not None:
+            self._pool = pool
+        else:
+            self._pool = SubagentExecutionPool(
+                max_parallel=_int_option(
+                    opts, "max_parallel_subagents", DEFAULT_MAX_PARALLEL_SUBAGENTS
+                ),
+                max_depth=_int_option(
+                    opts, "max_subagent_depth", DEFAULT_MAX_SUBAGENT_DEPTH
+                ),
+                max_active_subagents=_int_option(
+                    opts, "max_active_subagents", DEFAULT_MAX_ACTIVE_SUBAGENTS
+                ),
+            )
+
+        if enable_subagents is None:
+            raw_enabled = opts.get("enable_subagents")
+            root_enabled = True if raw_enabled is None else bool(raw_enabled)
+            self._can_spawn_subagents = (
+                (root_enabled and self._pool.max_depth >= 1)
+                if self._depth == 0
+                else (self._role == "lead" and self._depth < self._pool.max_depth)
+            )
+        else:
+            self._can_spawn_subagents = bool(enable_subagents) and (
+                self._depth < self._pool.max_depth
+            )
+
+        if self._depth == 0:
+            if self._can_spawn_subagents:
+                self._system_prompt = COORDINATOR_SYSTEM_PROMPT
+                self._tool_schemas = COORDINATOR_TOOL_SCHEMAS
+                self._tools_json = _COORDINATOR_TOOLS_JSON
+                self._tools_tokens = _COORDINATOR_TOOLS_TOKENS
+                self._expected_prefix_digest = COORDINATOR_PREFIX_DIGEST
+            else:
+                self._system_prompt = STATIC_SYSTEM_PROMPT
+                self._tool_schemas = INKLING_TOOL_SCHEMAS
+                self._tools_json = _STATIC_TOOLS_JSON
+                self._tools_tokens = _STATIC_TOOLS_TOKENS
+                self._expected_prefix_digest = STATIC_PREFIX_DIGEST
+        else:
+            if self._can_spawn_subagents:
+                self._system_prompt = SUBAGENT_LEAD_SYSTEM_PROMPT
+                self._tool_schemas = SUBAGENT_LEAD_TOOL_SCHEMAS
+                self._tools_json = _SUBAGENT_LEAD_TOOLS_JSON
+                self._tools_tokens = _SUBAGENT_LEAD_TOOLS_TOKENS
+                self._expected_prefix_digest = SUBAGENT_LEAD_PREFIX_DIGEST
+            else:
+                self._system_prompt = SUBAGENT_LEAF_SYSTEM_PROMPT
+                self._tool_schemas = SUBAGENT_LEAF_TOOL_SCHEMAS
+                self._tools_json = _SUBAGENT_LEAF_TOOLS_JSON
+                self._tools_tokens = _SUBAGENT_LEAF_TOOLS_TOKENS
+                self._expected_prefix_digest = SUBAGENT_LEAF_PREFIX_DIGEST
+
+        self._allowed_tool_names: tuple[str, ...] = tuple(
+            item["function"]["name"] for item in self._tool_schemas
         )
-        self._toolset = toolset or InklingToolset(config.working_dir)
+
+        if state is None:
+            self._state = KadanSessionState(
+                messages=[{"role": "system", "content": self._system_prompt}],
+                static_prefix_digest=self._expected_prefix_digest,
+            )
+        else:
+            self._state = state
+            # Align a freshly initialized default state to this session's profile.
+            if (
+                len(self._state.messages) == 1
+                and self._state.messages[0].get("role") == "system"
+                and self._state.static_prefix_digest != self._expected_prefix_digest
+            ):
+                self._state.messages[0] = {
+                    "role": "system",
+                    "content": self._system_prompt,
+                }
+                self._state.static_prefix_digest = self._expected_prefix_digest
+            elif (
+                len(self._state.messages) > 1
+                and self._state.static_prefix_digest == STATIC_PREFIX_DIGEST
+                and self._expected_prefix_digest != STATIC_PREFIX_DIGEST
+            ):
+                # Preserve single-agent profile for a pre-populated single-agent state.
+                self._system_prompt = STATIC_SYSTEM_PROMPT
+                self._tool_schemas = INKLING_TOOL_SCHEMAS
+                self._tools_json = _STATIC_TOOLS_JSON
+                self._tools_tokens = _STATIC_TOOLS_TOKENS
+                self._expected_prefix_digest = STATIC_PREFIX_DIGEST
+                self._allowed_tool_names = tuple(
+                    item["function"]["name"] for item in self._tool_schemas
+                )
+
+        self._context_limit_override = context_limit
+        self._resolved_context_limit: int | None = context_limit
+        self._active_model_id: str | None = active_model_id or config.model
+        self._weight_variant: Literal["base", "abliterated"] | None = (
+            _checkpoint_weight_variant(self._active_model_id)
+        )
+        self._toolset = toolset or InklingToolset(
+            config.working_dir,
+            owned_paths=owned_paths,
+            command_lock=self._pool.command_lock if self._depth > 0 else None,
+        )
         self._max_steps = max_steps
-        self._session_id = config.harness_session_id or f"inkling:{config.thread_id}"
+        self._session_id = config.harness_session_id or f"kadan:{config.thread_id}"
         self._interrupted = asyncio.Event()
         self._steer_queue: list[str] = []
         self._pending_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._pending_responses: dict[str, dict[str, Any]] = {}
+        self._live_subagent_events: asyncio.Queue[NormalizedEvent] = asyncio.Queue()
+        self._subagents: SubagentManager | None = (
+            SubagentManager(
+                working_dir=Path(config.working_dir).resolve(),
+                parent_id=self._subagent_id,
+                parent_depth=self._depth,
+                parent_owned_paths=self._owned_paths,
+                pool=self._pool,
+                session_factory=self._spawn_child_session,
+                emit_event=self._live_subagent_events.put_nowait,
+            )
+            if self._can_spawn_subagents
+            else None
+        )
+
+    def _spawn_child_session(
+        self, spec: ValidatedSubagentTask, sub_id: str
+    ) -> KadanHarnessSession:
+        resolved_effort = resolve_subagent_effort(
+            spec.reasoning_effort,
+            spec.role,
+            parent_effort=self._reasoning_effort(),
+        )
+        child_opts = dict(self.config.model_options)
+        child_opts["reasoning_effort"] = resolved_effort
+        child_config = SessionConfig(
+            thread_id=self.config.thread_id,
+            working_dir=self.config.working_dir,
+            model=self._active_model_id or self.config.model,
+            model_options=child_opts,
+            harness_session_id=f"{self._session_id}:sub:{sub_id}",
+            permission_mode=self.config.permission_mode,
+            priority="background",
+            agent_key=self.config.agent_key,
+        )
+        return KadanHarnessSession(
+            child_config,
+            self.services,
+            context_limit=self._resolved_context_limit,
+            max_steps=self._max_steps,
+            depth=self._depth + 1,
+            role=spec.role,
+            subagent_id=sub_id,
+            parent_id=self._subagent_id,
+            owned_paths=spec.owned_paths,
+            pool=self._pool,
+            active_model_id=self._active_model_id,
+        )
 
     @property
     def session_id(self) -> str | None:
         return self._session_id
 
     @property
-    def state(self) -> InklingSessionState:
+    def state(self) -> KadanSessionState:
         return self._state
 
     async def steer(self, prompt: str) -> bool:
@@ -488,6 +784,8 @@ class InklingHarnessSession(HarnessSession):
 
     async def interrupt(self) -> None:
         self._interrupted.set()
+        if self._subagents is not None:
+            await self._subagents.cancel_all()
         for fut in list(self._pending_waiters.values()):
             if not fut.done():
                 fut.cancel()
@@ -502,6 +800,8 @@ class InklingHarnessSession(HarnessSession):
             self._pending_responses[request_id] = payload
 
     async def close(self) -> None:
+        if self._subagents is not None:
+            await self._subagents.close_all()
         await self._toolset.cancel_running()
         for fut in list(self._pending_waiters.values()):
             if not fut.done():
@@ -510,25 +810,40 @@ class InklingHarnessSession(HarnessSession):
         self._pending_responses.clear()
 
     async def _resolve_context_limit(self) -> int:
+        # Subagents inherit the already-resolved model & context from their parent.
+        if self._depth > 0 and self._resolved_context_limit is not None:
+            return clamp_context_limit(self._resolved_context_limit)
         try:
             raw = await self.services.json_request("Hikari", "GET", "/v1/models")
             catalog = HikariModels.model_validate(raw)
-            ckpt = _select_inkling_checkpoint(catalog)
+            if (
+                not self._explicit_parallel_override
+                and catalog.recommended_parallel_slots is not None
+            ):
+                await self._pool.set_max_parallel(catalog.recommended_parallel_slots)
+            ckpt = _select_local_checkpoint(catalog)
             if ckpt is not None:
+                self._active_model_id = ckpt.id
                 self._weight_variant = _checkpoint_weight_variant(ckpt.id)
                 if self._context_limit_override is None:
-                    return clamp_context_limit(
+                    limit = clamp_context_limit(
                         ckpt.context_limit or ckpt.architecture_context_limit
                     )
+                    self._resolved_context_limit = limit
+                    return limit
         except (ServiceError, ValidationError, httpx.HTTPError):
-            logger.debug("Falling back to default Inkling context limit", exc_info=True)
-        if self._context_limit_override is not None:
-            return clamp_context_limit(self._context_limit_override)
-        return DEFAULT_CONTEXT_LIMIT
+            logger.debug("Falling back to default Kadan context limit", exc_info=True)
+        limit = (
+            clamp_context_limit(self._context_limit_override)
+            if self._context_limit_override is not None
+            else DEFAULT_CONTEXT_LIMIT
+        )
+        self._resolved_context_limit = limit
+        return limit
 
     async def _hydrate_from_activity_if_needed(self) -> None:
         """Restore prior turns (including native tool history) from Tsuchi after a restart."""
-        if self._state.hydrated or len(self._state.messages) > 1:
+        if self._depth > 0 or self._state.hydrated or len(self._state.messages) > 1:
             self._state.hydrated = True
             return
         self._state.hydrated = True
@@ -541,7 +856,7 @@ class InklingHarnessSession(HarnessSession):
         except (ServiceError, ValidationError, httpx.HTTPError):
             return
 
-        native_tools = set(INKLING_TOOL_NAMES)
+        native_tools = set(ALL_KADAN_TOOL_NAMES)
         reconstructed: list[dict[str, Any]] = []
         pending_assistant_text: list[str] = []
         pending_tool_calls: list[dict[str, Any]] = []
@@ -653,12 +968,12 @@ class InklingHarnessSession(HarnessSession):
             or self._state.messages[0].get("role") != "system"
             or compute_static_prefix_digest(
                 str(self._state.messages[0].get("content", "")),
-                _STATIC_TOOLS_JSON,
+                self._tools_json,
             )
             != self._state.static_prefix_digest
         ):
             raise HarnessError(
-                "Internal error: Inkling static prefix invariant was violated."
+                "Internal error: Kadan static prefix invariant was violated."
             )
 
     def _reasoning_effort(self) -> str:
@@ -674,7 +989,7 @@ class InklingHarnessSession(HarnessSession):
         before_tokens = compute_budget_snapshot(
             self._state.messages,
             context_limit=context_limit,
-            tools_tokens=_STATIC_TOOLS_TOKENS,
+            tools_tokens=self._tools_tokens,
             anchor=self._state.token_anchor,
         ).prompt_tokens
 
@@ -696,7 +1011,7 @@ class InklingHarnessSession(HarnessSession):
             summary = await self._run_compaction_completion(to_compact)
         except (HarnessError, ServiceError, httpx.HTTPError, ValueError) as exc:
             logger.info(
-                "Inkling LLM compaction fell back to deterministic summary: %s", exc
+                "Kadan LLM compaction fell back to deterministic summary: %s", exc
             )
         if not summary:
             summary = self._state.working_memory.format_deterministic_summary(
@@ -707,7 +1022,7 @@ class InklingHarnessSession(HarnessSession):
         after_tokens = compute_budget_snapshot(
             rebuilt,
             context_limit=context_limit,
-            tools_tokens=_STATIC_TOOLS_TOKENS,
+            tools_tokens=self._tools_tokens,
         ).prompt_tokens
         if after_tokens >= before_tokens:
             return False, {
@@ -732,27 +1047,29 @@ class InklingHarnessSession(HarnessSession):
     async def _run_compaction_completion(
         self, dropped_messages: Sequence[dict[str, Any]]
     ) -> str:
-        weight_variant = self._weight_variant
+        is_qwen4 = is_qwen4_model_id(self._active_model_id)
         payload: dict[str, Any] = {
             "messages": self._state.working_memory.build_compaction_messages(
                 dropped_messages
             ),
             "stream": False,
-            "weight_variant": weight_variant,
             "reuse_prefix": False,
             "priority": self.config.priority,
             "reasoning_effort": "low",
-            "temperature": INKLING_TEMPERATURE,
-            "top_p": INKLING_TOP_P,
-            "top_k": INKLING_TOP_K,
-            "min_p": INKLING_MIN_P,
+            "temperature": QWEN4_TEMPERATURE if is_qwen4 else INKLING_TEMPERATURE,
+            "top_p": QWEN4_TOP_P if is_qwen4 else INKLING_TOP_P,
+            "top_k": QWEN4_TOP_K if is_qwen4 else INKLING_TOP_K,
+            "min_p": QWEN4_MIN_P if is_qwen4 else INKLING_MIN_P,
         }
-        response = await self.services.client.post(
-            self.services.settings.hikari_url.rstrip("/") + "/v1/chat/completions",
-            json=payload,
-            headers=self.services.auth_headers() or None,
-            timeout=INFERENCE_TIMEOUT,
-        )
+        if not is_qwen4 and self._weight_variant is not None:
+            payload["weight_variant"] = self._weight_variant
+        async with self._pool.inference_slot():
+            response = await self.services.client.post(
+                self.services.settings.hikari_url.rstrip("/") + "/v1/chat/completions",
+                json=payload,
+                headers=self.services.auth_headers() or None,
+                timeout=INFERENCE_TIMEOUT,
+            )
         if not response.is_success:
             raise HarnessError(f"Compaction failed (HTTP {response.status_code}).")
         data = response.json()
@@ -768,16 +1085,19 @@ class InklingHarnessSession(HarnessSession):
         *,
         budget: BudgetSnapshot,
     ) -> AsyncIterator[NormalizedEvent | dict[str, Any]]:
-        """Stream one uncapped Inkling 2 Mini step from Hikari `/v1/chat/completions`.
+        """Stream one uncapped step from Hikari `/v1/chat/completions` (Qwen 4 or Inkling).
 
         Yields `NormalizedEvent(kind="reasoning_delta")` and `NormalizedEvent(kind="text_delta")`
         live as tokens arrive, and finishes by yielding `{"_step_result": ...}` with text,
         reasoning_content, tool_calls, finish_reason, repetition flag, and full telemetry.
         """
-        weight_variant = self._weight_variant
-        raw_effort = self._reasoning_effort()
+        is_qwen4 = is_qwen4_model_id(self._active_model_id)
+        weight_variant = None if is_qwen4 else self._weight_variant
+        raw_effort = _normalize_effort_for_model(
+            self._reasoning_effort(), self._active_model_id
+        )
         adapter_routing: dict[str, Any] = {}
-        if self.config.agent_key:
+        if not is_qwen4 and self.config.agent_key:
             from ..runner.deep_dreaming import resolve_active_adapter_routing
 
             adapter_routing = await resolve_active_adapter_routing(
@@ -791,24 +1111,25 @@ class InklingHarnessSession(HarnessSession):
                 else _compat_effort(raw_effort)
             )
             # Omit `max_tokens` and `reasoning_tokens` so Hikari grants the exact remaining
-            # context (`capacity - prompt_tokens`) and Inkling self-regulates via effort.
+            # context (`capacity - prompt_tokens`) and the model self-regulates via effort.
             body: dict[str, Any] = {
                 "messages": _wire_messages(
                     self._state.messages,
                     allow_tool_images=self._state.server_supports_tool_images,
                 ),
-                "tools": list(INKLING_TOOL_SCHEMAS),
+                "tools": list(self._tool_schemas),
                 "stream": True,
-                "weight_variant": weight_variant,
                 "conversation_id": self._session_id,
                 "reuse_prefix": True,
                 "priority": self.config.priority,
                 "reasoning_effort": eff,
-                "temperature": INKLING_TEMPERATURE,
-                "top_p": INKLING_TOP_P,
-                "top_k": INKLING_TOP_K,
-                "min_p": INKLING_MIN_P,
+                "temperature": QWEN4_TEMPERATURE if is_qwen4 else INKLING_TEMPERATURE,
+                "top_p": QWEN4_TOP_P if is_qwen4 else INKLING_TOP_P,
+                "top_k": QWEN4_TOP_K if is_qwen4 else INKLING_TOP_K,
+                "min_p": QWEN4_MIN_P if is_qwen4 else INKLING_MIN_P,
             }
+            if weight_variant is not None:
+                body["weight_variant"] = weight_variant
             if adapter_routing:
                 body["task_class"] = "harness"
                 body.update(adapter_routing)
@@ -840,14 +1161,17 @@ class InklingHarnessSession(HarnessSession):
                 payload = _build_payload()
                 effort = str(payload["reasoning_effort"])
                 retry_compat = False
-                async with self.services.client.stream(
-                    "POST",
-                    self.services.settings.hikari_url.rstrip("/")
-                    + "/v1/chat/completions",
-                    json=payload,
-                    headers=self.services.auth_headers() or None,
-                    timeout=INFERENCE_TIMEOUT,
-                ) as response:
+                async with (
+                    self._pool.inference_slot(),
+                    self.services.client.stream(
+                        "POST",
+                        self.services.settings.hikari_url.rstrip("/")
+                        + "/v1/chat/completions",
+                        json=payload,
+                        headers=self.services.auth_headers() or None,
+                        timeout=INFERENCE_TIMEOUT,
+                    ) as response,
+                ):
                     if not response.is_success:
                         body_text = (await response.aread()).decode(
                             "utf-8", errors="replace"
@@ -1096,7 +1420,7 @@ class InklingHarnessSession(HarnessSession):
         budget = compute_budget_snapshot(
             self._state.messages,
             context_limit=context_limit,
-            tools_tokens=_STATIC_TOOLS_TOKENS,
+            tools_tokens=self._tools_tokens,
             reserved_output_tokens=DEFAULT_OUTPUT_RESERVE_TOKENS,
             anchor=self._state.token_anchor,
         )
@@ -1104,7 +1428,7 @@ class InklingHarnessSession(HarnessSession):
             pruned, prune_meta = prune_history_for_headroom(
                 self._state.messages,
                 context_limit=context_limit,
-                tools_tokens=_STATIC_TOOLS_TOKENS,
+                tools_tokens=self._tools_tokens,
                 force=force,
             )
             if prune_meta.get("changed"):
@@ -1114,7 +1438,7 @@ class InklingHarnessSession(HarnessSession):
                 budget = compute_budget_snapshot(
                     self._state.messages,
                     context_limit=context_limit,
-                    tools_tokens=_STATIC_TOOLS_TOKENS,
+                    tools_tokens=self._tools_tokens,
                     reserved_output_tokens=DEFAULT_OUTPUT_RESERVE_TOKENS,
                 )
                 events.append(
@@ -1130,7 +1454,7 @@ class InklingHarnessSession(HarnessSession):
                 budget = compute_budget_snapshot(
                     self._state.messages,
                     context_limit=context_limit,
-                    tools_tokens=_STATIC_TOOLS_TOKENS,
+                    tools_tokens=self._tools_tokens,
                     reserved_output_tokens=DEFAULT_OUTPUT_RESERVE_TOKENS,
                 )
                 events.append(
@@ -1141,6 +1465,32 @@ class InklingHarnessSession(HarnessSession):
                     )
                 )
         return budget, events
+
+    async def _run_subagent_op(
+        self, op_coro: Any
+    ) -> AsyncIterator[NormalizedEvent | dict[str, Any]]:
+        """Await a SubagentManager operation while streaming live child events immediately."""
+        task: asyncio.Task[Any] = asyncio.create_task(op_coro)
+        try:
+            while not task.done():
+                event_wait = asyncio.create_task(self._live_subagent_events.get())
+                done_set, _pending = await asyncio.wait(
+                    {task, event_wait}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if event_wait in done_set:
+                    yield event_wait.result()
+                else:
+                    event_wait.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await event_wait
+            while not self._live_subagent_events.empty():
+                yield self._live_subagent_events.get_nowait()
+            yield {"_subagent_op_result": task.result()}
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
     async def start_turn(
         self,
@@ -1156,8 +1506,18 @@ class InklingHarnessSession(HarnessSession):
         self._state.working_memory.record_goal_if_empty(prompt)
         workspace_ctx: str | None = None
         if not self._state.workspace_context_injected:
+            subagent_note: str | None = None
+            if self._can_spawn_subagents:
+                remaining_depth = max(0, self._pool.max_depth - self._depth)
+                subagent_note = (
+                    f"up to {self._pool.max_parallel} parallel, "
+                    f"max_active={self._pool.max_active_subagents}, "
+                    f"remaining_depth={remaining_depth}"
+                )
             workspace_ctx = await asyncio.to_thread(
-                build_workspace_context, self.config.working_dir
+                build_workspace_context,
+                self.config.working_dir,
+                subagent_note=subagent_note,
             )
             self._state.workspace_context_injected = True
         self._state.messages.append(
@@ -1369,7 +1729,9 @@ class InklingHarnessSession(HarnessSession):
                     if isinstance(raw_args, dict)
                     else str(raw_args)[:1500],
                 )
-                validated, err_payload = validate_tool_arguments(tool_name, raw_args)
+                validated, err_payload = validate_tool_arguments(
+                    tool_name, raw_args, allowed_tools=self._allowed_tool_names
+                )
                 validated_batch.append((call, validated, err_payload))
 
             # Fast path: execute pure read-only batches concurrently while preserving order.
@@ -1461,6 +1823,152 @@ class InklingHarnessSession(HarnessSession):
                         continue
 
                     consecutive_validation_errors = 0
+
+                    # Upward coordination: subagent pauses and asks its parent coordinator.
+                    if tool_name == "ask_parent":
+                        assert isinstance(validated, AskParentArgs)
+                        req_id = f"kadan-parent-q-{step}-{call_id}"
+                        options_payload = [
+                            {"label": opt, "value": opt} for opt in validated.options
+                        ]
+                        yield NormalizedEvent(
+                            kind="pending_question",
+                            request_id=req_id,
+                            title=validated.title,
+                            text=validated.question,
+                            tool_name="ask_parent",
+                            options=options_payload,
+                        )
+                        answer = await self._wait_for_pending(req_id)
+                        if answer is None or self._interrupted.is_set():
+                            yield NormalizedEvent(
+                                kind="turn_completed",
+                                text=final_text,
+                                terminal_status="interrupted",
+                            )
+                            return
+                        answer_text = str(
+                            answer.get("answer")
+                            or answer.get("text")
+                            or json.dumps(answer, ensure_ascii=False)
+                        )
+                        self._state.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": "ask_parent",
+                                "content": f"Parent answered: {answer_text}",
+                            }
+                        )
+                        self._state.recent_steps.append(
+                            StepRecord(
+                                tool_name="ask_parent",
+                                signature=f"ask_parent:{validated.question[:60]}",
+                                is_error=False,
+                                summary=f"parent answered: {answer_text[:120]}",
+                            )
+                        )
+                        nudges_since_progress = 0
+                        yield NormalizedEvent(
+                            kind="tool_result",
+                            call_id=call_id,
+                            tool_name="ask_parent",
+                            text=f"Parent answered: {answer_text}",
+                            is_error=False,
+                        )
+                        continue
+
+                    # Downward parallel DAG subagent orchestration.
+                    if tool_name in (
+                        "run_subagents",
+                        "answer_subagents",
+                        "message_subagent",
+                        "cancel_subagent",
+                    ):
+                        assert self._subagents is not None
+                        op_result: Any = None
+                        if tool_name == "run_subagents":
+                            assert isinstance(validated, RunSubagentsArgs)
+                            coro = self._subagents.run_batch(
+                                validated.tasks, interrupt_event=self._interrupted
+                            )
+                        elif tool_name == "answer_subagents":
+                            assert isinstance(validated, AnswerSubagentsArgs)
+                            coro = self._subagents.answer_batch(
+                                [(item.id, item.answer) for item in validated.answers],
+                                interrupt_event=self._interrupted,
+                            )
+                        elif tool_name == "message_subagent":
+                            assert isinstance(validated, MessageSubagentArgs)
+                            coro = self._subagents.message_one(
+                                validated.id,
+                                validated.message,
+                                interrupt_event=self._interrupted,
+                            )
+                        else:
+                            assert isinstance(validated, CancelSubagentArgs)
+                            coro = self._subagents.cancel_one(
+                                validated.id, reason=validated.reason
+                            )
+
+                        async for item in self._run_subagent_op(coro):
+                            if isinstance(item, NormalizedEvent):
+                                yield item
+                            else:
+                                op_result = item["_subagent_op_result"]
+
+                        if self._interrupted.is_set():
+                            yield NormalizedEvent(
+                                kind="turn_completed",
+                                text=final_text,
+                                terminal_status="interrupted",
+                            )
+                            return
+
+                        if isinstance(op_result, tuple):
+                            payload_dict, sub_changes = op_result
+                        else:
+                            payload_dict, sub_changes = op_result, []
+
+                        for rel_path, change_type in sub_changes:
+                            self._state.working_memory.record_file_change(
+                                rel_path, change_type
+                            )
+                        is_err = not bool(payload_dict.get("ok", True))
+                        out_text = json.dumps(payload_dict, ensure_ascii=False)
+                        self._state.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": tool_name,
+                                "content": out_text,
+                            }
+                        )
+                        if not is_err:
+                            nudges_since_progress = 0
+                            self._state.working_memory.clear_blockers()
+                        else:
+                            self._state.working_memory.record_blocker(
+                                f"{tool_name}: {out_text[:180]}"
+                            )
+                        self._state.recent_steps.append(
+                            StepRecord(
+                                tool_name=tool_name,
+                                signature=f"{tool_name}:{out_text[:120]}",
+                                is_error=is_err,
+                                summary=out_text[:160],
+                            )
+                        )
+                        self._state.recent_steps = self._state.recent_steps[-16:]
+                        yield NormalizedEvent(
+                            kind="tool_result",
+                            call_id=call_id,
+                            tool_name=tool_name,
+                            text=out_text,
+                            is_error=is_err,
+                            raw={"subagent_batch": payload_dict},
+                        )
+                        continue
 
                     # Collaborative ask_user tool pauses the thread with a pending_question card.
                     if tool_name == "ask_user":
@@ -1708,21 +2216,24 @@ class InklingHarnessSession(HarnessSession):
         )
 
 
-class InklingHarnessAdapter(HarnessAdapter):
-    """First-party Inkling 2 Mini coding harness backed by Kadan Server's Hikari engine."""
+InklingHarnessSession = KadanHarnessSession
 
-    harness_id = INKLING_HARNESS_ID
-    display_name = "Inkling"
+
+class KadanHarnessAdapter(HarnessAdapter):
+    """First-party Kadan coding harness backed by Hikari (Qwen 4 35B or Inkling 2 Mini)."""
+
+    harness_id = KADAN_HARNESS_ID
+    display_name = "Kadan"
     description = "Kadan Server model."
 
     def __init__(self, *, max_steps: int | None = None):
         self._max_steps = max_steps
-        self._thread_states: dict[UUID, InklingSessionState] = {}
+        self._thread_states: dict[UUID, KadanSessionState] = {}
 
-    def get_session_state(self, thread_id: UUID) -> InklingSessionState:
+    def get_session_state(self, thread_id: UUID) -> KadanSessionState:
         state = self._thread_states.get(thread_id)
         if state is None:
-            state = InklingSessionState()
+            state = KadanSessionState()
             self._thread_states[thread_id] = state
         return state
 
@@ -1783,7 +2294,7 @@ class InklingHarnessAdapter(HarnessAdapter):
                 supports_images=True,
             )
 
-        ckpt = _select_inkling_checkpoint(catalog)
+        ckpt = _select_local_checkpoint(catalog)
         model_id = (
             ckpt.id
             if ckpt is not None
@@ -1794,7 +2305,7 @@ class InklingHarnessAdapter(HarnessAdapter):
                 id=model_id,
                 label=_model_label(model_id),
                 description="Kadan Server coding model.",
-                options={"reasoning_effort": list(INKLING_EFFORT_LEVELS)},
+                options={"reasoning_effort": _effort_levels_for_model(model_id)},
                 default_options={"reasoning_effort": INKLING_DEFAULT_EFFORT},
             )
         ]
@@ -1861,11 +2372,14 @@ class InklingHarnessAdapter(HarnessAdapter):
 
     async def open_session(
         self, config: SessionConfig, services: LocalServices
-    ) -> InklingHarnessSession:
+    ) -> KadanHarnessSession:
         state = self.get_session_state(config.thread_id)
-        return InklingHarnessSession(
+        return KadanHarnessSession(
             config,
             services,
             state=state,
             max_steps=self._max_steps,
         )
+
+
+InklingHarnessAdapter = KadanHarnessAdapter

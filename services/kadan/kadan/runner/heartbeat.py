@@ -54,7 +54,7 @@ LATE_NIGHT_START_HOUR = 23
 LATE_NIGHT_END_HOUR = 7
 LATE_NIGHT_ACTIVE_GRACE = timedelta(minutes=20)
 ACTIVE_WORK_STATUSES = frozenset({"queued", "preparing", "running", "waiting"})
-LOCAL_WORK_HARNESSES = frozenset({"inkling"})
+LOCAL_WORK_HARNESSES = frozenset({"kadan", "inkling"})
 
 _CORE_MEMORIES_BUDGET = 1350
 _COMPACTED_SUMMARY_BUDGET = 900

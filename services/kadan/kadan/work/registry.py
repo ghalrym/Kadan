@@ -12,7 +12,15 @@ from .claude_adapter import ClaudeHarnessAdapter
 from .codex_adapter import CodexHarnessAdapter
 from .contract import HarnessAdapter
 from .grok_adapter import GrokHarnessAdapter
-from .inkling_adapter import InklingHarnessAdapter
+from .inkling_adapter import (
+    INKLING_HARNESS_ID,
+    KADAN_HARNESS_ID,
+    KadanHarnessAdapter,
+)
+
+HARNESS_ID_ALIASES: dict[str, str] = {
+    INKLING_HARNESS_ID: KADAN_HARNESS_ID,
+}
 
 
 class HarnessRegistry:
@@ -29,6 +37,10 @@ class HarnessRegistry:
     def get(self, harness_id: str) -> HarnessAdapter:
         adapter = self._adapters.get(harness_id)
         if adapter is None:
+            alias = HARNESS_ID_ALIASES.get(harness_id)
+            if alias is not None:
+                adapter = self._adapters.get(alias)
+        if adapter is None:
             raise ServiceError(
                 f"Unknown coding harness '{harness_id}'.",
                 404,
@@ -41,10 +53,10 @@ class HarnessRegistry:
 
 
 def default_registry() -> HarnessRegistry:
-    """Create the default registry with Inkling (Local) and all bundled coding harnesses."""
+    """Create the default registry with Kadan (Local) and all bundled coding harnesses."""
     return HarnessRegistry(
         [
-            InklingHarnessAdapter(),
+            KadanHarnessAdapter(),
             CodexHarnessAdapter(),
             ClaudeHarnessAdapter(),
             AntigravityHarnessAdapter(),

@@ -154,7 +154,7 @@ class WorkThreadCreate(WorkModel, WorkMachineFields):
     origin_participant_id: UUID | None = None
     project_id: UUID
     title: str | None = Field(default=None, max_length=500)
-    harness: WorkHarnessId = "inkling"
+    harness: WorkHarnessId = "kadan"
     model: str | None = Field(default=None, max_length=256)
     model_options: dict[str, JsonValue] = Field(default_factory=dict)
     prompt: str | None = Field(default=None, max_length=200000)

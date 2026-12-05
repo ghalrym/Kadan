@@ -217,9 +217,9 @@ async def test_remote_machine_snapshot_uses_live_server_inkling_catalog(
         }
     )
     harnesses = await services.work.machine_harnesses(machine)
-    inkling = next(item for item in harnesses if item.id == "inkling")
-    assert inkling.auth_source == "server"
-    assert inkling.auth.status == "ready"
+    kadan_harness = next(item for item in harnesses if item.id == "kadan")
+    assert kadan_harness.auth_source == "server"
+    assert kadan_harness.auth.status == "ready"
     services.json_request.assert_awaited_once_with("Hikari", "GET", "/v1/models")
     assert (
         next(item for item in harnesses if item.id == "codex").models[0].id == "model-a"

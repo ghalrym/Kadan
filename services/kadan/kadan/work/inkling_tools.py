@@ -155,6 +155,48 @@ class AskUserArgs(_InklingToolArgs):
     options: list[str] = Field(default_factory=list, max_length=8)
 
 
+class AskParentArgs(_InklingToolArgs):
+    question: str = Field(min_length=1, max_length=4000)
+    title: str = Field(default="Subagent question", min_length=1, max_length=120)
+    options: list[str] = Field(default_factory=list, max_length=8)
+
+
+SubagentRole = Literal["researcher", "coder", "reviewer", "lead"]
+SubagentEffort = Literal["auto", "none", "minimal", "low", "medium", "high", "xhigh"]
+
+
+class SubagentTaskSpec(_InklingToolArgs):
+    id: str | None = Field(default=None, min_length=1, max_length=64)
+    role: SubagentRole = Field(default="coder")
+    task: str = Field(min_length=1, max_length=16_000)
+    depends_on: list[str] = Field(default_factory=list, max_length=16)
+    owned_paths: list[str] = Field(default_factory=list, max_length=32)
+    reasoning_effort: SubagentEffort = Field(default="auto")
+
+
+class RunSubagentsArgs(_InklingToolArgs):
+    tasks: list[SubagentTaskSpec] = Field(min_length=1, max_length=12)
+
+
+class SubagentAnswerItem(_InklingToolArgs):
+    id: str = Field(min_length=1, max_length=64)
+    answer: str = Field(min_length=1, max_length=8000)
+
+
+class AnswerSubagentsArgs(_InklingToolArgs):
+    answers: list[SubagentAnswerItem] = Field(min_length=1, max_length=12)
+
+
+class MessageSubagentArgs(_InklingToolArgs):
+    id: str = Field(min_length=1, max_length=64)
+    message: str = Field(min_length=1, max_length=16_000)
+
+
+class CancelSubagentArgs(_InklingToolArgs):
+    id: str = Field(min_length=1, max_length=64)
+    reason: str | None = Field(default=None, max_length=500)
+
+
 TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "read_file": ReadFileArgs,
     "find_files": FindFilesArgs,
@@ -165,6 +207,11 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "git_inspect": GitInspectArgs,
     "view_image": ViewImageArgs,
     "ask_user": AskUserArgs,
+    "ask_parent": AskParentArgs,
+    "run_subagents": RunSubagentsArgs,
+    "answer_subagents": AnswerSubagentsArgs,
+    "message_subagent": MessageSubagentArgs,
+    "cancel_subagent": CancelSubagentArgs,
 }
 
 
@@ -352,11 +399,148 @@ INKLING_TOOL_NAMES: tuple[str, ...] = tuple(
     item["function"]["name"] for item in INKLING_TOOL_SCHEMAS
 )
 
+ASK_PARENT_TOOL_SCHEMA: dict[str, Any] = _fn_schema(
+    "ask_parent",
+    "Pause and ask your parent coordinator a clarifying question or request a scope change.",
+    {
+        "question": {
+            "type": "string",
+            "description": "Concise question for the parent.",
+        },
+        "title": {"type": "string", "description": "Short heading."},
+        "options": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional suggested answers.",
+        },
+    },
+    required=["question"],
+)
 
-def canonical_tool_schemas_json() -> str:
-    """Stable canonical JSON of the static tool schemas for prefix digest verification."""
+SUBAGENT_PARENT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    _fn_schema(
+        "run_subagents",
+        (
+            "Launch one or more subagents in parallel or in ordered dependency waves. "
+            "Assign disjoint owned_paths to concurrent writers, or use depends_on for sequential ordering."
+        ),
+        {
+            "tasks": {
+                "type": "array",
+                "description": "Subagent tasks to run as a dependency DAG.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["task"],
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "description": "Short task ID used by depends_on and follow-ups.",
+                        },
+                        "role": {
+                            "type": "string",
+                            "enum": ["researcher", "coder", "reviewer", "lead"],
+                            "description": "researcher/reviewer are read-only; coder edits owned_paths; lead can also spawn subagents.",
+                        },
+                        "task": {
+                            "type": "string",
+                            "description": "Self-contained instructions and acceptance criteria.",
+                        },
+                        "depends_on": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Task IDs that must finish before this task starts.",
+                        },
+                        "owned_paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Files or folders this task may edit (empty = read-only).",
+                        },
+                        "reasoning_effort": {
+                            "type": "string",
+                            "enum": [
+                                "auto",
+                                "none",
+                                "minimal",
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                            ],
+                            "description": "Thinking effort ('auto' picks low for researcher, high for coder/lead/reviewer).",
+                        },
+                    },
+                },
+            },
+        },
+        required=["tasks"],
+    ),
+    _fn_schema(
+        "answer_subagents",
+        "Answer paused subagents' ask_parent questions and wait for the next batch update.",
+        {
+            "answers": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "answer"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Subagent ID."},
+                        "answer": {
+                            "type": "string",
+                            "description": "Your answer or guidance.",
+                        },
+                    },
+                },
+                "description": "Answers keyed by paused subagent ID.",
+            },
+        },
+        required=["answers"],
+    ),
+    _fn_schema(
+        "message_subagent",
+        "Send a follow-up instruction or revision request to an existing subagent, reusing its context.",
+        {
+            "id": {"type": "string", "description": "Existing subagent ID."},
+            "message": {"type": "string", "description": "Follow-up task or feedback."},
+        },
+        required=["id", "message"],
+    ),
+    _fn_schema(
+        "cancel_subagent",
+        "Cancel a running, paused, or queued subagent and any dependent tasks.",
+        {
+            "id": {"type": "string", "description": "Subagent ID to cancel."},
+            "reason": {"type": "string", "description": "Optional brief reason."},
+        },
+        required=["id"],
+    ),
+)
+
+_CORE_WORK_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = tuple(
+    item for item in INKLING_TOOL_SCHEMAS if item["function"]["name"] != "ask_user"
+)
+
+COORDINATOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    INKLING_TOOL_SCHEMAS + SUBAGENT_PARENT_TOOL_SCHEMAS
+)
+SUBAGENT_LEAF_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = _CORE_WORK_TOOL_SCHEMAS + (
+    ASK_PARENT_TOOL_SCHEMA,
+)
+SUBAGENT_LEAD_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    SUBAGENT_LEAF_TOOL_SCHEMAS + SUBAGENT_PARENT_TOOL_SCHEMAS
+)
+
+ALL_KADAN_TOOL_NAMES: tuple[str, ...] = tuple(TOOL_ARG_MODELS.keys())
+
+
+def canonical_tool_schemas_json(
+    schemas: tuple[dict[str, Any], ...] = INKLING_TOOL_SCHEMAS,
+) -> str:
+    """Stable canonical JSON of static tool schemas for prefix digest verification."""
     return json.dumps(
-        list(INKLING_TOOL_SCHEMAS),
+        list(schemas),
         separators=(",", ":"),
         sort_keys=True,
         ensure_ascii=False,
@@ -384,16 +568,26 @@ def cap_tool_output(
 
 
 def validate_tool_arguments(
-    tool_name: str, raw_arguments: Any
+    tool_name: str,
+    raw_arguments: Any,
+    *,
+    allowed_tools: tuple[str, ...] | frozenset[str] | set[str] | None = None,
 ) -> tuple[BaseModel | None, dict[str, Any] | None]:
     """Validate model tool arguments and return guided recovery diagnostics on error."""
-    model_cls = TOOL_ARG_MODELS.get(tool_name)
+    valid_names = (
+        tuple(allowed_tools) if allowed_tools is not None else INKLING_TOOL_NAMES
+    )
+    model_cls = (
+        TOOL_ARG_MODELS.get(tool_name)
+        if (allowed_tools is None or tool_name in allowed_tools)
+        else None
+    )
     if model_cls is None:
         return None, {
             "ok": False,
             "error_type": "unknown_tool",
             "tool": tool_name,
-            "valid_tools": list(INKLING_TOOL_NAMES),
+            "valid_tools": list(valid_names),
             "hint": "Call one of the declared tools in valid_tools.",
         }
     parsed: Any = raw_arguments
@@ -590,8 +784,40 @@ class ToolExecutionResult:
     data: dict[str, Any] = field(default_factory=dict)
 
 
+def normalize_owned_path(working_dir: Path, raw_path: str) -> str:
+    """Normalize an owned path relative to `working_dir` as a clean POSIX path ('.' for root)."""
+    resolved = resolve_workspace_path(working_dir, raw_path)
+    root = working_dir.resolve()
+    try:
+        rel = resolved.relative_to(root).as_posix()
+    except ValueError as exc:
+        raise ValueError(
+            f"Owned path '{raw_path}' must stay inside the project directory."
+        ) from exc
+    return rel or "."
+
+
+def paths_overlap(path_a: str, path_b: str) -> bool:
+    """Return True when two normalized POSIX relative paths are equal or nested."""
+    a = path_a.strip().rstrip("/") or "."
+    b = path_b.strip().rstrip("/") or "."
+    if a == "." or b == "." or a == b:
+        return True
+    return a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def is_path_within(path: str, allowed_roots: tuple[str, ...]) -> bool:
+    """Return True iff normalized relative `path` is equal to or inside one of `allowed_roots`."""
+    norm = path.strip().rstrip("/") or "."
+    for root in allowed_roots:
+        r = root.strip().rstrip("/") or "."
+        if r == "." or norm == r or norm.startswith(r + "/"):
+            return True
+    return False
+
+
 class InklingToolset:
-    """Executes Inkling coding tools inside a single bound workspace directory."""
+    """Executes Kadan coding tools inside a single bound workspace directory."""
 
     def __init__(
         self,
@@ -599,11 +825,55 @@ class InklingToolset:
         *,
         max_output_chars: int = MAX_TOOL_RESULT_CHARS,
         max_chatty_output_chars: int = MAX_CHATTY_TOOL_RESULT_CHARS,
+        owned_paths: tuple[str, ...] | list[str] | None = None,
+        command_lock: asyncio.Lock | None = None,
     ):
         self.working_dir = Path(working_dir).resolve()
         self.max_output_chars = max_output_chars
         self.max_chatty_output_chars = min(max_output_chars, max_chatty_output_chars)
+        self.owned_paths: tuple[str, ...] | None = (
+            tuple(normalize_owned_path(self.working_dir, p) for p in owned_paths)
+            if owned_paths is not None
+            else None
+        )
+        self._command_lock = command_lock
         self._active_procs: set[asyncio.subprocess.Process] = set()
+
+    def _check_write_ownership(self, target: Path) -> ToolExecutionResult | None:
+        if self.owned_paths is None:
+            return None
+        rel = _relative_display(self.working_dir, target)
+        try:
+            norm = target.resolve().relative_to(self.working_dir).as_posix() or "."
+        except ValueError:
+            return ToolExecutionResult(
+                ok=False,
+                is_error=True,
+                output=(
+                    f"Write blocked: '{rel}' is outside the workspace directory. "
+                    "Call ask_parent if you need guidance."
+                ),
+            )
+        if not self.owned_paths:
+            return ToolExecutionResult(
+                ok=False,
+                is_error=True,
+                output=(
+                    f"Write blocked: this subagent is read-only (owned_paths is empty) "
+                    f"and cannot modify '{norm}'. Report findings or call ask_parent."
+                ),
+            )
+        if not is_path_within(norm, self.owned_paths):
+            allowed = ", ".join(self.owned_paths)
+            return ToolExecutionResult(
+                ok=False,
+                is_error=True,
+                output=(
+                    f"Write blocked: '{norm}' is outside your owned_paths ([{allowed}]). "
+                    "Call ask_parent if another subagent needs to make this edit or your scope should expand."
+                ),
+            )
+        return None
 
     async def cancel_running(self) -> None:
         """Terminate any active subprocess groups started by this toolset."""
@@ -900,6 +1170,9 @@ class InklingToolset:
             target = resolve_workspace_path(self.working_dir, args.path)
         except ValueError as exc:
             return ToolExecutionResult(ok=False, is_error=True, output=str(exc))
+        denied = self._check_write_ownership(target)
+        if denied is not None:
+            return denied
         if not target.is_file():
             return ToolExecutionResult(
                 ok=False,
@@ -985,6 +1258,9 @@ class InklingToolset:
             target = resolve_workspace_path(self.working_dir, args.path)
         except ValueError as exc:
             return ToolExecutionResult(ok=False, is_error=True, output=str(exc))
+        denied = self._check_write_ownership(target)
+        if denied is not None:
+            return denied
         existed = target.exists()
         target.parent.mkdir(parents=True, exist_ok=True)
         if args.append and existed:
@@ -1097,12 +1373,21 @@ class InklingToolset:
                 output=f"Working directory does not exist: {args.cwd}",
             )
         try:
-            stdout, stderr, code = await self._run_subprocess(
-                args.command,
-                cwd=cwd,
-                timeout_seconds=args.timeout_seconds,
-                shell=True,
-            )
+            if self._command_lock is not None:
+                async with self._command_lock:
+                    stdout, stderr, code = await self._run_subprocess(
+                        args.command,
+                        cwd=cwd,
+                        timeout_seconds=args.timeout_seconds,
+                        shell=True,
+                    )
+            else:
+                stdout, stderr, code = await self._run_subprocess(
+                    args.command,
+                    cwd=cwd,
+                    timeout_seconds=args.timeout_seconds,
+                    shell=True,
+                )
         except TimeoutError:
             return ToolExecutionResult(
                 ok=False,

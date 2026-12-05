@@ -61,7 +61,7 @@ class WorkThreadLaunchArguments(Arguments):
     project_id: UUID
     title: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=100000)
-    harness: WorkHarnessId = "inkling"
+    harness: WorkHarnessId = "kadan"
     model: str | None = Field(default=None, max_length=256)
 
 
