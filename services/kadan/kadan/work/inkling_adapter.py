@@ -166,6 +166,7 @@ STATIC_SYSTEM_PROMPT = (
     "- The first user message includes a workspace snapshot (path, top-level files, git state, available tools); do not waste turns re-running pwd or ls to rediscover it.\n"
     "- Batch independent read-only tool calls (read_file, find_files, search_text, git_inspect, view_image) in parallel when useful.\n"
     "- Use write_file for new files or full rewrites (with append=true if building a very large file in parts), and targeted edit_file for surgical changes to existing files.\n"
+    "- For long scripts or large file contents, write the file with write_file/edit_file and then run it, rather than inlining the content in a run_command.\n"
     "- Verify changes meaningfully when appropriate (tests, syntax/lint checks, or rendering a UI/game screenshot and inspecting it with view_image).\n"
     "- Call ask_user only when blocked on an actual product decision or missing requirement.\n"
     "- Never fabricate file contents, command outputs, or test results. Report concisely what you created or changed and what you verified."
