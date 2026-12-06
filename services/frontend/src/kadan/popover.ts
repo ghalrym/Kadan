@@ -7,8 +7,9 @@ export function usePopover(
   close: () => void,
   rootRef: RefObject<HTMLElement | null>,
   preferredHeight = 400,
+  prefer: "up" | "down" = "up",
 ): "up" | "down" {
-  const [placement, setPlacement] = useState<"up" | "down">("up");
+  const [placement, setPlacement] = useState<"up" | "down">(prefer);
 
   useEffect(() => {
     if (!open) return;
@@ -17,7 +18,8 @@ export function usePopover(
       const rect = root.getBoundingClientRect();
       const above = rect.top;
       const below = window.innerHeight - rect.bottom;
-      setPlacement(above >= preferredHeight || above > below ? "up" : "down");
+      if (prefer === "down") setPlacement(below >= preferredHeight || below > above ? "down" : "up");
+      else setPlacement(above >= preferredHeight || above > below ? "up" : "down");
     }
     const onPointer = (event: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) close();
@@ -34,7 +36,7 @@ export function usePopover(
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
-  }, [open, close, rootRef, preferredHeight]);
+  }, [prefer, open, close, rootRef, preferredHeight]);
 
   return placement;
 }

@@ -13,7 +13,8 @@ export default function PluginIcon({
   slug?: string;
   size?: number;
 }) {
-  const hue = [...name].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 360;
+  // Without a name (the "connect your own app" entry) the tile shows a plug in a calm teal.
+  const hue = name.trim() ? [...name].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 360 : 175;
   let content;
   if (preset === "t3_code") {
     content = <Code2 size={size * 0.5} />;

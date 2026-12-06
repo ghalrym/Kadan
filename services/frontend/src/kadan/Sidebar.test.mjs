@@ -100,7 +100,7 @@ function renderSidebar(overrides = {}, stateOverrides = []) {
     directChats: [],
     directUnread: new Set(),
     onOpenDirect() {},
-    page: { name: "chat" },
+    page: { name: "work-new", mode: "work" },
     status: {
       tsuchi: { state: "ready", message: "Connected" },
       hikari: { state: "ready", message: "Ready", model_id: "inkling-2-mini-iq4-nl" },
@@ -129,7 +129,7 @@ function textOf(node) {
 
 test("sidebar opens chat from the agent row at the top of navigation, without multi-chat controls or Tsuchi/Hikari links", () => {
   const pages = [];
-  const tree = renderSidebar({ onPage: name => pages.push(name) });
+  const tree = renderSidebar({ onPage: name => pages.push(name), page: { name: "chat" } });
   const nodes = elements(tree);
   assert.equal(nodes.some(node => node.props?.to === "/tsuchi" || node.props?.to === "/hikari/settings"), false);
   const nav = nodes.find(node => node.type === "nav");
@@ -175,7 +175,7 @@ test("the Settings button shows one plain line with the fix only when chat needs
       tsuchi: { state: "ready", message: "Connected" },
       hikari: { state: "model_required", message: "Model needed", model_id: null, download_state: "not_downloaded" },
     },
-    { onOpenSettings: section => opened.push(section) },
+    { onOpenSettings: section => opened.push(section), page: { name: "space" } },
   );
   const line = elements(row).find(node => node.props?.className === "sidebar-attention");
   assert.equal(line.props.role, "status");
@@ -186,14 +186,20 @@ test("the Settings button shows one plain line with the fix only when chat needs
   assert.deepEqual(opened, ["ai-models"]);
 });
 
-test("the Settings button says chat is getting ready while downloads run, with no button", () => {
+test("the agent chat shows its own setup step, so the Settings button stays quiet there", () => {
+  const row = settingsRowFor({
+    tsuchi: { state: "ready", message: "Connected" },
+    hikari: { state: "model_required", message: "Model needed", model_id: null, download_state: "not_downloaded" },
+  }, { page: { name: "chat" } });
+  assert.equal(elements(row).some(node => node.props?.className === "sidebar-attention"), false);
+});
+
+test("the Settings button stays quiet while the chat model downloads", () => {
   const row = settingsRowFor({
     tsuchi: { state: "ready", message: "Connected" },
     hikari: { state: "model_required", message: "Downloading", model_id: null, download_state: "downloading" },
-  });
-  const line = elements(row).find(node => node.props?.className === "sidebar-attention");
-  assert.equal(textOf(line), "Chat is getting ready…");
-  assert.equal(elements(line).some(node => node.type === "button"), false);
+  }, { page: { name: "space" } });
+  assert.equal(elements(row).some(node => node.props?.className === "sidebar-attention"), false);
 });
 
 test("the Settings button offers Try again when Kadan can't be reached", () => {
@@ -298,9 +304,12 @@ test("sidebar task list shows active tasks with In progress, Later and Done sect
 
   const defaultText = textOf(buckets[0]);
   assert.ok(defaultText.includes("Fix auth"));
-  assert.ok(defaultText.includes("Needs input"));
   assert.ok(defaultText.includes("Kadan"));
-  assert.ok(defaultText.includes("KA"));
+  // Status is a dot whose words are its tooltip, never extra text in the row.
+  assert.equal(defaultText.includes("Needs input"), false);
+  assert.equal(defaultText.includes("KA"), false);
+  const status = elements(buckets[0]).find(n => n.props?.className?.startsWith?.("work-row-status"));
+  assert.equal(status.props["aria-label"], "Needs input");
 
   const shelfToggles = nodes.filter(n => n.props?.className === "work-shelf-toggle");
   assert.deepEqual(shelfToggles.map(n => textOf(n)), ["In progress1", "Later1", "Done1"]);
@@ -379,9 +388,10 @@ test("Group Chat row stacks member pets, counts the rest, flags unread messages,
   const nodes = elements(tree);
   const row = nodes.find(node => node.type === "button" && node.props?.className?.includes("group-chat-link"));
   const rowNodes = elements(row);
-  assert.equal(rowNodes.filter(node => node.type === "UserAvatar").length, 1);
-  assert.deepEqual(rowNodes.filter(node => node.type === "ParticipantAvatar").map(node => node.props.participant.handle), ["mi", "dot"]);
-  assert.ok(textOf(row).includes("+1"));
+  // One clear group icon instead of tiny overlapping avatars, plus how many are in the chat.
+  assert.equal(rowNodes.filter(node => node.type === "ParticipantAvatar").length, 0);
+  assert.ok(rowNodes.some(node => node.type === "NavTile"));
+  assert.ok(textOf(row).includes("4"));
   assert.ok(rowNodes.some(node => node.props?.className === "unread-dot"));
   row.props.onClick();
   assert.deepEqual(pages, ["group-chat"]);
@@ -393,12 +403,8 @@ test("Group Chat row stacks member pets, counts the rest, flags unread messages,
   assert.equal(profiles.length, 1);
 });
 
-test("Space and Plugins rows preview recent items and installed plugins, with fallbacks and a trouble dot", () => {
-  const empty = elements(renderSidebar());
+test("Space and Plugins rows each show one icon, with the plugin count and a trouble dot", () => {
   const row = (nodes, label) => nodes.find(node => node.type === "button" && node.props?.className?.includes("rich-nav-link") && textOf(node).startsWith(label));
-  assert.equal(elements(row(empty, "Space")).filter(node => node.type === "NavTile").length, 1);
-  assert.equal(elements(row(empty, "Plugins")).filter(node => node.type === "NavTile").length, 1);
-
   const server = (id, status = "connected") => ({ id, preset: "custom", name: id, enabled: true, status });
   const nodes = elements(renderSidebar({
     navPreviews: {
@@ -406,15 +412,11 @@ test("Space and Plugins rows preview recent items and installed plugins, with fa
       plugins: [server("one"), server("two"), server("three", "error"), server("four")],
     },
   }));
-  const space = row(nodes, "Space");
-  assert.deepEqual(elements(space).filter(node => node.type === "SpaceItemTile").map(node => [node.props.item.id, node.props.size]), [["a", 22], ["b", 22]]);
-  const lone = elements(renderSidebar({ navPreviews: { recentSpace: [{ id: "c", type: "page" }], plugins: [server("solo")] } }));
-  assert.equal(elements(row(lone, "Space")).find(node => node.type === "SpaceItemTile").props.size, 30);
-  assert.equal(elements(row(lone, "Plugins")).find(node => node.type === "PluginIcon").props.size, 30);
-  assert.equal(elements(space).some(node => node.type === "NavTile"), false);
+  for (const label of ["Space", "Plugins"]) {
+    assert.equal(elements(row(nodes, label)).filter(node => node.type === "NavTile").length, 1);
+  }
   const plugins = row(nodes, "Plugins");
-  assert.equal(elements(plugins).filter(node => node.type === "PluginIcon").length, 3);
-  assert.ok(textOf(plugins).includes("+1"));
+  assert.ok(textOf(plugins).includes("4"));
   assert.ok(elements(plugins).some(node => node.props?.className === "unread-dot warn"));
 });
 
@@ -710,22 +712,37 @@ test("sidebar New button is labelled for the list it creates and search sits wit
   const findNew = tree => elements(tree).find(n => n.type === "Button");
   const findSearch = tree => elements(tree).find(n => n.type === "input" && n.props?.type === "search");
   const newTask = findNew(tasksTree);
-  assert.ok(textOf(newTask).includes("New task"));
+  assert.equal(newTask.props["aria-label"], "New task");
   newTask.props.onClick();
   assert.equal(findSearch(tasksTree).props["aria-label"], "Search tasks");
 
   const routinesTree = renderSidebar({ sidebarMode: "routines", onNewWorkThread: mode => created.push(mode) });
   const newRoutine = findNew(routinesTree);
-  assert.ok(textOf(newRoutine).includes("New routine"));
+  assert.equal(newRoutine.props["aria-label"], "New routine");
   newRoutine.props.onClick();
   assert.deepEqual(created, ["work", "routine"]);
 
-  // The search box follows the Tasks / Routines toggle, right above the list it filters.
-  const top = tasksTree.props.children;
+  // Search and the + button share one row under the Tasks / Routines toggle, right above the list.
+  const top = [tasksTree.props.children].flat(Infinity).flatMap(node => node?.type === undefined || typeof node?.type === "string" && node.type !== "Fragment" ? [node] : [node, ...[node?.props?.children].flat(Infinity)]);
   const order = top.map(node => node?.props?.className ?? node?.type);
   const bar = order.indexOf("sidebar-mode-bar");
   assert.ok(bar >= 0);
-  assert.equal(order[bar + 1], "sidebar-search");
+  assert.equal(order[bar + 1], "sidebar-search-row");
+});
+
+test("the agent's screens show the Tasks | Routines pill with Tasks selected and the task list beneath", () => {
+  const modes = [];
+  const thread = { id: "t1", title: "Fix bug", harness: "codex", project_id: "p1", run_status: "running", bucket: "working", pending_requests: [], updated_at: "2026-01-01T00:00:00Z" };
+  for (const name of ["chat", "group-chat", "space", "plugins", "settings"]) {
+    const tree = renderSidebar({ page: { name }, workThreads: [thread], onSidebarModeChange: mode => modes.push(mode) });
+    const nodes = elements(tree);
+    assert.ok(nodes.some(node => node.props?.className === "sidebar-mode-bar"), name);
+    const tabs = nodes.filter(node => node.props?.role === "tab");
+    assert.deepEqual(tabs.map(tab => tab.props["aria-selected"]), [true, false], name);
+    assert.ok(textOf(tree).includes("Fix bug"), name);
+    // No unselected launcher pill anywhere.
+    assert.equal(nodes.some(node => node.type === "nav" && node.props?.["aria-label"] === "Tasks and routines"), false, name);
+  }
 });
 
 test("a failed first load of tasks shows only the problem with Try again, never No tasks yet", () => {
@@ -782,7 +799,7 @@ test("disconnected sidebar shows main agent as Not connected, keeps New task ena
   assert.deepEqual(pages, ["chat"]);
 
   const newTask = nodes.find(node => node.type === "Button");
-  assert.ok(textOf(newTask).includes("New task"));
+  assert.equal(newTask.props["aria-label"], "New task");
   assert.equal(newTask.props.disabled, false);
 
   const footer = nodes.find(node => node.type === "footer");
@@ -799,7 +816,7 @@ test("disconnected sidebar shows main agent as Not connected, keeps New task ena
   });
   const routineNodes = elements(routinesTree);
   const newRoutine = routineNodes.find(node => node.type === "Button");
-  assert.ok(textOf(newRoutine).includes("New routine"));
+  assert.equal(newRoutine.props["aria-label"], "New routine");
   assert.equal(newRoutine.props.disabled, true);
   assert.ok(textOf(routinesTree).includes("Routines need Kadan to be connected."));
   const authAttention = routineNodes.find(node => node.props?.className === "sidebar-attention");

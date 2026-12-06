@@ -15,7 +15,7 @@ Replies saved with **Save to Space** in chat appear here as pages, alongside pag
 
 - **Your items** shows the top level of Space. Opening a folder displays its contents with a path back to the top.
 - **Show** filters across all folders by **Pages**, **Slides**, **Images**, or **Files**, and the search box matches item names across all folders. Whenever a filter or search is active, the heading reflects it ("All pages", "Search results") and each item shows which folder it belongs to.
-- **Pinned** gathers pinned items, and **Recently updated** highlights recent changes.
+- **Your items**, **Pinned** and **Trash** sit as tabs above the list on a computer screen. **Pinned** gathers pinned items. Items show when they were last edited, such as "Edited today, 3:41 PM".
 - **Layout** switches between **List** and **Grid** view (remembered in this browser).
 
 Space updates automatically—checking for changes every few seconds while open and whenever you return to the window—so pages your agent creates appear without reopening Space. If a refresh check fails, the current list stays visible and Kadan tries again on the next check. If Space fails to load on first open, Kadan shows the problem with **Try again** instead of an empty Space.

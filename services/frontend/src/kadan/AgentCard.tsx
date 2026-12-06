@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { Palette, Settings } from "lucide-react";
+import { PawPrint, Settings } from "lucide-react";
 import Pet from "./Pet.tsx";
 import type { PetSheet, PetState } from "./pet";
 
@@ -86,7 +86,7 @@ export default function AgentCard({
           )}
           {onEditPet && (
             <button type="button" title={`Change ${agentName}’s pet`} onClick={() => onEditPet()}>
-              <Palette size={18} />
+              <PawPrint size={18} />
               Change pet
             </button>
           )}

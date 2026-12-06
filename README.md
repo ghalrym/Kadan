@@ -19,8 +19,8 @@ the desktop app runs in one of two modes:
 It ships with two supporting services in this repository: **Hikari** provides
 native local inference (and optional subscription passthrough), and **Tsuchi**
 stores agent memory, documents, files, and conversations. Kadan's settings live
-on one **Settings** page in the desktop app (Your agent, AI models, Coding tools,
-Computers & folders, Access from other devices, and Advanced), which is also
+on one **Settings** page in the desktop app (Your agent, Appearance, AI models,
+Coding tools, Computers & folders, Access from other devices, and Advanced), which is also
 reachable in a browser signed in with the Kadan password.
 
 ## Installing and running Kadan

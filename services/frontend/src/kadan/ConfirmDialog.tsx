@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { confirmBusyLabel } from "./confirmLabels";
+import Dialog from "./Dialog";
 import ProblemMessage from "./ProblemMessage";
 
 interface Props {
@@ -21,14 +22,11 @@ interface Props {
 
 /** The one confirmation dialog: the item in the title, one sentence, Cancel and the verb. */
 export default function ConfirmDialog({ title, message, confirm, busyLabel, tone = "danger", onConfirm, onClose }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const active = useRef(true);
-  const titleId = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
     active.current = true;
-    dialog.current?.showModal();
     return () => { active.current = false; };
   }, []);
   async function run() {
@@ -45,15 +43,8 @@ export default function ConfirmDialog({ title, message, confirm, busyLabel, tone
     }
   }
   return (
-    <dialog ref={dialog} className="confirm-dialog" aria-labelledby={titleId}
-      onCancel={(event) => {
-        event.preventDefault();
-        // Keep Escape from also closing a dialog this one was opened from.
-        event.stopPropagation();
-        if (!busy) onClose();
-      }}>
+    <Dialog title={title} onClose={onClose} busy={busy} className="confirm-dialog">
       <form onSubmit={(event) => { event.preventDefault(); event.stopPropagation(); void run(); }}>
-        <h2 id={titleId}>{title}</h2>
         <p>{message}</p>
         <ProblemMessage error={error} />
         <div className="form-actions">
@@ -63,6 +54,6 @@ export default function ConfirmDialog({ title, message, confirm, busyLabel, tone
           </button>
         </div>
       </form>
-    </dialog>
+    </Dialog>
   );
 }

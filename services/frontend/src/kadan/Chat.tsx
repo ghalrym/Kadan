@@ -683,22 +683,26 @@ export default function Chat({
     jumpRequested.current = true;
   }
   return (
-    <section className={`chat ${find.open ? "finding" : ""}`} aria-label={`Messages with ${agentName}`}>
-      {!empty && !find.open && (
+    <section className={`chat ${find.open ? "finding" : ""} ${!empty ? "has-lookout" : ""}`} aria-label={`Messages with ${agentName}`}>
+      <header className="screen-head chat-head">
         <div className={`lookout ${(generating || imagePending) ? "working" : ""}`}>
-          <button type="button" className="lookout-pet" aria-label={`Open ${agentName}’s card`}
-            title={agentName} aria-expanded={card} aria-haspopup="dialog" onClick={toggleCard}>
-            <Pet sheet={petSheet} state={mood} size={96} look={mood === "idle"} className="hero-pet" />
-          </button>
-          <span className="lookout-ledge">
+          {!empty && (
+            <button type="button" className="lookout-pet" aria-label={`Open ${agentName}’s card`}
+              title={agentName} aria-expanded={card} aria-haspopup="dialog" onClick={toggleCard}>
+              <Pet sheet={petSheet} state={mood} size={36} look={mood === "idle"} className="hero-pet" />
+            </button>
+          )}
+          <span className="lookout-ledge screen-title">
             {(generating || imagePending) && <i aria-hidden="true" />}
             {agentName}
           </span>
-          {agentCard}
+          {!empty && agentCard}
         </div>
-      )}
-      <ChatMenu chain={chain} agentName={agentName} buttonRef={findButton}
-        searchDisabled={!saved.length && !find.open} onSearch={() => setFind(find.open ? find : { ...closedFind, open: true })} />
+        <div className="screen-actions">
+          <ChatMenu chain={chain} agentName={agentName} buttonRef={findButton}
+            searchDisabled={!saved.length && !find.open} onSearch={() => setFind(find.open ? find : { ...closedFind, open: true })} />
+        </div>
+      </header>
       {find.open && (
         <div className="conversation-find" onKeyDown={(event) => {
           if (event.key === "Escape") { event.preventDefault(); closeFind(); }

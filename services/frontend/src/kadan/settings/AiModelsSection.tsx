@@ -21,7 +21,7 @@ import {
 import { modelsSummary, STATE_LABEL, STATE_TONE, toAbility } from "../../server/abilities";
 import { formatBytes } from "../../server/api";
 import { useModels } from "../../server/useModels";
-import ProblemMessage from "../ProblemMessage";
+import ProblemMessage, { ProblemDetails } from "../ProblemMessage";
 import NetworkAgentSwitcher from "../NetworkAgentSwitcher";
 import {
   hikariBaseForMachine,
@@ -160,6 +160,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
   const summary = rows ? modelsSummary(abilities) : null;
   const downloading = !!rows && modelsDownloading(rows);
   const canDownload = !!rows && modelsCanDownload(rows);
+  const optionalCanDownload = !!rows && modelsCanDownload(rows.slice(1));
   const complete = !!rows && modelsComplete(rows);
   const totalBytes = abilities.reduce((sum, ability) => sum + ability.sizeBytes, 0);
   const blocked = models.submitting || models.needsRefresh;
@@ -179,6 +180,8 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
   const qwen4Variant = language && family === "qwen4-35b" ? qwen4Parts(language.id) : null;
   const languageAbility = abilities.find((ability) => ability.id === "inkling-2-mini");
   const languageBusy = languageAbility?.state === "downloading" || languageAbility?.state === "waiting";
+  /** Chat can't be used yet, so the page leads with it and calls the rest optional. */
+  const chatPending = Boolean(languageAbility && languageAbility.state !== "ready" && abilities[0]?.id === "inkling-2-mini");
   function selectLanguageModel(next: LlmModelId) {
     if (!language || next === language.id) return;
     void models.run(
@@ -218,20 +221,32 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
       {problem}
       {!rows && !models.error && <Loading>Loading AI models…</Loading>}
 
+
       {rows && summary && (
         <section className="page-card settings-card" aria-labelledby="models-summary-title">
           <div className="settings-row models-summary">
             <div className="settings-setting-text">
               <h3 id="models-summary-title" className="models-summary-title" aria-live="polite">
-                <StatusPill tone={summary.tone}>{summary.title}</StatusPill>
+                <StatusPill tone={summary.tone}>
+                  {languageAbility?.state === "downloading" || languageAbility?.state === "waiting"
+                    ? downloading
+                      ? `Getting chat ready · ${modelsProgress(rows)}%`
+                      : "Getting chat ready"
+                    : downloading
+                      ? `Downloading… ${modelsProgress(rows)}%`
+                      : summary.title}
+                </StatusPill>
               </h3>
               <span className="field-hint">
-                {summary.detail} All AI models need {formatBytes(totalBytes)} of disk space.
+                {chatPending
+                  ? "Your agent can chat as soon as Chat & thinking finishes. The other abilities are optional."
+                  : summary.detail}
+                {` All AI models need ${formatBytes(totalBytes).replace(" ", "\u00a0")} of disk space.`}
               </span>
             </div>
-            {!complete && (
-              <Button variant="primary" disabled={blocked || !canDownload} onClick={() => startDownload(rows)}>
-                {downloading ? `Downloading… ${modelsProgress(rows)}%` : canDownload ? "Download everything" : "Nothing to download"}
+            {!complete && canDownload && !chatPending && (
+              <Button variant="primary" disabled={blocked} onClick={() => startDownload(rows)}>
+                Download everything
               </Button>
             )}
           </div>
@@ -241,27 +256,51 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
               const row = rows[index];
               return (
                 <li key={ability.id} className="settings-list-item">
+                  {chatPending && index === 1 && (
+                    <div className="models-optional-heading">
+                      <span>Optional abilities</span>
+                      {optionalCanDownload && (
+                        <Button disabled={blocked} onClick={() => startDownload(rows.slice(1))}>
+                          Download all optional
+                        </Button>
+                      )}
+                    </div>
+                  )}
                   <div className="settings-row">
                     <div className="settings-setting-text">
                       <strong>{ability.name}</strong>
                       <span className="field-hint">{ability.description}</span>
-                      {ability.modelName && (
-                        <small className="models-name">
+                      {ability.sizeBytes > 0 && (
+                        <small className="models-name" title={ability.modelName || undefined}>
                           {ability.state === "needs_download" && ability.remainingBytes > 0 && ability.remainingBytes < ability.sizeBytes
-                            ? `${ability.modelName} · ${formatBytes(ability.remainingBytes)} to download (shared files reused)`
-                            : `${ability.modelName} · ${formatBytes(ability.sizeBytes)}`}
+                            ? `${formatBytes(ability.remainingBytes)} to download (shared files reused)`
+                            : ability.state === "ready"
+                              ? `Uses ${formatBytes(ability.sizeBytes)} of disk space`
+                              : ability.state === "downloading"
+                                ? `${formatBytes(Math.round((ability.sizeBytes * ability.progress) / 100))} of ${formatBytes(ability.sizeBytes)}`
+                                : `${formatBytes(ability.sizeBytes)} download`}
                         </small>
                       )}
                     </div>
                     <div className="settings-row-actions">
-                      {ability.state === "needs_download" || ability.state === "failed" ? (
-                        <Button disabled={blocked} onClick={() => startDownload([row])}>
-                          {ability.state === "failed" ? "Try again" : "Download"}
+                      {ability.state === "needs_download" ? (
+                        <Button
+                          variant={ability.id === "inkling-2-mini" ? "primary" : "secondary"}
+                          disabled={blocked}
+                          onClick={() => startDownload([row])}
+                        >
+                          Download
                         </Button>
+                      ) : ability.state === "failed" ? (
+                        // A stopped download keeps its status and the way forward in the row itself.
+                        <>
+                          <StatusPill tone="problem">Didn't finish</StatusPill>
+                          <Button disabled={blocked} onClick={() => startDownload([row])}>Try again</Button>
+                        </>
+                      ) : ability.state === "downloading" ? (
+                        <span className="models-percent">{ability.progress}%</span>
                       ) : (
-                        <StatusPill tone={STATE_TONE[ability.state]}>
-                          {ability.state === "downloading" ? `${ability.progress}%` : STATE_LABEL[ability.state]}
-                        </StatusPill>
+                        <StatusPill tone={STATE_TONE[ability.state]}>{STATE_LABEL[ability.state]}</StatusPill>
                       )}
                     </div>
                   </div>
@@ -275,8 +314,17 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                       <Button onClick={() => onOpenSection("advanced")}>Open Advanced</Button>
                     </div>
                   )}
-                  {ability.error && (
-                    <ProblemMessage error={{ message: "The download didn't finish.", detail: ability.error }} />
+                  {ability.state === "failed" && ability.error && (
+                    <div className="models-failed-details">
+                      <ProblemDetails detail={ability.error} />
+                    </div>
+                  )}
+                  {ability.error && ability.state !== "failed" && (
+                    <ProblemMessage
+                      className={chatPending && index > 0 ? "is-minor" : undefined}
+                      error={{ message: "The download didn't finish.", detail: ability.error }}
+                      retrying={blocked}
+                    />
                   )}
                 </li>
               );

@@ -75,7 +75,7 @@ function renderDirectChat({ stateValues = [], props = {} } = {}) {
     "./PetEditor": { default: "PetEditor" },
     "./ProblemMessage": { default: "ProblemMessage" },
     "./ChatStatusLine": { default: "ChatStatusLine" },
-    "./agentRuns": { needsHelp: (name) => `${name} needs your help to reply.`, replying: (name) => `${name} is replying…` },
+    "./agentRuns": { cantReachStorage: (name) => `${name} can't reach its memories and chats right now.`, replying: (name) => `${name} is replying…` },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
     "./ChatComposer": { default: "ChatComposer", useUndoDiscard: () => ({ discard() {}, clear() {}, notice: null }) },
     "./confirmLabels": { busyLabel: (label) => `${label}…`, confirmBusyLabel: (label) => `${label}…` },
@@ -171,7 +171,7 @@ test("DirectChat renders lookout pet, Kadan message bubbles, timestamp breaks, r
   const text = textOf(tree);
 
   assert.ok(all.some((node) => node.props?.className?.includes("lookout working")));
-  assert.ok(all.some((node) => node.type === "Pet" && node.props?.size === 96 && node.props?.look === false));
+  assert.ok(all.some((node) => node.type === "Pet" && node.props?.size === 36 && node.props?.look === false));
   assert.ok(all.some((node) => node.props?.className === "time-break"));
 
   const articles = all.filter((node) => node.type === "article");

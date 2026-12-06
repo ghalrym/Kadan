@@ -52,3 +52,10 @@ test("a fix without a way to open it shows no button, and extra actions follow t
   assert.equal(parts.some(node => node.type === "button"), false);
   assert.ok(parts.includes("stop"));
 });
+
+test("a download status shows a real progress bar with how far it has got", () => {
+  const tree = line({ onFix() {}, status: { text: "Dot can chat soon.", tone: "busy", fix: "progress", progress: { done: 4_200_000_000, total: 10_000_000_000 } } });
+  const bar = children(tree).find(node => node?.props?.className === "chat-status-progress");
+  const text = children(bar)[1].props.children;
+  assert.equal(text, "42% · 4.2\u00a0GB of 10\u00a0GB");
+});

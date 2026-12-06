@@ -40,6 +40,30 @@ export function Notice({ tone = "info", children, actions, onDismiss, className 
   );
 }
 
+/**
+ * The one header bar every screen starts with: the screen's name top left and its actions
+ * on the right. The title is the children so it reads like a heading.
+ */
+export function ScreenHeader({ children, leading, actions, id, className }: {
+  /** The screen's name. */
+  children: ReactNode;
+  /** A back button or avatar before the title. */
+  leading?: ReactNode;
+  /** Buttons on the right: at most one main button, then secondary ones, then the "More" menu. */
+  actions?: ReactNode;
+  /** The title's id, for the screen's aria-labelledby. */
+  id?: string;
+  className?: string;
+}) {
+  return (
+    <header className={join("screen-head", className)}>
+      {leading}
+      <h1 id={id} className="screen-title">{children}</h1>
+      {actions && <div className="screen-actions">{actions}</div>}
+    </header>
+  );
+}
+
 export type StatusTone = "ok" | "warn" | "busy" | "problem" | "muted";
 
 /** A small dot plus a word or two: "Ready", "Failed", "Starting…". */

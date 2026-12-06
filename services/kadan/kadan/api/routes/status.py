@@ -18,6 +18,9 @@ class InferenceState(BaseModel):
     message: str
     model_id: str | None = None
     download_state: DownloadState | None = None
+    # How far the chat model's download has got, so chat can show real progress.
+    downloaded_bytes: int | None = None
+    total_bytes: int | None = None
     # The selected language model's context window in tokens, when Hikari reports it.
     context_limit: int | None = None
     # Whether the language model is resident; null when Hikari did not report it.

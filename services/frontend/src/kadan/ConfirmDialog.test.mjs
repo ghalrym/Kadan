@@ -43,9 +43,11 @@ function openDialog(props = {}) {
     },
   };
   const jsx = (type, props) => ({ type, props });
+  const { default: Dialog } = load("./Dialog.tsx", { react, "react/jsx-runtime": { jsx, jsxs: jsx }, "lucide-react": { X: "X" } });
   const { default: ConfirmDialog } = load("./ConfirmDialog.tsx", {
     react,
     "react/jsx-runtime": { jsx, jsxs: jsx },
+    "./Dialog": { default: Dialog },
     "./confirmLabels": labels,
     "./ProblemMessage": { default: function ProblemMessage() {} },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -61,6 +63,8 @@ function openDialog(props = {}) {
   function render() {
     cursor = 0;
     tree = ConfirmDialog(allProps);
+    // The shared Dialog draws the popup itself; render through it.
+    while (typeof tree.type === "function") tree = tree.type(tree.props);
     tree.props.ref.current = { showModal: () => shown++ };
     effects.splice(0).forEach(effect => effect());
   }
@@ -74,7 +78,7 @@ function openDialog(props = {}) {
     tree: () => tree,
     closed: () => closed,
     shown: () => shown,
-    buttons: () => elements().filter(node => node.type === "button"),
+    buttons: () => elements().filter(node => node.type === "button" && !node.props.className?.includes("dialog-close")),
     submit: () => elements().find(node => node.type === "form").props.onSubmit({ preventDefault() {}, stopPropagation() {} }),
   };
 }
@@ -169,4 +173,18 @@ test("busy labels follow the action verb and never fall back to Working…", () 
 test("a verb missing from the busy-label map keeps its own words", () => {
   assert.equal(labels.busyLabel("Approve"), "Approve…");
   assert.equal(labels.busyLabel("  Open Tailscale  "), "Open Tailscale…");
+});
+
+test("every dialog has a × in the corner that closes it, except while its action runs", async () => {
+  let finish;
+  const view = openDialog({ onConfirm: () => new Promise(resolve => { finish = resolve; }) });
+  const close = () => view.elements().find(node => node.props?.className?.includes?.("dialog-close"));
+  assert.equal(close().props["aria-label"], "Close");
+  close().props.onClick();
+  assert.equal(view.closed(), 1);
+  void view.submit();
+  view.render();
+  assert.equal(close().props.disabled, true);
+  finish();
+  await settle();
 });

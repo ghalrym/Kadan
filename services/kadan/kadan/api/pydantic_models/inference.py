@@ -16,6 +16,9 @@ class Checkpoint(BaseModel):
     # Tokens. The configured window, else the checkpoint's own.
     context_limit: int | None = None
     architecture_context_limit: int | None = None
+    # Bytes so far and in total while downloading, as Hikari reports them.
+    downloaded_bytes: int | None = None
+    total_bytes: int | None = None
 
 
 class HikariModels(BaseModel):

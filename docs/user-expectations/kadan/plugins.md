@@ -13,7 +13,7 @@ Select any plugin to open its page—showing its description, status, primary co
 Built-in plugins expose local capabilities powered by this computer's AI models (such as **Images**) as toggleable plugins so you control which tools your agent has:
 
 - Built-in plugins start **off** until you turn them on in **Plugins**. When turned off, the plugin's tools are not offered to your agent.
-- Built-in plugins that rely on a local model explain on their plugin page that you must have the required model downloaded in [Settings › AI models](../settings/ai-models.md) to use them, show whether that model is ready, and provide a direct **Open AI models** action.
+- Built-in plugins that rely on a local model explain on their plugin page that you must have the required model downloaded in [Settings › AI models](../settings/ai-models.md) to use them, show whether that model is ready, and provide a direct **Open AI models** action. Plugins for coding apps (such as **T3 Code**) are listed separately under **For coding apps**, below the everyday plugins. In the **Available** list, a built-in plugin that needs a model shows what it does plus a short note when its model isn't downloaded yet ("Needs a download before first use", with **Download** in place of **Add**, or "Its AI model is downloading").
 - Turning off a built-in plugin removes its tools from future turns without deleting any downloaded model or previously saved files.
 - **Background wakes:** Built-in generation plugins run work in the background and wake your agent automatically in the same conversation or routine when the result is ready or fails.
 
@@ -27,7 +27,7 @@ Choose **T3 Code** under **Available**:
 2. If T3 Code requires sign-in or approval, Kadan opens a sign-in page in a new browser tab. Approve access there and the plugin's status updates to **Connected**. If you close the tab early, choose **Open the sign-in page again**.
 3. If you're using Kadan from another device and the sign-in page can't redirect back automatically, Kadan says "Finish connecting {name} in two steps.": copy the address from the top of that browser tab, paste it into Kadan, and choose **Finish sign-in**. If sign-in doesn't complete, Kadan reports it and offers **Sign in again**.
 
-To add any other app that provides a link, choose **Custom plugin**, enter a **Name** and **Link**, and select **Connect**. Browser sign-in is the default unless you pick **I have an access key** or **No sign-in needed** (**Sign in with your browser instead** switches back). Saved access keys are never shown again in the browser after saving.
+To add any other app that provides a plugin link, choose **Connect your own app**, enter a **Name** and **Link**, and select **Connect**. Browser sign-in is the default unless you pick **I have an access key** or **No sign-in needed** (**Sign in with your browser instead** switches back). Saved access keys are never shown again in the browser after saving.
 
 ## Managing plugins and tools
 

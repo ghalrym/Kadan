@@ -75,8 +75,7 @@ export function describeProblem(value: unknown, about: ProblemAbout = {}): Probl
   if (errorLike(value)) {
     if (value.name === "PlainError") return { message: value.message };
     if (typeof value.status === "number") {
-      const detail = value.status > 0 ? `${value.message} (error ${value.status})` : value.message;
-      return { message: sentenceFor(value.status, about), detail };
+      return { message: sentenceFor(value.status, about), detail: value.message };
     }
     if (value.name === "TypeError" && NETWORK_FAILURE.test(value.message)) {
       return { message: cantConnect(about.destination), detail: value.message };
@@ -104,4 +103,49 @@ export function plainServiceText(text: string): string {
 /** True when there is something to show: not null, undefined, false or "". */
 export function hasProblem(value: unknown): boolean {
   return value !== null && value !== undefined && value !== false && value !== "";
+}
+
+/** What a person asked for help with: the plain sentence they saw and the service's own text. */
+export interface HelpRequest {
+  message?: string;
+  detail: string;
+}
+
+let helpHandler: ((request: HelpRequest) => void) | null = null;
+
+/** The app registers how Help opens a new task; screens without one keep Copy instead. */
+export function setHelpHandler(handler: ((request: HelpRequest) => void) | null): void {
+  helpHandler = handler;
+}
+
+export function helpAvailable(): boolean {
+  return helpHandler !== null;
+}
+
+export function requestHelp(request: HelpRequest): void {
+  helpHandler?.(request);
+}
+
+/**
+ * The new task a Help click starts: the problem quoted, where to look, and a request to fix it.
+ * `logs` are recent lines from Kadan's own services, when the desktop app can read them.
+ */
+export function helpTaskPrompt(request: HelpRequest, logs: string[] = []): string {
+  const quote = (text: string) => text.split("\n").map((line) => `> ${line}`).join("\n");
+  return [
+    "Kadan showed me a problem and I'd like your help fixing it.",
+    "",
+    request.message ? `What Kadan said: ${request.message}` : "",
+    "The details:",
+    quote(request.detail),
+    "",
+    (logs.length
+      ? "Where to look: Kadan's recent service logs are below (the full list is in Settings › Advanced › Logs). "
+      : "Where to look: Kadan's service logs are in Settings › Advanced › Logs. ") +
+      "Kadan runs on this computer as the Kadan desktop app, which starts its API, agent runner and AI model workers.",
+    logs.length ? `\nRecent logs:\n\`\`\`\n${logs.join("\n")}\n\`\`\`` : "",
+    "",
+    "Please find what is going wrong, explain it to me in plain words, and fix it if you can. " +
+      "Ask me before changing anything outside Kadan.",
+  ].filter((line, index, all) => line !== "" || all[index - 1] !== "").join("\n").trim();
 }

@@ -107,19 +107,21 @@ export default function NetworkAgentChat({ agent, onOpenLiveChat }: Props) {
       className="chat network-agent-chat"
       aria-label={`Messages with ${agent.effective_display_name}`}
     >
-      {!empty && (
+      <header className="screen-head chat-head">
         <div className="lookout">
-          <span className="lookout-pet" aria-hidden="true">
-            <NetworkAgentPet
-              agent={agent}
-              state={agent.online ? "idle" : "waiting"}
-              size={96}
-              className="hero-pet"
-            />
-          </span>
-          <span className="lookout-ledge">{agent.effective_display_name}</span>
+          {!empty && (
+            <span className="lookout-pet" aria-hidden="true">
+              <NetworkAgentPet
+                agent={agent}
+                state={agent.online ? "idle" : "waiting"}
+                size={36}
+                className="hero-pet"
+              />
+            </span>
+          )}
+          <span className="lookout-ledge screen-title">{agent.effective_display_name}</span>
         </div>
-      )}
+      </header>
 
       <div className="messages" role="region" aria-label="Chat messages" tabIndex={-1}>
         <div className={`messages-inner ${empty ? "is-empty" : ""}`}>

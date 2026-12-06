@@ -297,6 +297,15 @@ export function getRoutineRun(agentKey: string, runId: string): Promise<RoutineR
   );
 }
 
+/** Starts one run of a routine right away; its schedule stays as it was. */
+export function runRoutineNow(agentKey: string, routineId: string): Promise<RoutineRunSummary> {
+  return api<RoutineRunSummary>(
+    `${agentPath(agentKey)}/routines/${encodeURIComponent(routineId)}/run-now`,
+    {},
+    "POST",
+  );
+}
+
 export function stopRoutineRun(agentKey: string, runId: string): Promise<RoutineRunSummary> {
   return api<RoutineRunSummary>(
     `${agentPath(agentKey)}/routine-runs/${encodeURIComponent(runId)}/stop`,

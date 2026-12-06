@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Egg, FileArchive, FolderOpen, Plus, Sparkles, Upload, Wrench, X } from "lucide-react";
+import { FileArchive, FolderOpen, Plus, Sparkles, Upload, Wrench, X } from "lucide-react";
 import { agentPath, api, ApiError, resolveKadanApiUrl, upgradePet } from "./api";
 import { retryable } from "./problem";
 import ProblemMessage from "./ProblemMessage";
+import Dialog from "./Dialog";
 import { Button, Notice, StatusPill, type StatusTone } from "./ui";
 import Pet, { agentPet } from "./Pet.tsx";
 import { petSheet, usePetImage } from "./PetContext";
@@ -110,14 +111,15 @@ interface Props {
   agentName: string;
   /** Heading for the dialog; defaults to the agent's pet. */
   title?: string;
+  /** Picking the person's own pet: without one they show their initial instead of Kadan's pet. */
+  forPerson?: boolean;
   selected: PetJob | null;
   onSelect: (id: string | null) => Promise<void>;
   onRefreshSelection: () => Promise<void>;
   onClose: () => void;
 }
 
-export default function PetEditor({ agentKey, agentName, title, selected, onSelect, onRefreshSelection, onClose }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
+export default function PetEditor({ agentKey, agentName, title, forPerson = false, selected, onSelect, onRefreshSelection, onClose }: Props) {
   const alive = useRef(true);
   const refreshRevision = useRef(0);
   const creationKey = `kadan.pet-creation.${agentKey}`;
@@ -215,7 +217,6 @@ export default function PetEditor({ agentKey, agentName, title, selected, onSele
 
   useEffect(() => {
     alive.current = true;
-    dialog.current?.showModal();
     let stopped = false;
     let timer = 0;
     // Serial requests discover agent-created jobs without overlapping slow responses.
@@ -467,12 +468,12 @@ export default function PetEditor({ agentKey, agentName, title, selected, onSele
           <p className="field-hint">
             {hasActive ? "Another pet is being drawn. Wait for it to finish, or stop it." : "Your current pet stays in use until you switch."}
           </p>
-          <div className="form-actions">
+          <div className="form-actions pet-form-actions">
+            <button type="button" className="text-link pet-switch" onClick={() => switchTo("import")}>Use a pet you saved</button>
             <Button variant="primary" type="submit" busy={busy}
               disabled={loading || hasActive || revisionPending || !prompt.trim()}>Draw pet</Button>
           </div>
         </form>
-        <button type="button" className="text-link pet-switch" onClick={() => switchTo("import")}>Have a pet file?</button>
       </> : <>
         <form className="pet-form pet-import" onSubmit={importPet}>
           <p className="field-hint">Use a pet made for ChatGPT or Codex.</p>
@@ -522,16 +523,25 @@ export default function PetEditor({ agentKey, agentName, title, selected, onSele
     </section>
   );
 
+  const initial = Array.from(agentName.trim())[0]?.toUpperCase() ?? "";
+  const monogram = (size: number) => (
+    <span className="pet-avatar user-monogram" aria-hidden="true"
+      style={{ "--avatar-h": agentHue("kadan:user"), "--avatar-size": `${size}px` } as React.CSSProperties}>{initial}</span>
+  );
   const defaultPetPanel = (
     <section className="pet-panel" aria-labelledby="pet-default-title">
       <div className="pet-panel-head">
-        <h3 id="pet-default-title">Default pet</h3>
+        <h3 id="pet-default-title">{forPerson ? "Your initial" : "Default pet"}</h3>
         {!selected && <StatusPill tone="ok">In use</StatusPill>}
       </div>
-      <p className="pet-description">The pet that comes with Kadan.</p>
-      <PetStage sheet={defaultPet} />
+      <p className="pet-description">
+        {forPerson ? "Show the first letter of your name instead of a pet." : "The pet that comes with Kadan."}
+      </p>
+      {forPerson ? <div className="pet-monogram-stage">{monogram(120)}</div> : <PetStage sheet={defaultPet} />}
       {selected && <div className="form-actions">
-        <button className="primary" disabled={busy} onClick={() => void select(null)}>Use default pet</button>
+        <button className="primary" disabled={busy} onClick={() => void select(null)}>
+          {forPerson ? "Use your initial" : "Use default pet"}
+        </button>
       </div>}
     </section>
   );
@@ -611,13 +621,8 @@ export default function PetEditor({ agentKey, agentName, title, selected, onSele
   })();
 
   return (
-    <dialog ref={dialog} className="pet-editor" aria-labelledby="pet-editor-title"
-      style={{ "--agent-h": agentHue(agentKey) } as React.CSSProperties}
-      onCancel={(event) => { event.preventDefault(); onClose(); }}>
-      <header className="pet-editor-head">
-        <h2 id="pet-editor-title">{title ?? `${agentName}’s pet`}</h2>
-        <button className="icon" aria-label="Close pet editor" title="Close pet editor" onClick={onClose}><X size={18} /></button>
-      </header>
+    <Dialog title={title ?? `${agentName}’s pet`} onClose={onClose} size="large" className="pet-editor"
+      style={{ "--agent-h": agentHue(agentKey) } as React.CSSProperties}>
       <div className="pet-editor-body">
         <nav className="pet-gallery" aria-label="Pets">
           <button className={`pet-card new ${view === NEW ? "current" : ""}`} aria-current={view === NEW || undefined}
@@ -627,8 +632,8 @@ export default function PetEditor({ agentKey, agentName, title, selected, onSele
           </button>
           <button className={`pet-card ${view === DEFAULT_PET_VIEW ? "current" : ""}`} aria-current={view === DEFAULT_PET_VIEW || undefined}
             onClick={() => show(DEFAULT_PET_VIEW)}>
-            <span className="pet-thumb"><SheetThumb sheet={defaultPet} /></span>
-            <span className="pet-card-text"><span className="pet-card-title"><Egg size={12} aria-hidden="true" /> Default pet</span>
+            <span className="pet-thumb">{forPerson ? monogram(44) : <SheetThumb sheet={defaultPet} />}</span>
+            <span className="pet-card-text"><span className="pet-card-title">{forPerson ? "Your initial" : "Default pet"}</span>
               {!selected && <span className="pet-card-meta in-use">In use</span>}</span>
           </button>
           {loading && <p className="quiet" role="status">Loading pets…</p>}
@@ -658,6 +663,6 @@ export default function PetEditor({ agentKey, agentName, title, selected, onSele
             : candidatePanel ?? (loading ? <p className="quiet" role="status">Loading pets…</p> : newPanel)}
         </div>
       </div>
-    </dialog>
+    </Dialog>
   );
 }

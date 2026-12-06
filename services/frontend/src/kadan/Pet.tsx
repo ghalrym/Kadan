@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { APPEARANCE_CHANGE_EVENT, prefersReducedMotion } from "./appearance";
 import {
   CELL_RATIO,
   COLUMNS,
@@ -30,9 +31,13 @@ export function agentPet(_key?: string): PetSheet {
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const subscribeMotion = (notify: () => void) => {
   reducedMotion.addEventListener("change", notify);
-  return () => reducedMotion.removeEventListener("change", notify);
+  window.addEventListener(APPEARANCE_CHANGE_EVENT, notify);
+  return () => {
+    reducedMotion.removeEventListener("change", notify);
+    window.removeEventListener(APPEARANCE_CHANGE_EVENT, notify);
+  };
 };
-const motionSnapshot = () => reducedMotion.matches;
+const motionSnapshot = () => prefersReducedMotion();
 
 // One shared pointer listener feeds every pet that follows the cursor.
 const lookers = new Set<{ follow: (x: number, y: number) => void; stop: () => void }>();

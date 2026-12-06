@@ -67,8 +67,8 @@ test("recents skip folders and labels stay compact", () => {
   assert.equal(formatSize(2348810), "2.2 MB");
   assert.equal(formatSize(900), "900 B");
   const now = new Date("2026-01-05T15:00:00");
-  assert.match(itemMeta(item("x", "file", { size_bytes: 2048, updated_at: "2026-01-04T10:00:00" }), now), /^Yesterday · 2.0 KB$/);
-  assert.match(itemMeta(item("x", "page", { updated_at: "2026-01-04T10:00:00" }), now, "docs"), /^In docs · Yesterday$/);
+  assert.match(itemMeta(item("x", "file", { size_bytes: 2048, updated_at: "2026-01-04T10:00:00" }), now), /^Edited yesterday · 2.0 KB$/);
+  assert.match(itemMeta(item("x", "page", { updated_at: "2026-01-04T10:00:00" }), now, "docs"), /^In docs · Edited yesterday$/);
   assert.equal(itemMeta(item("f", "folder", { size_bytes: 10 }), now).includes("·"), false);
   assert.equal(itemPlace(items, items[4]), "inner");
   assert.equal(itemPlace(items, items[2]), "Your items");

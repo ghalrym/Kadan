@@ -74,7 +74,7 @@ test("one labelled chat menu offers Search this chat and Download chat", () => {
   const view = render([saved], { onSearch: () => searched++ });
   assert.equal(view.menu.type, "ActionMenu");
   assert.equal(view.menu.props.label, "Chat options");
-  assert.equal(view.menu.props.showLabel, true);
+  assert.equal(view.menu.props.showLabel, undefined);
   assert.deepEqual(Array.from(view.menu.props.items, item => item.label), ["Search this chat", "Download chat"]);
   view.item("Search this chat").onSelect();
   assert.equal(searched, 1);

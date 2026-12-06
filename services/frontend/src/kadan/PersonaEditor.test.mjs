@@ -48,6 +48,7 @@ async function openEditor(routes) {
     react,
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "./Markdown": { default: "Markdown" },
+    "lucide-react": { Pencil: "Pencil" },
     "./ProblemMessage": { default: "ProblemMessage" },
     "./problem": { retryable: (cause, retry) => ({ cause, retry }) },
     "./ui": { Notice: "Notice", Loading: "Loading", Button: "Button" },
@@ -90,6 +91,11 @@ async function openEditor(routes) {
     render, requests, elements, action,
     find: predicate => elements().find(predicate),
     button: label => elements().find(node => node.type === "Button" && [node.props.children].flat().includes(label)),
+    edit: async () => {
+      const button = elements().find(node => node.type === "Button" && [node.props.children].flat().some(child => child === "Edit" || child === "Write it yourself"));
+      button.props.onClick();
+      await render();
+    },
     textarea: () => elements().find(node => node.type === "textarea"),
   };
 }
@@ -97,7 +103,7 @@ async function openEditor(routes) {
 const persona = (version, markdown) => ({ id: "p1", title: "Mi", markdown, version });
 const versions = (...rows) => rows.map(([version, markdown]) => ({ version, created_at: "", snapshot: persona(version, markdown) }));
 
-test("shows Personality with its hint, a plain text box and Save, with no Write, Preview or counter", async () => {
+test("shows Personality as formatted text, and Edit opens a plain text box with Save", async () => {
   const view = await openEditor({
     "GET /kadan/mi/persona": [persona(2, "Calm and brief.")],
     "GET /tsuchi/mi/resources/p1/versions": [versions([2, "Calm and brief."])],
@@ -105,6 +111,9 @@ test("shows Personality with its hint, a plain text box and Save, with no Write,
   const label = view.find(node => node.props?.className === "persona-label");
   assert.equal(label.props.children[0], "Personality");
   assert.deepEqual(plain(label.props.children[1].props.children), ["How ", "Mi", " acts and talks."]);
+  assert.equal(view.textarea(), undefined);
+  assert.equal(view.find(node => node.type === "Markdown").props.children, "Calm and brief.");
+  await view.edit();
   assert.equal(view.textarea().props.value, "Calm and brief.");
   assert.equal(view.button("Save").props.disabled, true);
   assert.equal(view.elements().some(node => ["Write", "Preview"].some(word => [node.props?.children].flat().includes(word))), false);
@@ -117,6 +126,7 @@ test("saving sends the text with the loaded version and says Saved.", async () =
     "GET /tsuchi/mi/resources/p1/versions": [versions([2, "Calm."]), versions([3, "Warm."], [2, "Calm."])],
     "PUT /kadan/mi/persona": [persona(3, "Warm.")],
   });
+  await view.edit();
   view.textarea().props.onChange({ target: { value: "Warm." } });
   await view.render();
   assert.equal(view.button("Undo changes").type, "Button");
@@ -124,7 +134,9 @@ test("saving sends the text with the loaded version and says Saved.", async () =
   await view.render();
   assert.deepEqual(plain(view.requests.find(request => request.method === "PUT").body), { markdown: "Warm.", expected_version: 2 });
   assert.equal(view.find(node => node.type === "Notice").props.children, "Saved.");
-  assert.equal(view.textarea().props.value, "Warm.");
+  // Saving returns to the formatted personality.
+  assert.equal(view.textarea(), undefined);
+  assert.equal(view.find(node => node.type === "Markdown").props.children, "Warm.");
   assert.equal(view.button("Undo changes"), undefined);
 });
 
@@ -134,6 +146,7 @@ test("a save that loses to a change made elsewhere reloads quietly, keeps the dr
     "GET /tsuchi/mi/resources/p1/versions": [versions([1, "Original"]), versions([2, "b"], [1, "a"]), versions([3, "c"])],
     "PUT /kadan/mi/persona": [new Error("Version conflict"), persona(3, "My draft")],
   });
+  await view.edit();
   view.textarea().props.onChange({ target: { value: "My draft" } });
   await view.render();
   await view.button("Save").props.onClick();
@@ -162,5 +175,18 @@ test("earlier versions sit in a collapsed list and Restore brings one back", asy
   await view.render();
   assert.deepEqual(plain(view.requests.find(request => request.method === "POST").body), { expected_version: 3 });
   assert.equal(view.find(node => node.type === "Notice").props.children, "Restored version 2.");
-  assert.equal(view.textarea().props.value, "Before");
+  assert.equal(view.find(node => node.type === "Markdown" && node.props.children === "Before").type, "Markdown");
+});
+
+test("a personality the agent is still filling in shows a plain note instead of its instructions", async () => {
+  const template = "# Identity\n- **Name:** TODO (ask the user)\n\n# Onboarding (remove this section)\n- ask questions";
+  const view = await openEditor({
+    "GET /kadan/mi/persona": [persona(1, template)],
+    "GET /tsuchi/mi/resources/p1/versions": [versions([1, template])],
+  });
+  assert.equal(view.textarea(), undefined);
+  assert.equal(view.find(node => node.type === "Markdown"), undefined);
+  assert.ok(view.find(node => node.props?.className === "persona-settling"));
+  await view.edit();
+  assert.equal(view.textarea().props.value, template);
 });

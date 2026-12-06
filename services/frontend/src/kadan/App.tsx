@@ -5,6 +5,7 @@ import { agentPath, api, setAgentApiTarget } from "./api";
 import {
   getDesktopServerConfig,
   installDesktopUpdate,
+  getHostLogs,
   isDesktopApp,
   type DesktopLocalAgentStatus,
   type ServerUpdateStatus,
@@ -59,7 +60,7 @@ import ProfileDialog from "./ProfileDialog";
 import { AgentSettingsContext, type AgentSettings, type AgentSettingsView } from "./agentSettings";
 import ProblemMessage, { ProblemDetails } from "./ProblemMessage";
 import { Loading, Notice } from "./ui";
-import { describeProblem, hasProblem } from "./problem";
+import { describeProblem, hasProblem, helpTaskPrompt, setHelpHandler, type HelpRequest } from "./problem";
 import { useChatUnread, useDirectChats, useGroupChatSummary, useNavPreviews, useProfile } from "./community";
 import { saveProfile } from "./profile";
 import { useReloadOnReturn } from "./reloadOnReturn";
@@ -71,7 +72,11 @@ import {
 
 /** Animate a view change, letting the agent's pet glide between layouts. */
 function transition(update: () => void) {
-  if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches)
+  // Settings › Appearance › Reduce motion, or the computer's own setting.
+  const reduced =
+    document.documentElement?.dataset?.motion === "reduced" ||
+    matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!document.startViewTransition || reduced)
     return update();
   document.startViewTransition(() => flushSync(update));
 }
@@ -186,6 +191,8 @@ export default function App() {
     page.name === "chat",
   );
   const desktopMode = isDesktopApp();
+  // Help on any problem opens a new task with the problem quoted, ready for a working coding tool.
+  const [helpDraft, setHelpDraft] = useState<{ id: number; text: string } | null>(null);
   const visibleNetworkAgents: NetworkAgentPublic[] = (() => {
     if (!desktopMode || !localAgentEnabled || !serverConnection.machineId) {
       return networkAgents;
@@ -781,8 +788,28 @@ export default function App() {
   }
   function show(next: Page) {
     setMenu(false);
+    if (next.name !== "work-new") setHelpDraft(null);
     transition(() => setPage(next));
   }
+  useEffect(() => {
+    setHelpHandler((request: HelpRequest) => {
+      void (async () => {
+        let logs: string[] = [];
+        if (desktopMode) {
+          try {
+            logs = (await getHostLogs()).slice(-40).map((entry) => `[${entry.service}] ${entry.line}`);
+          } catch {
+            // The task still opens with the problem quoted; the agent can ask for the logs.
+          }
+        }
+        const text = helpTaskPrompt(request, logs);
+        setHelpDraft((previous) => ({ id: (previous?.id ?? 0) + 1, text }));
+        setMenu(false);
+        transition(() => setPage({ name: "work-new", mode: "work" }));
+      })();
+    });
+    return () => setHelpHandler(null);
+  }, [desktopMode]);
   function openSettings(section: SettingsSectionId, view?: AgentSettingsView) {
     setAgentSettingsView(view ?? null);
     show({ name: "settings", section, linked: true });
@@ -946,6 +973,8 @@ export default function App() {
             if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
               window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
             }
+            setHelpDraft(null);
+            setSidebarMode(initialMode === "routine" ? "routines" : "threads");
             show({ name: "work-new", mode: initialMode ?? "work" });
           }}
           onSettleWorkThread={(threadId) => {
@@ -1040,8 +1069,9 @@ export default function App() {
         )}
         {page.name === "work-thread" || (page.name === "work-new" && creationMode === "work") ? (
           <WorkThreadView
-            key={page.name === "work-thread" ? page.threadId : "work-new"}
+            key={page.name === "work-thread" ? page.threadId : `work-new:${helpDraft?.id ?? 0}`}
             threadId={page.name === "work-thread" ? page.threadId : null}
+            initialDraft={page.name === "work-new" ? helpDraft?.text : undefined}
             newThreadHeader={page.name === "work-new" ? creationModeToggle : undefined}
             serverConnectionState={serverConnection.state}
             agentName={agent?.name || key || readRememberedAgentName()}
@@ -1053,6 +1083,7 @@ export default function App() {
                 : undefined
             }
             onThreadCreated={(threadId) => {
+              setHelpDraft(null);
               window.history.replaceState(null, "", `#work/${threadId}`);
               show({ name: "work-thread", threadId });
             }}
@@ -1066,6 +1097,7 @@ export default function App() {
               if (window.location.hash.startsWith("#work/")) {
                 window.history.replaceState(null, "", window.location.pathname + window.location.search);
               }
+              setHelpDraft(null);
               show({ name: "work-new" });
             }}
             onChanged={() => void refreshWorkThreads()}
@@ -1074,6 +1106,7 @@ export default function App() {
               if (window.location.hash.startsWith("#work/")) {
                 window.history.replaceState(null, "", window.location.pathname + window.location.search);
               }
+              setHelpDraft(null);
               show({ name: "work-new" });
             }}
           />
@@ -1195,7 +1228,7 @@ export default function App() {
                 Connection settings
               </button>
             )}
-            {hasProblem(error) && <ProblemDetails detail={describeProblem(error).detail} />}
+            {hasProblem(error) && <ProblemDetails detail={describeProblem(error).detail} message={describeProblem(error).message} />}
           </div>
         ) : page.name === "direct" ? (
           <DirectChat
@@ -1262,6 +1295,7 @@ export default function App() {
             agentName={agent?.name || key}
             hostTimezone={routineHostTimezone}
             headerSlot={creationModeToggle}
+            firstRoutine={routinesLoaded && routines.length === 0}
             onCreated={(created) => {
               setSidebarMode("routines");
               void refreshRoutines(key);
@@ -1357,6 +1391,7 @@ export default function App() {
         agentKey={key}
         agentName={profile.display_name}
         title="Your pet"
+        forPerson
         selected={userPetJob}
         onSelect={selectUserPet}
         onRefreshSelection={reloadProfile}

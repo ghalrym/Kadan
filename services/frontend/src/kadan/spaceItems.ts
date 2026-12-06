@@ -166,9 +166,17 @@ export function itemDate(value: string, now = new Date()): string {
   });
 }
 
-/** Date and size, plus where the item lives when the list leaves its folder. */
+/** "Edited today, 3:41 PM", "Edited yesterday" or "Edited Mar 4". */
+export function editedLabel(value: string, now = new Date()): string {
+  const date = itemDate(value, now);
+  if (date === "Yesterday") return "Edited yesterday";
+  if (/\d:\d\d/.test(date)) return `Edited today, ${date}`;
+  return `Edited ${date}`;
+}
+
+/** When it was edited and its size, plus where the item lives when the list leaves its folder. */
 export function itemMeta(item: SpaceItem, now = new Date(), place?: string): string {
-  const parts = place ? [`In ${place}`, itemDate(item.updated_at, now)] : [itemDate(item.updated_at, now)];
+  const parts = place ? [`In ${place}`, editedLabel(item.updated_at, now)] : [editedLabel(item.updated_at, now)];
   if (item.size_bytes !== null && item.type !== "folder") parts.push(formatSize(item.size_bytes));
   return parts.join(" · ");
 }

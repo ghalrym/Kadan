@@ -5,7 +5,7 @@ import ConfirmDialog from "./ConfirmDialog";
 import PluginIcon from "./PluginIcon";
 import { isRetryable, retryable } from "./problem";
 import ProblemMessage from "./ProblemMessage";
-import { Button, EmptyState, Loading, Notice, StatusPill } from "./ui";
+import { Button, EmptyState, Loading, Notice, ScreenHeader, StatusPill } from "./ui";
 import type { SettingsSectionId } from "./settings/sections";
 import {
   builtinStatusLabel,
@@ -39,8 +39,8 @@ type Selection =
   | { name: "builtin"; slug: string }
   | { name: "setup"; preset: "t3_code" | "custom" };
 
-const T3_DESCRIPTION = "Give T3 Code tasks, follow their progress, and answer its questions in chat.";
-const CUSTOM_DESCRIPTION = "Connect any app that gives you a link.";
+const T3_DESCRIPTION = "Only if you use the T3 Code coding app: your agent can start work there, follow along, and answer its questions in chat.";
+const CUSTOM_DESCRIPTION = "Have an app that offers a connection link? Paste it here so your agent can use that app.";
 const LINK_PLACEHOLDER = "Paste the link the app gave you";
 const FALLBACK_BUILTIN_PLUGINS: BuiltinPlugin[] = [
   {
@@ -433,22 +433,28 @@ export default function Plugins({ agentName, onOpenSettings }: Props) {
     </>
   );
   const back = (
-    <button className="page-back" onClick={() => open({ name: "catalog" })}>
-      <ArrowLeft size={16} />
-      Back
-    </button>
+    <ScreenHeader
+      leading={
+        <button type="button" className="icon screen-back" aria-label="Back to plugins" title="Back to plugins"
+          onClick={() => open({ name: "catalog" })}>
+          <ArrowLeft size={18} aria-hidden="true" />
+        </button>
+      }
+    >
+      Plugins
+    </ScreenHeader>
   );
 
   if (selection.name === "setup") {
     const t3 = selection.preset === "t3_code";
     return (
       <section className="page plugins-page" aria-labelledby="plugin-title">
+        {back}
         <div className="page-inner narrow">
-          {back}
           <header className="plugin-hero">
-            <PluginIcon preset={selection.preset} name={t3 ? "T3 Code" : "Custom"} size={56} />
+            <PluginIcon preset={selection.preset} name={t3 ? "T3 Code" : ""} size={56} />
             <div>
-              <h1 id="plugin-title">{t3 ? "T3 Code" : "Custom plugin"}</h1>
+              <h2 id="plugin-title">{t3 ? "T3 Code" : "Custom plugin"}</h2>
               <p>{t3 ? T3_DESCRIPTION : CUSTOM_DESCRIPTION}</p>
             </div>
           </header>
@@ -508,8 +514,8 @@ export default function Plugins({ agentName, onOpenSettings }: Props) {
     if (!selectedBuiltin) {
       return (
         <section className="page plugins-page" aria-label="Plugin">
+          {back}
           <div className="page-inner narrow">
-            {back}
             {messages}
             {loading ? <Loading>Loading plugin…</Loading> : <EmptyState>This plugin is unavailable.</EmptyState>}
           </div>
@@ -519,12 +525,12 @@ export default function Plugins({ agentName, onOpenSettings }: Props) {
     const plugin = selectedBuiltin;
     return (
       <section className="page plugins-page" aria-labelledby="plugin-title">
+        {back}
         <div className="page-inner narrow">
-          {back}
           <header className="plugin-hero">
             <PluginIcon preset="builtin" slug={plugin.slug} name={plugin.name} size={56} />
             <div>
-              <h1 id="plugin-title">{plugin.name}</h1>
+              <h2 id="plugin-title">{plugin.name}</h2>
               <p>{plugin.description}</p>
               <StatusPill tone={builtinStatusTone(plugin)}>{builtinStatusLabel(plugin)}</StatusPill>
             </div>
@@ -593,8 +599,8 @@ export default function Plugins({ agentName, onOpenSettings }: Props) {
     if (!selected) {
       return (
         <section className="page plugins-page" aria-label="Plugin">
+          {back}
           <div className="page-inner narrow">
-            {back}
             {messages}
             {loading ? <Loading>Loading plugin…</Loading> : <EmptyState>This plugin was removed.</EmptyState>}
           </div>
@@ -611,12 +617,12 @@ export default function Plugins({ agentName, onOpenSettings }: Props) {
     const setPinned = (pinned: string[]) => void run(() => update(server, { pinned_tools: pinned }).then(() => undefined));
     return (
       <section className="page plugins-page" aria-labelledby="plugin-title">
+        {back}
         <div className="page-inner narrow">
-          {back}
           <header className="plugin-hero">
             <PluginIcon preset={server.preset} name={server.name} size={56} />
             <div>
-              <h1 id="plugin-title">{server.name}</h1>
+              <h2 id="plugin-title">{server.name}</h2>
               {t3 && <p>{T3_DESCRIPTION}</p>}
               <StatusPill tone={statusTone(server)}>{statusLabel(server)}</StatusPill>
             </div>
@@ -787,20 +793,21 @@ export default function Plugins({ agentName, onOpenSettings }: Props) {
   const installed = servers.filter((server) => matches(`${server.name} ${server.url}`));
   const allCatalog = [
     ...(!t3Server ? [{ preset: "t3_code" as const, name: "T3 Code", description: T3_DESCRIPTION }] : []),
-    { preset: "custom" as const, name: "Custom plugin", description: CUSTOM_DESCRIPTION },
+    { preset: "custom" as const, name: "Connect your own app", description: CUSTOM_DESCRIPTION },
   ];
   const catalogSize = allCatalog.length;
   const catalog = allCatalog.filter((entry) => matches(`${entry.name} ${entry.description}`));
   const hasInstalled = installed.length > 0 || installedBuiltins.length > 0;
-  const hasAvailable = availableBuiltins.length > 0 || catalog.length > 0;
+  // Coding apps such as T3 Code sit in their own group, so everyday plugins come first.
+  const codingCatalog = catalog.filter((entry) => entry.preset === "t3_code");
+  const everydayCatalog = catalog.filter((entry) => entry.preset !== "t3_code");
+  const hasAvailable = availableBuiltins.length > 0 || everydayCatalog.length > 0;
 
   return (
     <section className="page plugins-page" aria-labelledby="plugins-title">
+      <ScreenHeader id="plugins-title">Plugins</ScreenHeader>
       <div className="page-inner">
-        <header className="page-head stacked">
-          <h1 id="plugins-title">Plugins</h1>
-          <p>Turn on built-in capabilities or connect apps so {agentName} can use them in text chats.</p>
-        </header>
+        <p className="page-lead">Turn on built-in abilities or connect apps so {agentName} can use them in chats and routines.</p>
         {showSearch(servers.length + builtins.length + catalogSize, query) && (
           <label className="search-field plugin-search">
             <Search size={16} />
@@ -850,22 +857,48 @@ export default function Plugins({ agentName, onOpenSettings }: Props) {
                 <PluginIcon preset="builtin" slug={plugin.slug} name={plugin.name} />
                 <span className="plugin-card-text">
                   <strong>{plugin.name}</strong>
-                  <span>{plugin.model_requirement || plugin.description}</span>
+                  <span>{plugin.description}</span>
+                  {plugin.model_requirement && plugin.model_state !== "ready" && plugin.model_state !== "not_applicable" && (
+                    <small className="plugin-card-note">
+                      {plugin.model_state === "downloading" ? "Its AI model is downloading" : "Needs a download before first use"}
+                    </small>
+                  )}
                 </span>
-                <span className="plugin-add" aria-hidden="true"><Plus size={16} /></span>
+                <span className="plugin-add" aria-hidden="true">
+                  {plugin.model_requirement && plugin.model_state !== "ready" && plugin.model_state !== "not_applicable"
+                    ? "Download"
+                    : <><Plus size={14} />Add</>}
+                </span>
               </button>
             ))}
-            {catalog.map((entry) => (
+            {everydayCatalog.map((entry) => (
               <button key={entry.preset} className="plugin-card" onClick={() => open({ name: "setup", preset: entry.preset })}>
-                <PluginIcon preset={entry.preset} name={entry.name} />
+                <PluginIcon preset={entry.preset} name={entry.preset === "custom" ? "" : entry.name} />
                 <span className="plugin-card-text">
                   <strong>{entry.name}</strong>
                   <span>{entry.description}</span>
                 </span>
-                <span className="plugin-add" aria-hidden="true"><Plus size={16} /></span>
+                <span className="plugin-add" aria-hidden="true"><Plus size={14} />Add</span>
               </button>
             ))}
           </div>
+        )}
+        {codingCatalog.length > 0 && (
+          <>
+            <h2 className="page-section-title">For coding apps</h2>
+            <div className="plugin-grid">
+              {codingCatalog.map((entry) => (
+                <button key={entry.preset} className="plugin-card" onClick={() => open({ name: "setup", preset: entry.preset })}>
+                  <PluginIcon preset={entry.preset} name={entry.name} />
+                  <span className="plugin-card-text">
+                    <strong>{entry.name}</strong>
+                    <span>{entry.description}</span>
+                  </span>
+                  <span className="plugin-add" aria-hidden="true"><Plus size={14} />Add</span>
+                </button>
+              ))}
+            </div>
+          </>
         )}
       </div>
     </section>

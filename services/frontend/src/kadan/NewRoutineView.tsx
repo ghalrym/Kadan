@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { retryable } from "./problem";
+import { ScreenHeader } from "./ui";
 import RoutineForm, { type RoutineFormSubmitPayload } from "./RoutineForm";
 import { createRoutine, type RoutineView } from "./routines";
 
@@ -8,6 +9,8 @@ interface Props {
   agentName: string;
   hostTimezone?: string | null;
   headerSlot?: ReactNode;
+  /** True when the agent has no routines yet, so the screen says so above the form. */
+  firstRoutine?: boolean;
   onCreated: (routine: RoutineView) => void;
 }
 
@@ -16,6 +19,7 @@ export default function NewRoutineView({
   agentName,
   hostTimezone,
   headerSlot,
+  firstRoutine = false,
   onCreated,
 }: Props) {
   const [busy, setBusy] = useState(false);
@@ -40,11 +44,12 @@ export default function NewRoutineView({
   }
 
   return (
-    <div className="routine-view routine-new-view">
-      <div className="routine-new-stage">
-        {headerSlot}
-        <h1 className="work-new-title">What would you like done?</h1>
-        <p className="work-new-sub">{agentName} will do it on a schedule.</p>
+    <section className="page routine-new-page" aria-labelledby="routine-new-title">
+      <ScreenHeader id="routine-new-title" actions={headerSlot}>
+        {firstRoutine ? "Create your first routine" : "New routine"}
+      </ScreenHeader>
+      <div className="page-inner">
+        <p className="page-lead">Tell {agentName} what to do and when, and it will take care of it on schedule.</p>
         <div className="routine-new-card">
           <RoutineForm
             hostTimezone={hostTimezone}
@@ -55,6 +60,6 @@ export default function NewRoutineView({
           />
         </div>
       </div>
-    </div>
+    </section>
   );
 }

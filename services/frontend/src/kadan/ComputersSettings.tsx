@@ -60,11 +60,10 @@ export function RemoveFolderDialog({ project, onConfirm, onClose }: {
   );
 }
 
-/** Folders listed by name. Their locations show only when `showLocations` is on. */
-export function FolderList({ projects, busy, showLocations, onRemove }: {
+/** Folders listed by name, each with where it lives on its computer. */
+export function FolderList({ projects, busy, onRemove }: {
   projects: WorkProject[];
   busy: boolean;
-  showLocations: boolean;
   onRemove: (project: WorkProject) => void;
 }) {
   if (projects.length === 0) return <p className="field-hint">No folders yet</p>;
@@ -76,7 +75,7 @@ export function FolderList({ projects, busy, showLocations, onRemove }: {
             <Folder size={14} aria-hidden="true" />
             <div className="settings-project-text">
               <strong>{project.title}</strong>
-              {showLocations && <span className="field-hint">{project.root_path}</span>}
+              <code className="folder-path" title={project.root_path}>{project.root_path}</code>
             </div>
           </div>
           <button
@@ -87,7 +86,7 @@ export function FolderList({ projects, busy, showLocations, onRemove }: {
             disabled={busy}
             onClick={() => onRemove(project)}
           >
-            <Trash2 size={14} />
+            <X size={14} />
           </button>
         </li>
       ))}
@@ -299,7 +298,6 @@ export function ComputerCard({
         <FolderList
           projects={projects}
           busy={busy}
-          showLocations={expanded}
           onRemove={onRemoveFolder}
         />
         {machine.online && (
@@ -352,7 +350,6 @@ export default function ComputersSettings({
   const [confirmRemove, setConfirmRemove] = useState<WorkMachine | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState<WorkMachine | null>(null);
   const [confirmRemoveFolder, setConfirmRemoveFolder] = useState<WorkProject | null>(null);
-  const [showOtherLocations, setShowOtherLocations] = useState(false);
 
   const sortedMachines = useMemo(
     () =>
@@ -435,26 +432,10 @@ export default function ComputersSettings({
                   <strong>{noComputers ? "Folders" : "Other folders"}</strong>
                 </div>
               </div>
-              {otherProjects.length > 0 && (
-                <button
-                  type="button"
-                  className="computer-details-toggle"
-                  aria-expanded={showOtherLocations}
-                  onClick={() => setShowOtherLocations((value) => !value)}
-                >
-                  <span>{showOtherLocations ? "Hide locations" : "Show locations"}</span>
-                  <ChevronDown
-                    size={13}
-                    aria-hidden="true"
-                    className={showOtherLocations ? "is-open" : ""}
-                  />
-                </button>
-              )}
               <div className="computer-projects">
                 <FolderList
                   projects={otherProjects}
                   busy={busy}
-                  showLocations={showOtherLocations}
                   onRemove={setConfirmRemoveFolder}
                 />
                 {noComputers && (
