@@ -4,6 +4,7 @@ import {
   AlertCircle,
   CheckCircle2,
   ChevronDown,
+  Eye,
   HeartPulse,
   LayoutGrid,
   MoreHorizontal,
@@ -16,6 +17,7 @@ import {
   Settings,
   Users,
   X,
+  XCircle,
 } from "lucide-react";
 import type { AgentSettingsView } from "./agentSettings";
 import type { GroupChatSummary, NavPreviews } from "./community";
@@ -394,21 +396,37 @@ export default function Sidebar(props: Props) {
   const selectedRoutineId = page.name === "routine" ? page.routineId : null;
   const selectedRoutineRunId = page.name === "routine-run" ? page.runId : null;
 
-  /** A task's status as one small mark; its words are the tooltip and what screen readers say. */
+  /** A task's status as one crisp shape+color mark; its words are the tooltip and what screen readers say. */
   function renderStatus(thread: WorkThread) {
-    const mark = (tone: string, label: string, spinner = false) => (
+    const mark = (tone: string, label: string, glyph: React.ReactNode) => (
       <span className={`work-row-status ${tone}`} role="img" aria-label={label} title={label}>
-        {spinner ? <span className="work-step-spinner small" aria-hidden="true" /> : <span className="work-row-dot" aria-hidden="true" />}
+        {glyph}
       </span>
     );
-    if (pendingRequestsFor(thread).length > 0) return mark("is-warn", workStatusLabel("waiting"));
-    if (isThreadActive(thread.run_status)) return mark("is-active", workStatusLabel(thread.run_status), true);
+    if (pendingRequestsFor(thread).length > 0) {
+      return mark("is-warn", workStatusLabel("waiting"), <AlertCircle size={14} strokeWidth={2.1} aria-hidden="true" />);
+    }
+    if (isThreadActive(thread.run_status)) {
+      return mark("is-active", workStatusLabel(thread.run_status), <span className="work-step-spinner small" aria-hidden="true" />);
+    }
     if (thread.bucket === "snoozed") {
       return <span className="work-row-status">{backInLabel(snoozeRemaining(thread.snoozed_until))}</span>;
     }
-    if (thread.run_status === "failed") return mark("is-error", workStatusLabel("failed"));
+    if (thread.run_status === "failed") {
+      return mark("is-error", workStatusLabel("failed"), <XCircle size={14} strokeWidth={2.1} aria-hidden="true" />);
+    }
     const review = thread.run_status === "idle" || thread.run_status === "completed";
-    return mark(review ? "is-review" : "", workStatusLabel(thread.run_status));
+    if (review) {
+      const done = thread.bucket === "settled";
+      return mark(
+        "is-review",
+        workStatusLabel(thread.run_status),
+        done
+          ? <CheckCircle2 size={14} strokeWidth={2.1} aria-hidden="true" />
+          : <Eye size={14} strokeWidth={2.1} aria-hidden="true" />,
+      );
+    }
+    return mark("", workStatusLabel(thread.run_status), <span className="work-row-dot" aria-hidden="true" />);
   }
 
   function renderThreadRow(thread: WorkThread) {

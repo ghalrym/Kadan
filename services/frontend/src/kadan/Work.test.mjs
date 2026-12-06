@@ -172,6 +172,10 @@ test("WorkThreadView renders streamed activity, inline approval card, and active
   const collapsedTurn = elements(turns[0].type({ ...turns[0].props, showSteps: false }));
   const collapsed = collapsedTurn.find(n => n.type === "details" && n.props.className.includes("work-progress"));
   assert.equal(collapsed.props.open, undefined);
+  // Completed turns auto-collapse their steps even when showSteps is enabled, keeping the final summary leading.
+  const finishedTurn = elements(turns[0].type({ ...turns[0].props, status: "completed", showSteps: true }));
+  const finishedProgress = finishedTurn.find(n => n.type === "details" && n.props.className.includes("work-progress"));
+  assert.equal(finishedProgress.props.open, undefined);
   const steps = turnNodes.filter(n => typeof n.type === "function" && n.type.name === "StepRow");
   assert.deepEqual(plain(steps.map(n => n.props.step.kind)), ["message", "files"]);
   const fileStep = elements(steps[1].type(steps[1].props));
