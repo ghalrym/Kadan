@@ -21,6 +21,7 @@ WORK_TABLES = {
         id TEXT PRIMARY KEY,
         machine_id TEXT NOT NULL REFERENCES work_machines(id) ON DELETE CASCADE,
         project_id TEXT NOT NULL REFERENCES work_projects(id),
+        parent_thread_id TEXT,
         client_request_id TEXT UNIQUE,
         bucket TEXT NOT NULL,
         run_status TEXT NOT NULL,
@@ -45,6 +46,7 @@ WORK_INDEXES = (
     "work_threads_snooze ON work_threads(bucket, snoozed_until)",
     "work_threads_project ON work_threads(project_id, updated_at)",
     "work_threads_machine ON work_threads(machine_id)",
+    "work_threads_parent ON work_threads(parent_thread_id, updated_at)",
     "work_runs_thread ON work_runs(thread_id, ordinal)",
     "work_runs_status ON work_runs(status, updated_at)",
     "work_runs_machine ON work_runs(machine_id, status)",
@@ -170,6 +172,17 @@ def upgrade_work_storage(db: sqlite3.Connection) -> None:
             params,
         )
         rebuilt = True
+    thread_columns = {
+        row[1]: row for row in db.execute("PRAGMA table_info(work_threads)")
+    }
+    if thread_columns and "parent_thread_id" not in thread_columns:
+        db.execute("ALTER TABLE work_threads ADD COLUMN parent_thread_id TEXT")
+        db.execute(
+            """UPDATE work_threads
+            SET parent_thread_id = json_extract(data, '$.parent_thread_id')
+            WHERE parent_thread_id IS NULL
+              AND json_extract(data, '$.parent_thread_id') IS NOT NULL"""
+        )
     for index in WORK_INDEXES:
         db.execute(f"CREATE INDEX IF NOT EXISTS {index}")
 

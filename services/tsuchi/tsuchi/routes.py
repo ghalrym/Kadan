@@ -1379,6 +1379,8 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         bucket: WorkBucket | None = None,
         project_id: UUID | None = None,
         machine_id: UUID | None = None,
+        parent_thread_id: UUID | None = None,
+        include_subagents: bool = False,
         q: str = "",
         limit: Annotated[int, Query(ge=1, le=500)] = 200,
     ):
@@ -1386,6 +1388,8 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
             bucket=bucket,
             project_id=project_id,
             machine_id=machine_id,
+            parent_thread_id=parent_thread_id,
+            include_subagents=include_subagents,
             query=q,
             limit=limit,
         )

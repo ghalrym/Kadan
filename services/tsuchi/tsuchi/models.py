@@ -1449,6 +1449,10 @@ class WorkThreadInput(Model):
     origin_conversation_id: UUID | None = None
     origin_run_id: UUID | None = None
     origin_participant_id: UUID | None = None
+    parent_thread_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    subagent_role: str | None = Field(default=None, max_length=64)
+    subagent_depth: int = Field(default=0, ge=0, le=32)
     harness_session_id: str | None = Field(default=None, max_length=512)
     pending_requests: list[WorkPendingRequest] = Field(
         default_factory=list, max_length=100
@@ -1541,6 +1545,12 @@ class WorkThread(Model):
     origin_conversation_id: UUID | None = None
     origin_run_id: UUID | None = None
     origin_participant_id: UUID | None = None
+    parent_thread_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    subagent_role: str | None = None
+    subagent_depth: int = Field(default=0, ge=0, le=32)
+    subagent_count: int = Field(default=0, ge=0)
+    active_subagent_count: int = Field(default=0, ge=0)
     harness_session_id: str | None = None
     pending_requests: list[WorkPendingRequest] = Field(default_factory=list)
     error: str | None = None
@@ -1665,11 +1675,15 @@ class WorkSettings(Model):
     """Persisted defaults for native Work coding assistants."""
 
     default_permission_mode: WorkPermissionMode = "full_auto"
+    max_subagent_depth: int = Field(default=2, ge=1, le=10)
+    prefer_kadan_subagents: bool = False
     updated_at: datetime | None = None
 
 
 class WorkSettingsUpdate(Model):
-    default_permission_mode: WorkPermissionMode
+    default_permission_mode: WorkPermissionMode | None = None
+    max_subagent_depth: int | None = Field(default=None, ge=1, le=10)
+    prefer_kadan_subagents: bool | None = None
 
 
 class WorkSyncProjectInput(Model):
@@ -1710,6 +1724,10 @@ class WorkSyncThreadInput(Model):
     origin_conversation_id: UUID | None = None
     origin_run_id: UUID | None = None
     origin_participant_id: UUID | None = None
+    parent_thread_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    subagent_role: str | None = Field(default=None, max_length=64)
+    subagent_depth: int = Field(default=0, ge=0, le=32)
     harness_session_id: str | None = Field(default=None, max_length=512)
     pending_requests: list[WorkPendingRequest] = Field(
         default_factory=list, max_length=100
