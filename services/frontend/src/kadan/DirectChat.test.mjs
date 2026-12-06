@@ -171,7 +171,7 @@ test("DirectChat renders lookout pet, Kadan message bubbles, timestamp breaks, r
   const text = textOf(tree);
 
   assert.ok(all.some((node) => node.props?.className?.includes("lookout working")));
-  assert.ok(all.some((node) => node.type === "Pet" && node.props?.size === 96 && node.props?.look === false));
+  assert.ok(all.some((node) => node.type === "Pet" && node.props?.size === 36 && node.props?.look === false));
   assert.ok(all.some((node) => node.props?.className === "time-break"));
 
   const articles = all.filter((node) => node.type === "article");

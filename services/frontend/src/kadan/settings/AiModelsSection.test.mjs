@@ -70,7 +70,7 @@ function section(modelsState, serverConnection = { state: "connected", mode: nul
     "../../server/abilities": abilities,
     "../../server/api": { formatBytes: (bytes) => `${bytes} B` },
     "../../server/useModels": { useModels: () => modelsState },
-    "../ProblemMessage": { default: "ProblemMessage" },
+    "../ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "../NetworkAgentSwitcher": { default: "NetworkAgentSwitcher" },
     "../networkAgents": {
       listNetworkAgents: async () => [],
@@ -187,7 +187,9 @@ test("Qwen 4 35B controls use plain language, map all 6 variants, hide Inkling-o
   const fullText = text(view);
 
   // Plain-language Qwen 4 name & shared download note, with zero technical jargon.
-  assert.match(fullText, /Qwen 4 35B \(Standard, Higher accuracy memory\)/);
+  // The plain model name sits on the size line for pointing at, not in the row text.
+  const sizeLines = view.filter((node) => node.props?.className === "models-name").map((node) => node.props.title);
+  assert.ok(sizeLines.some((title) => /Qwen 4 35B \(Standard, Higher accuracy memory\)/.test(title ?? "")));
   assert.match(fullText, /4800000000 B to download \(shared files reused\)/);
   for (const jargon of ["UD-IQ2_S", "UD-Q4_K_XL", "UD-Q8_K_XL", "IQ4_NL", "Q8_0", "GGUF", "Engram", "Docker"]) {
     assert.equal(fullText.includes(jargon), false, `Visible text must not include ${jargon}`);

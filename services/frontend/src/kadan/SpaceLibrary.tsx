@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Files,
   ChevronDown,
   ChevronRight,
   Download,
@@ -30,7 +31,6 @@ import {
   itemMeta,
   itemPlace,
   moveTargets,
-  recentItems,
   spaceEmptyText,
   spaceHeading,
   subtreeOf,
@@ -40,10 +40,11 @@ import {
   type SpaceSection,
 } from "./spaceItems";
 import SpaceItemView from "./SpaceItemView";
+import Dialog from "./Dialog";
 import { ItemIcon, contentUrl } from "./SpaceIcon";
 import { isRetryable, retryable } from "./problem";
 import ProblemMessage from "./ProblemMessage";
-import { Button, Choice, EmptyState, Loading, Notice } from "./ui";
+import { Button, Choice, EmptyState, Loading, Notice, ScreenHeader } from "./ui";
 import type { SpaceItem } from "./types";
 
 interface Props {
@@ -84,11 +85,9 @@ function NameDialog({ title, initial, onSave, onClose }: {
   onSave: (name: string) => Promise<void>;
   onClose: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>("");
-  useEffect(() => { dialog.current?.showModal(); }, []);
   async function save(event?: React.FormEvent) {
     event?.preventDefault();
     if (!name.trim() || busy) return;
@@ -103,10 +102,8 @@ function NameDialog({ title, initial, onSave, onClose }: {
     }
   }
   return (
-    <dialog ref={dialog} className="confirm-dialog" aria-labelledby="name-dialog-title"
-      onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}>
+    <Dialog title={title} onClose={onClose} busy={busy}>
       <form onSubmit={save}>
-        <h2 id="name-dialog-title">{title}</h2>
         <label>
           Name
           <input autoFocus required maxLength={500} value={name} disabled={busy}
@@ -119,7 +116,7 @@ function NameDialog({ title, initial, onSave, onClose }: {
           <Button variant="primary" type="submit" busy={busy} disabled={!name.trim()}>Save</Button>
         </div>
       </form>
-    </dialog>
+    </Dialog>
   );
 }
 
@@ -453,29 +450,52 @@ export default function SpaceLibrary({ agentKey, openId }: Props) {
   }
 
   return (
-    <section className="space-library" aria-label="Space">
+    <section className="space-library" aria-labelledby="space-title">
+      <ScreenHeader
+        id="space-title"
+        actions={openItem ? undefined : (
+          <>
+            <label className="search-field space-search">
+              <Search size={16} />
+              <span className="sr-only">Search Space</span>
+              <input type="search" placeholder="Search" value={query} onChange={(event) => setQuery(event.target.value)} />
+            </label>
+            {!inTrash && (
+              <div className="space-new" ref={newBox}>
+                <button className="primary" aria-haspopup="menu" aria-expanded={newOpen}
+                  onClick={() => setNewOpen(!newOpen)}>
+                  <Plus size={15} />New
+                </button>
+                {newOpen && (
+                  <div className="menu" role="menu">
+                    <button role="menuitem" onClick={() => void newPage()}><FileText size={14} />New page</button>
+                    <button role="menuitem" onClick={() => { setNewOpen(false); setNaming({ kind: "folder" }); }}>
+                      <FolderPlus size={14} />New folder
+                    </button>
+                    <hr />
+                    <button role="menuitem" onClick={() => { setNewOpen(false); fileInput.current?.click(); }}>
+                      <Upload size={14} />Upload files
+                    </button>
+                  </div>
+                )}
+                <input ref={fileInput} type="file" multiple hidden
+                  onChange={(event) => { void upload(event.target.files); event.target.value = ""; }} />
+              </div>
+            )}
+          </>
+        )}
+      >
+        Space
+      </ScreenHeader>
       <aside className="space-panel" aria-label="Space sections">
-        <header className="space-panel-head">
-          <h1>Space</h1>
-        </header>
         <nav className="space-panel-nav">
-          <button className={section === "items" && !folderId ? "selected" : ""} onClick={() => showSection("items")}>
-            <User size={16} />Your items
+          <button className={section === "items" && !folderId && !openItem ? "selected" : ""} onClick={() => showSection("items")}>
+            <Files size={16} />Your items
           </button>
-          <button className={section === "pinned" ? "selected" : ""} onClick={() => showSection("pinned")}>
+          <button className={section === "pinned" && !openItem ? "selected" : ""} onClick={() => showSection("pinned")}>
             <Pin size={16} />Pinned{pinnedCount > 0 && <span className="count">{pinnedCount}</span>}
           </button>
         </nav>
-        <div className="space-recents">
-          <h2 className="panel-label">Recently updated</h2>
-          {recentItems(items).map((item) => (
-            <button key={item.id} onClick={() => open(item)} title={item.title}>
-              <span className={`item-icon small is-${item.type}`}><ItemIcon agentKey={agentKey} item={item} size={15} /></span>
-              <span className="menu-text">{item.title}</span>
-            </button>
-          ))}
-          {loaded && !loading && items.length === 0 && <p className="panel-hint">Nothing here yet.</p>}
-        </div>
         <nav className="space-panel-nav space-panel-foot">
           <button className={inTrash ? "selected" : ""} onClick={() => showSection("trash")}>
             <Trash2 size={16} />Trash{trashed.length > 0 && <span className="count">{trashed.length}</span>}
@@ -507,35 +527,8 @@ export default function SpaceLibrary({ agentKey, openId }: Props) {
                     ))}
                   </nav>
                 )}
-                <h2>{heading}</h2>
+                <h2 className={trail.length > 0 && !flat ? undefined : "sr-only"}>{heading}</h2>
               </div>
-              <label className="search-field space-search">
-                <Search size={16} />
-                <span className="sr-only">Search Space</span>
-                <input type="search" placeholder="Search" value={query} onChange={(event) => setQuery(event.target.value)} />
-              </label>
-              {!inTrash && (
-                <div className="space-new" ref={newBox}>
-                  <button className="primary" aria-haspopup="menu" aria-expanded={newOpen}
-                    onClick={() => setNewOpen(!newOpen)}>
-                    <Plus size={15} />New
-                  </button>
-                  {newOpen && (
-                    <div className="menu" role="menu">
-                      <button role="menuitem" onClick={() => void newPage()}><FileText size={14} />New page</button>
-                      <button role="menuitem" onClick={() => { setNewOpen(false); setNaming({ kind: "folder" }); }}>
-                        <FolderPlus size={14} />New folder
-                      </button>
-                      <hr />
-                      <button role="menuitem" onClick={() => { setNewOpen(false); fileInput.current?.click(); }}>
-                        <Upload size={14} />Upload files
-                      </button>
-                    </div>
-                  )}
-                  <input ref={fileInput} type="file" multiple hidden
-                    onChange={(event) => { void upload(event.target.files); event.target.value = ""; }} />
-                </div>
-              )}
             </header>
             {!inTrash && (
               <div className="space-toolbar">

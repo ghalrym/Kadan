@@ -24,7 +24,13 @@ While your agent is getting ready, replying, or blocked on a setup issue, one st
 
 - **"{name} is getting ready…"** while the AI model downloads or loads, or while the reply waits to start.
 - **"{name} is replying…"** while the reply is actively running.
-- **"{name} needs your help to reply."** when something needs fixing first (with the underlying service message under **Details**), paired with one button to open the right Settings section: **Set up chat** (AI model not downloaded yet), **Finish setup** (download stopped or failed), **Open AI models** (any other AI model problem), or **Open Advanced** (storage unreachable).
+- When something needs fixing first, one plain sentence says what is missing, paired with one button to open the right Settings section:
+  - **"{name} needs its chat AI model before it can reply."** with **Set up chat** (AI model not downloaded yet).
+  - **"The chat AI model didn't finish downloading, so {name} can't reply yet."** with **Finish setup** (download stopped or failed).
+  - **"{name} can't reply because its AI models aren't running."** with **Open AI models** (any other AI model problem).
+  - **"{name} can't reach its memories and chats right now."** with **Open Advanced** (storage unreachable).
+
+  While the chat model downloads, the notice above the message box shows a progress bar with how far it has got (such as "42% · 4.2 GB of 10 GB"). The chat does not show the service's own technical message; it stays available under **Settings › Advanced › Troubleshooting**. While the chat shows one of these, the sidebar's **Settings** line stays quiet so there is only one button to press.
 
 As your agent writes a direct reply, Kadan may stream a live preview before the final message saves; this temporary preview clears if the agent takes another action instead of replying, or is replaced by the saved message once delivered. Status indicators refresh periodically and can take a few seconds to update. Downloads always start explicitly in Settings › AI models—a status line never starts or retries work on its own.
 

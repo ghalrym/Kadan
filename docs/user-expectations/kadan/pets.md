@@ -31,7 +31,7 @@ Under **New pet**, describe the pet you want and choose **Draw pet**:
 
 ## Importing a pet file
 
-Under **Have a pet file?**, import a pet made for ChatGPT or Codex: a supported spritesheet, a folder containing its pet description and sheet, or a ZIP of that folder (using **Choose file**, **Choose folder**, or drag-and-drop).
+Under **Use a pet you saved**, import a pet made for ChatGPT or Codex: a supported spritesheet, a folder containing its pet description and sheet, or a ZIP of that folder (using **Choose file**, **Choose folder**, or drag-and-drop).
 
 - Imports require no inference and appear as candidates for explicit selection.
 - Older sheets fall back to their existing animations when newer reactions are missing. A small **Zzz** appears while sleeping or dreaming, and cursor following requires look directions on the sheet.

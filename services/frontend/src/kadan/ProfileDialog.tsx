@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { Palette } from "lucide-react";
-import PetAvatar from "./PetAvatar";
+import { PawPrint } from "lucide-react";
+import { UserAvatar } from "./PetAvatar";
 import { saveProfileRetrying } from "./agentSettings";
 import { busyLabel } from "./confirmLabels";
+import Dialog from "./Dialog";
 import ProblemMessage from "./ProblemMessage";
-import { usePetRefSheet } from "./PetContext";
 import { retryable } from "./problem";
-import { USER_SEED, type UserProfile } from "./profile";
+import type { UserProfile } from "./profile";
 
 interface Props {
   profile: UserProfile;
@@ -18,16 +18,13 @@ interface Props {
 
 /** The person's own name and pet, shown on their Group Chat messages. */
 export default function ProfileDialog({ profile, onSaved, onEditPet, onClose }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const active = useRef(true);
-  const sheet = usePetRefSheet(profile.pet);
   const [name, setName] = useState(profile.display_name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>("");
 
   useEffect(() => {
     active.current = true;
-    dialog.current?.showModal();
     return () => { active.current = false; };
   }, []);
 
@@ -61,15 +58,13 @@ export default function ProfileDialog({ profile, onSaved, onEditPet, onClose }: 
   }
 
   return (
-    <dialog ref={dialog} className="profile-dialog" aria-labelledby="profile-title"
-      onCancel={(event) => { event.preventDefault(); close(); }}>
+    <Dialog title="Your profile" onClose={close} busy={busy} className="profile-dialog">
       <form onSubmit={save}>
-        <h2 id="profile-title">Your profile</h2>
         <div className="profile-pet">
-          <PetAvatar sheet={sheet} seed={USER_SEED} size={88} state="waving" />
-          <button type="button" disabled={busy} onClick={onEditPet}>
-            <Palette size={15} />
-            Change pet
+          <UserAvatar profile={profile} size={88} state="waving" />
+          <button type="button" className="button" disabled={busy} onClick={onEditPet}>
+            <PawPrint size={15} />
+            {profile.pet ? "Change pet" : "Choose a pet"}
           </button>
         </div>
         <label>
@@ -86,6 +81,6 @@ export default function ProfileDialog({ profile, onSaved, onEditPet, onClose }: 
           </button>
         </div>
       </form>
-    </dialog>
+    </Dialog>
   );
 }

@@ -3,11 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <title>Kadan</title>
     <script>
       // Match the section stylesheet before the app loads to avoid an unstyled flash.
       document.documentElement.dataset.app = /^\/(tsuchi|hikari)(\/|$)/.exec(location.pathname)?.[1] ?? 'kadan'
+      // Apply Settings › Appearance before the first paint (appearance.ts keeps it current).
+      try {
+        var look = JSON.parse(localStorage.getItem('kadan:appearance') || '{}') || {}
+        var light = look.theme === 'light' || (look.theme !== 'dark' && matchMedia('(prefers-color-scheme: light)').matches)
+        var root = document.documentElement
+        root.dataset.theme = light ? 'light' : 'dark'
+        if (['small', 'large', 'larger'].indexOf(look.textSize) >= 0) root.dataset.textSize = look.textSize
+        if (look.reduceMotion === true) root.dataset.motion = 'reduced'
+      } catch (e) {}
     </script>
   </head>
   <body>

@@ -600,34 +600,37 @@ export default function DirectChat({
       className={`chat ${find.open ? "finding" : ""}`}
       aria-label={`Chat with ${displayName}`}
     >
-      {!empty && !loading && !find.open && (
+      <header className="screen-head chat-head">
         <div className={`lookout ${working ? "working" : ""}`}>
-          <button
-            type="button"
-            className="lookout-pet"
-            aria-label={`Open ${displayName}’s card`}
-            title={displayName}
-            aria-expanded={card}
-            aria-haspopup="dialog"
-            onClick={toggleCard}
-          >
-            <Pet sheet={agentSheet} state={mood} size={96} look={mood === "idle"} className="hero-pet" />
-          </button>
-          <span className="lookout-ledge">
+          {!empty && !loading && (
+            <button
+              type="button"
+              className="lookout-pet"
+              aria-label={`Open ${displayName}’s card`}
+              title={displayName}
+              aria-expanded={card}
+              aria-haspopup="dialog"
+              onClick={toggleCard}
+            >
+              <Pet sheet={agentSheet} state={mood} size={36} look={mood === "idle"} className="hero-pet" />
+            </button>
+          )}
+          <span className="lookout-ledge screen-title">
             {working && <i aria-hidden="true" />}
             {displayName}
           </span>
-          {agentCard}
+          {!empty && !loading && agentCard}
         </div>
-      )}
-
-      <ChatMenu
-        chain={exportResource}
-        agentName={displayName}
-        buttonRef={findButton}
-        searchDisabled={!messages.length && !find.open}
-        onSearch={() => setFind((current) => current.open ? current : { open: true, query: "", messageId: "" })}
-      />
+        <div className="screen-actions">
+          <ChatMenu
+            chain={exportResource}
+            agentName={displayName}
+            buttonRef={findButton}
+            searchDisabled={!messages.length && !find.open}
+            onSearch={() => setFind((current) => current.open ? current : { open: true, query: "", messageId: "" })}
+          />
+        </div>
+      </header>
 
       {find.open && (
         <div

@@ -3,6 +3,7 @@ import { Trash2 } from "lucide-react";
 import { deleteConfirmed } from "./agentSettings";
 import { agentPath, api } from "./api";
 import { busyLabel } from "./confirmLabels";
+import Dialog from "./Dialog";
 import ProblemMessage from "./ProblemMessage";
 import type { Agent } from "./types";
 
@@ -30,7 +31,6 @@ export function clearAgentStorage(agentKey: string) {
 
 /** Asks for the agent's name, in any letter case, before permanently deleting the agent and all its data. */
 export default function DeleteAgent({ agent, onDeleted, onClose }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const active = useRef(true);
   const pending = useRef(false);
   const [confirmation, setConfirmation] = useState("");
@@ -40,7 +40,6 @@ export default function DeleteAgent({ agent, onDeleted, onClose }: Props) {
 
   useEffect(() => {
     active.current = true;
-    dialog.current?.showModal();
     return () => { active.current = false; };
   }, []);
 
@@ -71,20 +70,14 @@ export default function DeleteAgent({ agent, onDeleted, onClose }: Props) {
   }
 
   return (
-    <dialog
-      ref={dialog}
-      className="delete-agent"
-      aria-labelledby="delete-agent-title"
-      onCancel={(event) => { event.preventDefault(); close(); }}
-    >
+    <Dialog title={`Delete “${agent.name}”?`} onClose={close} busy={busy} className="delete-agent">
       <form onSubmit={submit}>
-        <h2 id="delete-agent-title">Delete "{agent.name}"?</h2>
         <p className="field-hint">
-          This deletes {agent.name}, along with their memories, chat history, personality, Space
+          This deletes {agent.name}, along with its memories, chat history, personality, Space
           items and pets. This can't be undone.
         </p>
         <label>
-          Type {agent.name} to confirm
+          Type “{agent.name}” to confirm
           <input
             autoFocus
             required
@@ -104,6 +97,6 @@ export default function DeleteAgent({ agent, onDeleted, onClose }: Props) {
           </button>
         </div>
       </form>
-    </dialog>
+    </Dialog>
   );
 }

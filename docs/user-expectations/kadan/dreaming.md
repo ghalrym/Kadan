@@ -13,7 +13,7 @@ Sleep & Dreaming is **off by default**. To turn it on:
 3. Pick a **Bedtime** and **Wake time** in your computer's local time. Bedtime and wake time must be different.
 4. Optionally switch **Overnight web reading** on or off.
 5. Optionally switch on **Deep Dreaming — adapt overnight to how you chat and work** (and, if desired, **Only run while computer is idle and plugged in**).
-6. Select **Save schedule**.
+6. Select **Save schedule** (it appears once sleep is turned on or you have changes to save).
 
 If you edit the schedule from two windows at once, Kadan prevents silent overwrites and asks you to reload before saving again.
 

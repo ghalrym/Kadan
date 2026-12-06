@@ -54,9 +54,12 @@ export interface ChatStatus {
   detail?: string;
   /** The way forward, opened in Settings. */
   fix?: ChatFix;
+  /** Real download progress, when the chat model is downloading. */
+  progress?: { done: number; total: number };
 }
-export type ChatFix = "set-up" | "finish-setup" | "ai-models" | "advanced";
+export type ChatFix = "set-up" | "finish-setup" | "ai-models" | "advanced" | "progress";
 export const CHAT_FIX_LABEL: Record<ChatFix, string> = {
+  progress: "See progress",
   "set-up": "Set up chat",
   "finish-setup": "Finish setup",
   "ai-models": "Open AI models",
@@ -64,6 +67,7 @@ export const CHAT_FIX_LABEL: Record<ChatFix, string> = {
 };
 /** The Settings section each fix opens. */
 export const CHAT_FIX_SECTION: Record<ChatFix, SettingsSectionId> = {
+  progress: "ai-models",
   "set-up": "ai-models",
   "finish-setup": "ai-models",
   "ai-models": "ai-models",
@@ -73,21 +77,37 @@ export const CHAT_FIX_SECTION: Record<ChatFix, SettingsSectionId> = {
 export const gettingReady = (name: string) => `${name} is getting ready…`;
 export const needsHelp = (name: string) => `${name} needs your help to reply.`;
 export const replying = (name: string) => `${name} is replying…`;
+export const cantReachStorage = (name: string) => `${name} can't reach its memories and chats right now.`;
+export const needsChatModel = (name: string) => `${name} needs its chat AI model before it can reply.`;
+export const chatModelStopped = (name: string) => `The chat AI model didn't finish downloading, so ${name} can't reply yet.`;
+export const modelsNotRunning = (name: string) => `${name} can't reply because its AI models aren't running.`;
+export const chatModelDownloading = (name: string) => `${name} can chat as soon as its download finishes. Notes you leave now are kept.`;
 
-/** Whether the agent can reply at all; null once it can, or before status has loaded. */
+/**
+ * Whether the agent can reply at all; null once it can, or before status has loaded. The agent
+ * chat is for people without a technical background, so each status says what is missing in
+ * plain words and leaves the service's own text to Settings › Advanced › Troubleshooting.
+ */
 export function readinessStatus(name: string, status: Status | null): ChatStatus | null {
   if (!status) return null;
   if (status.tsuchi.state !== "ready")
-    return { text: needsHelp(name), tone: "warn", detail: status.tsuchi.message, fix: "advanced" };
+    return { text: cantReachStorage(name), tone: "warn", fix: "advanced" };
   const hikari = status.hikari;
   if (hikari.state === "ready") return null;
   if (hikari.state === "model_required") {
-    if (hikari.download_state === "downloading") return { text: gettingReady(name), tone: "busy" };
+    if (hikari.download_state === "downloading") {
+      const progress = hikari.downloaded_bytes != null && hikari.total_bytes
+        ? { done: hikari.downloaded_bytes, total: hikari.total_bytes }
+        : undefined;
+      return { text: chatModelDownloading(name), tone: "busy", fix: "progress", ...(progress ? { progress } : {}) };
+    }
     const underway = hikari.download_state === "failed" || hikari.download_state === "cancelled"
       || hikari.download_state === "cancelling";
-    return { text: needsHelp(name), tone: "warn", detail: hikari.message, fix: underway ? "finish-setup" : "set-up" };
+    return underway
+      ? { text: chatModelStopped(name), tone: "warn", fix: "finish-setup" }
+      : { text: needsChatModel(name), tone: "warn", fix: "set-up" };
   }
-  return { text: needsHelp(name), tone: "warn", detail: hikari.message, fix: "ai-models" };
+  return { text: modelsNotRunning(name), tone: "warn", fix: "ai-models" };
 }
 
 /** Warm banner while the agent is sleeping and holding chat messages until wake-up. */

@@ -5,16 +5,17 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { ApiError } from "./api.ts";
 import {
-  describeProblem, hasProblem, PlainError, plainServiceText, retryable, isRetryable,
+  describeProblem, hasProblem, helpAvailable, helpTaskPrompt, PlainError, plainServiceText, requestHelp, retryable,
+  isRetryable, setHelpHandler,
 } from "./problem.ts";
 
 test("service failures become the shared plain sentences with the original text under Details", () => {
   assert.deepEqual(describeProblem(new ApiError("Failed to fetch", 0, "network")),
     { message: "Can't connect to Kadan.", detail: "Failed to fetch" });
   assert.deepEqual(describeProblem(new ApiError("bad gateway", 502), { destination: "the other computer" }),
-    { message: "Can't connect to the other computer.", detail: "bad gateway (error 502)" });
+    { message: "Can't connect to the other computer.", detail: "bad gateway" });
   assert.deepEqual(describeProblem(new ApiError("Authentication required", 401, "auth_required")),
-    { message: "Sign in again.", detail: "Authentication required (error 401)" });
+    { message: "Sign in again.", detail: "Authentication required" });
   assert.equal(describeProblem(new ApiError("Routine not found", 404), { item: "routine" }).message, "Can't find this routine.");
   assert.equal(describeProblem(new ApiError("missing", 404)).message, "Can't find this item.");
   assert.equal(describeProblem(new ApiError("Agent assignment changed", 409)).message,
@@ -23,7 +24,7 @@ test("service failures become the shared plain sentences with the original text 
     assert.equal(describeProblem(new ApiError("queue full", status)).message, "Kadan is busy. Try again in a moment.");
   }
   assert.deepEqual(describeProblem(new ApiError("Traceback: KeyError 'x'", 500)),
-    { message: "Something went wrong.", detail: "Traceback: KeyError 'x' (error 500)" });
+    { message: "Something went wrong.", detail: "Traceback: KeyError 'x'" });
   assert.equal(describeProblem(new ApiError("bad field", 422)).message, "Something went wrong.");
 });
 
@@ -79,7 +80,7 @@ function renderProblem(props) {
   const source = ts.transpileModule(readFileSync(new URL("./ProblemMessage.tsx", import.meta.url), "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  const problemModule = { describeProblem, hasProblem, isRetryable, plainServiceText };
+  const problemModule = { describeProblem, hasProblem, helpAvailable, isRetryable, plainServiceText, requestHelp };
   const exports = {};
   const jsx = (type, props) => ({ type, props });
   runInNewContext(source, {
@@ -122,7 +123,7 @@ test("ProblemMessage shows the sentence, Try again, Details, and a close button"
   const details = all.find(node => node.type === "details");
   assert.equal(details.props.className, "problem-details");
   assert.equal(nodes(details).find(node => node.type === "summary").props.children, "Details");
-  assert.equal(nodes(details).find(node => node.type === "p").props.children, "Internal Server Error (error 500)");
+  assert.equal(nodes(details).find(node => node.type === "p").props.children, "Internal Server Error");
 });
 
 test("ProblemMessage takes Try again from a retryable error and hides empty parts", () => {
@@ -147,4 +148,34 @@ test("ProblemMessage shows extra actions next to Try again", () => {
   const extra = { type: "button", props: { children: "Server settings" } };
   const tree = renderProblem({ error: new ApiError("down", 0), actions: extra });
   assert.ok(nodes(tree).some(node => node.props?.children === "Server settings"));
+});
+
+test("Help in Details starts a task with the problem quoted, where to look, and a request to fix it", () => {
+  const asked = [];
+  setHelpHandler(request => asked.push(request));
+  try {
+    const tree = renderProblem({ error: new ApiError("Can't reach Kadan at http://127.0.0.1:9000.", 502, "network") });
+    const all = [];
+    const walk = node => {
+      if (!node || typeof node !== "object") return;
+      all.push(node);
+      [node.props?.children].flat(Infinity).forEach(walk);
+    };
+    walk(tree);
+    const help = all.find(node => node.props?.className === "problem-help");
+    assert.ok(help, "Help replaces Copy when the app can open a task");
+    assert.equal(all.some(node => node.props?.className === "problem-copy"), false);
+    help.props.onClick();
+    assert.deepEqual(JSON.parse(JSON.stringify(asked)), [{ message: "Can't connect to Kadan.", detail: "Can't reach Kadan at http://127.0.0.1:9000." }]);
+  } finally {
+    setHelpHandler(null);
+  }
+
+  const prompt = helpTaskPrompt({ message: "Can't connect to Kadan.", detail: "line one\nline two" }, ["[api] boom"]);
+  assert.match(prompt, /What Kadan said: Can't connect to Kadan\./);
+  assert.match(prompt, /> line one\n> line two/);
+  assert.match(prompt, /Settings › Advanced › Logs/);
+  assert.match(prompt, /\[api\] boom/);
+  assert.match(prompt, /fix it if you can/);
+  assert.equal(/error \d{3}/.test(prompt), false);
 });

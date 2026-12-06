@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { CalendarClock, ChevronRight, Clock, Pencil, Repeat, Trash2 } from "lucide-react";
+import { ChevronRight, Pencil, Play } from "lucide-react";
+import ActionMenu from "./ActionMenu";
 import { ApiError } from "./api";
 import { cantFind, retryable } from "./problem";
 import ProblemMessage from "./ProblemMessage";
-import { Button, EmptyState, Loading, Notice, StatusPill } from "./ui";
+import { Button, EmptyState, Loading, Notice, ScreenHeader, StatusPill } from "./ui";
 import { runStatusTone } from "./work";
 import ConfirmDialog from "./ConfirmDialog";
 import RoutineForm, { type RoutineFormSubmitPayload } from "./RoutineForm";
@@ -17,6 +18,7 @@ import {
   isFuzzySchedule,
   isRecurringSchedule,
   routineRunStatusLabel,
+  runRoutineNow,
   scheduleToFormState,
   updateRoutine,
   type RoutineDetailResponse,
@@ -47,6 +49,8 @@ export default function RoutineDetailView({
   const [conflict, setConflict] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [reloadCount, setReloadCount] = useState(0);
+  const [starting, setStarting] = useState(false);
+  const [runError, setRunError] = useState<unknown>("");
 
   /** Loads the routine again. Keeps the page on screen when it is already showing. */
   function reload() {
@@ -121,6 +125,22 @@ export default function RoutineDetailView({
     }
   }
 
+  /** Runs the routine once now and opens that run so its progress is visible. */
+  async function handleRunNow() {
+    if (!detail || starting) return;
+    setStarting(true);
+    setRunError("");
+    try {
+      const run = await runRoutineNow(agentKey, detail.routine.id);
+      onChanged();
+      onOpenRun(run.id);
+    } catch (err) {
+      setRunError(retryable(err, () => void handleRunNow()));
+    } finally {
+      setStarting(false);
+    }
+  }
+
   async function handleDelete() {
     if (!detail) return;
     await cancelRoutine(agentKey, detail.routine.id, detail.routine.version);
@@ -157,47 +177,60 @@ export default function RoutineDetailView({
   const recurring = isRecurringSchedule(routine.schedule);
 
   return (
-    <div className="routine-view">
-      <header className="work-thread-header routine-header">
-        <div className="work-thread-heading">
-          <h2 title={routine.title}>{routine.title}</h2>
-          <StatusPill>
-            {recurring ? (
-              <Repeat size={12} aria-hidden="true" />
-            ) : (
-              <Clock size={12} aria-hidden="true" />
+    <section className="page routine-page" aria-labelledby="routine-title">
+      <ScreenHeader
+        id="routine-title"
+        actions={
+          <>
+            {!editing && (
+              <Button variant="primary" busy={starting} busyLabel="Starting…" onClick={() => void handleRunNow()}>
+                <Play size={14} aria-hidden="true" />
+                Run now
+              </Button>
             )}
-            {nextRunLabel}
-          </StatusPill>
-        </div>
-        <div className="work-thread-controls">
-          {!editing && (
-            <Button
-              onClick={() => {
-                setSaveError("");
-                setConflict(false);
-                setEditing(true);
-              }}
-            >
-              <Pencil size={14} aria-hidden="true" />
-              Edit
-            </Button>
+            {!editing && (
+              <Button
+                onClick={() => {
+                  setSaveError("");
+                  setConflict(false);
+                  setEditing(true);
+                }}
+              >
+                <Pencil size={14} aria-hidden="true" />
+                Edit
+              </Button>
+            )}
+            <ActionMenu
+              label="More routine options"
+              items={[{ label: "Delete routine", danger: true, disabled: saving, onSelect: () => setConfirmDelete(true) }]}
+            />
+          </>
+        }
+      >
+        {routine.title}
+      </ScreenHeader>
+      <div className="page-inner">
+        <div className="page-lead">
+          <p>
+            {plainSchedule} · Next run: {nextRunLabel}
+            {routine.last_run_at ? ` · Last run: ${formatRunTimestamp(routine.last_run_at, hostTimezone)}` : ""}
+          </p>
+          {routine.only_when_idle && (
+            <p className="routine-idle-note">
+              {recurring
+                ? "Skips a run while you're chatting or a task is running."
+                : "Waits while you're chatting or a task is running."}
+            </p>
           )}
-          <Button variant="danger" disabled={saving} onClick={() => setConfirmDelete(true)}>
-            <Trash2 size={14} aria-hidden="true" />
-            Delete
-          </Button>
         </div>
-      </header>
 
-      <div className="routine-view-body">
-        <div className="routine-view-inner">
           <ProblemMessage
             error={error}
             about={{ item: "routine" }}
             onRetry={reload}
             retrying={saving}
           />
+          <ProblemMessage error={runError} retrying={starting} onDismiss={() => setRunError("")} />
 
           {editing ? (
             <section className="routine-card">
@@ -224,30 +257,6 @@ export default function RoutineDetailView({
           ) : (
             <>
               <section className="routine-card">
-                <div className="routine-schedule-overview">
-                  <div className="routine-meta-row">
-                    <CalendarClock size={16} aria-hidden="true" />
-                    <div>
-                      <strong>{plainSchedule}</strong>
-                      <p className="routine-meta-sub">
-                        Next run: {nextRunLabel}
-                        {routine.last_run_at
-                          ? ` · Last run: ${formatRunTimestamp(routine.last_run_at, hostTimezone)}`
-                          : ""}
-                      </p>
-                    </div>
-                  </div>
-                  {routine.only_when_idle && (
-                    <p className="routine-idle-note">
-                      {recurring
-                        ? "Skips a run while you're chatting or a task is running."
-                        : "Waits while you're chatting or a task is running."}
-                    </p>
-                  )}
-                </div>
-              </section>
-
-              <section className="routine-card">
                 <h3>Instructions</h3>
                 <p className="routine-instructions-body">{routine.instructions}</p>
               </section>
@@ -255,7 +264,7 @@ export default function RoutineDetailView({
               <section className="routine-card">
                 <h3>Past runs</h3>
                 {pastRuns.length === 0 ? (
-                  <EmptyState>No past runs yet.</EmptyState>
+                  <EmptyState>No past runs yet. The first run is {nextRunLabel}.</EmptyState>
                 ) : (
                   <div className="routine-history-list">
                     {pastRuns.map((run) => {
@@ -292,7 +301,6 @@ export default function RoutineDetailView({
               </section>
             </>
           )}
-        </div>
       </div>
 
       {confirmDelete && (
@@ -304,6 +312,6 @@ export default function RoutineDetailView({
           onClose={() => setConfirmDelete(false)}
         />
       )}
-    </div>
+    </section>
   );
 }

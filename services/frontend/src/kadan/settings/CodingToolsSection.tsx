@@ -17,6 +17,7 @@ import {
   type WorkHarness,
   type WorkPermissionMode,
 } from "../work";
+import { useAppearance } from "../appearance";
 import type { SettingsSectionProps } from "./types";
 
 /** How often rows that are not ready check again on their own. */
@@ -34,6 +35,7 @@ function isSigningIn(harness: WorkHarness): boolean {
 }
 
 export default function CodingToolsSection({ onChanged, onOpenSection }: SettingsSectionProps) {
+  const [appearance, setAppearance] = useAppearance();
   const [harnesses, setHarnesses] = useState<WorkHarness[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -217,7 +219,7 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
         );
       case "sign_in":
         return (
-          <Button disabled={busy} onClick={() => void handleStartSignIn(harness)}>
+          <Button variant="primary" disabled={busy} onClick={() => void handleStartSignIn(harness)}>
             Sign in
           </Button>
         );
@@ -238,6 +240,9 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
         );
       case "model_needed":
         return <Button onClick={() => onOpenSection("ai-models")}>Open AI models</Button>;
+      case "getting_ready":
+        // Kadan's own tool is waiting on its model download; show where that progress lives.
+        return local ? <Button onClick={() => onOpenSection("ai-models")}>See progress</Button> : null;
       default:
         return null;
     }
@@ -315,7 +320,7 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
         onDismiss={() => setError("")}
       />
 
-      <section className="page-card settings-card" aria-label="Coding tools">
+      <section className="page-card settings-card" aria-label="Task preferences">
         <label className="switch-row settings-access-switch">
           <span className="settings-setting-text">
             <strong>Ask me before making changes</strong>
@@ -331,7 +336,23 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
             onChange={(e) => void handleAskFirstChange(e.target.checked)}
           />
         </label>
+        <label className="switch-row settings-access-switch">
+          <span className="settings-setting-text">
+            <strong>Show each step in tasks</strong>
+            <span className="field-hint">
+              Lists every command, file change, and thought as a task works. Turn off to fold them into one line you can open. Saved on this device.
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={appearance.workSteps === "shown"}
+            onChange={(event) => setAppearance({ ...appearance, workSteps: event.target.checked ? "shown" : "collapsed" })}
+          />
+        </label>
+      </section>
 
+      <section className="page-card settings-card" aria-label="Coding tools">
         {loading && harnesses.length === 0 ? (
           <Loading />
         ) : (

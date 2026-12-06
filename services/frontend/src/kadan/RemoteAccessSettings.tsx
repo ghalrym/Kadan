@@ -436,7 +436,7 @@ export default function RemoteAccessSettings({
   const tailscaleAddress = remote && sharingIsOn(remote) ? activeRemoteAddress(remote) : null;
   const address = tailscaleAddress || serverAddress;
   const finished = progress.current === null;
-  const stepNumber = progress.current ? SETUP_STEPS.indexOf(progress.current) + 1 : 0;
+  const stepNumber = progress.current ? SETUP_STEPS.filter((step) => progress.done[step]).length + 1 : 0;
 
   function currentStep(step: SetupStepId) {
     if (!auth) return null;
@@ -492,7 +492,7 @@ export default function RemoteAccessSettings({
   return (
     <div ref={sectionRef} id="remote-access" className="page-card settings-card remote-access">
       <div className="remote-access-intro">
-        <p>Use Kadan from your phone or another computer.</p>
+        <p>Use Kadan from your phone or another computer. Kadan connects your devices through Tailscale, a free app that keeps the connection private.</p>
         {badge && <StatusPill tone={badge.tone}>{badge.label}</StatusPill>}
         {onBackToGroupChat && (
           <Button className="remote-access-back" onClick={onBackToGroupChat}>

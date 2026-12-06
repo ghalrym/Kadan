@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
-import { X } from "lucide-react";
-import { describeProblem, hasProblem, isRetryable, plainServiceText, type ProblemAbout } from "./problem";
+import { AlertCircle, Check, Copy, LifeBuoy, X } from "lucide-react";
+import { describeProblem, hasProblem, helpAvailable, isRetryable, plainServiceText, requestHelp, type ProblemAbout } from "./problem";
 
 interface Props {
   /**
@@ -18,43 +18,117 @@ interface Props {
   actions?: ReactNode;
   /** Disables **Try again** while the retry runs. */
   retrying?: boolean;
+  /** The retry button's words when "Try again" would be vague, such as "Run this request again". */
+  retryLabel?: string;
+  /**
+   * For screens used by developers (Work): **Details** starts open so the tool's own error
+   * text is visible straight away.
+   */
+  technical?: boolean;
+  /** The words on the Details toggle when "Details" would be vague. */
+  detailsLabel?: string;
   /** Extra class for screen-specific spacing. */
   className?: string;
 }
 
 /** The one way to show a problem: a plain sentence, **Try again** when it can be retried, and **Details**. */
-export default function ProblemMessage({ error, about, onRetry, onDismiss, actions, retrying = false, className }: Props) {
+export default function ProblemMessage({
+  error,
+  about,
+  onRetry,
+  onDismiss,
+  actions,
+  retrying = false,
+  retryLabel = "Try again",
+  technical = false,
+  detailsLabel,
+  className,
+}: Props) {
   if (!hasProblem(error)) return null;
   const { message, detail } = describeProblem(error, about);
   const retry = onRetry ?? (isRetryable(error) ? error.retry : undefined);
   return (
     <div className={className ? `problem ${className}` : "problem"} role="alert">
+      <AlertCircle size={18} className="problem-icon" aria-hidden="true" />
       <p className="problem-message">{message}</p>
       {(retry || actions || onDismiss) && (
         <div className="problem-actions">
           {retry && (
-            <button type="button" className="problem-retry" disabled={retrying} onClick={retry}>Try again</button>
+            <button type="button" className="problem-retry" disabled={retrying} onClick={retry}>{retryLabel}</button>
           )}
           {actions}
           {onDismiss && (
             <button type="button" className="icon problem-dismiss" aria-label="Close" title="Close" onClick={onDismiss}>
-              <X size={14} aria-hidden="true" />
+              <X size={16} aria-hidden="true" />
             </button>
           )}
         </div>
       )}
-      <ProblemDetails detail={detail} />
+      <ProblemDetails detail={detail} message={message} open={technical} label={detailsLabel} />
     </div>
   );
 }
 
-/** The service's own text behind a collapsed **Details**, for status lines that keep their own plain wording. */
-export function ProblemDetails({ detail }: { detail?: string | null }) {
+/**
+ * The service's own text behind a collapsed **Details**, for status lines that keep their own plain
+ * wording. **Help** beside it starts a task that asks an agent to find and fix the problem.
+ */
+export function ProblemDetails({ detail, message, open = false, label = "Details" }: {
+  detail?: string | null;
+  /** The plain sentence the person saw, quoted in the Help task. */
+  message?: string;
+  open?: boolean;
+  label?: string;
+}) {
   if (!detail) return null;
+  const text = plainServiceText(detail);
   return (
-    <details className="problem-details">
-      <summary>Details</summary>
-      <p>{plainServiceText(detail)}</p>
+    <details className="problem-details" open={open || undefined}>
+      <summary>{label}</summary>
+      <div className="problem-details-body">
+        <p>{text}</p>
+        {helpAvailable() ? (
+          <button
+            type="button"
+            className="problem-help"
+            title="Start a task that asks an agent to fix this"
+            onClick={() => requestHelp({ message, detail: text })}
+          >
+            <LifeBuoy size={14} aria-hidden="true" />
+            Help
+          </button>
+        ) : (
+          <CopyText text={text} />
+        )}
+      </div>
     </details>
+  );
+}
+
+/** Copies the details so they can be pasted into a message or bug report. */
+function CopyText({ text }: { text: string }) {
+  if (typeof navigator === "undefined" || !navigator.clipboard) return null;
+  return (
+    <button
+      type="button"
+      className="problem-copy"
+      aria-label="Copy details"
+      title="Copy details"
+      onClick={(event) => {
+        const button = event.currentTarget;
+        void navigator.clipboard.writeText(text).then(() => {
+          // Brief confirmation without re-rendering the message.
+          button.dataset.copied = "true";
+          button.title = "Copied";
+          setTimeout(() => {
+            delete button.dataset.copied;
+            button.title = "Copy details";
+          }, 1600);
+        }, () => undefined);
+      }}
+    >
+      <Copy size={14} aria-hidden="true" className="problem-copy-icon" />
+      <Check size={14} aria-hidden="true" className="problem-copied-icon" />
+    </button>
   );
 }

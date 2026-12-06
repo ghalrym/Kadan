@@ -141,6 +141,7 @@ async function app(petResponses = [], agentResponses = [[agent]]) {
       getHeartbeatState: async () => ({ agent_key: agent.key, pulsing: false }),
     },
     "./desktop": {
+      getHostLogs: async () => [],
       isDesktopApp: () => false,
       getDesktopServerConfig: async () => ({ active_host: "http://127.0.0.1:8000", saved_servers: [] }),
     },

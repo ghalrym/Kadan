@@ -4,12 +4,10 @@
 
 From top to bottom, the page includes:
 
-- **Name and pet:** Your agent's pet with **Change pet**, plus a **Name** field and **Save**. See [Renaming agents](../kadan/renaming-agents.md) and [Pets](../kadan/pets.md).
-- **Personality:** Described as "How {name} acts and talks." Includes a text box with **Save**, plus **Undo changes** whenever you have unsaved edits. See [Personality](../kadan/personas.md).
+- **Name and pet:** Your agent's pet with **Change pet**, plus a **Name** field; **Save** appears once you change the name. See [Renaming agents](../kadan/renaming-agents.md) and [Pets](../kadan/pets.md).
+- **Personality:** Described as "How {name} acts and talks." It shows as formatted text; **Edit** opens a text box with **Save** and **Cancel** (or **Undo changes** once you have unsaved edits). While a new agent is still filling in its personality during its first chats, the section says "{name} is still getting to know you." instead of showing its unfinished instructions, with **Write it yourself** to edit them anyway. See [Personality](../kadan/personas.md).
 - **Sleep & Dreaming:** Optional overnight schedule with bedtime and wake-time pickers, an **Overnight web reading** toggle, a **Wake up early** button when asleep, and a link to **Dream journal**. See [Sleep, Dreaming, and Web Reading](../kadan/dreaming.md).
-- **Memories**, **Dream journal**, **Chat history**, and **Trash:** Each opens inside this section with a **Your agent** button to return.
-- **Backup:** Includes **Download backup** to save a copy of your agent's data.
-- **You:** Your own pet with **Change pet**, and **Your name** with **Save**. These appear on your messages in Group Chat. See [Your profile](../kadan/profile.md).
+- **Memories and data:** **Memories**, **Chat history**, and **Trash** each open inside this section (**Dream journal** opens the same way from **Sleep & Dreaming**) with a **Your agent** button to return. **Backup** includes **Download backup** to save a copy of your agent's data.
 - **Delete {name}:** Permanently deletes the agent and everything it has saved.
 
 If Kadan can't reach its storage, the name, profile, and delete controls are disabled until storage returns.

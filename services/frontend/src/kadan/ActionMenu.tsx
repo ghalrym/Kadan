@@ -8,6 +8,8 @@ export interface ActionMenuItem {
   onSelect: () => void;
   disabled?: boolean;
   title?: string;
+  /** Deletes or removes something: shown in red. */
+  danger?: boolean;
 }
 
 /**
@@ -38,6 +40,7 @@ export default function ActionMenu({ label, showLabel = false, items, className 
         <div className={`menu action-menu-list is-${placement}`} role="menu">
           {items.map(item => (
             <button key={item.label} type="button" role="menuitem" disabled={item.disabled} title={item.title}
+              className={item.danger ? "danger" : undefined}
               onClick={() => { setOpen(false); item.onSelect(); }}>
               {item.label}
             </button>

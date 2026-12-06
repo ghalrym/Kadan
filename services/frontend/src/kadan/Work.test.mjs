@@ -128,6 +128,7 @@ test("WorkThreadView renders streamed activity, inline approval card, and active
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -165,8 +166,12 @@ test("WorkThreadView renders streamed activity, inline approval card, and active
   const turnTree = turns[0].type(turns[0].props);
   const turnNodes = elements(turnTree);
   const progress = turnNodes.find(n => n.type === "details" && n.props.className.includes("work-progress"));
-  assert.equal(progress.props.open, undefined);
+  // Settings › Coding tools › Show each step in tasks is on by default, so the steps start open.
+  assert.equal(progress.props.open, true);
   assert.ok(textOf(progress).startsWith("Waiting for you · 1 step"));
+  const collapsedTurn = elements(turns[0].type({ ...turns[0].props, showSteps: false }));
+  const collapsed = collapsedTurn.find(n => n.type === "details" && n.props.className.includes("work-progress"));
+  assert.equal(collapsed.props.open, undefined);
   const steps = turnNodes.filter(n => typeof n.type === "function" && n.type.name === "StepRow");
   assert.deepEqual(plain(steps.map(n => n.props.step.kind)), ["message", "files"]);
   const fileStep = elements(steps[1].type(steps[1].props));
@@ -244,6 +249,7 @@ test("WorkThreadView opens directly to chat with project and model pickers when 
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -271,7 +277,8 @@ test("WorkThreadView opens directly to chat with project and model pickers when 
   const fullText = textOf(tree);
 
   assert.ok(fullText.includes("What would you like done?"));
-  assert.ok(fullText.includes("In Aidoru"));
+  // The folder shows once, in the folder picker under the message box.
+  assert.equal(fullText.includes("In Aidoru"), false);
   assert.ok(!fullText.includes("Task title"));
   const projectPicker = nodes.find(n => typeof n.type === "function" && n.type.name === "ProjectPicker");
   assert.equal(projectPicker.props.value, "proj-1");
@@ -371,6 +378,7 @@ function renderCodingTools(states, { onOpenSection = () => {} } = {}) {
     "../ConfirmDialog": { default: "ConfirmDialog" },
     "../ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "../ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
+    "../appearance": { useAppearance: () => [{ workSteps: "shown" }, () => {}] },
     "../problem": { retryable: (cause, retry) => ({ cause, retry }), PlainError: Error },
     "../ProviderIcon": { default: "ProviderIcon" },
     "../work": {
@@ -566,6 +574,7 @@ test("WorkThreadView enables screenshot attachment control and queues image foll
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -655,6 +664,7 @@ function loadModelPicker(states) {
     "./confirmLabels": { busyLabel: (label) => `${label}…`, confirmBusyLabel: (label) => `${label}…` },
     "./ProviderIcon": { default: "ProviderIcon" },
     "./popover": { usePopover: () => "up" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./work": work,
   });
 }
@@ -713,11 +723,12 @@ test("ModelPicker shows the provider rail, models, reasoning levels and keeps ef
 
   const items = nodes.filter(n => n.props?.role === "option");
   assert.deepEqual(items.map(n => textOf(n).replace(/Ctrl\+\d/, "")), ["GPT-5.3 Codex", "o3"]);
-  assert.ok(text.includes("Ctrl+1"));
+  // Shortcuts still work, but the rows stay free of keyboard hints.
+  assert.equal(text.includes("Ctrl+1"), false);
 
   assert.ok(text.includes("Thinking level"));
   const levels = nodes.filter(n => n.props?.className === "model-picker-effort-item");
-  assert.deepEqual(levels.map(n => textOf(n)), ["Low", "MediumDefault", "High", "Extra high"]);
+  assert.deepEqual(levels.map(n => textOf(n)), ["Low", "Medium", "High", "Extra high"]);
   assert.equal(levels[2].props["aria-pressed"], true);
 
   // Picking a level selects the highlighted model with that effort.
@@ -803,7 +814,7 @@ test("ModelPicker omits placeholder rows when an unavailable assistant has no mo
     onChange() {},
   });
   const levels = elements(readyTree).filter(n => n.props?.className === "model-picker-effort-item");
-  assert.deepEqual(levels.map(n => textOf(n)), ["LowDefault", "Ultra"]);
+  assert.deepEqual(levels.map(n => textOf(n)), ["Low", "Ultra"]);
 });
 
 test("ModelPicker honors per-model default_options such as Inkling High default", () => {
@@ -838,7 +849,7 @@ test("ModelPicker honors per-model default_options such as Inkling High default"
   const levels = nodes.filter(n => n.props?.className === "model-picker-effort-item");
   assert.deepEqual(
     levels.map(n => textOf(n)),
-    ["Minimal", "Low", "Medium", "HighDefault", "Extra high"],
+    ["Minimal", "Low", "Medium", "High", "Extra high"],
   );
   assert.equal(levels[3].props["aria-pressed"], true);
 });
@@ -905,7 +916,9 @@ test("coalesceWorkActivity merges adjacent reasoning rows and WorkThreadView kee
       "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
       "./ModelPicker": { default: function ModelPicker() { return null; } },
       "./popover": { usePopover: () => "down" },
+      "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
       "./ProjectPicker": { default: function ProjectPicker() { return null; } },
       "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
       "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -924,35 +937,38 @@ test("coalesceWorkActivity merges adjacent reasoning rows and WorkThreadView kee
     return { turnNodes, steps: turnNodes.filter(n => typeof n.type === "function" && n.type.name === "StepRow") };
   };
 
-  // While running, live reasoning stays collapsed and the composer shows "Working…".
+  // While running, live reasoning starts open and the composer shows "Working…".
   const runningTree = makeView("running", [
     { id: "u-live", run_id: "run-1", kind: "user_message", text: "Debug it", data: {} },
     { id: "r-live", run_id: "run-1", kind: "reasoning", text: "Checking adapter flags", data: { streaming: true } },
   ]);
+  // The steps already say "Working…", so the composer adds no second status line.
   const composer = elements(runningTree).find(n => n.type === "ChatComposer");
-  assert.equal(textOf(composer.props.status), "Working…");
+  assert.equal(composer.props.status, null);
   const running = stepsOf(runningTree);
   assert.ok(textOf(running.turnNodes.find(n => n.type === "summary")).startsWith("Working…"));
   assert.equal(running.steps[0].props.live, true);
   const runningReasoning = running.steps[0].type(running.steps[0].props);
   const runningDetails = runningReasoning.type(runningReasoning.props);
-  assert.equal(runningDetails.props.open, undefined);
+  assert.equal(runningDetails.props.open, true);
   assert.ok(textOf(runningDetails).includes("Thinking…"));
   assert.ok(textOf(runningDetails).includes("Checking adapter flags"));
 
-  // Once completed, the reply shows below a collapsed "Done" line holding the thinking.
+  // Once completed, the reply shows below a "Finished" line holding the thinking.
   const doneTree = makeView("completed", [
     { id: "r-done", run_id: "run-1", kind: "reasoning", text: "Checked adapter flags\nAll good", data: {} },
     { id: "a-done", run_id: "run-1", kind: "assistant_message", text: "Updated.", data: {} },
   ]);
   assert.equal(elements(doneTree).find(n => n.type === "ChatComposer").props.status, null);
   const done = stepsOf(doneTree);
-  assert.ok(textOf(done.turnNodes.find(n => n.type === "summary")).startsWith("Done"));
+  assert.ok(textOf(done.turnNodes.find(n => n.type === "summary")).startsWith("Run finished"));
   assert.ok(done.turnNodes.some(n => n.props?.children === "Updated."));
   assert.equal(done.steps[0].props.live, false);
   const doneReasoning = done.steps[0].type(done.steps[0].props);
   const doneDetails = doneReasoning.type(doneReasoning.props);
-  assert.ok(textOf(doneDetails).includes("Thinking — Checked adapter flags"));
+  assert.equal(doneDetails.props.open, undefined);
+  assert.ok(textOf(doneDetails.props.children[0]).startsWith("Thought"));
+  assert.ok(textOf(doneDetails.props.children[0]).includes("Checked adapter flags"));
 });
 
 test("telemetry status rows stay out of the feed and a long task shows a plain notice instead of a token meter", () => {
@@ -1036,6 +1052,7 @@ test("telemetry status rows stay out of the feed and a long task shows a plain n
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -1098,7 +1115,7 @@ test("groupWorkTurns collapses each turn into plain steps and keeps every detail
     ["files", "Created 2 files"],
     ["note", ""],
   ]);
-  assert.equal(first.stepCount, 3);
+  assert.equal(first.stepCount, 4);
   assert.equal(first.steps[1].failed, true);
   assert.deepEqual(plain(first.steps[1].items.map(i => i.id)), ["t1", "t1r"]);
   assert.deepEqual(plain(first.steps[3].items.map(i => i.id)), ["t2", "f2", "t2r"]);
@@ -1117,9 +1134,9 @@ test("Work progress, step and approval wording stays plain", () => {
   assert.equal(work.progressLabel("running", 0), "Working…");
   assert.equal(work.progressLabel("running", 2), "Working… · 2 steps");
   assert.equal(work.progressLabel("waiting", 1), "Waiting for you · 1 step");
-  assert.equal(work.progressLabel("completed", 1), "Done · 1 step");
-  assert.equal(work.progressLabel("completed", 3), "Done · 3 steps");
-  assert.equal(work.progressLabel("completed", 0), "Done");
+  assert.equal(work.progressLabel("completed", 1), "Run finished · 1 step");
+  assert.equal(work.progressLabel("completed", 3), "Run finished · 3 steps");
+  assert.equal(work.progressLabel("completed", 0), "Run finished");
   assert.equal(work.progressLabel("failed", 2), "Failed · 2 steps");
   assert.equal(work.progressLabel("cancelled", 2), "Stopped · 2 steps");
   assert.equal(work.progressLabel("interrupted", 2), "Stopped · 2 steps");
@@ -1138,6 +1155,12 @@ test("Work progress, step and approval wording stays plain", () => {
   assert.equal(work.describeToolStep("WebSearch", {}), "Looked online");
   assert.equal(work.describeToolStep("TodoWrite", {}), "Updated the plan");
   assert.equal(work.describeToolStep("mcp__thing", {}), "Used a tool");
+  // The command, pattern or address shows beside the summary; files are already named in it.
+  assert.equal(work.toolStepDetail("shell", { command: "npm test" }), "npm test");
+  assert.equal(work.toolStepDetail("exec", { command: ["git", "status"] }), "git status");
+  assert.equal(work.toolStepDetail("Grep", { pattern: "TODO" }), "TODO");
+  assert.equal(work.toolStepDetail("WebFetch", { url: "https://example.com" }), "https://example.com");
+  assert.equal(work.toolStepDetail("Read", { file_path: "/a/b/app.ts" }), "");
   assert.equal(work.describeFileChanges([{ data: { file_path: "/x/gone.ts", change_type: "delete" } }]), "Deleted gone.ts");
   assert.equal(work.describeFileChanges([{ data: { file_path: "/x/a.ts", change_type: "add" } }, { data: { file_path: "/x/b.ts", change_type: "modified" } }]), "Changed 2 files");
 
@@ -1206,7 +1229,9 @@ test("WorkThreadView defaults to Full access, toggles Supervised mode, and prese
       "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
       "./ModelPicker": { default: function ModelPicker() { return null; } },
       "./popover": { usePopover: () => "down" },
+      "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
       "./ProjectPicker": { default: function ProjectPicker() { return null; } },
       "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
       "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -1233,7 +1258,7 @@ test("WorkThreadView defaults to Full access, toggles Supervised mode, and prese
   const defaultFullBtn = accessBtn(defaultFullTree);
   assert.ok(defaultFullBtn);
   assert.equal(defaultFullBtn.props["aria-pressed"], false);
-  assert.equal(textOf(defaultFullBtn), "Not asking before changes");
+  assert.equal(textOf(defaultFullBtn), "Makes changes without asking");
   defaultFullBtn.props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(patches.length, 1);
@@ -1246,7 +1271,7 @@ test("WorkThreadView defaults to Full access, toggles Supervised mode, and prese
   const supervisedTree = makeView({ reasoning_effort: "high", permission_mode: "ask" });
   const supervisedBtn = accessBtn(supervisedTree);
   assert.equal(supervisedBtn.props["aria-pressed"], true);
-  assert.equal(textOf(supervisedBtn), "Ask me before making changes");
+  assert.equal(textOf(supervisedBtn), "Asks before making changes");
   supervisedBtn.props.onClick();
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(patches.length, 2);
@@ -1339,6 +1364,7 @@ test("mergeWorkActivity orders by position and WorkThreadView offers Show earlie
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -1425,6 +1451,7 @@ test("ProjectPicker groups projects under computers with online/offline indicato
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
   }).default;
 
   const machines = [
@@ -1511,6 +1538,7 @@ test("WorkThreadView shows unavailable harness notice, offline notice, computer 
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -1570,6 +1598,7 @@ test("WorkThreadView shows unavailable harness notice, offline notice, computer 
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -1609,6 +1638,7 @@ function loadComputersSettings(useState) {
     "./ProblemMessage": { default: "ProblemMessage" },
     "./ProviderIcon": { default: "ProviderIcon" },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./computers": computers,
     "./ui": { StatusPill: "StatusPill", EmptyState: "EmptyState", Button: "Button" },
     "./work": work,
@@ -1761,7 +1791,7 @@ test("ComputerCard shows name and one status, coding tools summary, folder names
   assert.ok(text.includes("Add folder"));
 
   const list = elements(tree).find(n => typeof n.type === "function" && n.type.name === "FolderList");
-  assert.equal(list.props.showLocations, false);
+  assert.ok(list, "folders are listed");
 
   const checkbox = elements(tree).find(n => n.type === "input" && n.props?.type === "checkbox");
   assert.equal(checkbox.props.checked, true);
@@ -1790,7 +1820,7 @@ test("ComputerCard details list each coding tool, the system, and folder locatio
   assert.ok(text.includes("Sign in needed"));
   assert.ok(!text.includes("Add folder"), "offline computers cannot add folders");
   const list = elements(tree).find(n => typeof n.type === "function" && n.type.name === "FolderList");
-  assert.equal(list.props.showLocations, true);
+  // Each folder shows where it lives, without opening anything.
   assert.ok(textOf(FolderList(list.props)).includes("C:\\Kadan"));
 });
 
@@ -1849,6 +1879,7 @@ test("FolderPickerDialog shows a breadcrumb, no git badge, selects on click, and
       "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
       "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
       "./ProblemMessage": { default: "ProblemMessage" },
+      "./Dialog": { default: "Dialog" },
       "./computers": loadTs("./computers.ts", { "./work": work }),
       "./work": work,
     }).default;
@@ -1863,7 +1894,8 @@ test("FolderPickerDialog shows a breadcrumb, no git badge, selects on click, and
 
   const { tree, setters } = render("");
   const text = textOf(tree);
-  assert.ok(text.includes("Choose folder on Work Laptop"));
+  assert.equal(tree.type, "Dialog");
+  assert.equal(tree.props.title, "Choose folder on Work Laptop");
   assert.ok(text.includes("D:\\"));
   assert.ok(!text.includes("git"));
   assert.ok(!text.includes("C:\\Users\\Andrew"), "no full location is shown");
@@ -1915,6 +1947,7 @@ test("a Work message that fails to send moves to the didn't-send banner and free
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -1955,6 +1988,7 @@ function loadWorkView(stateByIndex, organizeCalls = []) {
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
     "./popover": { usePopover: () => "down" },
+    "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
@@ -2321,4 +2355,42 @@ test("Kadan harness local status, subagent summaries, and nested helper extracti
   assert.ok(textOf(staleTrigger).includes("Qwen 4 35B"));
   assert.ok(!textOf(staleTrigger).includes("Inkling 2 Mini"));
   assert.ok(String(staleTrigger.props.className).includes("is-unavailable"));
+});
+
+test("turnChangeStats counts files and changed lines from file-change diffs", () => {
+  const change = (id, path, text) => ({ id, kind: "file_change", text, data: { file_path: path } });
+  const turn = {
+    steps: [
+      { items: [change("c1", "a.ts", "--- a/a.ts\n+++ b/a.ts\n-old\n+new\n+more"), { id: "t1", kind: "tool_call", text: "", data: {} }] },
+      { items: [change("c2", "b.ts", "+added"), change("c3", "a.ts", "-gone")] },
+    ],
+  };
+  assert.deepEqual(plain(work.turnChangeStats(turn)), { files: 2, added: 3, removed: 2 });
+  assert.equal(work.turnChangeStats({ steps: [{ items: [] }] }), null);
+});
+
+test("a turn reports its total time", () => {
+  const at = (iso) => ({ id: iso, kind: "tool_call", text: "", data: {}, created_at: iso });
+  assert.equal(work.turnElapsedMs({ steps: [{ items: [at("2026-01-01T00:00:00Z")] }, { items: [at("2026-01-01T00:00:12Z")] }] }), 12000);
+  assert.equal(work.turnElapsedMs({ steps: [{ items: [at("2026-01-01T00:00:00Z")] }] }), null);
+});
+
+test("steps report how long they took and a failing exit code", () => {
+  const step = {
+    items: [
+      { id: "c", kind: "tool_call", text: "", data: {}, created_at: "2026-01-01T00:00:00.000Z" },
+      { id: "r", kind: "tool_result", text: "", data: { exit_code: 1 }, created_at: "2026-01-01T00:00:04.200Z" },
+    ],
+  };
+  assert.equal(work.stepDurationMs(step), 4200);
+  assert.equal(work.formatStepDuration(4200), "4.2s");
+  assert.equal(work.formatStepDuration(65_000), "1m 05s");
+  assert.equal(work.stepExitCode(step), 1);
+  assert.equal(work.stepDurationMs({ items: [step.items[0]] }), null);
+});
+
+test("destructive commands are flagged before they are approved", () => {
+  assert.equal(work.destructiveCommandWarning("rm -rf build"), "Deletes files");
+  assert.equal(work.destructiveCommandWarning("git reset --hard HEAD~1"), "Can't be undone");
+  assert.equal(work.destructiveCommandWarning("npm test"), null);
 });

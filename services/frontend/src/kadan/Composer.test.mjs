@@ -61,7 +61,7 @@ test("missing model keeps the draft editable and sends notes", () => {
   const props = compose({ onSend: value => sends.push(value) });
   assert.equal(props.value, "My pending question");
   assert.equal(props.disabled, false);
-  assert.equal(props.placeholder, "Write a note");
+  assert.equal(props.placeholder, "Leave a note for Haru to read later");
   assert.equal(props.sendLabel, "Save note");
   assert.equal(props.canSend, true);
   assert.equal(props.voice, false);

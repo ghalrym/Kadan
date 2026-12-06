@@ -39,7 +39,7 @@ export default function ChatMenu({ chain, agentName, onSearch, searchDisabled, b
   }
   return (
     <div className="chat-menu">
-      <ActionMenu label={CHAT_MENU_LABEL} showLabel buttonRef={buttonRef} items={[
+      <ActionMenu label={CHAT_MENU_LABEL} buttonRef={buttonRef} items={[
         { label: SEARCH_LABEL, onSelect: onSearch, disabled: searchDisabled, title: searchDisabled ? NOTHING_YET : undefined },
         { label: DOWNLOAD_LABEL, onSelect: download, disabled: empty, title: empty ? NOTHING_YET : undefined },
       ]} />

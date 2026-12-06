@@ -287,7 +287,7 @@ test("AgentHistory shows the problem with Try again on delete conflict and reloa
   const [alert] = findNodes(li, (n) => n.props?.role === "alert");
   assert.ok(alert);
   assert.match(textContent(alert), /This item changed somewhere else\./);
-  assert.match(textContent(findNodes(alert, (n) => n.type === "details")[0]), /Resource version conflict \(error 409\)/);
+  assert.match(textContent(findNodes(alert, (n) => n.type === "details")[0]), /^DetailsResource version conflict$/);
   const [reloadBtn] = findNodes(alert, (n) => n.type === "button" && textContent(n) === "Try again");
   assert.ok(reloadBtn);
 

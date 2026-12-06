@@ -32,7 +32,7 @@ const jsxUrl = moduleUrl(`
 `);
 const icons = ["ChevronDown", "ChevronRight", "Download", "ExternalLink", "FileText", "Folder", "FolderInput",
   "FolderPlus", "LayoutGrid", "List", "MoreHorizontal", "Pencil", "Pin", "PinOff", "Plus", "Search", "Trash2",
-  "Upload", "User"];
+  "Upload", "User", "Files"];
 const libraryUrl = new URL("./SpaceLibrary.tsx", import.meta.url).href;
 const mocks = {
   react: reactUrl,
@@ -43,7 +43,8 @@ const mocks = {
   "./SpaceItemView": moduleUrl("export default 'SpaceItemView';"),
   "./SpaceIcon": moduleUrl("export const ItemIcon = 'ItemIcon'; export const contentUrl = () => '';"),
   "./ProblemMessage": moduleUrl("export default 'ProblemMessage';"),
-  "./ui": moduleUrl("export const Button = 'Button'; export const Choice = 'Choice'; export const EmptyState = 'EmptyState'; export const Loading = 'Loading'; export const Notice = 'Notice';"),
+  "./Dialog": moduleUrl("export default 'Dialog';"),
+  "./ui": moduleUrl("export const Button = 'Button'; export const Choice = 'Choice'; export const EmptyState = 'EmptyState'; export const Loading = 'Loading'; export const Notice = 'Notice'; export const ScreenHeader = 'ScreenHeader';"),
 };
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -85,7 +86,6 @@ function render() {
 const find = (type) => elements.filter((element) => element.type === type);
 const text = (element) => [element.props.children].flat(Infinity).filter((part) => typeof part === "string").join("");
 const newPageButtons = () => find("Button").filter((button) => text(button).includes("New page"));
-const nothingHere = () => elements.some((element) => element.props?.className === "panel-hint");
 
 test("a failed first load shows the problem with Try again and no empty Space", () => {
   render();
@@ -98,7 +98,6 @@ test("a failed first load shows the problem with Try again and no empty Space", 
   assert.equal(problem.props.onDismiss, undefined, "the problem cannot be closed into a blank page");
   assert.equal(find("EmptyState").length, 0);
   assert.equal(newPageButtons().length, 0);
-  assert.equal(nothingHere(), false);
   problem.props.onRetry();
   render();
   assert.equal(state[REVISION], 1, "Try again loads Space again");
@@ -111,7 +110,6 @@ test("an empty Space that loaded fine shows the empty state with New page", () =
   render();
   assert.equal(find("EmptyState").length, 1);
   assert.equal(newPageButtons().length, 1);
-  assert.equal(nothingHere(), true);
 });
 
 test("a later failed check keeps the list that already loaded", () => {

@@ -338,7 +338,7 @@ export function fileNameOf(path: unknown): string {
   return parts[parts.length - 1] ?? "";
 }
 
-type ToolAction = "command" | "read" | "edit" | "search" | "web" | "plan" | "other";
+export type ToolAction = "command" | "read" | "edit" | "search" | "web" | "plan" | "other";
 
 function toolArguments(data: Record<string, unknown> | undefined): Record<string, unknown> {
   const args = data?.arguments;
@@ -352,7 +352,8 @@ function toolFilePath(args: Record<string, unknown>): string {
   return "";
 }
 
-function classifyTool(toolName: string, args: Record<string, unknown>): ToolAction {
+/** What kind of thing a tool step did, for its icon and summary. */
+export function classifyTool(toolName: string, args: Record<string, unknown> = {}): ToolAction {
   const name = toolName.trim().toLowerCase();
   const command = args.command;
   if (typeof command === "string" || Array.isArray(command)) return "command";
@@ -406,6 +407,37 @@ export function describeToolStep(toolName: string, args: Record<string, unknown>
   }
 }
 
+/**
+ * The concrete thing behind a tool step, shown beside its summary so the feed reads like a log:
+ * the command it ran, the pattern it searched, or the address it opened. File steps already name
+ * their file in the summary.
+ */
+export function toolStepDetail(_toolName: string, args: Record<string, unknown> = {}): string {
+  const command = args.command;
+  if (Array.isArray(command)) return command.map(String).join(" ");
+  if (typeof command === "string") return command;
+  for (const key of ["pattern", "query", "url", "glob"]) {
+    if (typeof args[key] === "string" && args[key]) return args[key] as string;
+  }
+  return "";
+}
+
+/** The same summary while the step is still running: "Running a command", "Reading app.ts". */
+export function runningStepSummary(summary: string): string {
+  const swaps: [RegExp, string][] = [
+    [/^Ran /, "Running "],
+    [/^Read /, "Reading "],
+    [/^Edited /, "Editing "],
+    [/^Searched /, "Searching "],
+    [/^Looked online$/, "Looking online"],
+    [/^Updated the plan$/, "Updating the plan"],
+    [/^Used a tool$/, "Using a tool"],
+    [/^Started /, "Starting "],
+  ];
+  for (const [pattern, replacement] of swaps) if (pattern.test(summary)) return summary.replace(pattern, replacement);
+  return summary;
+}
+
 /** The plain question on an approval card, such as "Allow Codex to run a command?" */
 export function approvalQuestion(
   request: Pick<WorkPendingRequest, "tool_name" | "arguments">,
@@ -457,6 +489,35 @@ export function stepCountLabel(count: number): string {
   return `${count} ${count === 1 ? "step" : "steps"}`;
 }
 
+export interface WorkChangeStats {
+  files: number;
+  added: number;
+  removed: number;
+}
+
+/**
+ * How much a turn changed: distinct files touched and lines added or removed, read from the
+ * coding tool's file-change diffs. Null when the turn changed no files.
+ */
+export function turnChangeStats(turn: Pick<WorkTurn, "steps">): WorkChangeStats | null {
+  const files = new Set<string>();
+  let added = 0;
+  let removed = 0;
+  for (const step of turn.steps) {
+    for (const item of step.items) {
+      if (item.kind !== "file_change") continue;
+      const path = typeof item.data.file_path === "string" ? item.data.file_path : item.id;
+      files.add(path);
+      for (const line of item.text.split(/\r?\n/)) {
+        if (line.startsWith("+++") || line.startsWith("---")) continue;
+        if (line.startsWith("+")) added += 1;
+        else if (line.startsWith("-")) removed += 1;
+      }
+    }
+  }
+  return files.size > 0 ? { files: files.size, added, removed } : null;
+}
+
 export type WorkStepKind = "action" | "files" | "thinking" | "message" | "note";
 
 /** One row inside a turn's collapsed progress. */
@@ -465,6 +526,10 @@ export interface WorkStep {
   kind: WorkStepKind;
   /** Plain one-line summary; empty for thinking and messages, which render their own text. */
   summary: string;
+  /** The command, path or pattern behind the summary, shown in code beside it; empty when there is none. */
+  detail: string;
+  /** For tool steps, what kind of thing the tool did. */
+  action?: ToolAction;
   /** The original activity rows, shown when the step is opened. */
   items: WorkActivityItem[];
   failed: boolean;
@@ -598,15 +663,55 @@ function extractTurnSubagents(items: WorkActivityItem[]): SubagentSnapshot[] {
   return order.map((id) => byId.get(id)!);
 }
 
+/** Every row shown under the progress line counts, so the number matches what people see. */
 function isCounted(step: WorkStep): boolean {
-  return step.kind === "action" || step.kind === "files";
+  return step.kind === "action" || step.kind === "files" || step.kind === "thinking";
+}
+/** A short warning for commands that delete or discard work; null for everything else. */
+export function destructiveCommandWarning(command: string): string | null {
+  if (/(^|[\s;&|])rm\s+-[a-z]*[rf]/i.test(command)) return "Deletes files";
+  if (/\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|push\s+(-f|--force))/i.test(command)) return "Can't be undone";
+  if (/\bdrop\s+(table|database)\b/i.test(command)) return "Deletes data";
+  return null;
+}
+
+/** How long an action took, from its call to its result; null when either is missing. */
+export function stepDurationMs(step: Pick<WorkStep, "items">): number | null {
+  const call = step.items.find((item) => item.kind === "tool_call");
+  const result = step.items.find((item) => item.kind === "tool_result");
+  if (!call || !result) return null;
+  const ms = Date.parse(result.created_at) - Date.parse(call.created_at);
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+}
+
+/** From the first step to the last result in a turn; null while nothing has finished. */
+export function turnElapsedMs(turn: Pick<WorkTurn, "steps">): number | null {
+  const times = turn.steps.flatMap((step) => step.items.map((item) => Date.parse(item.created_at))).filter(Number.isFinite);
+  if (times.length < 2) return null;
+  const ms = Math.max(...times) - Math.min(...times);
+  return ms > 0 ? ms : null;
+}
+
+/** "0.4s", "4.2s", "1m 05s". */
+export function formatStepDuration(ms: number): string {
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1000);
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+/** The exit code a command reported, when the coding tool sent one. */
+export function stepExitCode(step: Pick<WorkStep, "items">): number | null {
+  const result = step.items.find((item) => item.kind === "tool_result");
+  const code = result?.data?.exit_code;
+  return typeof code === "number" ? code : null;
 }
 
 function buildSteps(items: WorkActivityItem[]): WorkStep[] {
   const steps: WorkStep[] = [];
   const byCallId = new Map<string, WorkStep>();
   const step = (kind: WorkStepKind, item: WorkActivityItem): WorkStep => {
-    const next: WorkStep = { id: item.id, kind, summary: "", items: [item], failed: false };
+    const next: WorkStep = { id: item.id, kind, summary: "", detail: "", items: [item], failed: false };
     steps.push(next);
     return next;
   };
@@ -616,6 +721,8 @@ function buildSteps(items: WorkActivityItem[]): WorkStep[] {
     if (item.kind === "tool_call") {
       const added = step("action", item);
       added.summary = describeToolStep(toolName, toolArguments(item.data));
+      added.detail = toolStepDetail(toolName, toolArguments(item.data));
+      added.action = classifyTool(toolName, toolArguments(item.data));
       if (callId) byCallId.set(callId, added);
     } else if (item.kind === "tool_result") {
       const owner =
@@ -631,7 +738,11 @@ function buildSteps(items: WorkActivityItem[]): WorkStep[] {
           : undefined);
       const target = owner || step("action", item);
       if (owner) target.items.push(item);
-      else target.summary = describeToolStep(toolName, toolArguments(item.data));
+      else {
+        target.summary = describeToolStep(toolName, toolArguments(item.data));
+        target.detail = toolStepDetail(toolName, toolArguments(item.data));
+        target.action = classifyTool(toolName, toolArguments(item.data));
+      }
       if (item.data?.is_error) target.failed = true;
     } else if (item.kind === "file_change") {
       const prev = steps[steps.length - 1];
@@ -656,7 +767,8 @@ function buildSteps(items: WorkActivityItem[]): WorkStep[] {
     }
   }
   for (const s of steps) {
-    if (s.kind === "files") s.summary = describeFileChanges(s.items);
+    if (s.kind !== "files") continue;
+    s.summary = describeFileChanges(s.items);
   }
   return steps;
 }
@@ -723,13 +835,14 @@ export function groupWorkTurns(items: WorkActivityItem[]): WorkTurn[] {
   return turns.map(({ turn, items: turnItems }) => finishTurn(turn, turnItems));
 }
 
-/** The collapsed progress line: "Working… · 3 steps" while running, then "Done · 3 steps". */
+/** The progress line: "Working… · 3 steps" while running, then "Finished · 3 steps". */
 export function progressLabel(status: WorkRunStatus, stepCount: number): string {
   if (status === "preparing" || status === "queued" || status === "running") {
     return stepCount > 0 ? `Working… · ${stepCountLabel(stepCount)}` : "Working…";
   }
+  // "Finished" describes this turn; marking the whole task done is a separate choice.
   const word =
-    status === "idle" ? "Done" : status === "waiting" ? "Waiting for you" : workStatusLabel(status);
+    status === "idle" || status === "completed" ? "Run finished" : status === "waiting" ? "Waiting for you" : workStatusLabel(status);
   return stepCount > 0 ? `${word} · ${stepCountLabel(stepCount)}` : word;
 }
 
@@ -750,6 +863,7 @@ export function runStatusTone(status: WorkRunStatus): StatusTone {
     case "waiting":
       return "warn";
     case "completed":
+    case "idle":
       return "ok";
     case "failed":
       return "problem";
@@ -769,14 +883,15 @@ export function workStatusLabel(status: WorkRunStatus): string {
     case "waiting":
       return "Needs input";
     case "completed":
-      return "Done";
+      return "Finished";
     case "failed":
       return "Failed";
     case "interrupted":
     case "cancelled":
       return "Stopped";
     default:
-      return "Ready";
+      // The coding tool finished its turn; the task stays open until it's marked done.
+      return "Ready for review";
   }
 }
 

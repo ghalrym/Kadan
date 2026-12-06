@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { formatWhen, getJson, kadanPath, sendJson, storagePath, useAction } from "../server/api";
+import { Pencil } from "lucide-react";
 import Markdown from "./Markdown";
 import ProblemMessage from "./ProblemMessage";
 import { retryable } from "./problem";
@@ -17,7 +18,15 @@ interface Props {
   agentName: string;
 }
 
-/** The one place to change how the agent acts and talks: a text box, **Save**, and earlier versions. */
+/**
+ * A new agent's personality is a template it fills in while getting to know the person. Until then
+ * the template is instructions for the agent, not something to show a person.
+ */
+function isGettingToKnow(markdown: string): boolean {
+  return /^#\s*Onboarding\b/m.test(markdown) || /:\*\*\s*TODO\b/.test(markdown);
+}
+
+/** The one place to change how the agent acts and talks: the personality, **Edit**, and earlier versions. */
 export default function PersonaEditor({ agentKey, agentName }: Props) {
   const [persona, setPersona] = useState<Resource | null | undefined>(undefined);
   const [markdown, setMarkdown] = useState("");
@@ -26,6 +35,8 @@ export default function PersonaEditor({ agentKey, agentName }: Props) {
   const [loadError, setLoadError] = useState<unknown>("");
   const [notice, setNotice] = useState("");
   const [refresh, setRefresh] = useState(0);
+  /** The text box shows only while editing; otherwise the personality reads as formatted text. */
+  const [editing, setEditing] = useState(false);
   const action = useAction();
   /** The text last loaded or saved; null until the first load. */
   const savedText = useRef<string | null>(null);
@@ -80,6 +91,7 @@ export default function PersonaEditor({ agentKey, agentName }: Props) {
       }
       setNotice("Saved.");
       remember(markdown);
+      setEditing(false);
       reload();
     });
   }
@@ -104,28 +116,57 @@ export default function PersonaEditor({ agentKey, agentName }: Props) {
     return <ProblemMessage error={loadError} about={{ item: "personality" }} onRetry={reload} />;
   }
 
+  const open = editing || changed;
+  const settling = isGettingToKnow(saved ?? "");
   return (
     <div className="persona-editor">
-      <label className="persona-field">
+      <div className="persona-head">
         <span className="persona-label">
           Personality
           <span className="field-hint">How {agentName} acts and talks.</span>
         </span>
-        <textarea rows={10} value={markdown} disabled={action.busy}
-          onChange={(event) => { setMarkdown(event.target.value); setNotice(""); }} />
-      </label>
+        {!open && (
+          <Button onClick={() => setEditing(true)}>
+            <Pencil size={14} aria-hidden="true" />
+            {settling ? "Write it yourself" : "Edit"}
+          </Button>
+        )}
+      </div>
+      {open ? (
+        <label className="persona-field">
+          <span className="sr-only">Personality</span>
+          <textarea rows={12} value={markdown} disabled={action.busy}
+            onChange={(event) => { setMarkdown(event.target.value); setNotice(""); }} />
+          <span className="field-hint">
+            These are the instructions {agentName} follows. Write them the way you would describe a person.
+          </span>
+        </label>
+      ) : settling ? (
+        <div className="persona-settling">
+          <p>
+            <strong>{agentName} is still getting to know you.</strong> As you chat, {agentName} learns what to call
+            itself, what to call you, and how you like to talk, then fills in its personality on its own.
+          </p>
+        </div>
+      ) : (
+        <div className="persona-preview">
+          <Markdown>{saved ?? ""}</Markdown>
+        </div>
+      )}
       <ProblemMessage error={loadError} about={{ item: "personality" }} onRetry={reload} />
       <ProblemMessage error={action.error} about={{ item: "personality" }} retrying={action.busy}
         onDismiss={() => action.setError("")} />
       {notice && <Notice tone="success" onDismiss={() => setNotice("")}>{notice}</Notice>}
-      <div className="persona-actions">
-        {changed && (
-          <Button disabled={action.busy} onClick={() => setMarkdown(saved ?? "")}>Undo changes</Button>
-        )}
-        <Button variant="primary" busy={action.busy} disabled={!changed || !markdown.trim()} onClick={() => void save()}>
-          Save
-        </Button>
-      </div>
+      {open && (
+        <div className="persona-actions">
+          <Button disabled={action.busy} onClick={() => { setMarkdown(saved ?? ""); setEditing(false); }}>
+            {changed ? "Undo changes" : "Cancel"}
+          </Button>
+          <Button variant="primary" busy={action.busy} disabled={!changed || !markdown.trim()} onClick={() => void save()}>
+            Save
+          </Button>
+        </div>
+      )}
 
       {versions.length > 1 && (
         <details className="persona-versions">

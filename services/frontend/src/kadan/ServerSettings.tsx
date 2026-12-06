@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown, Laptop, Monitor } from "lucide-react";
 import {
   getDesktopServerConfig,
@@ -10,6 +10,7 @@ import {
   type ServerTestResult,
 } from "./desktop";
 import ConfirmDialog from "./ConfirmDialog";
+import Dialog from "./Dialog";
 import ProblemMessage from "./ProblemMessage";
 import { retryable } from "./problem";
 import { CANT_REACH, checkSummary, connectToComputer, findSaved, normalizeAddress, runLocationLabel } from "./runLocation";
@@ -23,7 +24,6 @@ interface Props {
 }
 
 export default function ServerSettings({ onConnected, onClose }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [config, setConfig] = useState<DesktopServerConfig | null>(null);
   const [mode, setMode] = useState<RunMode>("host");
   const [host, setHost] = useState("");
@@ -36,7 +36,6 @@ export default function ServerSettings({ onConnected, onClose }: Props) {
   const [openSaved, setOpenSaved] = useState<string | null>(null);
 
   useEffect(() => {
-    dialog.current?.showModal();
     void (async () => {
       try {
         const loaded = await getDesktopServerConfig();
@@ -116,17 +115,8 @@ export default function ServerSettings({ onConnected, onClose }: Props) {
   }
 
   return (
-    <dialog
-      ref={dialog}
-      className="form-dialog server-settings"
-      aria-labelledby="server-settings-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-    >
+    <Dialog title="Where should Kadan run?" onClose={onClose} size="medium" className="server-settings">
       <form onSubmit={(event) => { event.preventDefault(); void apply(); }}>
-        <h2 id="server-settings-title">Where should Kadan run?</h2>
         <fieldset className="run-mode" disabled={saving}>
           <legend className="sr-only">Where should Kadan run?</legend>
           <label className={mode === "host" ? "selected" : ""}>
@@ -250,6 +240,6 @@ export default function ServerSettings({ onConnected, onClose }: Props) {
           onClose={() => setConfirmRemove(null)}
         />
       )}
-    </dialog>
+    </Dialog>
   );
 }

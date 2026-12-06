@@ -33,6 +33,7 @@ Saved work can continue after the browser closes. A queued message does not prom
 | [Voice calls](voice-calls.md) | Voice calls are not available yet. |
 | [File delivery](file-delivery.md) | Let agents find stored files and share their download links. |
 | [Service status](service-status.md) | Tell apart storage access, chat readiness and AI model setup needs. |
+| [Getting help with a problem](problem-help.md) | Plain problem sentences with Details, and Help that starts a task asking an agent to fix it. |
 | [Runner availability](runner-availability.md) | How runner assignments, capacity and recovery affect when conversation work starts. |
 
 See [Settings](../settings/overview.md), [Install and use](../install-and-use.md), [Security and operator responsibility](../security.md) and [Performance tracing](../tracing.md) for shared expectations. [Tsuchi](../tsuchi/overview.md) covers storage management, and [Hikari](../hikari/overview.md) covers direct inference.

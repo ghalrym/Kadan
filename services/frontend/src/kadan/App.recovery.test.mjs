@@ -42,7 +42,7 @@ const mocks = {
   "./networkAgents": moduleUrl("export const listNetworkAgents = async () => []; export const agentApiTargetForMachine = () => ({ kind: 'default' });"),
   "./NetworkAgentChat": moduleUrl("export default 'NetworkAgentChat';"),
   "./NetworkAgentSwitcher": moduleUrl("export default 'NetworkAgentSwitcher';"),
-  "./desktop": moduleUrl("export const isDesktopApp = () => false; export const getDesktopServerConfig = async () => ({ active_host: '', saved_servers: [] }); export const installDesktopUpdate = async () => ({ ok: true, target_version: null, restarting: false, message: '' });"),
+  "./desktop": moduleUrl("export const getHostLogs = async () => []; export const isDesktopApp = () => false; export const getDesktopServerConfig = async () => ({ active_host: '', saved_servers: [] }); export const installDesktopUpdate = async () => ({ ok: true, target_version: null, restarting: false, message: '' });"),
   "./Pet.tsx": moduleUrl("export default 'Pet'; export const agentPet = () => null; export const useMood = () => [];"),
   "./GroupChat.tsx": moduleUrl("export default 'GroupChat';"),
   "./pet": moduleUrl("export const agentHue = () => 0;"),

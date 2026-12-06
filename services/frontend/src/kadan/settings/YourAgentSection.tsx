@@ -1,18 +1,15 @@
-import { useContext, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ChevronRight, Palette, Trash2 } from "lucide-react";
+import { useContext, useEffect, useState } from "react";
+import { ArrowLeft, ChevronRight, PawPrint, Trash2 } from "lucide-react";
 import AgentHistory from "../../server/AgentHistory";
 import AgentMemories from "../../server/AgentMemories";
 import { AgentBackup } from "../../server/AgentPage";
 import AgentTrash from "../../server/AgentTrash";
-import { AgentSettingsContext, saveProfileRetrying, type AgentSettings, type AgentSettingsView } from "../agentSettings";
+import { AgentSettingsContext, type AgentSettings, type AgentSettingsView } from "../agentSettings";
 import DeleteAgent from "../DeleteAgent";
 import DreamJournalView from "../DreamJournalView";
 import PersonaEditor from "../PersonaEditor";
 import PetAvatar from "../PetAvatar";
-import { useAgentPet, usePetRefSheet } from "../PetContext";
-import ProblemMessage from "../ProblemMessage";
-import { retryable } from "../problem";
-import { USER_SEED } from "../profile";
+import { useAgentPet } from "../PetContext";
 import RenameAgent from "../RenameAgent";
 import { useServerConnection } from "../serverConnection";
 import { Button, Loading, Notice } from "../ui";
@@ -70,11 +67,14 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
   if (view) {
     return (
       <div className="agent-settings">
-        <button type="button" className="page-back" onClick={() => setView(null)}>
-          <ArrowLeft size={15} />
-          Your agent
-        </button>
-        <h3 className="agent-settings-view-title">{VIEW_TITLES[view]}</h3>
+        <nav className="agent-settings-crumbs" aria-label="Your agent">
+          <button type="button" className="page-back" onClick={() => setView(null)}>
+            <ArrowLeft size={15} />
+            Your agent
+          </button>
+          <span aria-hidden="true">/</span>
+          <h3 className="agent-settings-view-title">{VIEW_TITLES[view]}</h3>
+        </nav>
         {view === "memories" ? <AgentMemories agent={agent} />
           : view === "history" ? <AgentHistory agent={agent} />
             : view === "dream-journal" ? <DreamJournalView agentKey={agent.key} agentName={agent.name} />
@@ -97,10 +97,13 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
         supportsDeepDreaming={!isQwen4ModelId(status?.hikari?.model_id)}
         onOpenJournal={() => setView("dream-journal")}
       />
-      <section className="page-card settings-card" aria-label={`What ${agent.name} has saved`}>
+      <section className="page-card settings-card" aria-labelledby="agent-settings-saved">
+        <header>
+          <h2 id="agent-settings-saved">Memories and data</h2>
+          <p>Everything {agent.name} has saved, and a way to keep a copy.</p>
+        </header>
         <ul className="settings-list">
           <SavedRow title="Memories" hint={`What ${agent.name} remembers about you.`} onOpen={() => setView("memories")} />
-          <SavedRow title="Dream journal" hint={`Morning summaries from ${agent.name}’s overnight sleep.`} onOpen={() => setView("dream-journal")} />
           <SavedRow title="Chat history" hint={`Your chat with ${agent.name}.`} onOpen={() => setView("history")} />
           <SavedRow title="Trash" hint="Things you can restore." onOpen={() => setView("trash")} />
           <li className="settings-list-item">
@@ -114,7 +117,6 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
           </li>
         </ul>
       </section>
-      <YouCard settings={settings} disabled={!ready} />
       <DeleteCard settings={settings} disabled={!ready} />
     </div>
   );
@@ -142,7 +144,7 @@ function AgentCard({ settings, disabled }: { settings: AgentSettings; disabled: 
         <div className="agent-settings-pet">
           <PetAvatar sheet={useAgentPet(agent.key)} seed={agent.key} size={64} state="waving" />
           <Button onClick={settings.onEditAgentPet}>
-            <Palette size={15} />
+            <PawPrint size={15} />
             Change pet
           </Button>
         </div>
@@ -152,85 +154,11 @@ function AgentCard({ settings, disabled }: { settings: AgentSettings; disabled: 
   );
 }
 
-function YouCard({ settings, disabled }: { settings: AgentSettings; disabled: boolean }) {
-  const { profile, onProfileSaved } = settings;
-  const sheet = usePetRefSheet(profile.pet);
-  const active = useRef(true);
-  const shown = useRef(profile.display_name);
-  const [name, setName] = useState(profile.display_name);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>("");
-
-  useEffect(() => {
-    active.current = true;
-    return () => { active.current = false; };
-  }, []);
-  useEffect(() => {
-    // Follow a name saved elsewhere unless the person has typed their own.
-    const previous = shown.current;
-    shown.current = profile.display_name;
-    setName((current) => (current.trim() === previous ? profile.display_name : current));
-  }, [profile.display_name]);
-
-  const trimmed = name.trim();
-  // **Try again** saves what is typed now.
-  const latest = useRef({ profile, name: trimmed });
-  useEffect(() => { latest.current = { profile, name: trimmed }; });
-
-  async function save(event?: React.FormEvent) {
-    event?.preventDefault();
-    const current = event ? { profile, name: trimmed } : latest.current;
-    if (busy || !current.name || current.name === current.profile.display_name) return;
-    setBusy(true);
-    setError("");
-    try {
-      const saved = await saveProfileRetrying(current.profile, { display_name: current.name });
-      if (active.current) onProfileSaved(saved);
-    } catch (failure) {
-      if (active.current) setError(retryable(failure, () => void save()));
-    } finally {
-      if (active.current) setBusy(false);
-    }
-  }
-
-  return (
-    <section className="page-card settings-card" aria-labelledby="agent-settings-you">
-      <header>
-        <h2 id="agent-settings-you">You</h2>
-        <p>Your name and pet appear on your Group Chat messages.</p>
-      </header>
-      <div className="agent-settings-who">
-        <div className="agent-settings-pet">
-          <PetAvatar sheet={sheet} seed={USER_SEED} size={64} state="waving" />
-          <Button onClick={settings.onEditUserPet}>
-            <Palette size={15} />
-            Change pet
-          </Button>
-        </div>
-        <form className="agent-name-form" onSubmit={save}>
-          <div className="agent-name-row">
-            <label>
-              Your name
-              <input required maxLength={200} value={name} disabled={busy || disabled}
-                onChange={(event) => setName(event.target.value)} />
-            </label>
-            <Button variant="primary" type="submit" busy={busy}
-              disabled={disabled || !trimmed || trimmed === profile.display_name}>
-              Save
-            </Button>
-          </div>
-          <ProblemMessage error={error} retrying={busy} onDismiss={() => setError("")} />
-        </form>
-      </div>
-    </section>
-  );
-}
-
 function DeleteCard({ settings, disabled }: { settings: AgentSettings; disabled: boolean }) {
   const agent = settings.agent!;
   const [deleting, setDeleting] = useState(false);
   return (
-    <section className="page-card settings-card">
+    <section className="page-card settings-card agent-settings-danger">
       <div className="settings-row agent-settings-delete">
         <span className="settings-setting-text">
           <strong>Delete {agent.name}</strong>

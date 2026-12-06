@@ -2,6 +2,9 @@ import { lazy, StrictMode, Suspense, useLayoutEffect, type ReactNode } from 'rea
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router'
 import { settingsAddress } from './server/movedToSettings'
+import { watchAppearance } from './kadan/appearance'
+import '@fontsource-variable/inter'
+import '@fontsource-variable/jetbrains-mono'
 
 /** Kadan is the home page; the older management pages live under /server and reuse
  * Kadan's design system. Pages that moved into Settings redirect there. Each section
@@ -18,9 +21,10 @@ function Page({ section, children }: { section: Section; children: ReactNode }) 
     // Kadan's stylesheet is scoped to html[data-app="kadan"]; the /server pages share it.
     const root = document.documentElement
     root.dataset.app = 'kadan'
-    delete root.dataset.theme
     document.title = titles[section]
   }, [section])
+  // Theme, text size and motion come from Settings › Appearance on this device.
+  useLayoutEffect(() => watchAppearance(), [])
   return <Suspense fallback={null}>{children}</Suspense>
 }
 

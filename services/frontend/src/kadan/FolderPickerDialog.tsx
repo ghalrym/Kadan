@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, Folder, HardDrive, Monitor, X } from "lucide-react";
+import { ChevronRight, Folder, HardDrive, Monitor } from "lucide-react";
 import {
   browseWorkFilesystem,
   type FilesystemBrowseResponse,
   type WorkMachine,
 } from "./work";
 import ProblemMessage from "./ProblemMessage";
+import Dialog from "./Dialog";
 import { folderBasename, folderCrumbs } from "./computers";
 
 interface Props {
@@ -23,7 +24,6 @@ export default function FolderPickerDialog({
   onSelect,
   onClose,
 }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const onlineMachines = useMemo(
     () => (machines ?? []).filter((m) => m.online),
     [machines],
@@ -66,10 +66,6 @@ export default function FolderPickerDialog({
   );
 
   useEffect(() => {
-    dialog.current?.showModal();
-  }, []);
-
-  useEffect(() => {
     void load(undefined, activeMachineId);
   }, [activeMachineId, load]);
 
@@ -80,24 +76,13 @@ export default function FolderPickerDialog({
   const chosenName = chosenPath ? folderBasename(chosenPath) : "";
 
   return (
-    <dialog
-      ref={dialog}
-      className="form-dialog folder-picker-dialog"
-      aria-labelledby="folder-picker-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
+    <Dialog
+      title={activeMachineName ? `Choose folder on ${activeMachineName}` : "Choose folder"}
+      onClose={onClose}
+      size="large"
+      className="folder-picker-dialog"
     >
       <div className="folder-picker-body">
-        <div className="folder-picker-head">
-          <h2 id="folder-picker-title">
-            {activeMachineName ? `Choose folder on ${activeMachineName}` : "Choose folder"}
-          </h2>
-          <button type="button" className="icon" aria-label="Close" title="Close" onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
 
         {showComputerPicker && (
           <div className="work-folder-computers" role="group" aria-label="Choose computer">
@@ -219,6 +204,6 @@ export default function FolderPickerDialog({
           </button>
         </div>
       </div>
-    </dialog>
+    </Dialog>
   );
 }

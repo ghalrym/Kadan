@@ -56,32 +56,36 @@ test("a running reply reads as replying whatever stage the service reports", () 
   ]) assert.equal(text(replyStatus("Dot", runs, hikari)), "Dot is replying…");
 });
 
-test("readiness asks for help with a way forward, or says the agent is getting ready while it downloads", () => {
+test("readiness says what is missing in plain words with a way forward, or that the agent is getting ready while it downloads", () => {
   const ready = { tsuchi: { state: "ready", message: "" }, hikari: { state: "ready", message: "" } };
   assert.equal(readinessStatus("Dot", null), null);
   assert.equal(readinessStatus("Dot", ready), null);
 
   const storage = readinessStatus("Dot", { ...ready, tsuchi: { state: "unavailable", message: "database locked" } });
-  assert.equal(storage.text, "Dot needs your help to reply.");
+  assert.equal(storage.text, "Dot can't reach its memories and chats right now.");
   assert.equal(storage.fix, "advanced");
-  assert.equal(storage.detail, "database locked");
+  assert.equal(storage.detail, undefined);
 
   const model = (download_state) => readinessStatus("Dot", { ...ready, hikari: { state: "model_required", message: "No model", download_state } });
-  assert.equal(model("downloading").text, "Dot is getting ready…");
-  assert.equal(model("downloading").fix, undefined);
+  assert.equal(model("downloading").text, "Dot can chat as soon as its download finishes. Notes you leave now are kept.");
+  assert.equal(model("downloading").fix, "progress");
   for (const state of [undefined, null, "not_downloaded", "complete"]) {
-    assert.equal(model(state).text, "Dot needs your help to reply.");
+    assert.equal(model(state).text, "Dot needs its chat AI model before it can reply.");
     assert.equal(model(state).fix, "set-up");
+    assert.equal(model(state).detail, undefined);
   }
-  for (const state of ["failed", "cancelled", "cancelling"]) assert.equal(model(state).fix, "finish-setup");
+  for (const state of ["failed", "cancelled", "cancelling"]) {
+    assert.equal(model(state).text, "The chat AI model didn't finish downloading, so Dot can't reply yet.");
+    assert.equal(model(state).fix, "finish-setup");
+  }
 
   const offline = readinessStatus("Dot", { ...ready, hikari: { state: "unavailable", message: "worker crashed" } });
-  assert.equal(offline.text, "Dot needs your help to reply.");
+  assert.equal(offline.text, "Dot can't reply because its AI models aren't running.");
   assert.equal(offline.fix, "ai-models");
-  assert.equal(offline.detail, "worker crashed");
+  assert.equal(offline.detail, undefined);
   for (const status of [storage, model(undefined), offline]) assert.equal(CHAT_FIX_LABEL[status.fix].length > 0, true);
-  assert.deepEqual(CHAT_FIX_LABEL, { "set-up": "Set up chat", "finish-setup": "Finish setup", "ai-models": "Open AI models", advanced: "Open Advanced" });
-  assert.deepEqual(CHAT_FIX_SECTION, { "set-up": "ai-models", "finish-setup": "ai-models", "ai-models": "ai-models", advanced: "advanced" });
+  assert.deepEqual(CHAT_FIX_LABEL, { progress: "See progress", "set-up": "Set up chat", "finish-setup": "Finish setup", "ai-models": "Open AI models", advanced: "Open Advanced" });
+  assert.deepEqual(CHAT_FIX_SECTION, { progress: "ai-models", "set-up": "ai-models", "finish-setup": "ai-models", "ai-models": "ai-models", advanced: "advanced" });
 });
 
 test("message receipt transitions cleanly without cold-start flicker, offline false reads, or failed-run false reads", () => {
@@ -272,4 +276,12 @@ test("sleeping banner replaces queued reply status until wake-up while letting a
   assert.equal(replyStatus("Dot", [{ status: "queued" }], undefined, "sleeping"), null);
   // A run that is actively running still reports replying.
   assert.equal(text(replyStatus("Dot", [{ status: "running" }], undefined, "sleeping")), "Dot is replying…");
+});
+
+test("a downloading chat model carries its real progress into the chat status", () => {
+  const status = readinessStatus("Dot", {
+    tsuchi: { state: "ready", message: "" },
+    hikari: { state: "model_required", message: "", model_id: "m", download_state: "downloading", downloaded_bytes: 42, total_bytes: 100 },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(status.progress)), { done: 42, total: 100 });
 });

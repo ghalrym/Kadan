@@ -6,7 +6,6 @@ import {
   ChevronDown,
   HeartPulse,
   LayoutGrid,
-  Loader2,
   MoreHorizontal,
   Plus,
   Puzzle,
@@ -14,14 +13,14 @@ import {
   RotateCcw,
   Search,
   Settings,
+  Users,
   X,
 } from "lucide-react";
 import type { GroupChatSummary, NavPreviews } from "./community";
 import { isParticipantActive, type GroupChatDirectChat } from "./groupChat";
 import Pet from "./Pet.tsx";
-import { NavTile, SpaceItemTile } from "./NavTile";
+import { NavTile } from "./NavTile";
 import { ParticipantAvatar, UserAvatar } from "./PetAvatar";
-import PluginIcon from "./PluginIcon";
 import type { UserProfile } from "./profile";
 import { settingsAttention, type SettingsSectionId } from "./settings/sections";
 import { useAgentPet } from "./PetContext";
@@ -51,8 +50,6 @@ import {
   listWorkProjects,
   matchesThreadQuery,
   pendingRequestsFor,
-  projectHue,
-  projectInitials,
   snoozeRemaining,
   workStatusLabel,
   type WorkProject,
@@ -130,10 +127,6 @@ function bySnoozeAsc(a: WorkThread, b: WorkThread): number {
 }
 
 /** Avatars shown on the Group Chat row before the rest are counted. */
-const STACK = 3;
-
-/** A lone preview fills the row's full tile; several shrink so they can overlap. */
-const stackSize = (count: number) => (count > 1 ? 22 : 30);
 
 /** The "…" menu on a task row, holding the one way to move it between sections. */
 function TaskRowMenu({ title, label, icon, onSelect }: {
@@ -264,7 +257,7 @@ export default function Sidebar(props: Props) {
   const serverDisconnected = Boolean(
     props.serverConnection && props.serverConnection.state !== "connected",
   );
-  const { recentSpace, plugins } = props.navPreviews;
+  const { plugins } = props.navPreviews;
   const pluginTrouble = plugins.some((server) => server.enabled && server.status === "error");
   // Until Group Chat answers, the agent is the only other member worth showing.
   const groupMembers = props.groupChat
@@ -338,6 +331,20 @@ export default function Sidebar(props: Props) {
     return routineShelves[shelf] || (searching && items.length > 0);
   };
 
+  /** The agent screens' Tasks and Routines entries. */
+  /** How many tasks need the person (or are working), shown on the pill's Tasks half. */
+  function tasksBadge() {
+    if (needsYouCount > 0) {
+      const label = `${needsYouCount} ${needsYouCount === 1 ? "needs" : "need"} you`;
+      return <span className="mode-badge needs-you" role="status" aria-label={label} title={label}>{needsYouCount}</span>;
+    }
+    if (workingCount > 0) {
+      const label = `${workingCount} working`;
+      return <span className="mode-badge" role="status" aria-label={label} title={label}>{workingCount}</span>;
+    }
+    return null;
+  }
+
   function selectMode(next: SidebarMode) {
     setLocalMode(next);
     props.onSidebarModeChange?.(next);
@@ -359,40 +366,40 @@ export default function Sidebar(props: Props) {
     });
   }
 
-  const attention =
+  const fullAttention =
     props.localAgentEnabled === false && (!props.networkAgents || props.networkAgents.length === 0)
       ? null
       : settingsAttention(status);
+  // The agent chat already shows the same setup step with its own button, so the sidebar
+  // stays quiet there instead of offering a second one.
+  const attention = page.name === "chat" && fullAttention && !fullAttention.retry ? null : fullAttention;
 
+  const workingCount = workThreads.filter(
+    (thread) => isThreadActive(thread.run_status) && thread.run_status !== "waiting",
+  ).length;
+  // Matches the "Needs you" group, plus any task elsewhere that is paused waiting on an answer.
+  const needsYouCount = workThreads.filter(
+    (thread) => pendingRequestsFor(thread).length > 0 || groupThreadsByBucket([thread]).default.length > 0,
+  ).length;
   const selectedWorkId = page.name === "work-thread" ? page.threadId : null;
   const selectedRoutineId = page.name === "routine" ? page.routineId : null;
   const selectedRoutineRunId = page.name === "routine-run" ? page.runId : null;
 
+  /** A task's status as one small mark; its words are the tooltip and what screen readers say. */
   function renderStatus(thread: WorkThread) {
-    if (pendingRequestsFor(thread).length > 0) {
-      return (
-        <span className="work-row-status is-warn">
-          <span className="work-row-dot" aria-hidden="true" />
-          {workStatusLabel("waiting")}
-        </span>
-      );
-    }
-    if (isThreadActive(thread.run_status)) {
-      return (
-        <span className="work-row-status is-active">
-          <Loader2 size={11} className="spin" aria-hidden="true" />
-          {workStatusLabel(thread.run_status)}
-        </span>
-      );
-    }
+    const mark = (tone: string, label: string, spinner = false) => (
+      <span className={`work-row-status ${tone}`} role="img" aria-label={label} title={label}>
+        {spinner ? <span className="work-step-spinner small" aria-hidden="true" /> : <span className="work-row-dot" aria-hidden="true" />}
+      </span>
+    );
+    if (pendingRequestsFor(thread).length > 0) return mark("is-warn", workStatusLabel("waiting"));
+    if (isThreadActive(thread.run_status)) return mark("is-active", workStatusLabel(thread.run_status), true);
     if (thread.bucket === "snoozed") {
-      const left = snoozeRemaining(thread.snoozed_until);
-      return <span className="work-row-status">{backInLabel(left)}</span>;
+      return <span className="work-row-status">{backInLabel(snoozeRemaining(thread.snoozed_until))}</span>;
     }
-    if (thread.run_status === "failed") {
-      return <span className="work-row-status is-error">{workStatusLabel("failed")}</span>;
-    }
-    return <span className="work-row-status">{workStatusLabel(thread.run_status)}</span>;
+    if (thread.run_status === "failed") return mark("is-error", workStatusLabel("failed"));
+    const review = thread.run_status === "idle" || thread.run_status === "completed";
+    return mark(review ? "is-review" : "", workStatusLabel(thread.run_status));
   }
 
   function renderThreadRow(thread: WorkThread) {
@@ -446,13 +453,7 @@ export default function Sidebar(props: Props) {
         >
           <span className="work-row-title">{thread.title}</span>
           <span className="work-row-meta">
-            <span
-              className="work-project-badge"
-              style={{ "--project-h": projectHue(thread.project_id) } as React.CSSProperties}
-              aria-hidden="true"
-            >
-              {projectInitials(projectTitle)}
-            </span>
+            {renderStatus(thread)}
             <span className="work-row-project">
               {multiComputer && computerName ? `${projectTitle} · ${computerName}` : projectTitle}
             </span>
@@ -463,8 +464,6 @@ export default function Sidebar(props: Props) {
                 aria-label={`${computerName ?? "Computer"} is offline.`}
               />
             )}
-            <span className="work-row-sep" aria-hidden="true">·</span>
-            {renderStatus(thread)}
           </span>
         </button>
         {menu}
@@ -548,7 +547,7 @@ export default function Sidebar(props: Props) {
           <span className="work-row-meta">
             {active ? (
               <span className="work-row-status is-active">
-                <Loader2 size={11} className="spin" aria-hidden="true" />
+                <span className="work-step-spinner small" aria-hidden="true" />
                 {routineRunStatusLabel(run.status)}
               </span>
             ) : failed ? (
@@ -673,7 +672,7 @@ export default function Sidebar(props: Props) {
           return (
             <button key={participant.id} className={`agent-link direct-link ${current ? "selected" : ""}`}
               aria-current={current ? "page" : undefined} onClick={() => props.onOpenDirect(participant.id)}>
-              <ParticipantAvatar participant={participant} size={30} />
+              <ParticipantAvatar participant={participant} size={24} />
               <span className="agent-link-name">{participant.display_name}</span>
               {props.directUnread.has(participant.id) && (
                 <span className="unread-dot" role="status" aria-label={`New messages from ${participant.display_name}`} />
@@ -712,19 +711,19 @@ export default function Sidebar(props: Props) {
                     <NetworkAgentPet
                       agent={netAgent}
                       state={!isOnline || (isSelectedMachine && props.heartbeatPulsing) ? "waiting" : "idle"}
-                      size={28}
+                      size={22}
                     />
                   ) : isSelectedMachine ? (
                     <Pet
                       sheet={sheet}
                       state={!isOnline || props.heartbeatPulsing ? "waiting" : "idle"}
-                      size={28}
+                      size={22}
                     />
                   ) : (
                     <NetworkAgentPet
                       agent={netAgent}
                       state={isOnline ? "idle" : "waiting"}
-                      size={28}
+                      size={22}
                     />
                   )}
                 </span>
@@ -758,7 +757,7 @@ export default function Sidebar(props: Props) {
                 <Pet
                   sheet={sheet}
                   state={serverDisconnected || props.heartbeatPulsing ? "waiting" : "idle"}
-                  size={28}
+                  size={22}
                 />
               </span>
               <span className="agent-link-name">
@@ -779,15 +778,12 @@ export default function Sidebar(props: Props) {
           onClick={() => props.onPage("group-chat")}
         >
           <span className="member-stack" aria-hidden="true">
-            <UserAvatar profile={props.profile} size={22} />
-            {groupMembers.slice(0, STACK - 1).map((member) => (
-              <ParticipantAvatar key={member.handle} participant={member} size={22} />
-            ))}
+            <NavTile hue={205} size={24}><Users size={14} /></NavTile>
           </span>
           <span className="rich-nav-name">Group Chat</span>
-          {groupMembers.length > STACK - 1 && (
-            <span className="member-count" title={`${groupMembers.length + 1} members`}>
-              +{groupMembers.length - (STACK - 1)}
+          {groupMembers.length > 1 && (
+            <span className="member-count" title={`You and ${groupMembers.length} ${groupMembers.length === 1 ? "agent" : "agents"}`}>
+              {groupMembers.length + 1}
             </span>
           )}
           {props.groupChatUnread && <span className="unread-dot" role="status" aria-label="New messages" />}
@@ -799,11 +795,7 @@ export default function Sidebar(props: Props) {
           onClick={() => props.onPage("space")}
         >
           <span className="member-stack" aria-hidden="true">
-            {recentSpace.length ? recentSpace.map((item) => (
-              <SpaceItemTile key={item.id} agentKey={key} item={item} size={stackSize(recentSpace.length)} />
-            )) : (
-              <NavTile hue={174}><LayoutGrid size={16} /></NavTile>
-            )}
+            <NavTile hue={174} size={24}><LayoutGrid size={14} /></NavTile>
           </span>
           <span className="rich-nav-name">Space</span>
         </button>
@@ -814,14 +806,10 @@ export default function Sidebar(props: Props) {
           onClick={() => props.onPage("plugins")}
         >
           <span className="member-stack" aria-hidden="true">
-            {plugins.length ? plugins.slice(0, STACK).map((server) => (
-              <PluginIcon key={server.id} preset={server.preset} name={server.name} size={stackSize(plugins.length)} />
-            )) : (
-              <NavTile hue={38}><Puzzle size={16} /></NavTile>
-            )}
+            <NavTile hue={38} size={24}><Puzzle size={14} /></NavTile>
           </span>
           <span className="rich-nav-name">Plugins</span>
-          {plugins.length > STACK && <span className="member-count">+{plugins.length - STACK}</span>}
+          {plugins.length > 0 && <span className="member-count">{plugins.length}</span>}
           {pluginTrouble && (
             <span className="unread-dot warn" role="status" aria-label="A plugin needs attention." title="A plugin needs attention." />
           )}
@@ -829,125 +817,135 @@ export default function Sidebar(props: Props) {
       </nav>
 
       <div className="sidebar-mode-bar">
-        <div className="choice sidebar-mode-choice" role="tablist" aria-label="Tasks and routines">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeMode === "threads"}
-            className={activeMode === "threads" ? "selected" : ""}
-            onClick={() => selectMode("threads")}
-          >
-            Tasks
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeMode === "routines"}
-            className={activeMode === "routines" ? "selected" : ""}
-            onClick={() => selectMode("routines")}
-          >
-            <span>Routines</span>
-            {unreadFailedCount > 0 && (
-              <span
-                className="routine-error-dot"
-                role="status"
-                aria-label={failedRunsLabel(unreadFailedCount)}
-                title={failedRunsLabel(unreadFailedCount)}
-              />
-            )}
-          </button>
-        </div>
-        <Button
-          className={`sidebar-new-btn ${page.name === "work-new" ? "selected" : ""}`}
-          disabled={activeMode === "routines" && !key}
-          onClick={() => props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work")}
-        >
-          <Plus size={15} aria-hidden="true" />
-          {activeMode === "routines" ? "New routine" : "New task"}
-        </Button>
-      </div>
-      <label className="sidebar-search">
-        <Search size={15} aria-hidden="true" />
-        <input
-          type="search"
-          aria-label={activeMode === "routines" ? "Search routines" : "Search tasks"}
-          placeholder={activeMode === "routines" ? "Search routines" : "Search tasks"}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-      </label>
-
-      {activeMode === "threads" ? (
-        <section className="panel-scroll work-sidebar" aria-label="Tasks">
-          {props.tasksLoaded === false ? (
-            <ProblemMessage error={props.tasksProblem} onRetry={props.onRetry} />
-          ) : (
-            <>
-              <div className="work-active" data-bucket="default">
-                {buckets.default.length === 0 ? (
-                  <p className="panel-hint work-empty-hint">
-                    {searching ? "No tasks found" : "No tasks yet"}
-                  </p>
-                ) : (
-                  buckets.default.map((thread) => renderThreadRow(thread))
-                )}
-              </div>
-              <div className="work-shelves">
-                {buckets.working.length > 0 && renderShelf("working", "In progress", buckets.working)}
-                {buckets.snoozed.length > 0 && renderShelf("snoozed", "Later", buckets.snoozed)}
-                {renderShelf("settled", "Done", buckets.settled)}
-              </div>
-            </>
-          )}
-        </section>
-      ) : (
-        <section className="panel-scroll work-sidebar routine-sidebar" aria-label="Routines">
-          {serverDisconnected && !props.routinesLoaded ? (
-            <p className="panel-hint work-empty-hint">
-              Routines need Kadan to be connected.
-            </p>
-          ) : props.routinesLoaded === false ? (
-            <ProblemMessage error={props.routinesProblem} onRetry={props.onRetry} />
-          ) : (
-            <>
-              {visibleRunningRuns.length > 0 &&
-                renderRoutineShelf("running", "Running", visibleRunningRuns, visibleRunningRuns.length)}
-
-              <div className="routine-bucket-group" data-routine-bucket="upcoming">
-                {groupedRoutines.upcoming.length > 0 ? (
-                  <>
-                    <div className="routine-group-label">Today or tomorrow</div>
-                    {groupedRoutines.upcoming.map((routine) => renderRoutineRow(routine))}
-                  </>
-                ) : (
-                  groupedRoutines.later.length === 0 && (
-                    <p className="panel-hint work-empty-hint">
-                      {searching ? "No routines found" : "No routines yet"}
-                    </p>
-                  )
-                )}
-              </div>
-
-              {groupedRoutines.later.length > 0 && (
-                <div className="routine-bucket-group" data-routine-bucket="later">
-                  <div className="routine-group-label">After tomorrow</div>
-                  {groupedRoutines.later.map((routine) => renderRoutineRow(routine))}
-                </div>
+          <div className="choice sidebar-mode-choice" role="tablist" aria-label="Tasks and routines">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeMode === "threads"}
+              className={activeMode === "threads" ? "selected" : ""}
+              onClick={() => selectMode("threads")}
+            >
+              <span>Tasks</span>
+              {activeMode === "routines" && tasksBadge()}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeMode === "routines"}
+              className={activeMode === "routines" ? "selected" : ""}
+              onClick={() => selectMode("routines")}
+            >
+              <span>Routines</span>
+              {unreadFailedCount > 0 && (
+                <span
+                  className="routine-error-dot"
+                  role="status"
+                  aria-label={failedRunsLabel(unreadFailedCount)}
+                  title={failedRunsLabel(unreadFailedCount)}
+                />
               )}
-
-              <div className="work-shelves">
-                {renderRoutineShelf("settled", "Past runs", visibleSettledRuns, settledRunsCount)}
-              </div>
-            </>
-          )}
-        </section>
-      )}
+            </button>
+          </div>
+        </div>
+        <div className="sidebar-search-row">
+          <label className="sidebar-search">
+            <Search size={15} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label={activeMode === "routines" ? "Search routines" : "Search tasks"}
+              placeholder={activeMode === "routines" ? "Search routines" : "Search tasks"}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+          <Button
+            className={`sidebar-new-btn ${page.name === "work-new" ? "selected" : ""}`}
+            aria-label={activeMode === "routines" ? "New routine" : "New task"}
+            title={activeMode === "routines" ? "New routine" : "New task"}
+            disabled={activeMode === "routines" && !key}
+            onClick={() => props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work")}
+          >
+            <Plus size={15} aria-hidden="true" />
+          </Button>
+        </div>
+  
+        {activeMode === "threads" ? (
+          <section className="panel-scroll work-sidebar" aria-label="Tasks">
+            {props.tasksLoaded === false ? (
+              <ProblemMessage error={props.tasksProblem} onRetry={props.onRetry} />
+            ) : (
+              <>
+                <div className="work-active" data-bucket="default">
+                  {buckets.default.length > 0 && (
+                    <p className="work-group-heading">
+                      <span>Needs you</span>
+                      <span className="work-shelf-count">{buckets.default.length}</span>
+                    </p>
+                  )}
+                  {buckets.default.length === 0 ? (
+                    <p className="panel-hint work-empty-hint">
+                      {searching ? "No tasks found" : "No tasks yet"}
+                    </p>
+                  ) : (
+                    buckets.default.map((thread) => renderThreadRow(thread))
+                  )}
+                </div>
+                <div className="work-shelves">
+                  {buckets.working.length > 0 && renderShelf("working", "In progress", buckets.working)}
+                  {buckets.snoozed.length > 0 && renderShelf("snoozed", "Later", buckets.snoozed)}
+                  {renderShelf("settled", "Done", buckets.settled)}
+                </div>
+              </>
+            )}
+          </section>
+        ) : (
+          <section className="panel-scroll work-sidebar routine-sidebar" aria-label="Routines">
+            {serverDisconnected && !props.routinesLoaded ? (
+              <p className="panel-hint work-empty-hint">
+                Routines need Kadan to be connected.
+              </p>
+            ) : props.routinesLoaded === false ? (
+              <ProblemMessage error={props.routinesProblem} onRetry={props.onRetry} />
+            ) : (
+              <>
+                {visibleRunningRuns.length > 0 &&
+                  renderRoutineShelf("running", "Running", visibleRunningRuns, visibleRunningRuns.length)}
+  
+                <div className="routine-bucket-group" data-routine-bucket="upcoming">
+                  {groupedRoutines.upcoming.length > 0 ? (
+                    <>
+                      <div className="routine-group-label">Today or tomorrow</div>
+                      {groupedRoutines.upcoming.map((routine) => renderRoutineRow(routine))}
+                    </>
+                  ) : (
+                    groupedRoutines.later.length === 0 && (
+                      <p className="panel-hint work-empty-hint">
+                        {searching ? "No routines found" : "No routines yet"}
+                      </p>
+                    )
+                  )}
+                </div>
+  
+                {groupedRoutines.later.length > 0 && (
+                  <div className="routine-bucket-group" data-routine-bucket="later">
+                    <div className="routine-group-label">After tomorrow</div>
+                    {groupedRoutines.later.map((routine) => renderRoutineRow(routine))}
+                  </div>
+                )}
+  
+                <div className="work-shelves">
+                  {renderRoutineShelf("settled", "Past runs", visibleSettledRuns, settledRunsCount)}
+                </div>
+              </>
+            )}
+          </section>
+        )}
 
       <footer className="panel-foot">
         <button className="profile-link" onClick={props.onProfile} title="Your name and pet">
-          <UserAvatar profile={props.profile} size={30} className="profile-link-pet" />
+          <UserAvatar profile={props.profile} size={24} className="profile-link-pet" />
           <span className="profile-link-name">{props.profile.display_name}</span>
-          <span className="agent-link-hint">You</span>
+          {props.profile.display_name.trim().toLowerCase() !== "you" && <span className="agent-link-hint">You</span>}
         </button>
         <div className="sidebar-settings">
           <button

@@ -73,6 +73,7 @@ function renderGroupChat({ stateValues = [], props = {}, desktop } = {}) {
     "./PetContext": { useAgentPet: () => null, usePetRefJob: () => null },
     "./PetEditor": { default: "PetEditor" },
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
+    "./Dialog": { default: "Dialog" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
     "./ChatComposer": { default: "ChatComposer", useUndoDiscard: () => ({ discard() {}, clear() {}, notice: null }) },
     "./popover": { usePopover: () => "down" },
@@ -348,7 +349,8 @@ test("GroupChat renders messages, turn-cap notice, the People & agents drawer wi
   assert.equal(chips[1].props["aria-pressed"], false);
   const composer = all.find(node => node.type === "ChatComposer");
   assert.equal(composer.props.placeholder, "Message the group");
-  assert.ok(textOf(composer.props.hint).includes("Kadan will be asked to reply."));
+  // The selected chip already shows who will answer, so there is no second reply note.
+  assert.equal(composer.props.hint, undefined);
   assert.deepEqual(plain(composer.props.more.map(item => item.label)), ["Don't ask anyone to reply"]);
 
   // The drawer's Connect ChatGPT block is one line and one Start button; the steps live in their own dialog.
@@ -412,7 +414,8 @@ test("the main agent replies by default until the person turns it off or tags so
   base[3] = false;
 
   const empty = elements(renderGroupChat({ stateValues: base }));
-  assert.ok(textOf(empty.find(node => node.type === "section")).includes("Your messages ask Kadan to reply by default"));
+  const emptyText = textOf(empty.find(node => node.type === "section"));
+  assert.ok(emptyText.includes("Type @ to ask a different agent to reply.") || emptyText.includes("Add more agents from People & agents."));
 
   const off = [...base];
   off[28] = true; // noReply
@@ -424,7 +427,7 @@ test("the main agent replies by default until the person turns it off or tags so
   tagged[8] = "@dot please look";
   const taggedAll = elements(renderGroupChat({ stateValues: tagged }));
   const taggedComposer = taggedAll.find(node => node.type === "ChatComposer");
-  assert.ok(textOf(taggedComposer.props.hint).includes("Dot will be asked to reply."));
+  assert.equal(taggedComposer.props.hint, undefined);
   assert.equal(taggedComposer.props.more[0].disabled, true);
 });
 
@@ -436,8 +439,9 @@ test("Connect an agent opens its own dialog with a name and what it helps with",
   const all = elements(renderGroupChat({ stateValues }));
   const dialog = all.find(node => node.props?.labelledBy === "gc-add-agent-title");
   assert.ok(dialog);
+  assert.equal(dialog.props.title, "Connect an AI agent");
   const text = textOf(dialog);
-  for (const label of ["Connect an AI agent", "Name", "What it helps with", "Cancel", "Connect"]) assert.ok(text.includes(label), label);
+  for (const label of ["Name", "What it helps with", "Cancel", "Connect"]) assert.ok(text.includes(label), label);
 });
 
 test("groupChatRows groups one sender's nearby messages and labels each day", () => {

@@ -25,8 +25,27 @@ export default function PetAvatar({ sheet, seed, size = 36, state = "idle", clas
   );
 }
 
+/**
+ * The person's avatar: their chosen pet, or until they choose one, their initial in a tile so they
+ * never look like their agent.
+ */
 export function UserAvatar({ profile, ...rest }: { profile: UserProfile } & Omit<Props, "sheet" | "seed">) {
-  return <PetAvatar sheet={usePetRefSheet(profile.pet)} seed={USER_SEED} {...rest} />;
+  if (!profile.pet) return <UserMonogram name={profile.display_name} size={rest.size} className={rest.className} />;
+  return <UserPetAvatar pet={profile.pet} {...rest} />;
+}
+
+function UserPetAvatar({ pet, ...rest }: { pet: PetRef } & Omit<Props, "sheet" | "seed">) {
+  return <PetAvatar sheet={usePetRefSheet(pet)} seed={USER_SEED} {...rest} />;
+}
+
+function UserMonogram({ name, size = 36, className = "" }: { name: string; size?: number; className?: string }) {
+  const initial = Array.from(name.trim())[0]?.toUpperCase() ?? "";
+  const style = { "--avatar-h": agentHue(USER_SEED), "--avatar-size": `${size}px` } as CSSProperties;
+  return (
+    <span className={`pet-avatar user-monogram ${className}`} style={style} aria-hidden="true">
+      {initial}
+    </span>
+  );
 }
 
 function AgentAvatar({ agentKey, ...rest }: { agentKey: string } & Omit<Props, "sheet" | "seed">) {

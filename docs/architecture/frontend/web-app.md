@@ -100,6 +100,28 @@ Rules for the document root attach to `html` itself. The `/server` pages share
 Kadan's stylesheet and add their own `srv-*` rules; see
 [Agent pages for a browser](../kadan-server/management-pages.md#styling).
 
+### Design tokens and appearance
+
+Every color, font and text size in `styles.css` comes from custom properties on
+`:root`, so one place decides how Kadan looks. Text sizes use a small rem scale
+(`--text-2xs` through `--text-4xl`) rather than pixels, and the root font size is
+`100% × --text-scale`; the Text size setting changes only that multiplier, so all
+text grows together while spacing and layout stay put. Colors come in a dark set
+(the default) and a light set under `:root[data-theme="light"]`; hue-tinted
+badges read their lightness from `--tint-*` tokens instead of fixed values so the
+same rule works on both backgrounds. New rules should use these tokens rather
+than literal colors or pixel font sizes.
+
+`src/kadan/appearance.ts` owns Settings › Appearance. The choice is per device
+(`localStorage` key `kadan:appearance`) because a phone and a desktop often want
+different text sizes, and appearance is not something the agent or another device
+needs to know. It writes `data-theme`, `data-text-size` and `data-motion` on
+`<html>`; `index.html` applies the saved values before the first paint, and
+`watchAppearance` keeps them current when the computer switches between light and
+dark or another window changes them. Inter and JetBrains Mono ship with the app
+(`@fontsource-variable/*`) so Windows, macOS and Linux render the same type
+instead of whatever fonts happen to be installed.
+
 ## Tests and tooling
 
 Unit tests stay beside the code (`src/**/*.test.mjs`) and run with one
@@ -109,3 +131,7 @@ so a new import in a tested module needs a matching mock. TypeScript is pinned t
 Hikari's OpenAPI schema (`openapi.json`) and client generator config live at the
 app root; `services/hikari/bin/hikari.py generate api` writes the client into
 `src/hikari/api/generated`.
+
+### Disabled buttons
+
+Every disabled button, whatever its variant, uses one neutral style: a faint neutral fill, a 1px line and a label at 4.5:1 contrast, with a `not-allowed` cursor. Disabled buttons never keep their accent or red colour, so "not available yet" always looks the same. When the reason is not obvious, the form shows it in a line next to the button (for example "Add instructions to save").

@@ -28,24 +28,24 @@ Routines have **no paused state**—a routine is either active or deleted. **Del
 You can create routines in two ways:
 
 - **In chat:** Ask your agent directly for a timer, reminder, or repeating job, or ask it to list, edit, or delete existing ones. If you ask for ongoing upkeep (like *"make sure my machine stays up to date"*), the agent sets up a sensible repeating routine rather than claiming to watch continuously. If you ask for open-ended ongoing work (like *"constantly be doing some work"*) without specifying how often, it suggests a repeating check-in routine that waits until you're not chatting and asks how often you want it to check before creating it.
-- **From New routine:** Switch the sidebar to **Routines** and choose **New routine** (or choose **New task** and switch to **Schedule it**). On the "What would you like done?" screen, enter your **Instructions**, choose **When**, and select **Save routine**.
+- **From New routine:** Switch the sidebar to **Routines** and choose **New routine** (the **+** button beside **Search routines**), or choose **New task** and switch to **Schedule it** (the routine screen itself has no switch back, so use the sidebar to return to Tasks). On the **New routine** screen (titled **Create your first routine** when you have none yet), enter your **Instructions**, choose **When**, and select **Save routine**. Until you add instructions, **Save routine** stays unavailable and says "Add instructions to save".
 
 ## Sidebar, editing, and run records
 
-Switch the sidebar toggle (**Tasks | Routines**) to **Routines**. Use **Search routines** right below it to filter both routines and past runs; searching expands any section with matches.
+Choose **Routines** in the sidebar, or switch the **Tasks | Routines** toggle when the list is showing. Use **Search routines** right below it to filter both routines and past runs; searching expands any section with matches.
 
 The sidebar organizes routines into four sections:
 
 - **Running:** Collapsible; appears only while one or more routine or check-in runs are queued or active.
 - **Today or tomorrow:** Scheduled routines whose next run falls today or tomorrow in local time.
 - **After tomorrow:** Scheduled routines whose next run is further out.
-- **Past runs:** Always visible with its count (collapsed by default), holding finished, failed, and stopped runs from routines and automatic check-ins. Load older history with **Show more runs**.
+- **Past runs:** Always visible with its count (collapsed by default) and pinned to the bottom of the list, holding finished, failed, and stopped runs from routines and automatic check-ins. Load older history with **Show more runs**.
 
 Routines with varied times display as "Today around 9:00 AM".
 
 ### Viewing and editing a routine
 
-Select any routine to see its schedule, next and last run, instructions, and past runs. Choose **Edit** to update its name, instructions, schedule, or options, or **Delete** to remove it.
+Select any routine to see its schedule, next and last run, instructions, and past runs. Choose **Run now** to run it once right away and watch that run; its schedule stays as it was (a one-time routine is used up by running it now). If the routine is already running, Kadan says so instead of starting a second run. Choose **Edit** to update its name, instructions, schedule, or options, or **Delete** to remove it.
 
 If the routine changed elsewhere while you were editing, Kadan loads the latest saved version into the editor and displays "This routine changed while you were editing. Check the latest version and save again." If a routine can no longer be found, the page offers **Back to routines**.
 
