@@ -213,6 +213,9 @@ function PendingCard({
       : "",
   ].filter(Boolean).join("\n");
 
+  const command = commandText(request.arguments ?? {});
+  const danger = command ? destructiveCommandWarning(command) : null;
+
   return (
     <section
       className={`work-pending-card ${isApproval ? "is-approval" : "is-question"}`}
@@ -224,15 +227,15 @@ function PendingCard({
           : `${codingTool || "Your coding tool"} has a question.`}
       </strong>
       {request.prompt && <p className="work-pending-prompt">{request.prompt}</p>}
-      {isApproval && commandText(request.arguments ?? {}) && (
+      {isApproval && command && (
         <>
-          {destructiveCommandWarning(commandText(request.arguments ?? {})) && (
+          {danger && (
             <span className="work-pending-danger">
               <AlertTriangle size={13} aria-hidden="true" />
-              {destructiveCommandWarning(commandText(request.arguments ?? {}))}
+              {danger}
             </span>
           )}
-          <pre className={`work-code-block work-pending-command${destructiveCommandWarning(commandText(request.arguments ?? {})) ? " is-destructive" : ""}`}>$ {commandText(request.arguments ?? {})}</pre>
+          <pre className={`work-code-block work-pending-command${danger ? " is-destructive" : ""}`}>$ {command}</pre>
           {folder && <p className="work-pending-where">Runs in <code>{folder}</code></p>}
         </>
       )}
@@ -304,7 +307,7 @@ function PendingCard({
         </div>
       )}
       {/* What is being approved stays visible, so the decision can be made without opening anything. */}
-      <ProblemDetails detail={technical} open={isApproval && !commandText(request.arguments ?? {})} />
+      <ProblemDetails detail={technical} open={isApproval && !command} />
     </section>
   );
 }
@@ -443,7 +446,6 @@ function StepDetails({ step }: { step: WorkStep }) {
   );
 }
 
-/** `explained` is set when the turn's problem card already describes this failure, so it needn't open. */
 /** "Exit 1 · 4.2s" for finished commands; just the time for other actions. */
 function stepMeta(step: WorkStep): string {
   const ms = stepDurationMs(step);
@@ -453,7 +455,7 @@ function stepMeta(step: WorkStep): string {
     .join(" · ");
 }
 
-function StepRow({ step, live, explained = false }: { step: WorkStep; live: boolean; explained?: boolean }) {
+function StepRow({ step, live }: { step: WorkStep; live: boolean }) {
   const first = step.items[0];
   if (step.kind === "thinking") return <ReasoningRow item={first} live={live} />;
   if (step.kind === "message") {
@@ -477,7 +479,7 @@ function StepRow({ step, live, explained = false }: { step: WorkStep; live: bool
       className={`work-item-step work-item-tool ${step.failed ? "is-error" : ""} ${running ? "is-running" : ""} ${
         step.kind === "files" || step.action === "edit" ? "is-change" : ""
       }`}
-      open={(step.failed && !explained) || undefined}
+      open={step.failed || undefined}
     >
       <summary>
         <Icon size={14} aria-hidden="true" />
@@ -642,13 +644,7 @@ function TurnView({
   const lastStep = turn.steps[turn.steps.length - 1];
   const changedFiles = turn.steps.some((step) => step.kind === "files" || step.action === "edit");
   const changeStats = turnChangeStats(turn);
-  const failedStep = [...turn.steps].reverse().find((step) => step.failed && step.detail);
-  const failedLine = failedStep?.items.find((item) => item.kind === "tool_result")?.text.trim().split(/\r?\n/).pop() ?? "";
-  // "sqlalchemy.exc.OperationalError: (sqlite3.OperationalError) database is locked" → "database is locked"
-  const failedCause = failedLine.replace(/^.*(?:\)\s|:\s)(?=[^:)]*$)/, "").trim().slice(0, 120);
-  const problemMessage = failedStep
-    ? `“${failedStep.detail}” couldn't finish${failedCause ? `: ${failedCause}` : ""}. The coding tool then stopped; changes it already made are still in place.`
-    : "The coding tool stopped with an error. Changes it already made are still in place.";
+  const problemMessage = "The coding tool stopped with an error. Changes it already made are still in place.";
   return (
     <section className="work-turn">
       {turn.prompt && <UserMessage item={turn.prompt} />}
@@ -670,7 +666,7 @@ function TurnView({
             {turn.steps
               .filter((step) => !(status === "waiting" && step.kind === "note" && step.items[0].kind === "pending_request"))
               .map((step) => (
-                <StepRow key={step.id} step={step} live={running && step === lastStep} explained={turn.problems.length > 0 && step === failedStep} />
+                <StepRow key={step.id} step={step} live={running && step === lastStep} />
               ))}
           </div>
         </details>
@@ -1524,7 +1520,20 @@ export default function WorkThreadView({
         <p className="composer-status" role="status">{progressStatus}</p>
       )}
       notices={<>
-
+        {pending.length > 0 && (
+          <div className="work-pending-stack">
+            {pending.map((req) => (
+              <PendingCard
+                key={req.id}
+                request={req}
+                codingTool={currentHarness?.display_name ?? null}
+                folder={detail?.project?.title ?? null}
+                busy={busy}
+                onRespond={handleRespond}
+              />
+            ))}
+          </div>
+        )}
         {!isNew && contextNearlyFull && (
           <Notice
             tone="warning"
@@ -1867,21 +1876,6 @@ export default function WorkThreadView({
                 }
               />
             ))
-          )}
-          {/* A question or approval sits right under the step that asked for it. */}
-          {pending.length > 0 && (
-            <div className="work-pending-stack">
-              {pending.map((req) => (
-                <PendingCard
-                  key={req.id}
-                  request={req}
-                  codingTool={currentHarness?.display_name ?? null}
-                  folder={detail?.project?.title ?? null}
-                  busy={busy}
-                  onRespond={handleRespond}
-                />
-              ))}
-            </div>
           )}
           <div ref={feedEndRef} />
         </div>

@@ -47,7 +47,7 @@ import { randomUuid } from "./uuid";
 import ChatComposer, { useUndoDiscard } from "./ChatComposer";
 import ChatStatusLine from "./ChatStatusLine";
 import type { SettingsSectionId } from "./settings/sections";
-import { needsHelp, replying, type ChatStatus } from "./agentRuns";
+import { cantReachStorage, replying, type ChatStatus } from "./agentRuns";
 
 interface Props {
   participantId: string;
@@ -569,7 +569,7 @@ export default function DirectChat({
   };
 
   const statusLine: ChatStatus | null = !storageReady
-    ? { text: needsHelp(displayName), tone: "warn", detail: status?.tsuchi.message, fix: "advanced" }
+    ? { text: cantReachStorage(displayName), tone: "warn", fix: "advanced" }
     : replierReplying ? { text: replying(displayName), tone: "busy" } : null;
   const cardPresence = replierReplying
     ? replying(displayName)

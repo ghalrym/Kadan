@@ -75,7 +75,7 @@ function renderDirectChat({ stateValues = [], props = {} } = {}) {
     "./PetEditor": { default: "PetEditor" },
     "./ProblemMessage": { default: "ProblemMessage" },
     "./ChatStatusLine": { default: "ChatStatusLine" },
-    "./agentRuns": { needsHelp: (name) => `${name} needs your help to reply.`, replying: (name) => `${name} is replying…` },
+    "./agentRuns": { cantReachStorage: (name) => `${name} can't reach its memories and chats right now.`, replying: (name) => `${name} is replying…` },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
     "./ChatComposer": { default: "ChatComposer", useUndoDiscard: () => ({ discard() {}, clear() {}, notice: null }) },
     "./confirmLabels": { busyLabel: (label) => `${label}…`, confirmBusyLabel: (label) => `${label}…` },

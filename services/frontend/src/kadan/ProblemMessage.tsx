@@ -105,6 +105,8 @@ export function ProblemDetails({ detail, message, open = false, label = "Details
   );
 }
 
+const copyResetTimers = new WeakMap<HTMLButtonElement, number>();
+
 /** Copies the details so they can be pasted into a message or bug report. */
 function CopyText({ text }: { text: string }) {
   if (typeof navigator === "undefined" || !navigator.clipboard) return null;
@@ -117,13 +119,15 @@ function CopyText({ text }: { text: string }) {
       onClick={(event) => {
         const button = event.currentTarget;
         void navigator.clipboard.writeText(text).then(() => {
-          // Brief confirmation without re-rendering the message.
+          if (!button.isConnected) return;
+          const prev = copyResetTimers.get(button);
+          if (prev !== undefined) window.clearTimeout(prev);
           button.dataset.copied = "true";
-          button.title = "Copied";
-          setTimeout(() => {
-            delete button.dataset.copied;
-            button.title = "Copy details";
+          const timer = window.setTimeout(() => {
+            copyResetTimers.delete(button);
+            if (button.isConnected) delete button.dataset.copied;
           }, 1600);
+          copyResetTimers.set(button, timer);
         }, () => undefined);
       }}
     >

@@ -1552,20 +1552,18 @@ export default function GroupChat({
 /** Group Chat's forms in the shared dialog; the title shows top left with × beside it. */
 function FormDialog({
   title,
-  labelledBy,
   className = "",
   onClose,
   children,
 }: {
   title: React.ReactNode;
-  /** Names which form this is. */
-  labelledBy: string;
+  labelledBy?: string;
   className?: string;
   onClose: () => void;
   children: React.ReactNode;
 }) {
   return (
-    <Dialog title={title} onClose={onClose} className={`form-dialog ${labelledBy} ${className}`.trim()}>
+    <Dialog title={title} onClose={onClose} className={`form-dialog ${className}`.trim()}>
       {children}
     </Dialog>
   );

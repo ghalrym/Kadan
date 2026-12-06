@@ -52,7 +52,7 @@ export const SETTINGS_SECTIONS = [
 
 export type SettingsGroup = (typeof SETTINGS_SECTIONS)[number]["group"];
 
-/** The headings the section list is split under. The first group has no heading. */
+/** The headings the section list is split under. */
 export const SETTINGS_GROUPS: readonly { id: SettingsGroup; title: string | null }[] = [
   { id: "personal", title: "General" },
   { id: "work", title: "Tasks" },

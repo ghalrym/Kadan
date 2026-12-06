@@ -33,8 +33,9 @@
   --disabled-text: #9ca3b2;
   --overlay: #05060899;
   --shadow: #000;
-  --shadow-soft: var(--shadow-soft);
+  --shadow-soft: #00000059;
   --code-bg: #07080b;
+  --code-chip-bg: var(--raised);
   --inverse-bg: #f4f4f5;
   --inverse-text: #0b0b0d;
   --switch-thumb: #eceff4;
@@ -43,6 +44,7 @@
   --card-shadow: 0 0 0 0 transparent;
   --dialog-bg: var(--panel);
   --selected-bg: var(--raised);
+  --selected-text: var(--text);
   /* Lightness used for hue-tinted badges and icons: light text on dark tints. */
   --tint-fg-l: 80%;
   --tint-bg-l: 66%;
@@ -77,11 +79,11 @@
   --text-2xl: var(--type-title);
   --text-3xl: var(--type-title);
   --text-4xl: var(--type-title);
-  /* Icons: 16px everywhere in the interface, 18px in navigation, 14px inside small chips. */
+  /* Icons: 14px in controls, 15px in navigation, 12px inside small chips. */
   --icon: 14px;
   --icon-nav: 15px;
   --icon-chip: 12px;
-  /* Page layout: every screen has a 56px header bar; content sits in one centered column. */
+  /* Page layout: every screen has a 44px header bar; content sits in one centered column. */
   --head-h: 44px;
   --page-w: 880px;
   --page-pad-top: 20px;
@@ -116,6 +118,7 @@
   --shadow: #1b1f2a40;
   --shadow-soft: #1b1f2a26;
   --code-bg: #f3f4f7;
+  --code-chip-bg: #eef0f3;
   --inverse-bg: #161a22;
   --inverse-text: #ffffff;
   --switch-thumb: #ffffff;
@@ -124,6 +127,7 @@
   --card-shadow: 0 1px 2px #1b1f2a0f, 0 1px 1px #1b1f2a08;
   --dialog-bg: #ffffff;
   --selected-bg: #ffffff;
+  --selected-text: hsl(var(--agent-h) 65% 28%);
   --tint-fg-l: 36%;
   --tint-bg-l: 55%;
   --tint-solid-l: 90%;
@@ -285,8 +289,8 @@ svg {
   flex-shrink: 0;
 }
 /*
- * One icon size: interface icons are 16px whatever size the code asks for, navigation icons 18px,
- * and icons inside small chips 14px. Large decorative icons (28px and up) keep their own size.
+ * One icon size: interface icons are 14px whatever size the code asks for, navigation icons 15px,
+ * and icons inside small chips 12px. Large decorative icons (28px and up) keep their own size.
  */
 svg.lucide {
   zoom: var(--text-scale);
@@ -300,7 +304,7 @@ svg.lucide:is([width="11"], [width="12"], [width="13"], [width="14"], [width="15
   width: var(--icon-nav);
   height: var(--icon-nav);
 }
-:is(.status-pill, .mode-badge, .work-root-chip, .work-pending-danger, .gc-chip, .gc-handoff-chip, .dream-stat-chip, .dream-topic-chip, .routine-meta-tag, .routine-source-tag, .work-image-chip, .work-project-badge, .network-agent-pill, .plugin-add, .work-header-project, .work-header-computer, .work-change-stats, .field-hint, .work-step-meta) svg.lucide {
+:is(.status-pill, .mode-badge, .work-root-chip, .work-pending-danger, .gc-chip, .gc-handoff-chip, .dream-stat-chip, .dream-topic-chip, .routine-meta-tag, .routine-source-tag, .work-image-chip, .network-agent-pill, .plugin-add, .work-header-project, .work-header-computer, .work-change-stats, .field-hint, .work-step-meta) svg.lucide {
   width: var(--icon-chip);
   height: var(--icon-chip);
 }
@@ -377,20 +381,34 @@ select:focus {
 .problem,
 .notice {
   --problem-tone: var(--error);
+  position: relative;
+  overflow: hidden;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
   margin: 8px 0;
-  padding: 10px 12px;
+  padding: 10px 12px 10px 16px;
   border: 1px solid color-mix(in srgb, var(--problem-tone) 32%, var(--line));
-
   border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--problem-tone) 8%, var(--surface));
   color: var(--text);
   font-size: var(--text-sm);
   line-height: 1.5;
   animation: rise 280ms var(--out);
+}
+.problem:not(.status-pill)::before,
+.notice::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+  background: var(--problem-tone, var(--accent));
+}
+.problem.is-minor {
+  background: color-mix(in srgb, var(--warn) 12%, var(--surface));
 }
 .notice { --problem-tone: var(--faint); }
 .notice.success { --problem-tone: var(--ok); }
@@ -479,10 +497,14 @@ select:focus {
   border-radius: 999px;
   background: currentColor;
 }
+/* A pill that carries its own icon drops the generic dot, so it shows one symbol, not two. */
+.status-pill:has(> svg) > i {
+  display: none;
+}
 .status-pill.ok { --pill-tone: var(--ok); }
 .status-pill.warn { --pill-tone: var(--warn); }
 .status-pill.problem { --pill-tone: var(--error); flex-wrap: nowrap; }
-.status-pill.busy { --pill-tone: var(--accent, var(--muted)); }
+.status-pill.busy { --pill-tone: var(--busy); }
 .status-pill.busy i { animation: status-pulse 1.4s ease-in-out infinite; }
 @keyframes status-pulse {
   50% { opacity: 0.3; }
@@ -658,10 +680,6 @@ dialog .form-actions .button.danger:hover:not(:disabled) {
   box-shadow: none;
   cursor: not-allowed;
 }
-/* A name's Save appears once the name has changed. */
-.agent-name-row .primary:disabled:not([aria-busy]) {
-  display: none;
-}
 .form-reason {
   margin-right: auto;
   color: var(--muted);
@@ -829,7 +847,7 @@ dialog .form-actions .button.danger:hover:not(:disabled) {
 .panel-nav button.selected,
 .agent-link.selected {
   background: var(--selected-bg);
-  color: var(--text);
+  color: var(--selected-text);
   box-shadow: inset 0 0 0 1px var(--line), var(--card-shadow);
 }
 /* A selected row keeps its fill under the pointer. */
@@ -838,16 +856,22 @@ dialog .form-actions .button.danger:hover:not(:disabled) {
 .space-panel-nav button.selected:hover:not(:disabled) {
   background: var(--selected-bg);
 }
+:root[data-theme="light"] :is(.panel-nav button, .agent-link, .space-panel-nav button, .settings-nav button, .server-settings-trigger, .work-thread-row, .rich-nav-link).selected {
+  box-shadow: none;
+  color: var(--selected-text);
+}
 .panel-nav button.selected,
 .agent-link.selected,
 .settings-nav button.selected,
-.server-settings-trigger.selected {
+.server-settings-trigger.selected,
+.work-thread-row.selected {
   position: relative;
 }
 .panel-nav button.selected::before,
 .agent-link.selected::before,
 .settings-nav button.selected::before,
-.server-settings-trigger.selected::before {
+.server-settings-trigger.selected::before,
+.work-thread-row.selected::before {
   content: "";
   position: absolute;
   left: 2px;
@@ -1070,6 +1094,21 @@ dialog .form-actions .button.danger:hover:not(:disabled) {
   border-radius: calc(var(--avatar-size) * 0.3);
   background: hsl(var(--avatar-h) 80% var(--tint-bg-l) / 0.18);
   box-shadow: inset 0 0 0 1px hsl(var(--avatar-h) 85% var(--tint-bg-l) / 0.38);
+}
+/* Until someone picks a pet, their avatar is their initial, so they never look like their agent. */
+.pet-avatar.user-monogram {
+  align-items: center;
+  color: hsl(var(--avatar-h) 85% var(--tint-fg-l));
+  font-size: calc(var(--avatar-size) * 0.44);
+  font-weight: 600;
+  line-height: 1;
+}
+.pet-monogram-stage {
+  display: grid;
+  place-items: center;
+  min-height: 200px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
 }
 .member-stack {
   display: inline-flex;
@@ -1576,6 +1615,9 @@ main:focus {
   background: var(--surface);
   border: 1px solid var(--line);
 }
+.message.assistant .body {
+  border-color: var(--line-strong);
+}
 .message.first .body {
   border-top-left-radius: 20px;
 }
@@ -1701,11 +1743,18 @@ main:focus {
 .markdown blockquote {
   margin-bottom: 0;
 }
-.markdown h1,
-.markdown h2,
-.markdown h3 {
-  font-size: var(--text-lg);
+.markdown h1 {
+  font-size: var(--type-title);
   margin-top: 1.2em;
+}
+.markdown h2 {
+  font-size: var(--type-section);
+  margin-top: 1.2em;
+}
+.markdown h3 {
+  font-size: var(--type-body);
+  font-weight: 600;
+  margin-top: 1.1em;
 }
 .markdown ul,
 .markdown ol {
@@ -1717,7 +1766,7 @@ main:focus {
 .markdown code {
   padding: 1px 5px;
   border-radius: 5px;
-  background: var(--surface);
+  background: var(--code-chip-bg);
   border: 1px solid var(--line);
 }
 .markdown pre {
@@ -1791,25 +1840,111 @@ main:focus {
   display: none;
 }
 .chat-status.has-fix:not(.warn) {
-  padding: 8px 10px 8px 12px;
+  position: relative;
+  overflow: hidden;
+  padding: 8px 10px 8px 16px;
   border: 1px solid var(--accent-line);
-
   border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--accent) 7%, var(--surface));
   color: var(--text);
   font-size: var(--text-sm);
   font-weight: 500;
 }
+.chat-status.has-fix:not(.warn)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+  background: var(--accent);
+}
+@media (min-width: 761px) {
+  .chat-status.has-fix:not(.warn) {
+    flex-wrap: nowrap;
+  }
+  .chat-status.has-fix:not(.warn) > span:not(.dot) {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .chat-status.has-fix:not(.warn) > button {
+    flex-shrink: 0;
+  }
+}
+.chat-status.busy.has-fix:not(:has(.chat-status-progress))::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 40% 100%;
+  background-repeat: no-repeat;
+  animation: download-sweep 2.4s ease-in-out infinite;
+}
+@keyframes download-sweep {
+  from { background-position: -40% 0; }
+  to { background-position: 140% 0; }
+}
+:root[data-motion="reduced"] .chat-status.busy.has-fix:not(:has(.chat-status-progress))::after {
+  animation: none;
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+/* Real download progress under the chat notice. */
+.chat-status.has-fix:not(.warn):has(.chat-status-progress) {
+  flex-wrap: wrap;
+}
+.chat-status-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-basis: 100%;
+  order: 9;
+  color: var(--muted);
+  font: 500 var(--text-xs) / 1 var(--font);
+  font-variant-numeric: tabular-nums;
+}
+.chat-status-progress progress {
+  flex: 1;
+  height: 6px;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.chat-status-progress progress::-webkit-progress-bar {
+  background: transparent;
+}
+.chat-status-progress progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+}
+.chat-status-progress progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
 /* A status that needs the person's help reads as a small card, in normal text color. */
 .chat-status.warn {
-  padding: 8px 10px 8px 12px;
+  position: relative;
+  overflow: hidden;
+  padding: 8px 10px 8px 16px;
   border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--line));
-
   border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--warn) 8%, var(--surface));
   color: var(--text);
   font-size: var(--text-sm);
   font-weight: 500;
+}
+.chat-status.warn::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+  background: var(--warn);
 }
 .chat-status.warn .dot {
   display: none;
@@ -1910,7 +2045,7 @@ main:focus {
   background: none;
   padding: 6px 0;
   max-height: 240px;
-  font-size: var(--text-lg);
+  font-size: var(--text-md);
   line-height: 1.5;
   box-shadow: none;
 }
@@ -2135,6 +2270,11 @@ dialog::backdrop {
   color: var(--text);
   box-shadow: var(--card-shadow);
 }
+:root:not([data-theme="light"]) .choice:not(.sidebar-mode-choice) button.selected {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--text);
+}
 .choice button.selected svg {
   color: var(--accent);
 }
@@ -2307,7 +2447,7 @@ main > .notice {
   margin: 12px 20px 4px;
 }
 /*
- * Page layout. Every screen starts with the same 56px header bar (ui.tsx ScreenHeader): the
+ * Page layout. Every screen starts with the same header bar (ui.tsx ScreenHeader): the
  * screen's name at the top left, its actions at the right. Below it, content sits in one centered
  * column (--page-w) with the same top space on every page, so titles and edges never move.
  */
@@ -2473,6 +2613,7 @@ label.space-filter {
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
   background: var(--card);
+  box-shadow: var(--card-shadow);
   text-align: left;
 }
 .plugin-card .plugin-card-text {
@@ -2913,6 +3054,14 @@ label.space-filter {
   display: flex;
   justify-content: center;
 }
+.item-expander:empty {
+  width: 0;
+  min-width: 0;
+  margin: 0;
+}
+.space-inner:not(:has(.item-expander button)) .item-row {
+  padding-left: 8px;
+}
 .item-expander .icon {
   width: 26px;
   height: 26px;
@@ -3131,7 +3280,7 @@ label.space-filter {
   font-size: var(--text-xs);
 }
 .page-view .markdown {
-  font-size: var(--text-lg);
+  font-size: var(--text-md);
   line-height: 1.7;
 }
 .page-subpages {
@@ -3185,7 +3334,7 @@ label.space-filter {
 .page-editor textarea {
   min-height: 55vh;
   padding: 16px;
-  font-size: var(--text-lg);
+  font-size: var(--text-md);
   line-height: 1.7;
 }
 .slides-view {
@@ -3575,15 +3724,27 @@ label.space-filter {
 .pet-description { margin: 0; color: var(--muted); overflow-wrap: anywhere; white-space: pre-line; }
 .pet-form { display: grid; gap: 10px; min-width: 0; }
 .pet-form textarea, .pet-form input, .pet-form select { width: 100%; }
-.pet-form textarea { resize: vertical; }
+.pet-form textarea {
+  resize: none;
+  field-sizing: content;
+  min-height: 6lh;
+}
 .pet-form label { font-weight: 500; }
-.pet-ideas { display: flex; flex-wrap: wrap; gap: 6px; }
+.pet-ideas {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
 .pet-ideas .button {
+  justify-content: flex-start;
   min-height: 30px;
   padding: 4px 12px;
   font-size: var(--text-xs);
   font-weight: 500;
   color: var(--muted);
+  text-align: left;
+  white-space: normal;
+  line-height: 1.35;
 }
 .pet-ideas .button:hover:not(:disabled) { color: var(--text); }
 .pet-form-actions { justify-content: space-between; align-items: center; }
@@ -3727,6 +3888,12 @@ label.space-filter {
   animation: card-in 280ms var(--spring);
   outline: none;
   overflow-y: auto;
+}
+.chat-head .agent-card {
+  left: 0;
+  transform: none;
+  transform-origin: top left;
+  animation: rise 220ms var(--out);
 }
 @keyframes card-in {
   from {
@@ -4321,6 +4488,9 @@ label.space-filter {
   font-size: var(--text-xs);
   font-weight: 600;
 }
+.work-group-heading .work-shelf-count {
+  margin-right: 21px;
+}
 .work-active {
   display: flex;
   flex-direction: column;
@@ -4376,20 +4546,6 @@ label.space-filter {
   color: var(--muted);
   font-size: var(--text-xs);
 }
-.work-project-badge {
-  margin-right: 2px;
-  display: inline-grid;
-  place-items: center;
-  flex-shrink: 0;
-  width: 17px;
-  height: 17px;
-  border-radius: 4px;
-  background: hsl(var(--project-h, 260) 55% 55% / 0.2);
-  color: hsl(var(--project-h, 260) 85% var(--tint-fg-l));
-  font-size: var(--type-caption);
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
 .work-row-project {
   flex: 0 1 auto;
   min-width: 0;
@@ -4408,6 +4564,7 @@ label.space-filter {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  padding-right: 24px;
   color: var(--text);
   font-size: var(--type-control);
   line-height: 1.35;
@@ -4424,11 +4581,12 @@ label.space-filter {
 .work-row-status {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   flex: none;
   white-space: nowrap;
 }
 .work-row-status.is-active {
-  color: hsl(var(--agent-h) 80% var(--tint-fg-l));
+  color: var(--busy);
 }
 .work-row-status.is-warn {
   color: var(--warn);
@@ -4442,6 +4600,7 @@ label.space-filter {
 .work-row-dot {
   width: 6px;
   height: 6px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: currentColor;
 }
@@ -4578,7 +4737,7 @@ label.space-filter {
   border: 1px solid var(--line-strong);
   background: transparent;
   color: var(--text);
-  font-size: var(--text-xs);
+  font-size: var(--type-control);
   line-height: 1;
   transition: background 140ms, border-color 140ms, color 140ms;
 }
@@ -4687,6 +4846,7 @@ label.space-filter {
   background: color-mix(in srgb, var(--raised) 35%, transparent);
 }
 .model-picker-rail-btn {
+  position: relative;
   flex-direction: column;
   gap: 3px;
   width: 100%;
@@ -4695,15 +4855,15 @@ label.space-filter {
   border-radius: 8px;
   color: var(--text);
 }
-.model-picker-rail-status {
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--warn) 16%, transparent);
-  color: var(--warn);
-  font-size: var(--text-2xs);
-  font-weight: 600;
-  line-height: 1.2;
-  white-space: nowrap;
+/* An unavailable coding tool shows a small amber dot on its icon instead of a status word. */
+.model-picker-rail-dot {
+  position: absolute;
+  top: 8px;
+  right: 18px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
 }
 .model-picker-rail-name {
   max-width: 100%;
@@ -4771,7 +4931,7 @@ label.space-filter {
   border: 0;
   border-radius: 0;
   background: none;
-  font-size: var(--text-lg);
+  font-size: var(--text-md);
 }
 .model-picker-search input:focus {
   box-shadow: none;
@@ -4956,7 +5116,7 @@ label.space-filter {
 .model-picker-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 12px;
   min-height: 52px;
   padding: 8px 12px;
@@ -5006,7 +5166,7 @@ label.space-filter {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--text-md);
+  font-size: var(--type-section);
   font-weight: 600;
 }
 .work-header-project {
@@ -5091,7 +5251,7 @@ label.space-filter {
   scrollbar-color: var(--line-strong) transparent;
 }
 .work-activity-inner {
-  width: min(928px, 100%);
+  width: min(1040px, 100%);
   margin: 0 auto;
   padding: 28px 24px 24px;
   display: flex;
@@ -5136,8 +5296,8 @@ label.space-filter {
   max-width: min(85%, 640px);
   padding: 10px 14px;
   border-radius: 16px;
-  background: var(--raised);
-  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--accent) 14%, var(--raised));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -5190,9 +5350,27 @@ label.space-filter {
   text-overflow: ellipsis;
   padding: 1px 7px;
   border-radius: 5px;
-  background: var(--raised);
+  background: var(--code-chip-bg);
   color: var(--text);
   font-size: var(--text-sm);
+}
+.work-step-meta {
+  flex-shrink: 0;
+  color: var(--faint);
+  font: 500 var(--text-2xs) / 1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.work-pending-danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  color: var(--error);
+  font-size: var(--text-xs);
+  font-weight: 600;
 }
 .work-step-spinner.small {
   width: 10px;
@@ -5298,13 +5476,28 @@ label.space-filter {
 }
 .work-turn-actions {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+}
+.work-change-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+  color: var(--muted);
+  font: 500 var(--text-sm) / 1 var(--mono);
+}
+.work-change-stats .is-added {
+  color: var(--ok);
+}
+.work-change-stats .is-removed {
+  color: var(--error);
 }
 .work-turn-actions .button,
 .work-turn-actions .primary {
   min-height: 30px;
   padding: 4px 12px;
-  font-size: var(--text-xs);
 }
 .work-turn {
   display: flex;
@@ -5647,7 +5840,7 @@ label.space-filter {
 }
 
 .work-thread-view:not(.is-new) .composer-wrap {
-  width: min(880px, calc(100% - 32px));
+  width: min(992px, calc(100% - 32px));
 }
 /* The step that is running now stands out from finished ones. */
 .work-item-tool.is-running > summary .work-step-label {
@@ -5670,9 +5863,10 @@ label.space-filter {
 }
 .work-new-title {
   max-width: calc(100% - 32px);
-  font-size: clamp(24px, 3.2vw, 34px);
+  margin-bottom: 28px;
+  font-size: var(--type-title);
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   line-height: 1.2;
   text-align: center;
 }
@@ -5680,9 +5874,9 @@ label.space-filter {
   color: hsl(var(--agent-h) 85% var(--tint-fg-l));
 }
 .work-new-sub {
-  margin: 10px 0 26px;
+  margin: -18px 0 24px;
   color: var(--muted);
-  font-size: var(--text-lg);
+  font-size: var(--text-md);
 }
 .work-new-add {
   min-height: 34px;
@@ -5810,6 +6004,9 @@ label.space-filter {
 }
 .settings-section-title {
   margin: 0;
+  font-size: var(--type-title);
+  font-weight: 600;
+  letter-spacing: -0.015em;
   line-height: 1.25;
 }
 .settings-section-description {
@@ -5996,6 +6193,10 @@ label.space-filter {
 .settings-card {
   gap: 10px;
 }
+.settings-card > .switch-row:last-child,
+.settings-card > .settings-access-switch:last-of-type {
+  border-bottom: 0;
+}
 .settings-section:has(.agent-settings-crumbs) > .settings-section-header {
   display: none;
 }
@@ -6006,9 +6207,6 @@ label.space-filter {
   align-items: flex-start;
   gap: 2px;
   color: var(--faint);
-}
-.agent-settings-crumbs > span[aria-hidden="true"] {
-  display: none;
 }
 .agent-settings-crumbs .page-back {
   margin-left: -10px;
@@ -6112,7 +6310,15 @@ label.space-filter {
 }
 .settings-setting-text strong {
   color: var(--text);
-  font-weight: 500;
+  font-weight: 600;
+}
+.settings-row .status-pill {
+  white-space: normal;
+}
+.settings-row-actions:has(> .status-pill + .button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 .settings-signin-inline {
   display: flex;
@@ -6165,15 +6371,28 @@ label.space-filter {
   font-size: inherit;
   font-weight: 500;
 }
+.models-summary .status-pill.busy,
+.settings-row-actions .status-pill.busy {
+  --pill-tone: var(--accent);
+}
 .models-optional-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin: 2px 0 4px;
+  margin: 8px 0 4px;
+  padding-top: 8px;
   color: var(--muted);
   font-size: var(--text-xs);
   font-weight: 600;
+}
+.models-percent {
+  color: var(--accent-text);
+  font: 600 var(--text-sm) / 1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.models-failed-details {
+  padding: 0 0 4px;
 }
 
 .models-name {
@@ -7591,7 +7810,27 @@ label.space-filter {
   background: var(--raised);
 }
 .sidebar-mode-choice button {
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
+  gap: 6px;
+}
+.mode-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent-text);
+  font-size: var(--type-caption);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.mode-badge.needs-you {
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  color: var(--warn);
 }
 .routine-error-dot {
   width: 7px;
@@ -7724,9 +7963,14 @@ label.space-filter {
   border-radius: var(--r);
   background: var(--surface);
   border: 1px solid var(--line);
+  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.routine-card .empty-state {
+  border: 0;
+  padding: 24px 0;
 }
 .routine-card h3 {
   margin: 0;
@@ -7767,15 +8011,15 @@ label.space-filter {
   padding-right: 34px;
 }
 .routine-field textarea {
-  resize: vertical;
-  min-height: 92px;
+  resize: none;
+  field-sizing: content;
+  min-height: 6lh;
 }
 .routine-schedule-box {
   margin: 0;
-  padding: 14px;
-  border-radius: var(--r);
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  padding: 0;
+  border: 0;
+  background: none;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -7793,8 +8037,9 @@ label.space-filter {
   flex: 1;
 }
 .routine-inline-field > span {
-  font-size: var(--text-xs);
-  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text);
 }
 .routine-amount-pair {
   display: flex;
@@ -8335,9 +8580,20 @@ label.space-filter {
 }
 .computer-add-folder {
   align-self: flex-start;
-  min-height: 28px;
-  padding: 3px 9px;
-  font-size: var(--text-xs);
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: var(--type-control);
+}
+/* A folder's location, in the mono face, trimmed with an ellipsis when long. */
+.folder-path {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  background: none;
+  color: var(--muted);
+  font: 400 var(--text-xs) / 1.4 var(--mono);
 }
 .computer-project-list {
   list-style: none;
@@ -8387,10 +8643,10 @@ label.space-filter {
   gap: 14px;
 }
 .sleep-switch-group {
-  border: 1px solid var(--line);
-  border-radius: var(--r);
+  border: 0;
+  border-radius: 0;
   overflow: hidden;
-  background: var(--panel);
+  background: none;
 }
 .sleep-schedule-panel {
   display: flex;
@@ -8437,6 +8693,22 @@ label.space-filter {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.sleep-recovery-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px 10px;
+}
+.sleep-recovery-row > * {
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0;
+}
+.sleep-recovery-hint {
+  color: var(--muted);
+  font-size: var(--text-xs);
 }
 .sleep-recovery-toggle {
   align-self: flex-start;
@@ -8741,450 +9013,3 @@ label.space-filter {
   font: inherit;
 }
 
-.sleep-recovery-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 4px 10px;
-}
-.sleep-recovery-row > * {
-  flex: 0 0 auto;
-  width: auto;
-  margin: 0;
-}
-.sleep-recovery-hint {
-  color: var(--muted);
-  font-size: var(--text-xs);
-}
-
-/* Until someone picks a pet, their avatar is their initial, so they never look like their agent. */
-.pet-avatar.user-monogram {
-  align-items: center;
-  color: hsl(var(--avatar-h) 85% var(--tint-fg-l));
-  font-size: calc(var(--avatar-size) * 0.44);
-  font-weight: 600;
-  line-height: 1;
-}
-.pet-monogram-stage {
-  display: grid;
-  place-items: center;
-  min-height: 200px;
-  border-radius: var(--r-lg);
-  background: var(--surface);
-}
-
-/* A pill that carries its own icon drops the generic dot, so it shows one symbol, not two. */
-.status-pill:has(> svg) > i {
-  display: none;
-}
-
-/* Writing boxes grow with their text instead of showing a drag handle. */
-.routine-form textarea,
-.pet-form textarea {
-  resize: none;
-  field-sizing: content;
-  min-height: 6lh;
-}
-.work-group-heading .work-shelf-count {
-  margin-right: 21px;
-}
-
-/* "2 files +14 −3" beside Review changes, in the mono face developers expect for diffs. */
-.work-change-stats {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-right: 4px;
-  color: var(--muted);
-  font: 500 var(--text-sm) / 1 var(--mono);
-}
-.work-change-stats .is-added {
-  color: var(--ok);
-}
-.work-change-stats .is-removed {
-  color: var(--error);
-}
-
-
-/* A folder's location, in the mono face, trimmed with an ellipsis when long. */
-.folder-path {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 0;
-  background: none;
-  color: var(--muted);
-  font: 400 var(--text-xs) / 1.4 var(--mono);
-}
-
-/* The row menu has its own gutter, so it never sits on top of a task title. */
-.work-thread-row .work-row-title {
-  padding-right: 24px;
-}
-/* Coding-tool statuses show in full rather than being cut off. */
-.coding-tool-row .status-pill,
-.settings-row .status-pill {
-  white-space: normal;
-}
-
-/* The Tasks | Routines pill: each half centers its label and count. */
-.sidebar-mode-choice button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-}
-.mode-badge {
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
-  color: var(--accent-text);
-  font-size: var(--text-2xs);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.mode-badge.needs-you {
-  background: color-mix(in srgb, var(--warn) 18%, transparent);
-  color: var(--warn);
-}
-
-.models-percent {
-  color: var(--accent-text);
-  font: 600 var(--text-sm) / 1 var(--mono);
-  font-variant-numeric: tabular-nums;
-}
-.models-failed-details {
-  padding: 0 0 4px;
-}
-.settings-row-actions:has(> .status-pill + .button) {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-/* Tone stripe on alert cards: a straight bar clipped by the card's rounded corners. */
-.problem:not(.status-pill),
-.notice,
-.chat-status.warn,
-.chat-status.has-fix:not(.warn) {
-  position: relative;
-  overflow: hidden;
-  padding-left: 16px;
-}
-.problem:not(.status-pill)::before,
-.notice::before,
-.chat-status.warn::before,
-.chat-status.has-fix:not(.warn)::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 3px;
-  background: var(--problem-tone, var(--accent));
-}
-.chat-status.warn::before {
-  background: var(--warn);
-}
-.chat-status.has-fix:not(.warn)::before {
-  background: var(--accent);
-}
-/* An approval waiting on the person reads clearly in dark mode too. */
-.problem.is-minor {
-  background: color-mix(in srgb, var(--warn) 12%, var(--surface));
-}
-
-.model-picker-rail-status.is-status {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent-text);
-}
-/* Light mode: a selected row is a soft tint with its accent bar, not a doubled outline. */
-:root[data-theme="light"] :is(.panel-nav button, .agent-link, .space-panel-nav button, .settings-nav button, .server-settings-trigger, .work-thread-row, .rich-nav-link).selected {
-  box-shadow: none;
-  color: #3b1a78;
-}
-/* Your message in a task looks like your message in chat. */
-.work-user-bubble {
-  background: color-mix(in srgb, var(--accent) 14%, var(--raised));
-  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
-}
-/* The download notice is one quiet line: what's happening, then See progress. */
-@media (min-width: 761px) {
-  .chat-status.has-fix:not(.warn) {
-    flex-wrap: nowrap;
-  }
-  .chat-status.has-fix:not(.warn) > span:not(.dot) {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-  .chat-status.has-fix:not(.warn) > button {
-    flex-shrink: 0;
-  }
-}
-
-.work-step-meta {
-  flex-shrink: 0;
-  color: var(--faint);
-  font: 500 var(--text-2xs) / 1 var(--mono);
-  font-variant-numeric: tabular-nums;
-}
-/* Agent replies get a visible edge so the conversation has structure. */
-.message.assistant .body {
-  border: 1px solid var(--line-strong);
-}
-/* Row titles stand apart from their descriptions. */
-.settings-setting-text > strong {
-  font-weight: 600;
-}
-/* The one 24px heading at the top of a page's content. */
-.settings-section-title,
-.page-view-head h1,
-.work-new-title {
-  font-size: var(--type-title);
-  font-weight: 600;
-  letter-spacing: -0.015em;
-}
-/* Small badges never drop below 12px. */
-.work-project-badge,
-.model-picker-rail-status,
-.mode-badge {
-  font-size: var(--type-caption);
-}
-
-/* Running work is blue (--busy). */
-.status-pill.busy {
-  --pill-tone: var(--busy);
-}
-.work-row-status.is-active {
-  color: var(--busy);
-}
-
-/* One toggle-row style: no boxed group around Sleep's switch. */
-.sleep-switch-group {
-  border: 0;
-  border-radius: 0;
-  background: none;
-}
-
-
-/* Add folder matches other secondary buttons. */
-.computer-projects > button,
-.computer-add-folder {
-  min-height: 32px;
-}
-
-/* New routine: When and Time side by side, without an extra inner card. */
-.routine-schedule-box {
-  padding: 0;
-  border: 0;
-  background: none;
-}
-
-/* Pet ideas sit in an even two-column grid. */
-.pet-ideas {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.pet-ideas .button {
-  justify-content: flex-start;
-  text-align: left;
-  white-space: normal;
-  line-height: 1.35;
-}
-
-/* Status dots share one size and sit 6px from their label. */
-.work-row-status {
-  gap: 6px;
-}
-.work-row-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  flex-shrink: 0;
-}
-/* Folder badge readable at a glance. */
-.work-project-badge {
-  width: 18px;
-  height: 18px;
-  font-size: var(--type-caption);
-  font-weight: 600;
-}
-/* A clear break before the optional abilities. */
-.models-optional-heading {
-  margin-top: 8px;
-  padding-top: 8px;
-}
-/* Empty past runs read as quiet text, not a dashed box. */
-.routine-card .empty-state {
-  border: 0;
-  padding: 24px 0;
-}
-
-/* New task: the question has room to breathe above the message box. */
-.work-new-title {
-  margin-bottom: 28px;
-}
-/* The download notice shows that work is underway with a slow moving bar along its bottom edge. */
-.chat-status.busy.has-fix {
-  position: relative;
-  overflow: hidden;
-}
-.chat-status.busy.has-fix::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  background-size: 40% 100%;
-  background-repeat: no-repeat;
-  animation: download-sweep 2.4s ease-in-out infinite;
-}
-@keyframes download-sweep {
-  from { background-position: -40% 0; }
-  to { background-position: 140% 0; }
-}
-:root[data-motion="reduced"] .chat-status.busy.has-fix::after {
-  animation: none;
-  background: color-mix(in srgb, var(--accent) 45%, transparent);
-}
-/* Light theme depth: cards lift off the page; code chips get a fill. */
-:root[data-theme="light"] .page-card,
-:root[data-theme="light"] .routine-card,
-:root[data-theme="light"] .plugin-card {
-  border-color: #e3e5ea;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
-}
-:root[data-theme="light"] .work-step-detail,
-:root[data-theme="light"] .markdown :not(pre) > code {
-  background: #eef0f3;
-}
-
-.work-pending-danger {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  align-self: flex-start;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--error) 14%, transparent);
-  color: var(--error);
-  font-size: var(--text-xs);
-  font-weight: 600;
-}
-/* Routine form labels share one weight. */
-.routine-inline-field > span {
-  color: var(--text);
-  font-weight: 600;
-}
-/* Dark segmented choices (outside the sidebar pill) show their pick in the accent. */
-:root:not([data-theme="light"]) .choice:not(.sidebar-mode-choice) button.selected {
-  background: color-mix(in srgb, var(--accent) 20%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  color: var(--text);
-}
-
-/* Wider Work threads so paths and thoughts have room. */
-.work-activity-inner {
-  width: min(1040px, 100%);
-}
-.work-thread-view:not(.is-new) .composer-wrap {
-  width: min(992px, calc(100% - 32px));
-}
-/* Downloads use the accent purple; blue is reserved for running work. */
-.models-summary .status-pill.busy,
-.settings-row-actions .status-pill.busy {
-  --pill-tone: var(--accent);
-}
-/* Dividers only between rows: no rule after the last switch in a card. */
-.settings-card > .switch-row:last-child,
-.settings-card > .settings-access-switch:last-of-type {
-  border-bottom: 0;
-}
-
-/* Real download progress under the chat notice. */
-.chat-status-progress {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-basis: 100%;
-  order: 9;
-  color: var(--muted);
-  font: 500 var(--text-xs) / 1 var(--text-font, inherit);
-  font-variant-numeric: tabular-nums;
-}
-.chat-status-progress progress {
-  flex: 1;
-  height: 6px;
-  appearance: none;
-  border: 0;
-  border-radius: 999px;
-  overflow: hidden;
-  background: color-mix(in srgb, var(--text) 10%, transparent);
-}
-.chat-status-progress progress::-webkit-progress-bar {
-  background: transparent;
-}
-.chat-status-progress progress::-webkit-progress-value {
-  background: var(--accent);
-  border-radius: 999px;
-}
-.chat-status-progress progress::-moz-progress-bar {
-  background: var(--accent);
-  border-radius: 999px;
-}
-.chat-status.has-fix:not(.warn):has(.chat-status-progress) {
-  flex-wrap: wrap;
-}
-.chat-status.busy.has-fix:has(.chat-status-progress)::after {
-  display: none;
-}
-
-/* Selected task and routine rows carry the same accent bar as every other list. */
-.work-thread-row.selected {
-  position: relative;
-}
-.work-thread-row.selected::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 10px;
-  bottom: 10px;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--accent);
-}
-
-/* Space rows start flush unless a page has sub-pages to open. */
-.item-expander:empty {
-  width: 0;
-  min-width: 0;
-  margin: 0;
-}
-.space-inner:not(:has(.item-expander button)) .item-row {
-  padding-left: 8px;
-}
-
-/* An unavailable coding tool shows a small amber dot on its icon instead of a status word. */
-.model-picker-rail-btn {
-  position: relative;
-}
-.model-picker-rail-dot {
-  position: absolute;
-  top: 8px;
-  right: 18px;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--warn);
-}
-.model-picker-foot {
-  justify-content: flex-end;
-}

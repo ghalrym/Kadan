@@ -28,7 +28,7 @@ Routines have **no paused state**—a routine is either active or deleted. **Del
 You can create routines in two ways:
 
 - **In chat:** Ask your agent directly for a timer, reminder, or repeating job, or ask it to list, edit, or delete existing ones. If you ask for ongoing upkeep (like *"make sure my machine stays up to date"*), the agent sets up a sensible repeating routine rather than claiming to watch continuously. If you ask for open-ended ongoing work (like *"constantly be doing some work"*) without specifying how often, it suggests a repeating check-in routine that waits until you're not chatting and asks how often you want it to check before creating it.
-- **From New routine:** Switch the sidebar to **Routines** and choose **New routine** (the **+** button beside **Search routines**), or choose **New task** and switch to **Schedule it** (the routine screen itself has no switch back, so use the sidebar to return to Tasks). On the **New routine** screen (titled **Create your first routine** when you have none yet), enter your **Instructions**, choose **When**, and select **Save routine**. Until you add instructions, **Save routine** stays unavailable and says "Add instructions to save".
+- **From New routine:** Switch the sidebar to **Routines** and choose **New routine** (the **+** button beside **Search routines**), or choose **New task** and switch to **Schedule it**. On the **New routine** screen (titled **Create your first routine** when you have none yet), enter your **Instructions**, choose **When**, and select **Save routine**. Until you add instructions, **Save routine** stays unavailable and says "Add instructions to save".
 
 ## Sidebar, editing, and run records
 

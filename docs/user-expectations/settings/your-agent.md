@@ -10,7 +10,7 @@ From top to bottom, the page includes:
 - **Memories and data:** **Memories**, **Chat history**, and **Trash** each open inside this section (**Dream journal** opens the same way from **Sleep & Dreaming**) with a **Your agent** button to return. **Backup** includes **Download backup** to save a copy of your agent's data.
 - **Delete {name}:** Permanently deletes the agent and everything it has saved.
 
-If Kadan can't reach its storage, the name, profile, and delete controls are disabled until storage returns.
+If Kadan can't reach its storage, the name and delete controls are disabled until storage returns.
 
 These same five areas (**Memories**, **Personality**, **Chat history**, **Trash**, and **Backup**) also have a dedicated browser page displaying your agent's name and pet at the top. Both places work the same way.
 

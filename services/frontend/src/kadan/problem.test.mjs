@@ -85,7 +85,11 @@ function renderProblem(props) {
   const jsx = (type, props) => ({ type, props });
   runInNewContext(source, {
     exports,
-    require: name => ({ "lucide-react": { X: "X" }, "./problem": problemModule, "react/jsx-runtime": { jsx, jsxs: jsx } })[name],
+    require: name => ({
+      "lucide-react": { AlertCircle: "AlertCircle", Check: "Check", Copy: "Copy", LifeBuoy: "LifeBuoy", X: "X" },
+      "./problem": problemModule,
+      "react/jsx-runtime": { jsx, jsxs: jsx },
+    })[name],
   });
   const expand = node => {
     if (!node || typeof node !== "object") return node;

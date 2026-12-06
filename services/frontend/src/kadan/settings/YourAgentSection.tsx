@@ -72,7 +72,6 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
             <ArrowLeft size={15} />
             Your agent
           </button>
-          <span aria-hidden="true">/</span>
           <h3 className="agent-settings-view-title">{VIEW_TITLES[view]}</h3>
         </nav>
         {view === "memories" ? <AgentMemories agent={agent} />

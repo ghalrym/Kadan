@@ -1293,6 +1293,7 @@ def test_owner_remote_auth_protects_all_routine_and_heartbeat_routes():
             ),
             ("GET", f"/api/agents/kadan/routines/{rid}", None),
             ("PUT", f"/api/agents/kadan/routines/{rid}", {"title": "Edited"}),
+            ("POST", f"/api/agents/kadan/routines/{rid}/run-now", None),
             ("DELETE", f"/api/agents/kadan/routines/{rid}", None),
             ("GET", "/api/agents/kadan/routine-runs", None),
             ("GET", f"/api/agents/kadan/routine-runs/{run_id}", None),

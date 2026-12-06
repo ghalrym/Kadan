@@ -23,7 +23,7 @@ interface Props {
  * the template is instructions for the agent, not something to show a person.
  */
 function isGettingToKnow(markdown: string): boolean {
-  return /^#\s*Onboarding\b/m.test(markdown) || /:\*\*\s*TODO\b/.test(markdown);
+  return /^#\s*Onboarding\b/m.test(markdown) && /:\*\*\s*TODO\b/.test(markdown);
 }
 
 /** The one place to change how the agent acts and talks: the personality, **Edit**, and earlier versions. */

@@ -9,7 +9,7 @@ export function usePopover(
   preferredHeight = 400,
   prefer: "up" | "down" = "up",
 ): "up" | "down" {
-  const [placement, setPlacement] = useState<"up" | "down">("up");
+  const [placement, setPlacement] = useState<"up" | "down">(prefer);
 
   useEffect(() => {
     if (!open) return;

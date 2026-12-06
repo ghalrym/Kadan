@@ -669,9 +669,12 @@ function isCounted(step: WorkStep): boolean {
 }
 /** A short warning for commands that delete or discard work; null for everything else. */
 export function destructiveCommandWarning(command: string): string | null {
-  if (/(^|[\s;&|])rm\s+-[a-z]*[rf]/i.test(command)) return "Deletes files";
-  if (/\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|push\s+(-f|--force))/i.test(command)) return "Can't be undone";
-  if (/\bdrop\s+(table|database)\b/i.test(command)) return "Deletes data";
+  const trimmed = command.trim();
+  if (/^(echo|printf|grep|rg|ag|git\s+grep)\b/i.test(trimmed)) return null;
+  if (/(^|[\s;&|])rm\s+((-[a-z]*[rf])|--(recursive|force)\b)/i.test(trimmed)) return "Deletes files";
+  if (/(^|[\s;&|])(del|erase|rd|rmdir|remove-item)\s+/i.test(trimmed)) return "Deletes files";
+  if (/\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|push\s+(-f|--force)\b|branch\s+-D\b)/i.test(trimmed)) return "Can't be undone";
+  if (/\bdrop\s+(table|database)\b/i.test(trimmed)) return "Deletes data";
   return null;
 }
 

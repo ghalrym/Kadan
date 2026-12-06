@@ -6,6 +6,8 @@ import {
   llmVariantParts,
   modelsCanDownload,
   modelsComplete,
+  modelsDownloading,
+  modelsProgress,
   qwen4ModelId,
   qwen4Parts,
   updateLlmModel,
@@ -156,7 +158,9 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
   }
   const abilities = rows?.map(toAbility) ?? [];
   const summary = rows ? modelsSummary(abilities) : null;
+  const downloading = !!rows && modelsDownloading(rows);
   const canDownload = !!rows && modelsCanDownload(rows);
+  const optionalCanDownload = !!rows && modelsCanDownload(rows.slice(1));
   const complete = !!rows && modelsComplete(rows);
   const totalBytes = abilities.reduce((sum, ability) => sum + ability.sizeBytes, 0);
   const blocked = models.submitting || models.needsRefresh;
@@ -225,8 +229,12 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
               <h3 id="models-summary-title" className="models-summary-title" aria-live="polite">
                 <StatusPill tone={summary.tone}>
                   {languageAbility?.state === "downloading" || languageAbility?.state === "waiting"
-                    ? "Getting chat ready"
-                    : summary.title}
+                    ? downloading
+                      ? `Getting chat ready · ${modelsProgress(rows)}%`
+                      : "Getting chat ready"
+                    : downloading
+                      ? `Downloading… ${modelsProgress(rows)}%`
+                      : summary.title}
                 </StatusPill>
               </h3>
               <span className="field-hint">
@@ -251,7 +259,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                   {chatPending && index === 1 && (
                     <div className="models-optional-heading">
                       <span>Optional abilities</span>
-                      {canDownload && (
+                      {optionalCanDownload && (
                         <Button disabled={blocked} onClick={() => startDownload(rows.slice(1))}>
                           Download all optional
                         </Button>

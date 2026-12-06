@@ -750,10 +750,16 @@ async def run_routine_now(
         raise _translate_error(error, resource="routine") from error
 
     if not result.triggered or result.run is None:
+        if result.skipped_reason == "already_running":
+            raise ServiceError(
+                "This routine is already running. Wait for it to finish, then try again.",
+                409,
+                "already_running",
+            )
         raise ServiceError(
-            "This routine is already running. Wait for it to finish, then try again.",
+            "This routine couldn't be started right now. Reload and try again.",
             409,
-            "already_running",
+            result.skipped_reason or "routine_not_triggered",
         )
     _wake_scheduler(services)
     return _to_run_summary(result.run)

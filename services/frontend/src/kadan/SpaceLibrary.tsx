@@ -527,7 +527,7 @@ export default function SpaceLibrary({ agentKey, openId }: Props) {
                     ))}
                   </nav>
                 )}
-                <h2 className={trail.length > 0 && !flat ? undefined : "sr-only"}>{heading}</h2>
+                <h2 className={trail.length > 0 || flat ? undefined : "sr-only"}>{heading}</h2>
               </div>
             </header>
             {!inTrash && (

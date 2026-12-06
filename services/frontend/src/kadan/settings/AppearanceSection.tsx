@@ -17,7 +17,7 @@ const TEXT_SIZES: { value: TextSize; label: string }[] = [
   { value: "larger", label: "Larger" },
 ];
 
-/** Settings › Appearance: theme, text size, motion and how much of a task's work shows. Saved on this device. */
+/** Settings › Appearance: theme, text size, and reduced motion. Saved on this device. */
 export default function AppearanceSection(_props: SettingsSectionProps) {
   const [appearance, setAppearance] = useAppearance();
 
@@ -73,7 +73,7 @@ export default function AppearanceSection(_props: SettingsSectionProps) {
         </p>
       </section>
 
-      <section className="page-card settings-card appearance-switches" aria-label="Motion, sidebar and tasks">
+      <section className="page-card settings-card appearance-switches" aria-label="Motion">
         <label className="switch-row">
           <span className="settings-setting-text">
             <strong>Reduce motion</strong>

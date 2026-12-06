@@ -788,22 +788,28 @@ export default function App() {
   }
   function show(next: Page) {
     setMenu(false);
+    if (next.name !== "work-new") setHelpDraft(null);
     transition(() => setPage(next));
   }
-  async function openHelpTask(request: HelpRequest) {
-    let logs: string[] = [];
-    if (desktopMode) {
-      try {
-        logs = (await getHostLogs()).slice(-40).map((entry) => `[${entry.service}] ${entry.line}`);
-      } catch {
-        // The task still opens with the problem quoted; the agent can ask for the logs.
-      }
-    }
-    const text = helpTaskPrompt(request, logs);
-    setHelpDraft((previous) => ({ id: (previous?.id ?? 0) + 1, text }));
-    show({ name: "work-new", mode: "work" });
-  }
-  setHelpHandler((request) => void openHelpTask(request));
+  useEffect(() => {
+    setHelpHandler((request: HelpRequest) => {
+      void (async () => {
+        let logs: string[] = [];
+        if (desktopMode) {
+          try {
+            logs = (await getHostLogs()).slice(-40).map((entry) => `[${entry.service}] ${entry.line}`);
+          } catch {
+            // The task still opens with the problem quoted; the agent can ask for the logs.
+          }
+        }
+        const text = helpTaskPrompt(request, logs);
+        setHelpDraft((previous) => ({ id: (previous?.id ?? 0) + 1, text }));
+        setMenu(false);
+        transition(() => setPage({ name: "work-new", mode: "work" }));
+      })();
+    });
+    return () => setHelpHandler(null);
+  }, [desktopMode]);
   function openSettings(section: SettingsSectionId, view?: AgentSettingsView) {
     setAgentSettingsView(view ?? null);
     show({ name: "settings", section, linked: true });
@@ -967,6 +973,7 @@ export default function App() {
             if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
               window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
             }
+            setHelpDraft(null);
             setSidebarMode(initialMode === "routine" ? "routines" : "threads");
             show({ name: "work-new", mode: initialMode ?? "work" });
           }}
@@ -1090,6 +1097,7 @@ export default function App() {
               if (window.location.hash.startsWith("#work/")) {
                 window.history.replaceState(null, "", window.location.pathname + window.location.search);
               }
+              setHelpDraft(null);
               show({ name: "work-new" });
             }}
             onChanged={() => void refreshWorkThreads()}
@@ -1098,6 +1106,7 @@ export default function App() {
               if (window.location.hash.startsWith("#work/")) {
                 window.history.replaceState(null, "", window.location.pathname + window.location.search);
               }
+              setHelpDraft(null);
               show({ name: "work-new" });
             }}
           />
@@ -1285,6 +1294,7 @@ export default function App() {
             agentKey={key}
             agentName={agent?.name || key}
             hostTimezone={routineHostTimezone}
+            headerSlot={creationModeToggle}
             firstRoutine={routinesLoaded && routines.length === 0}
             onCreated={(created) => {
               setSidebarMode("routines");

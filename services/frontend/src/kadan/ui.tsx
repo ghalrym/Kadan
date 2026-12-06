@@ -41,7 +41,7 @@ export function Notice({ tone = "info", children, actions, onDismiss, className 
 }
 
 /**
- * The one header bar every screen starts with: 56px tall, the screen's name top left, its actions
+ * The one header bar every screen starts with: the screen's name top left and its actions
  * on the right. The title is the children so it reads like a heading.
  */
 export function ScreenHeader({ children, leading, actions, id, className }: {

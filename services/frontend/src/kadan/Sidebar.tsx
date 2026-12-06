@@ -331,7 +331,6 @@ export default function Sidebar(props: Props) {
     return routineShelves[shelf] || (searching && items.length > 0);
   };
 
-  /** The agent screens' Tasks and Routines entries. */
   /** How many tasks need the person (or are working), shown on the pill's Tasks half. */
   function tasksBadge() {
     if (needsYouCount > 0) {
@@ -378,8 +377,9 @@ export default function Sidebar(props: Props) {
     (thread) => isThreadActive(thread.run_status) && thread.run_status !== "waiting",
   ).length;
   // Matches the "Needs you" group, plus any task elsewhere that is paused waiting on an answer.
+  const defaultBucketIds = new Set(groupThreadsByBucket(workThreads).default.map((thread) => thread.id));
   const needsYouCount = workThreads.filter(
-    (thread) => pendingRequestsFor(thread).length > 0 || groupThreadsByBucket([thread]).default.length > 0,
+    (thread) => pendingRequestsFor(thread).length > 0 || defaultBucketIds.has(thread.id),
   ).length;
   const selectedWorkId = page.name === "work-thread" ? page.threadId : null;
   const selectedRoutineId = page.name === "routine" ? page.routineId : null;
@@ -782,7 +782,7 @@ export default function Sidebar(props: Props) {
           </span>
           <span className="rich-nav-name">Group Chat</span>
           {groupMembers.length > 1 && (
-            <span className="member-count" title={`You and ${groupMembers.length} ${groupMembers.length === 1 ? "agent" : "agents"}`}>
+            <span className="member-count" title={`You and ${groupMembers.length} agents`}>
               {groupMembers.length + 1}
             </span>
           )}
@@ -817,129 +817,129 @@ export default function Sidebar(props: Props) {
       </nav>
 
       <div className="sidebar-mode-bar">
-          <div className="choice sidebar-mode-choice" role="tablist" aria-label="Tasks and routines">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeMode === "threads"}
-              className={activeMode === "threads" ? "selected" : ""}
-              onClick={() => selectMode("threads")}
-            >
-              <span>Tasks</span>
-              {activeMode === "routines" && tasksBadge()}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeMode === "routines"}
-              className={activeMode === "routines" ? "selected" : ""}
-              onClick={() => selectMode("routines")}
-            >
-              <span>Routines</span>
-              {unreadFailedCount > 0 && (
-                <span
-                  className="routine-error-dot"
-                  role="status"
-                  aria-label={failedRunsLabel(unreadFailedCount)}
-                  title={failedRunsLabel(unreadFailedCount)}
-                />
-              )}
-            </button>
-          </div>
-        </div>
-        <div className="sidebar-search-row">
-          <label className="sidebar-search">
-            <Search size={15} aria-hidden="true" />
-            <input
-              type="search"
-              aria-label={activeMode === "routines" ? "Search routines" : "Search tasks"}
-              placeholder={activeMode === "routines" ? "Search routines" : "Search tasks"}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </label>
-          <Button
-            className={`sidebar-new-btn ${page.name === "work-new" ? "selected" : ""}`}
-            aria-label={activeMode === "routines" ? "New routine" : "New task"}
-            title={activeMode === "routines" ? "New routine" : "New task"}
-            disabled={activeMode === "routines" && !key}
-            onClick={() => props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work")}
+        <div className="choice sidebar-mode-choice" role="tablist" aria-label="Tasks and routines">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === "threads"}
+            className={activeMode === "threads" ? "selected" : ""}
+            onClick={() => selectMode("threads")}
           >
-            <Plus size={15} aria-hidden="true" />
-          </Button>
+            <span>Tasks</span>
+            {activeMode === "routines" && tasksBadge()}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === "routines"}
+            className={activeMode === "routines" ? "selected" : ""}
+            onClick={() => selectMode("routines")}
+          >
+            <span>Routines</span>
+            {unreadFailedCount > 0 && (
+              <span
+                className="routine-error-dot"
+                role="status"
+                aria-label={failedRunsLabel(unreadFailedCount)}
+                title={failedRunsLabel(unreadFailedCount)}
+              />
+            )}
+          </button>
         </div>
-  
-        {activeMode === "threads" ? (
-          <section className="panel-scroll work-sidebar" aria-label="Tasks">
-            {props.tasksLoaded === false ? (
-              <ProblemMessage error={props.tasksProblem} onRetry={props.onRetry} />
-            ) : (
-              <>
-                <div className="work-active" data-bucket="default">
-                  {buckets.default.length > 0 && (
-                    <p className="work-group-heading">
-                      <span>Needs you</span>
-                      <span className="work-shelf-count">{buckets.default.length}</span>
-                    </p>
-                  )}
-                  {buckets.default.length === 0 ? (
-                    <p className="panel-hint work-empty-hint">
-                      {searching ? "No tasks found" : "No tasks yet"}
-                    </p>
-                  ) : (
-                    buckets.default.map((thread) => renderThreadRow(thread))
-                  )}
-                </div>
-                <div className="work-shelves">
-                  {buckets.working.length > 0 && renderShelf("working", "In progress", buckets.working)}
-                  {buckets.snoozed.length > 0 && renderShelf("snoozed", "Later", buckets.snoozed)}
-                  {renderShelf("settled", "Done", buckets.settled)}
-                </div>
-              </>
-            )}
-          </section>
-        ) : (
-          <section className="panel-scroll work-sidebar routine-sidebar" aria-label="Routines">
-            {serverDisconnected && !props.routinesLoaded ? (
-              <p className="panel-hint work-empty-hint">
-                Routines need Kadan to be connected.
-              </p>
-            ) : props.routinesLoaded === false ? (
-              <ProblemMessage error={props.routinesProblem} onRetry={props.onRetry} />
-            ) : (
-              <>
-                {visibleRunningRuns.length > 0 &&
-                  renderRoutineShelf("running", "Running", visibleRunningRuns, visibleRunningRuns.length)}
-  
-                <div className="routine-bucket-group" data-routine-bucket="upcoming">
-                  {groupedRoutines.upcoming.length > 0 ? (
-                    <>
-                      <div className="routine-group-label">Today or tomorrow</div>
-                      {groupedRoutines.upcoming.map((routine) => renderRoutineRow(routine))}
-                    </>
-                  ) : (
-                    groupedRoutines.later.length === 0 && (
-                      <p className="panel-hint work-empty-hint">
-                        {searching ? "No routines found" : "No routines yet"}
-                      </p>
-                    )
-                  )}
-                </div>
-  
-                {groupedRoutines.later.length > 0 && (
-                  <div className="routine-bucket-group" data-routine-bucket="later">
-                    <div className="routine-group-label">After tomorrow</div>
-                    {groupedRoutines.later.map((routine) => renderRoutineRow(routine))}
-                  </div>
+      </div>
+      <div className="sidebar-search-row">
+        <label className="sidebar-search">
+          <Search size={15} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label={activeMode === "routines" ? "Search routines" : "Search tasks"}
+            placeholder={activeMode === "routines" ? "Search routines" : "Search tasks"}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
+        <Button
+          className={`sidebar-new-btn ${page.name === "work-new" ? "selected" : ""}`}
+          aria-label={activeMode === "routines" ? "New routine" : "New task"}
+          title={activeMode === "routines" ? "New routine" : "New task"}
+          disabled={activeMode === "routines" && !key}
+          onClick={() => props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work")}
+        >
+          <Plus size={15} aria-hidden="true" />
+        </Button>
+      </div>
+
+      {activeMode === "threads" ? (
+        <section className="panel-scroll work-sidebar" aria-label="Tasks">
+          {props.tasksLoaded === false ? (
+            <ProblemMessage error={props.tasksProblem} onRetry={props.onRetry} />
+          ) : (
+            <>
+              <div className="work-active" data-bucket="default">
+                {buckets.default.length > 0 && (
+                  <p className="work-group-heading">
+                    <span>Needs you</span>
+                    <span className="work-shelf-count">{buckets.default.length}</span>
+                  </p>
                 )}
-  
-                <div className="work-shelves">
-                  {renderRoutineShelf("settled", "Past runs", visibleSettledRuns, settledRunsCount)}
+                {buckets.default.length === 0 ? (
+                  <p className="panel-hint work-empty-hint">
+                    {searching ? "No tasks found" : "No tasks yet"}
+                  </p>
+                ) : (
+                  buckets.default.map((thread) => renderThreadRow(thread))
+                )}
+              </div>
+              <div className="work-shelves">
+                {buckets.working.length > 0 && renderShelf("working", "In progress", buckets.working)}
+                {buckets.snoozed.length > 0 && renderShelf("snoozed", "Later", buckets.snoozed)}
+                {renderShelf("settled", "Done", buckets.settled)}
+              </div>
+            </>
+          )}
+        </section>
+      ) : (
+        <section className="panel-scroll work-sidebar routine-sidebar" aria-label="Routines">
+          {serverDisconnected && !props.routinesLoaded ? (
+            <p className="panel-hint work-empty-hint">
+              Routines need Kadan to be connected.
+            </p>
+          ) : props.routinesLoaded === false ? (
+            <ProblemMessage error={props.routinesProblem} onRetry={props.onRetry} />
+          ) : (
+            <>
+              {visibleRunningRuns.length > 0 &&
+                renderRoutineShelf("running", "Running", visibleRunningRuns, visibleRunningRuns.length)}
+
+              <div className="routine-bucket-group" data-routine-bucket="upcoming">
+                {groupedRoutines.upcoming.length > 0 ? (
+                  <>
+                    <div className="routine-group-label">Today or tomorrow</div>
+                    {groupedRoutines.upcoming.map((routine) => renderRoutineRow(routine))}
+                  </>
+                ) : (
+                  groupedRoutines.later.length === 0 && (
+                    <p className="panel-hint work-empty-hint">
+                      {searching ? "No routines found" : "No routines yet"}
+                    </p>
+                  )
+                )}
+              </div>
+
+              {groupedRoutines.later.length > 0 && (
+                <div className="routine-bucket-group" data-routine-bucket="later">
+                  <div className="routine-group-label">After tomorrow</div>
+                  {groupedRoutines.later.map((routine) => renderRoutineRow(routine))}
                 </div>
-              </>
-            )}
-          </section>
-        )}
+              )}
+
+              <div className="work-shelves">
+                {renderRoutineShelf("settled", "Past runs", visibleSettledRuns, settledRunsCount)}
+              </div>
+            </>
+          )}
+        </section>
+      )}
 
       <footer className="panel-foot">
         <button className="profile-link" onClick={props.onProfile} title="Your name and pet">

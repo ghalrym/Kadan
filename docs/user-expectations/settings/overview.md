@@ -1,6 +1,6 @@
 # Settings
 
-All of Kadan's settings live on one page. Open it from **Settings** at the bottom of the sidebar. Sections appear in a list on the left (or a **Settings section** picker on phone-sized windows), and the selected section fills the rest of the screen with its title and a one-line description of what it covers.
+All of Kadan's settings live on one page. Open it from **Settings** at the bottom of the sidebar. Sections appear in a list on the left (on phone-sized windows, the list opens first and each section opens on its own screen with a back button), and the selected section fills the rest of the screen with its title and a one-line description of what it covers.
 
 The list is split into three groups: **General** (your agent, appearance, and AI models); **Tasks** (coding tools, computers and folders); and **Connections & app** (access from other devices and advanced options).
 
@@ -8,8 +8,8 @@ Each section loads only what it needs when you open it. If something fails to lo
 
 | Section | What you can do here |
 | --- | --- |
-| [Your agent](your-agent.md) | Change the agent's name, pet, and personality; manage memories, chat history, Trash, and backups; update your own name and pet; or delete the agent. |
-| [Appearance](appearance.md) | Choose light or dark theme, text size, reduced motion, where the task list shows, and whether tasks show each step. Saved on this device only. |
+| [Your agent](your-agent.md) | Change the agent's name, pet, and personality; manage memories, chat history, Trash, and backups; or delete the agent. |
+| [Appearance](appearance.md) | Choose light or dark theme, text size, and reduced motion. Saved on this device only. |
 | [AI models](ai-models.md) | Check whether Kadan's abilities are ready and download the AI model for each one. |
 | Coding tools | Sign in to the coding tools that run tasks on each computer. See [Work](../kadan/work.md). |
 | Computers & folders | Choose where Kadan runs (**This computer** or **Another computer**), turn **Run a Kadan agent on this computer** on or off, see which computers run a Kadan agent, manage connected computers, and add or remove folders. See [Network Kadan agents](../kadan/network-agents.md), [Work](../kadan/work.md), and [Install and use](../install-and-use.md). |

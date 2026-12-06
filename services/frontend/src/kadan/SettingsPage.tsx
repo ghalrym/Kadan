@@ -57,7 +57,13 @@ export default function SettingsPage({
   const section = chosen ?? DEFAULT_SETTINGS_SECTION;
   const Section = SECTION_COMPONENTS[section];
   // Phones show one page at a time: the list, or the section picked from it.
-  const [phonePage, setPhonePage] = useState<"list" | "section">(chosen ? "section" : "list");
+  // Track which `chosen` prop the phone navigation state belongs to so an external
+  // deep link (hash or in-app shortcut) opens the newly chosen section immediately.
+  const [phoneNav, setPhoneNav] = useState<{
+    forChosen: SettingsSectionId | undefined;
+    page: "list" | "section";
+  }>({ forChosen: chosen, page: chosen ? "section" : "list" });
+  const phonePage = phoneNav.forChosen === chosen ? phoneNav.page : (chosen ? "section" : "list");
 
   return (
     <section className={`page settings-page is-phone-${phonePage}`} aria-labelledby="settings-title">
@@ -65,7 +71,7 @@ export default function SettingsPage({
         id="settings-title"
         leading={
           <button type="button" className="icon screen-back settings-phone-back" aria-label="All settings"
-            title="All settings" onClick={() => setPhonePage("list")}>
+            title="All settings" onClick={() => setPhoneNav({ forChosen: chosen, page: "list" })}>
             <ArrowLeft size={18} aria-hidden="true" />
           </button>
         }
@@ -89,7 +95,7 @@ export default function SettingsPage({
                       aria-current={item.id === section ? "page" : undefined}
                       onClick={() => {
                         onSection(item.id);
-                        setPhonePage("section");
+                        setPhoneNav({ forChosen: item.id, page: "section" });
                       }}
                     >
                       <Icon size={16} aria-hidden={true} />
