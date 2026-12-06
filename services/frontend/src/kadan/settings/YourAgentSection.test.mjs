@@ -16,12 +16,15 @@ function open(overrides = {}) {
   const settings = {
     agent: { key: "mi", name: "Mi" },
     profile: { display_name: "Sam", pet: null, version: 1 },
+    selectedPet: null,
+    petScopeKey: "local:mi",
     view: null,
     onViewShown: () => log.push("view shown"),
     onAgentUpdated: agent => log.push(["agent", agent.name]),
     onAgentDeleted: () => log.push("deleted"),
     onProfileSaved: profile => log.push(["profile", profile.display_name]),
-    onEditAgentPet: () => log.push("agent pet"),
+    onSelectAgentPet: async id => { log.push(["select pet", id]); },
+    onRefreshAgentPet: async () => { log.push("refresh pet"); },
     onEditUserPet: () => log.push("user pet"),
     ...overrides,
   };
@@ -64,6 +67,7 @@ function open(overrides = {}) {
     "../DreamJournalView": { default: "DreamJournalView" },
     "../PersonaEditor": { default: "PersonaEditor" },
     "../PetAvatar": { default: "PetAvatar", UserAvatar: "UserAvatar" },
+    "../PetEditor": { default: "PetEditor" },
     "../PetContext": { useAgentPet: () => null, usePetRefSheet: () => null },
     "../ProblemMessage": { default: "ProblemMessage" },
     "../problem": { retryable: (cause, retry) => ({ cause, retry }) },
@@ -113,12 +117,25 @@ test("Your agent shows the name, pet, personality, sleep schedule, saved things 
   assert.equal(view.find(node => node.type === "DeleteAgent"), undefined);
 });
 
-test("Change pet opens the agent's pet editor; the person's own pet lives in their profile", () => {
-  const view = open();
+test("Your agent embeds the pet selector inline right after Personality without a popup button", async () => {
+  const activePet = { id: "pet-1", prompt: "Copper fox", status: "ready" };
+  const view = open({ selectedPet: activePet });
   const buttons = view.elements().filter(node => node.type === "Button" && /Change pet|Choose a pet/.test(view.text(node)));
-  assert.equal(buttons.length, 1);
-  buttons.forEach(button => button.props.onClick());
-  assert.deepEqual(view.log, ["agent pet"]);
+  assert.equal(buttons.length, 0);
+
+  const ordered = view.elements()
+    .map(node => node.type)
+    .filter(type => type === "PersonaEditor" || type === "PetEditor" || type === "SleepDreamingCard");
+  assert.deepEqual(ordered, ["PersonaEditor", "PetEditor", "SleepDreamingCard"]);
+
+  const petEditor = view.find(node => node.type === "PetEditor");
+  assert.equal(petEditor.props.inline, true);
+  assert.equal(petEditor.props.agentKey, "mi");
+  assert.equal(petEditor.props.agentName, "Mi");
+  assert.equal(petEditor.props.selected, activePet);
+  await petEditor.props.onSelect("pet-2");
+  await petEditor.props.onRefreshSelection();
+  assert.deepEqual(view.log, [["select pet", "pet-2"], "refresh pet"]);
 });
 
 test("Memories, Dream journal, Chat history and Trash open in the section with a way back", () => {

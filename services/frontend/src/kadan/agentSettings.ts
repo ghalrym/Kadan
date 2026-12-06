@@ -1,7 +1,7 @@
 import { createContext } from "react";
 import { agentPath, api } from "./api";
 import { saveProfile, type PetRef, type UserProfile } from "./profile";
-import type { Agent } from "./types";
+import type { Agent, PetJob } from "./types";
 
 /** The parts of **Your agent** that open on their own page inside the section. */
 export type AgentSettingsView = "memories" | "history" | "trash" | "dream-journal";
@@ -10,6 +10,10 @@ export type AgentSettingsView = "memories" | "history" | "trash" | "dream-journa
 export interface AgentSettings {
   agent: Agent | null;
   profile: UserProfile;
+  /** The agent's currently active custom pet, or null when using the default pet. */
+  selectedPet: PetJob | null;
+  /** Scope key for the active machine + agent so switching agents reloads pets cleanly. */
+  petScopeKey?: string;
   /** A part another screen asked to open, such as **See memories** on the agent card. */
   view: AgentSettingsView | null;
   /** Clears `view` once the section has opened it. */
@@ -17,7 +21,8 @@ export interface AgentSettings {
   onAgentUpdated: (agent: Agent) => void;
   onAgentDeleted: () => void;
   onProfileSaved: (profile: UserProfile) => void;
-  onEditAgentPet: () => void;
+  onSelectAgentPet: (id: string | null) => Promise<void>;
+  onRefreshAgentPet: () => Promise<void>;
   onEditUserPet: () => void;
 }
 

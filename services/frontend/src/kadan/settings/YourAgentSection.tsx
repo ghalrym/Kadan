@@ -1,5 +1,5 @@
 import { useContext, useEffect, useState } from "react";
-import { ArrowLeft, ChevronRight, PawPrint, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronRight, Trash2 } from "lucide-react";
 import AgentHistory from "../../server/AgentHistory";
 import AgentMemories from "../../server/AgentMemories";
 import { AgentBackup } from "../../server/AgentPage";
@@ -9,6 +9,7 @@ import DeleteAgent from "../DeleteAgent";
 import DreamJournalView from "../DreamJournalView";
 import PersonaEditor from "../PersonaEditor";
 import PetAvatar from "../PetAvatar";
+import PetEditor from "../PetEditor";
 import { useAgentPet } from "../PetContext";
 import RenameAgent from "../RenameAgent";
 import { useServerConnection } from "../serverConnection";
@@ -88,6 +89,15 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
       <section className="page-card settings-card">
         <PersonaEditor key={agent.key} agentKey={agent.key} agentName={agent.name} />
       </section>
+      <PetEditor
+        inline
+        key={`pet:${settings.petScopeKey ?? agent.key}`}
+        agentKey={agent.key}
+        agentName={agent.name}
+        selected={settings.selectedPet ?? null}
+        onSelect={settings.onSelectAgentPet}
+        onRefreshSelection={settings.onRefreshAgentPet}
+      />
       <SleepDreamingCard
         key={`sleep:${agent.key}`}
         agentKey={agent.key}
@@ -142,10 +152,6 @@ function AgentCard({ settings, disabled }: { settings: AgentSettings; disabled: 
       <div className="agent-settings-who">
         <div className="agent-settings-pet">
           <PetAvatar sheet={useAgentPet(agent.key)} seed={agent.key} size={72} state="waving" />
-          <Button onClick={settings.onEditAgentPet}>
-            <PawPrint size={15} />
-            Change pet
-          </Button>
         </div>
         <RenameAgent agent={agent} disabled={disabled} onUpdated={settings.onAgentUpdated} />
       </div>

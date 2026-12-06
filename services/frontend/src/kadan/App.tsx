@@ -429,6 +429,7 @@ export default function App() {
       if (pendingPetSelection.current === revision) pendingPetSelection.current = 0;
     }
   }, []);
+  const selectEditedPet = useCallback((id: string | null) => selectPet(key, id), [key, selectPet]);
   const refreshEditedPet = useCallback(async () => { await refreshPetSelection(key); }, [key, refreshPetSelection]);
   const selectUserPet = useCallback(async (id: string | null) => {
     try {
@@ -849,12 +850,15 @@ export default function App() {
   const agentSettings: AgentSettings = {
     agent,
     profile,
+    selectedPet: pets[key] ?? null,
+    petScopeKey: `${activeApiTargetKey}:${key}`,
     view: agentSettingsView,
     onViewShown: () => setAgentSettingsView(null),
     onAgentUpdated: (saved) => setAgent((current) => current?.key === saved.key ? { ...current, name: saved.name } : current),
     onAgentDeleted: agentDeleted,
     onProfileSaved: setProfile,
-    onEditAgentPet: () => setEditingPet(true),
+    onSelectAgentPet: selectEditedPet,
+    onRefreshAgentPet: refreshEditedPet,
     onEditUserPet: () => setEditingUserPet(true),
   };
   function restoreFocus() {

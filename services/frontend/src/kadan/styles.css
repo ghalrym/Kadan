@@ -4109,8 +4109,9 @@ label.space-filter {
   }
 }
 
-/* The pet window fits what it shows instead of a fixed tall frame. */
-.pet-editor {
+/* Give the modal pet dialog a definite height so WebKitGTK resolves its 1fr grid track. */
+dialog.pet-editor {
+  height: min(760px, calc(100dvh - 32px));
   min-height: 0;
   max-height: min(760px, calc(100dvh - 32px));
 }
@@ -4120,6 +4121,19 @@ label.space-filter {
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   flex: 1;
+}
+.pet-editor-inline .pet-editor-body {
+  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-rows: auto;
+  min-height: 420px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface);
+  overflow: hidden;
+}
+.pet-editor-inline .pet-main {
+  padding: 18px 20px 20px;
+  overflow-y: visible;
 }
 .pet-gallery {
   display: flex;
@@ -4326,6 +4340,11 @@ label.space-filter {
 }
 @media (max-width: 760px) {
   .pet-editor-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .pet-editor-inline .pet-editor-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    min-height: 0;
+  }
   .pet-gallery {
     flex-direction: row;
     overflow-x: auto;
@@ -4656,10 +4675,10 @@ label.space-filter {
 }
 .agent-settings-pet {
   display: flex;
+  flex: none;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  min-width: 112px;
 }
 .agent-name-form {
   display: flex;

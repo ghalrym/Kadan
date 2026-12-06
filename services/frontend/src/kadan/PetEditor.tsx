@@ -109,19 +109,23 @@ function PetThumb({ job, agentKey }: { job: PetJob; agentKey: string }) {
 interface Props {
   agentKey: string;
   agentName: string;
-  /** Heading for the dialog; defaults to the agent's pet. */
+  /** Heading for the dialog or inline section; defaults to the agent's pet (or "Pet" when inline). */
   title?: string;
+  /** Render inline inside Settings › Your agent instead of in a modal dialog. */
+  inline?: boolean;
   /** Picking the person's own pet: without one they show their initial instead of Kadan's pet. */
   forPerson?: boolean;
   selected: PetJob | null;
   onSelect: (id: string | null) => Promise<void>;
   onRefreshSelection: () => Promise<void>;
-  onClose: () => void;
+  onClose?: () => void;
 }
 
-export default function PetEditor({ agentKey, agentName, title, forPerson = false, selected, onSelect, onRefreshSelection, onClose }: Props) {
+export default function PetEditor({ agentKey, agentName, title, inline = false, forPerson = false, selected, onSelect, onRefreshSelection, onClose }: Props) {
   const alive = useRef(true);
   const refreshRevision = useRef(0);
+  const userPickedView = useRef(false);
+  const viewMatchedSelected = useRef(!!selected?.id);
   const creationKey = `kadan.pet-creation.${agentKey}`;
   const [initialCreation] = useState(() => readPendingCreation(creationKey));
   const pendingCreation = useRef<CreationRequest | null>(initialCreation);
@@ -232,6 +236,12 @@ export default function PetEditor({ agentKey, agentName, title, forPerson = fals
     };
   }, [refresh, refreshSelection]);
 
+  useEffect(() => {
+    if (!userPickedView.current && !viewMatchedSelected.current && !initialRevision && !initialCreation && selected?.id) {
+      viewMatchedSelected.current = true;
+      setView(selected.id);
+    }
+  }, [initialCreation, initialRevision, selected?.id]);
   useEffect(() => () => releaseImportSelection(), []);
   // Resend an unconfirmed repair with the same id until it is confirmed or refused.
   useEffect(() => { resendRevision.current = () => void submitRevision(); });
@@ -245,6 +255,7 @@ export default function PetEditor({ agentKey, agentName, title, forPerson = fals
   }, [view, newTab]);
 
   function show(next: string) {
+    userPickedView.current = true;
     setView(next);
     setError("");
     if (!revisionPending) setRepairReason("");
@@ -252,6 +263,7 @@ export default function PetEditor({ agentKey, agentName, title, forPerson = fals
 
   function update(job: PetJob) {
     if (!alive.current) return;
+    userPickedView.current = true;
     ++refreshRevision.current;
     setJobs((rows) => {
       const previous = rows.find((row) => row.id === job.id);
@@ -569,7 +581,11 @@ export default function PetEditor({ agentKey, agentName, title, forPerson = fals
         {active(candidate) && <div className="pet-progress">
           <p className="pet-progress-title">Drawing your pet…</p>
           <progress value={candidate.completed_steps} max={candidate.total_steps} aria-label="Drawing your pet" />
-          <p className="field-hint">This takes a few minutes. You can close this window.</p>
+          <p className="field-hint">
+            {inline
+              ? "This takes a few minutes. You can leave this page while it draws."
+              : "This takes a few minutes. You can close this window."}
+          </p>
         </div>}
         {candidate.error && <ProblemMessage error={{ message: "Kadan couldn't finish drawing this pet.", detail: candidate.error }} />}
         {candidate.status === "interrupted" && !hasActive && <p className="field-hint">Continue from where you left off.</p>}
@@ -620,49 +636,70 @@ export default function PetEditor({ agentKey, agentName, title, forPerson = fals
     );
   })();
 
-  return (
-    <Dialog title={title ?? `${agentName}’s pet`} onClose={onClose} size="large" className="pet-editor"
-      style={{ "--agent-h": agentHue(agentKey) } as React.CSSProperties}>
-      <div className="pet-editor-body">
-        <nav className="pet-gallery" aria-label="Pets">
-          <button className={`pet-card new ${view === NEW ? "current" : ""}`} aria-current={view === NEW || undefined}
-            onClick={() => show(NEW)}>
-            <span className="pet-thumb"><Plus size={18} aria-hidden="true" /></span>
-            <span className="pet-card-text"><span className="pet-card-title">New pet</span></span>
-          </button>
-          <button className={`pet-card ${view === DEFAULT_PET_VIEW ? "current" : ""}`} aria-current={view === DEFAULT_PET_VIEW || undefined}
-            onClick={() => show(DEFAULT_PET_VIEW)}>
-            <span className="pet-thumb">{forPerson ? monogram(44) : <SheetThumb sheet={defaultPet} />}</span>
-            <span className="pet-card-text"><span className="pet-card-title">{forPerson ? "Your initial" : "Default pet"}</span>
-              {!selected && <span className="pet-card-meta in-use">In use</span>}</span>
-          </button>
-          {loading && <p className="quiet" role="status">Loading pets…</p>}
-          {jobs.map((job) => {
-            const inUse = selected?.id === job.id;
-            return <button key={job.id} className={`pet-card ${view === job.id ? "current" : ""}`}
-              aria-current={view === job.id || undefined} onClick={() => show(job.id)}>
-              <span className="pet-thumb"><PetThumb job={job} agentKey={agentKey} />
-                {active(job) && <span className="pet-thumb-progress" style={{ width: `${Math.max(6, (job.completed_steps / job.total_steps) * 100)}%` }} />}
+  const body = (
+    <div className="pet-editor-body">
+      <nav className="pet-gallery" aria-label="Pets">
+        <button className={`pet-card new ${view === NEW ? "current" : ""}`} aria-current={view === NEW || undefined}
+          onClick={() => show(NEW)}>
+          <span className="pet-thumb"><Plus size={18} aria-hidden="true" /></span>
+          <span className="pet-card-text"><span className="pet-card-title">New pet</span></span>
+        </button>
+        <button className={`pet-card ${view === DEFAULT_PET_VIEW ? "current" : ""}`} aria-current={view === DEFAULT_PET_VIEW || undefined}
+          onClick={() => show(DEFAULT_PET_VIEW)}>
+          <span className="pet-thumb">{forPerson ? monogram(44) : <SheetThumb sheet={defaultPet} />}</span>
+          <span className="pet-card-text"><span className="pet-card-title">{forPerson ? "Your initial" : "Default pet"}</span>
+            {!selected && <span className="pet-card-meta in-use">In use</span>}</span>
+        </button>
+        {loading && <p className="quiet" role="status">Loading pets…</p>}
+        {jobs.map((job) => {
+          const inUse = selected?.id === job.id;
+          return <button key={job.id} className={`pet-card ${view === job.id ? "current" : ""}`}
+            aria-current={view === job.id || undefined} onClick={() => show(job.id)}>
+            <span className="pet-thumb"><PetThumb job={job} agentKey={agentKey} />
+              {active(job) && <span className="pet-thumb-progress" style={{ width: `${Math.max(6, (job.completed_steps / job.total_steps) * 100)}%` }} />}
+            </span>
+            <span className="pet-card-text">
+              <span className="pet-card-title">{petTitle(job).title}</span>
+              <span className={`pet-card-meta ${inUse ? "in-use" : job.status}`}>
+                {inUse ? "In use" : job.status === "ready" && job.origin === "imported" ? "Imported" : PET_STATUS[job.status]}
               </span>
-              <span className="pet-card-text">
-                <span className="pet-card-title">{petTitle(job).title}</span>
-                <span className={`pet-card-meta ${inUse ? "in-use" : job.status}`}>
-                  {inUse ? "In use" : job.status === "ready" && job.origin === "imported" ? "Imported" : PET_STATUS[job.status]}
-                </span>
-              </span>
-            </button>;
-          })}
-        </nav>
-        <div className="pet-main">
-          {!importErrorInline && <ProblemMessage error={error} retrying={busy} />}
-          {connectionTrouble && <Notice tone="warning">{CONNECTION_TROUBLE}</Notice>}
-          {!isConnectionHiccup(selectionError) && <ProblemMessage error={selectionError} onRetry={() => void refreshSelection()} retrying={busy} />}
-          {!isConnectionHiccup(pollError) && <ProblemMessage error={pollError} onRetry={() => void refresh()} />}
-          {view === NEW ? newPanel
-            : view === DEFAULT_PET_VIEW ? defaultPetPanel
-            : candidatePanel ?? (loading ? <p className="quiet" role="status">Loading pets…</p> : newPanel)}
-        </div>
+            </span>
+          </button>;
+        })}
+      </nav>
+      <div className="pet-main">
+        {!importErrorInline && <ProblemMessage error={error} retrying={busy} />}
+        {connectionTrouble && <Notice tone="warning">{CONNECTION_TROUBLE}</Notice>}
+        {!isConnectionHiccup(selectionError) && <ProblemMessage error={selectionError} onRetry={() => void refreshSelection()} retrying={busy} />}
+        {!isConnectionHiccup(pollError) && <ProblemMessage error={pollError} onRetry={() => void refresh()} />}
+        {view === NEW ? newPanel
+          : view === DEFAULT_PET_VIEW ? defaultPetPanel
+          : candidatePanel ?? (loading ? <p className="quiet" role="status">Loading pets…</p> : newPanel)}
       </div>
+    </div>
+  );
+
+  if (inline) {
+    return (
+      <section
+        className="page-card settings-card pet-editor pet-editor-inline"
+        id="agent-settings-pet"
+        aria-labelledby="agent-settings-pet-title"
+        style={{ "--agent-h": agentHue(agentKey) } as React.CSSProperties}
+      >
+        <header>
+          <h2 id="agent-settings-pet-title">{title ?? "Pet"}</h2>
+          <p>Choose, draw, or import how {agentName} looks.</p>
+        </header>
+        {body}
+      </section>
+    );
+  }
+
+  return (
+    <Dialog title={title ?? `${agentName}’s pet`} onClose={onClose ?? (() => {})} size="large" className="pet-editor"
+      style={{ "--agent-h": agentHue(agentKey) } as React.CSSProperties}>
+      {body}
     </Dialog>
   );
 }
