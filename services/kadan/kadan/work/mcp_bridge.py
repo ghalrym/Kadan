@@ -180,7 +180,7 @@ class WorkMcpBridge:
                         "isError": True,
                     },
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.exception("Work MCP tool '%s' failed unexpectedly", tool_name)
                 return _jsonrpc_result(
                     msg_id,

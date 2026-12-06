@@ -521,7 +521,10 @@ class WorkClient:
         rows = await self.services.json_request(
             "Tsuchi", "GET", "/api/work/threads", params=params
         )
-        return [WorkThread.model_validate(row) for row in rows]
+        threads = [WorkThread.model_validate(row) for row in rows]
+        if parent_thread_id is not None:
+            threads = [t for t in threads if t.parent_thread_id == parent_thread_id]
+        return threads
 
     async def get_thread(self, thread_id: UUID) -> WorkThread:
         raw = await self.services.json_request(
@@ -774,8 +777,14 @@ class WorkClient:
         return WorkRun.model_validate(raw)
 
     async def interrupt_thread(
-        self, thread_id: UUID, *, cascade: bool = True
+        self,
+        thread_id: UUID,
+        *,
+        cascade: bool = True,
+        _seen: set[UUID] | None = None,
     ) -> WorkThread:
+        seen = _seen if _seen is not None else set()
+        seen.add(thread_id)
         runs_raw = await self.services.json_request(
             "Tsuchi", "GET", f"/api/work/threads/{thread_id}/runs"
         )
@@ -793,12 +802,16 @@ class WorkClient:
                     parent_thread_id=thread_id, limit=200
                 )
             for child in children:
+                if child.id in seen:
+                    continue
                 if (
                     child.run_status in {"queued", "preparing", "running", "waiting"}
                     or child.active_subagent_count > 0
                 ):
                     with suppress(ServiceError):
-                        await self.interrupt_thread(child.id, cascade=True)
+                        await self.interrupt_thread(
+                            child.id, cascade=True, _seen=seen
+                        )
         return await self.get_thread(thread_id)
 
     async def respond_pending_request(

@@ -6385,12 +6385,12 @@ dialog.pet-editor {
   align-items: center;
 }
 .settings-depth-select {
-  min-width: 112px;
+  min-width: 120px;
   height: 36px;
-  padding: 0 10px;
+  padding: 0 34px 0 12px;
   border-radius: var(--r);
   border: 1px solid var(--line-strong);
-  background: var(--surface);
+  background-color: var(--surface);
   color: var(--text);
   font-size: var(--text-sm);
 }

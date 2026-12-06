@@ -482,6 +482,7 @@ async def test_runner_claims_only_its_machine_with_atomic_claim(services, machin
     services.json_request.side_effect = [
         [],
         local_run.model_dump(),
+        None,
         local_run.model_dump(),
     ]
     await runner.reconcile_once()

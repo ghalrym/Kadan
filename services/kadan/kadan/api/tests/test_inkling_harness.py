@@ -36,7 +36,6 @@ from kadan.api.tests.work_fixtures import register_work_host
 from kadan.work.client import WorkClient
 from kadan.work.contract import HarnessError, SessionConfig
 from kadan.work.inkling_adapter import (
-    COORDINATOR_SYSTEM_PROMPT,
     INKLING_DEFAULT_EFFORT,
     INKLING_EFFORT_LEVELS,
     INKLING_MIN_P,
@@ -67,7 +66,6 @@ from kadan.work.inkling_policy import (
     evaluate_loop_state,
 )
 from kadan.work.inkling_tools import (
-    COORDINATOR_TOOL_SCHEMAS,
     INKLING_TOOL_NAMES,
     INKLING_TOOL_SCHEMAS,
     EditFileArgs,

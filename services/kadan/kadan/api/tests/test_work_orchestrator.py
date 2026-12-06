@@ -19,7 +19,8 @@ if str(TSUCHI_DIR) not in sys.path:
 from tsuchi.config import Settings as TsuchiSettings
 from tsuchi.main import create_app as create_tsuchi_app
 
-from kadan.api.config import ServiceError, Settings as KadanSettings
+from kadan.api.config import ServiceError
+from kadan.api.config import Settings as KadanSettings
 from kadan.api.pydantic_models.work import (
     WorkProjectCreate,
     WorkSettingsUpdate,

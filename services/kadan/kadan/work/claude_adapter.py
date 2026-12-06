@@ -218,19 +218,16 @@ class ClaudeHarnessSession(HarnessSession):
                 )
             }
         }
-        handle = tempfile.NamedTemporaryFile(
+        with tempfile.NamedTemporaryFile(
             mode="w",
             prefix="kadan-claude-mcp-",
             suffix=".json",
             encoding="utf-8",
             delete=False,
-        )
-        try:
+        ) as handle:
             json.dump(payload, handle)
             handle.flush()
-        finally:
-            handle.close()
-        path = Path(handle.name)
+            path = Path(handle.name)
         with suppress(OSError):
             os.chmod(path, 0o600)
         self._mcp_config_path = path
