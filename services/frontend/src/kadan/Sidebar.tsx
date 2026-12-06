@@ -385,7 +385,9 @@ export default function Sidebar(props: Props) {
   const attention = page.name === "chat" && fullAttention && !fullAttention.retry ? null : fullAttention;
 
   const workingCount = workThreads.filter(
-    (thread) => isThreadActive(thread.run_status) && thread.run_status !== "waiting",
+    (thread) =>
+      (isThreadActive(thread.run_status) && thread.run_status !== "waiting") ||
+      (thread.active_subagent_count ?? 0) > 0,
   ).length;
   // Matches the "Needs you" group, plus any task elsewhere that is paused waiting on an answer.
   const defaultBucketIds = new Set(groupThreadsByBucket(workThreads).default.map((thread) => thread.id));
@@ -406,8 +408,12 @@ export default function Sidebar(props: Props) {
     if (pendingRequestsFor(thread).length > 0) {
       return mark("is-warn", workStatusLabel("waiting"), <AlertCircle size={14} strokeWidth={2.1} aria-hidden="true" />);
     }
-    if (isThreadActive(thread.run_status)) {
-      return mark("is-active", workStatusLabel(thread.run_status), <span className="work-step-spinner small" aria-hidden="true" />);
+    if (isThreadActive(thread.run_status) || (thread.active_subagent_count ?? 0) > 0) {
+      const label =
+        !isThreadActive(thread.run_status) && (thread.active_subagent_count ?? 0) > 0
+          ? `${thread.active_subagent_count} ${thread.active_subagent_count === 1 ? "helper" : "helpers"} working`
+          : workStatusLabel(thread.run_status);
+      return mark("is-active", label, <span className="work-step-spinner small" aria-hidden="true" />);
     }
     if (thread.bucket === "snoozed") {
       return <span className="work-row-status">{backInLabel(snoozeRemaining(thread.snoozed_until))}</span>;

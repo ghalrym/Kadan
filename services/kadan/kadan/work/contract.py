@@ -173,6 +173,12 @@ class SessionConfig:
     priority: Literal["interactive", "background"] = "interactive"
     env_overrides: dict[str, str] = field(default_factory=dict)
     agent_key: str | None = None
+    orchestrator_caller: Any = None
+    mcp_url: str | None = None
+    mcp_token: str | None = None
+    prefer_kadan_subagents: bool = False
+    subagent_depth: int = 0
+    max_subagent_depth: int = 2
 
 
 @dataclass(frozen=True)

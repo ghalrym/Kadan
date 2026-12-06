@@ -36,7 +36,6 @@ from kadan.api.tests.work_fixtures import register_work_host
 from kadan.work.client import WorkClient
 from kadan.work.contract import HarnessError, SessionConfig
 from kadan.work.inkling_adapter import (
-    COORDINATOR_SYSTEM_PROMPT,
     INKLING_DEFAULT_EFFORT,
     INKLING_EFFORT_LEVELS,
     INKLING_MIN_P,
@@ -67,7 +66,6 @@ from kadan.work.inkling_policy import (
     evaluate_loop_state,
 )
 from kadan.work.inkling_tools import (
-    COORDINATOR_TOOL_SCHEMAS,
     INKLING_TOOL_NAMES,
     INKLING_TOOL_SCHEMAS,
     EditFileArgs,
@@ -1072,9 +1070,9 @@ async def test_inkling_session_full_loop_uncapped_live_thinking_parallel_tools_a
         assert req["conversation_id"] == f"kadan:{config.thread_id}"
         assert req["messages"][0] == {
             "role": "system",
-            "content": COORDINATOR_SYSTEM_PROMPT,
+            "content": STATIC_SYSTEM_PROMPT,
         }
-        assert req["tools"] == list(COORDINATOR_TOOL_SCHEMAS)
+        assert req["tools"] == list(INKLING_TOOL_SCHEMAS)
 
     # First user message has Turn-1 <workspace_context> AND multimodal image_url part.
     first_user_msg = chat_requests[0]["messages"][1]

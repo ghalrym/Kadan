@@ -14,6 +14,7 @@ Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -32,6 +33,7 @@ from ..api.pydantic_models.routines import (
 from ..api.pydantic_models.work import (
     WorkProject,
     WorkRun,
+    WorkRunCreate,
     WorkThread,
 )
 from .client import LEGACY_HOST_MACHINE_ID, work_thread_markdown_link, work_thread_url
@@ -40,6 +42,8 @@ from .contract import (
     HarnessSession,
     SessionConfig,
 )
+from .mcp_bridge import WorkMcpBridge
+from .orchestrator import OrchestratorCaller
 
 if TYPE_CHECKING:
     from ..api.services import LocalServices
@@ -56,6 +60,10 @@ REASONING_FLUSH_CHARS = 120
 REASONING_FLUSH_INTERVAL_SECONDS = 0.35
 ASSISTANT_FLUSH_INTERVAL_SECONDS = 0.35
 MAX_WAKEUP_SUMMARY_CHARS = 8000
+MAX_CLAIMS_PER_TICK = 16
+SUBAGENT_WAKEUP_PREFIX = "subagent-wakeup:"
+SUBAGENT_QUESTION_PREFIX = "subagent-question:"
+ACTIVE_SUBAGENT_STATUSES = frozenset({"preparing", "queued", "running", "waiting"})
 
 
 class _ActiveExecution:
@@ -317,6 +325,8 @@ class WorkRunner:
         self.resolve_host = resolve_host
         self._loop_task: asyncio.Task[None] | None = None
         self._active: dict[UUID, _ActiveExecution] = {}  # keyed by thread_id
+        self._wakeup_locks: dict[UUID, asyncio.Lock] = {}
+        self._mcp_bridge = WorkMcpBridge(services)
         # False while the sidecar is winding down: running turns finish, new ones wait.
         self.accepting_runs = True
 
@@ -346,6 +356,7 @@ class WorkRunner:
                 return_exceptions=True,
             )
             self._active.clear()
+        await self._mcp_bridge.close()
 
     async def run(self) -> None:
         while True:
@@ -488,30 +499,31 @@ class WorkRunner:
             self._start_execution(claimed)
 
     async def _claim_machine_runs(self) -> None:
-        now = datetime.now(UTC)
-        raw = await self.services.json_request(
-            "Tsuchi",
-            "POST",
-            "/api/work/runs/claim",
-            json={
-                "machine_id": str(self.machine_id),
-                "owner_id": str(self.owner_id),
-                "lease_expires_at": (
-                    now + timedelta(seconds=LEASE_SECONDS)
-                ).isoformat(),
-            },
-        )
-        if raw is None:
-            return
-        run = WorkRun.model_validate(raw)
-        if run.machine_id != self.machine_id or run.owner_id != self.owner_id:
-            raise ServiceError(
-                "Tsuchi returned a Work run owned by another runner.", 502
+        for _ in range(MAX_CLAIMS_PER_TICK):
+            now = datetime.now(UTC)
+            raw = await self.services.json_request(
+                "Tsuchi",
+                "POST",
+                "/api/work/runs/claim",
+                json={
+                    "machine_id": str(self.machine_id),
+                    "owner_id": str(self.owner_id),
+                    "lease_expires_at": (
+                        now + timedelta(seconds=LEASE_SECONDS)
+                    ).isoformat(),
+                },
             )
-        if run.thread_id in self._active:
-            # A stalled local execution must finish cleanup before it can restart.
-            return
-        self._start_execution(run)
+            if raw is None:
+                return
+            run = WorkRun.model_validate(raw)
+            if run.machine_id != self.machine_id or run.owner_id != self.owner_id:
+                raise ServiceError(
+                    "Tsuchi returned a Work run owned by another runner.", 502
+                )
+            if run.thread_id in self._active:
+                # A stalled local execution must finish cleanup before it can restart.
+                return
+            self._start_execution(run)
 
     def _start_execution(self, run: WorkRun) -> None:
         active = _ActiveExecution(run, run.thread_id)
@@ -639,6 +651,7 @@ class WorkRunner:
         heartbeat = asyncio.create_task(self._lease_heartbeat(active))
         reasoning_buf: _StreamingActivityBuffer | None = None
         assistant_buf: _StreamingActivityBuffer | None = None
+        mcp_token: str | None = None
 
         async def flush_buffers(
             *, finalize_reasoning: bool = True, finalize_assistant: bool = True
@@ -668,6 +681,11 @@ class WorkRunner:
             user_data: dict[str, Any] = {"mode": run.mode}
             if run.images:
                 user_data["image_count"] = len(run.images)
+            if run.client_request_id:
+                if run.client_request_id.startswith(SUBAGENT_WAKEUP_PREFIX):
+                    user_data["source"] = "subagent_wakeup"
+                elif run.client_request_id.startswith(SUBAGENT_QUESTION_PREFIX):
+                    user_data["source"] = "subagent_question"
             await self._append_activity(
                 thread.id,
                 [
@@ -687,15 +705,37 @@ class WorkRunner:
             priority = (
                 "background" if thread.origin_agent_key is not None else "interactive"
             )
+            work_settings = None
+            with suppress(ServiceError):
+                work_settings = await self.services.work.get_settings()
             raw_perm = thread.model_options.get("permission_mode")
             if raw_perm in ("ask", "auto_edit", "full_auto"):
                 permission_mode: Literal["ask", "auto_edit", "full_auto"] = raw_perm
             else:
-                permission_mode = "full_auto"
-                with suppress(ServiceError):
-                    permission_mode = (
-                        await self.services.work.get_settings()
-                    ).default_permission_mode
+                permission_mode = (
+                    work_settings.default_permission_mode
+                    if work_settings is not None
+                    else "full_auto"
+                )
+            max_depth = work_settings.max_subagent_depth if work_settings else 2
+            prefer_kadan = (
+                work_settings.prefer_kadan_subagents if work_settings else False
+            )
+            caller = OrchestratorCaller(
+                thread_id=thread.id,
+                run_id=run.id,
+                project_id=thread.project_id,
+                machine_id=thread.machine_id,
+                harness=thread.harness,
+                model=thread.model,
+                model_options=dict(thread.model_options),
+                permission_mode=permission_mode,
+                depth=thread.subagent_depth,
+            )
+            mcp_url: str | None = None
+            if thread.harness not in {"kadan", "inkling"}:
+                with suppress(Exception):
+                    mcp_url, mcp_token = await self._mcp_bridge.register_caller(caller)
             config = SessionConfig(
                 thread_id=thread.id,
                 working_dir=working_dir,
@@ -705,6 +745,12 @@ class WorkRunner:
                 permission_mode=permission_mode,
                 agent_key=thread.origin_agent_key,
                 priority=priority,
+                orchestrator_caller=caller,
+                mcp_url=mcp_url,
+                mcp_token=mcp_token,
+                prefer_kadan_subagents=prefer_kadan,
+                subagent_depth=thread.subagent_depth,
+                max_subagent_depth=max_depth,
             )
             session = await adapter.open_session(config, self.services)
             active.session = session
@@ -842,7 +888,7 @@ class WorkRunner:
                     pending_kind = (
                         "question" if event.kind == "pending_question" else "approval"
                     )
-                    # Emit idempotent chat wakeup before flipping thread to `waiting`
+                    # Emit idempotent chat/parent wakeup before flipping thread to `waiting`
                     # so observers that see `waiting` also observe the queued wakeup.
                     await self._emit_chat_wakeup(
                         thread,
@@ -856,6 +902,17 @@ class WorkRunner:
                             "options": event.options,
                         },
                     )
+                    if (
+                        pending_kind == "question"
+                        and thread.parent_thread_id is not None
+                    ):
+                        await self._wake_parent_for_question(
+                            thread,
+                            request_id=req_id,
+                            title=event.title,
+                            prompt=event.text,
+                            options=event.options,
+                        )
                     thread = WorkThread.model_validate(
                         await self.services.json_request(
                             "Tsuchi",
@@ -960,6 +1017,7 @@ class WorkRunner:
                 with suppress(Exception):
                     await session.close()
                 active.session = None
+            self._mcp_bridge.unregister_token(mcp_token)
 
             await self._finish_run(active, thread, final_status, final_text, error_msg)
 
@@ -1014,18 +1072,24 @@ class WorkRunner:
 
         # Emit terminal chat wakeup before persisting terminal run status so
         # observers that see `completed`/`failed` also observe the queued wakeup.
+        # Top-level threads with still-running subagents defer chat settlement
+        # until their children finish and wake them back up.
         wakeup_delivered = False
         if thread is not None and not active.run.wakeup_delivered:
-            wakeup_delivered = await self._emit_chat_wakeup(
-                thread,
-                event_id=uuid5(run.id, "work-done"),
-                payload={
-                    "event_type": "thread_settled",
-                    "status": final_status,
-                    "message": final_text[:MAX_WAKEUP_SUMMARY_CHARS],
-                    "error": error_msg,
-                },
-            )
+            latest_thread = thread
+            with suppress(ServiceError):
+                latest_thread = await self.services.work.get_thread(thread.id)
+            if latest_thread.active_subagent_count == 0:
+                wakeup_delivered = await self._emit_chat_wakeup(
+                    latest_thread,
+                    event_id=uuid5(run.id, "work-done"),
+                    payload={
+                        "event_type": "thread_settled",
+                        "status": final_status,
+                        "message": final_text[:MAX_WAKEUP_SUMMARY_CHARS],
+                        "error": error_msg,
+                    },
+                )
 
         async with active.run_lock:
             latest_run = WorkRun.model_validate(
@@ -1060,3 +1124,160 @@ class WorkRunner:
                 final_message=latest_run.final_message,
                 wakeup_delivered=True,
             )
+
+        if thread is not None and thread.parent_thread_id is not None:
+            await self._maybe_wake_parent_for_children(thread.parent_thread_id)
+
+    def _parent_wakeup_lock(self, parent_thread_id: UUID) -> asyncio.Lock:
+        lock = self._wakeup_locks.get(parent_thread_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._wakeup_locks[parent_thread_id] = lock
+        return lock
+
+    async def _wake_parent_for_question(
+        self,
+        child: WorkThread,
+        *,
+        request_id: str,
+        title: str,
+        prompt: str,
+        options: list[dict[str, Any]],
+    ) -> None:
+        if child.parent_thread_id is None:
+            return
+        lines = [
+            f"Subagent '{child.title}' (task_id: {child.id}) paused with a question:",
+        ]
+        if title:
+            lines.append(f"Topic: {title}")
+        lines.append(prompt or "(No question text provided.)")
+        if options:
+            labels = [
+                str(opt.get("label") or opt.get("value") or "").strip()
+                for opt in options
+                if isinstance(opt, dict)
+            ]
+            labels = [label for label in labels if label]
+            if labels:
+                lines.append(f"Options: {', '.join(labels)}")
+        lines.append(
+            f'If you know the answer, call message_task(task_id="{child.id}", message="<your answer>") '
+            "to reply directly. Only ask the user if you need their decision."
+        )
+        with suppress(ServiceError):
+            await self.services.work.send_message(
+                child.parent_thread_id,
+                WorkRunCreate(
+                    prompt="\n".join(lines),
+                    mode="queue",
+                    client_request_id=f"{SUBAGENT_QUESTION_PREFIX}{child.id}:{request_id}",
+                ),
+            )
+
+    async def _maybe_wake_parent_for_children(self, parent_thread_id: UUID) -> None:
+        """Coalesce sibling completions and wake the parent once all active children settle."""
+        async with self._parent_wakeup_lock(parent_thread_id):
+            try:
+                children = await self.services.work.list_threads(
+                    parent_thread_id=parent_thread_id, limit=200
+                )
+            except ServiceError as exc:
+                logger.warning(
+                    "Could not inspect subagents for parent %s: %s",
+                    parent_thread_id,
+                    exc,
+                )
+                return
+            if not children:
+                return
+            # Wait while any direct child is still running or waiting on nested children.
+            for child in children:
+                if (
+                    child.run_status in ACTIVE_SUBAGENT_STATUSES
+                    or child.active_subagent_count > 0
+                ):
+                    return
+
+            settled: list[tuple[WorkThread, WorkRun]] = []
+            for child in children:
+                try:
+                    raw_runs = await self.services.json_request(
+                        "Tsuchi", "GET", f"/api/work/threads/{child.id}/runs"
+                    )
+                except ServiceError:
+                    continue
+                runs = [WorkRun.model_validate(item) for item in raw_runs]
+                if not runs:
+                    continue
+                latest = runs[-1]
+                if latest.status in ACTIVE_SUBAGENT_STATUSES:
+                    return
+                if not latest.wakeup_delivered:
+                    settled.append((child, latest))
+
+            if not settled:
+                return
+
+            run_key = ",".join(sorted(str(run.id) for _, run in settled))
+            digest = hashlib.sha256(
+                f"{parent_thread_id}:{run_key}".encode()
+            ).hexdigest()[:24]
+            lines = [
+                f"Subagent updates ({len(settled)} completed):"
+                if len(settled) > 1
+                else "Subagent update:"
+            ]
+            for child, run in settled:
+                model_tag = (
+                    f"{child.harness}/{child.model}" if child.model else child.harness
+                )
+                role_tag = (
+                    f", role={child.subagent_role}" if child.subagent_role else ""
+                )
+                lines.append(
+                    f"- {child.title} (task_id: {child.id}, {model_tag}{role_tag}) [{run.status}]"
+                )
+                if run.final_message:
+                    lines.append(f"  Result: {run.final_message.strip()}")
+                if run.error:
+                    lines.append(f"  Error: {run.error.strip()}")
+            wakeup_prompt = "\n".join(lines)
+
+            try:
+                await self.services.work.send_message(
+                    parent_thread_id,
+                    WorkRunCreate(
+                        prompt=wakeup_prompt,
+                        mode="queue",
+                        client_request_id=f"{SUBAGENT_WAKEUP_PREFIX}{digest}",
+                    ),
+                )
+            except ServiceError as exc:
+                logger.warning(
+                    "Could not wake parent thread %s after subagents settled: %s",
+                    parent_thread_id,
+                    exc,
+                )
+                return
+
+            machine_scope = (
+                {"machine_id": str(self.machine_id)} if self.machine_id else {}
+            )
+            for _, run in settled:
+                with suppress(ServiceError):
+                    await self.services.json_request(
+                        "Tsuchi",
+                        "PUT",
+                        f"/api/work/runs/{run.id}",
+                        json={
+                            **machine_scope,
+                            "status": run.status,
+                            "owner_id": None,
+                            "lease_expires_at": None,
+                            "error": run.error,
+                            "final_message": run.final_message,
+                            "wakeup_delivered": True,
+                            "expected_version": run.version,
+                        },
+                    )

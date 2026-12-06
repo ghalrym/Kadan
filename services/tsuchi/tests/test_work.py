@@ -506,3 +506,113 @@ def test_work_activity_supports_tail_and_before_position_pagination(client):
         params={"before_position": 20, "limit": 100},
     ).json()
     assert [row["position"] for row in oldest] == list(range(20))
+
+
+def test_work_settings_subagent_options_and_partial_updates(client):
+    initial = client.get("/api/work/settings").json()
+    assert initial["default_permission_mode"] == "full_auto"
+    assert initial["max_subagent_depth"] == 2
+    assert initial["prefer_kadan_subagents"] is False
+
+    updated = client.put(
+        "/api/work/settings",
+        json={"max_subagent_depth": 5, "prefer_kadan_subagents": True},
+    )
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["default_permission_mode"] == "full_auto"
+    assert body["max_subagent_depth"] == 5
+    assert body["prefer_kadan_subagents"] is True
+
+    # Updating only default_permission_mode preserves subagent settings.
+    perm_only = client.put(
+        "/api/work/settings", json={"default_permission_mode": "ask"}
+    ).json()
+    assert perm_only["default_permission_mode"] == "ask"
+    assert perm_only["max_subagent_depth"] == 5
+    assert perm_only["prefer_kadan_subagents"] is True
+
+
+def test_work_subagent_child_threads_filtering_counts_and_cascade_delete(client):
+    project = client.post(
+        "/api/work/projects",
+        json={"title": "App", "root_path": "/tmp/app"},
+    ).json()
+    parent = client.post(
+        "/api/work/threads",
+        json={
+            "project_id": project["id"],
+            "title": "Parent task",
+            "harness": "claude",
+        },
+    ).json()
+    parent_run = client.post(
+        f"/api/work/threads/{parent['id']}/runs",
+        json={"prompt": "Coordinate helpers", "mode": "send"},
+    ).json()
+    child = client.post(
+        "/api/work/threads",
+        json={
+            "project_id": project["id"],
+            "title": "Research helper",
+            "harness": "kadan",
+            "model": "qwen4-35b-q4-engram-q8",
+            "parent_thread_id": parent["id"],
+            "parent_run_id": parent_run["id"],
+            "subagent_role": "research",
+            "subagent_depth": 1,
+        },
+    ).json()
+    grandchild = client.post(
+        "/api/work/threads",
+        json={
+            "project_id": project["id"],
+            "title": "Nested leaf",
+            "harness": "kadan",
+            "parent_thread_id": child["id"],
+            "subagent_role": "research",
+            "subagent_depth": 2,
+        },
+    ).json()
+    # Queue a run on child so it counts as active.
+    client.post(
+        f"/api/work/threads/{child['id']}/runs",
+        json={"prompt": "Say hello", "mode": "send"},
+    )
+
+    # Default listing hides child threads and reports live subagent counts on parent.
+    top_level = client.get("/api/work/threads").json()
+    assert [t["id"] for t in top_level] == [parent["id"]]
+    assert top_level[0]["subagent_count"] == 1
+    assert top_level[0]["active_subagent_count"] == 1
+
+    # Finishing the parent's own run keeps the parent in 'working' while a child is active.
+    client.put(
+        f"/api/work/runs/{parent_run['id']}",
+        json={"status": "completed", "expected_version": parent_run["version"]},
+    )
+    parent_after = client.get(f"/api/work/threads/{parent['id']}").json()
+    assert parent_after["bucket"] == "working"
+
+    # Filtering by parent_thread_id returns direct children only.
+    direct_children = client.get(
+        "/api/work/threads", params={"parent_thread_id": parent["id"]}
+    ).json()
+    assert [t["id"] for t in direct_children] == [child["id"]]
+    assert direct_children[0]["subagent_count"] == 1
+
+    # include_subagents=true returns all 3 threads.
+    all_threads = client.get(
+        "/api/work/threads", params={"include_subagents": "true"}
+    ).json()
+    assert {t["id"] for t in all_threads} == {
+        parent["id"],
+        child["id"],
+        grandchild["id"],
+    }
+
+    # Deleting parent cascade-deletes child and grandchild.
+    deleted = client.delete(f"/api/work/threads/{parent['id']}")
+    assert deleted.status_code == 204
+    assert client.get(f"/api/work/threads/{child['id']}").status_code == 404
+    assert client.get(f"/api/work/threads/{grandchild['id']}").status_code == 404

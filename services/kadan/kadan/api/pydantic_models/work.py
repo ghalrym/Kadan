@@ -104,6 +104,12 @@ class WorkThread(WorkMachineFields):
     origin_conversation_id: UUID | None = None
     origin_run_id: UUID | None = None
     origin_participant_id: UUID | None = None
+    parent_thread_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    subagent_role: str | None = None
+    subagent_depth: int = 0
+    subagent_count: int = 0
+    active_subagent_count: int = 0
     harness_session_id: str | None = None
     pending_requests: list[WorkPendingRequest] = Field(default_factory=list)
     error: str | None = None
@@ -148,10 +154,16 @@ class WorkThreadDetail(BaseModel):
     project: WorkProject | None = None
     runs: list[WorkRun] = Field(default_factory=list)
     activity: list[WorkActivityItem] = Field(default_factory=list)
+    children: list[WorkThread] = Field(default_factory=list)
+    ancestors: list[WorkThread] = Field(default_factory=list)
 
 
 class WorkThreadCreate(WorkModel, WorkMachineFields):
     origin_participant_id: UUID | None = None
+    parent_thread_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    subagent_role: str | None = Field(default=None, max_length=64)
+    subagent_depth: int = Field(default=0, ge=0, le=32)
     project_id: UUID
     title: str | None = Field(default=None, max_length=500)
     harness: WorkHarnessId = "kadan"
@@ -252,11 +264,15 @@ class WorkHarnessSignInSubmit(WorkModel):
 
 class WorkSettings(BaseModel):
     default_permission_mode: WorkPermissionMode = "full_auto"
+    max_subagent_depth: int = Field(default=2, ge=1, le=10)
+    prefer_kadan_subagents: bool = False
     updated_at: datetime | None = None
 
 
 class WorkSettingsUpdate(WorkModel):
-    default_permission_mode: WorkPermissionMode
+    default_permission_mode: WorkPermissionMode | None = None
+    max_subagent_depth: int | None = Field(default=None, ge=1, le=10)
+    prefer_kadan_subagents: bool | None = None
 
 
 WorkMachineRole = Literal["host", "remote"]
@@ -354,6 +370,10 @@ class WorkSyncThreadInput(BaseModel):
     origin_conversation_id: UUID | None = None
     origin_run_id: UUID | None = None
     origin_participant_id: UUID | None = None
+    parent_thread_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    subagent_role: str | None = None
+    subagent_depth: int = 0
     harness_session_id: str | None = None
     pending_requests: list[WorkPendingRequest] = Field(default_factory=list)
     error: str | None = None

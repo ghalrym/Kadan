@@ -5950,14 +5950,18 @@ class Repository:
     def _work_item_with_machine[T: (WorkProject, WorkThread)](
         model: type[T], row: sqlite3.Row, now: datetime
     ) -> T:
-        return model.model_validate_json(row["data"]).model_copy(
-            update={
-                "machine_name": row["display_name"],
-                "machine_online": work_machine_online(
-                    row["status"], datetime.fromisoformat(row["last_seen_at"]), now
-                ),
-            }
-        )
+        updates: dict[str, object] = {
+            "machine_name": row["display_name"],
+            "machine_online": work_machine_online(
+                row["status"], datetime.fromisoformat(row["last_seen_at"]), now
+            ),
+        }
+        keys = row.keys()
+        if "subagent_count" in keys:
+            updates["subagent_count"] = int(row["subagent_count"] or 0)
+        if "active_subagent_count" in keys:
+            updates["active_subagent_count"] = int(row["active_subagent_count"] or 0)
+        return model.model_validate_json(row["data"]).model_copy(update=updates)
 
     def list_work_projects(self, machine_id: UUID | None = None) -> list[WorkProject]:
         with self.connect() as db:
@@ -6102,14 +6106,22 @@ class Repository:
                 )
             db.execute("DELETE FROM work_projects WHERE id = ?", (str(project_id),))
 
+    _WORK_THREAD_SELECT = """SELECT t.data, m.display_name, m.status, m.last_seen_at,
+                (SELECT count(*) FROM work_threads AS c WHERE c.parent_thread_id = t.id) AS subagent_count,
+                (SELECT count(*) FROM work_threads AS c
+                 WHERE c.parent_thread_id = t.id
+                   AND c.run_status IN ('preparing', 'queued', 'running', 'waiting')) AS active_subagent_count
+            FROM work_threads AS t JOIN work_machines AS m ON m.id = t.machine_id"""
+
     @staticmethod
     def _save_work_thread(db: sqlite3.Connection, thread: WorkThread) -> None:
         db.execute(
             """INSERT INTO work_threads (
-                id, machine_id, project_id, client_request_id, bucket, run_status, snoozed_until, updated_at, data
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, machine_id, project_id, parent_thread_id, client_request_id, bucket, run_status, snoozed_until, updated_at, data
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 project_id=excluded.project_id,
+                parent_thread_id=excluded.parent_thread_id,
                 bucket=excluded.bucket,
                 run_status=excluded.run_status,
                 snoozed_until=excluded.snoozed_until,
@@ -6119,21 +6131,27 @@ class Repository:
                 str(thread.id),
                 str(thread.machine_id),
                 str(thread.project_id),
+                str(thread.parent_thread_id) if thread.parent_thread_id else None,
                 thread.client_request_id,
                 thread.bucket,
                 thread.run_status,
                 thread.snoozed_until.isoformat() if thread.snoozed_until else None,
                 thread.updated_at.isoformat(),
-                thread.model_dump_json(exclude={"machine_name", "machine_online"}),
+                thread.model_dump_json(
+                    exclude={
+                        "machine_name",
+                        "machine_online",
+                        "subagent_count",
+                        "active_subagent_count",
+                    }
+                ),
             ),
         )
 
     @classmethod
     def _work_thread(cls, db: sqlite3.Connection, thread_id: UUID) -> WorkThread:
         row = db.execute(
-            """SELECT t.data, m.display_name, m.status, m.last_seen_at
-            FROM work_threads AS t JOIN work_machines AS m ON m.id = t.machine_id
-            WHERE t.id = ?""",
+            f"{cls._WORK_THREAD_SELECT} WHERE t.id = ?",
             (str(thread_id),),
         ).fetchone()
         if not row:
@@ -6146,6 +6164,8 @@ class Repository:
         bucket: WorkBucket | None = None,
         project_id: UUID | None = None,
         machine_id: UUID | None = None,
+        parent_thread_id: UUID | None = None,
+        include_subagents: bool = False,
         query: str = "",
         limit: int = 200,
     ) -> list[WorkThread]:
@@ -6153,20 +6173,27 @@ class Repository:
             clauses: list[str] = []
             params: list[object] = []
             if bucket is not None:
-                clauses.append("bucket = ?")
+                clauses.append("t.bucket = ?")
                 params.append(bucket)
             if project_id is not None:
-                clauses.append("project_id = ?")
+                clauses.append("t.project_id = ?")
                 params.append(str(project_id))
             if machine_id is not None:
                 clauses.append("t.machine_id = ?")
                 params.append(str(machine_id))
+            if parent_thread_id is not None:
+                clauses.append("t.parent_thread_id = ?")
+                params.append(str(parent_thread_id))
+                order_by = "ORDER BY json_extract(t.data, '$.created_at') ASC, t.id"
+            else:
+                if not include_subagents:
+                    clauses.append("t.parent_thread_id IS NULL")
+                order_by = "ORDER BY t.updated_at DESC, t.id"
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             now = utc_now()
             rows = db.execute(
-                f"""SELECT t.data, m.display_name, m.status, m.last_seen_at
-                FROM work_threads AS t JOIN work_machines AS m ON m.id = t.machine_id
-                {where} ORDER BY t.updated_at DESC, t.id""",
+                f"""{self._WORK_THREAD_SELECT}
+                {where} {order_by}""",
                 params,
             )
             threads = (
@@ -6309,12 +6336,28 @@ class Repository:
 
     def delete_work_thread(self, thread_id: UUID) -> None:
         with self.connect(write=True) as db:
-            cursor = db.execute(
-                "DELETE FROM work_threads WHERE id = ?", (str(thread_id),)
-            )
-            if cursor.rowcount == 0:
+            target = str(thread_id)
+            exists = db.execute(
+                "SELECT 1 FROM work_threads WHERE id = ?", (target,)
+            ).fetchone()
+            if not exists:
                 raise StorageError("Work thread not found", 404)
-            self._purge_personal_dream_dataset_work_threads(db, [str(thread_id)])
+            to_delete: list[str] = [target]
+            frontier: list[str] = [target]
+            while frontier:
+                placeholders = ",".join("?" for _ in frontier)
+                rows = db.execute(
+                    f"SELECT id FROM work_threads WHERE parent_thread_id IN ({placeholders})",
+                    frontier,
+                ).fetchall()
+                next_frontier = [r[0] for r in rows if r[0] not in to_delete]
+                to_delete.extend(next_frontier)
+                frontier = next_frontier
+            placeholders = ",".join("?" for _ in to_delete)
+            db.execute(
+                f"DELETE FROM work_threads WHERE id IN ({placeholders})", to_delete
+            )
+            self._purge_personal_dream_dataset_work_threads(db, to_delete)
 
     def upsert_work_pending_request(
         self, thread_id: UUID, pending: WorkPendingRequest
@@ -6651,8 +6694,18 @@ class Repository:
                         (str(updated.thread_id), str(run_id)),
                     ).fetchone()
                     if not has_other_active:
+                        keep_working = (
+                            updated.status == "completed"
+                            and thread.active_subagent_count > 0
+                        )
                         next_bucket: WorkBucket = (
-                            "default" if thread.bucket == "working" else thread.bucket
+                            "working"
+                            if keep_working
+                            else (
+                                "default"
+                                if thread.bucket == "working"
+                                else thread.bucket
+                            )
                         )
                         updated_thread = thread.model_copy(
                             update={
@@ -6909,11 +6962,14 @@ class Repository:
 
     def update_work_settings(self, value: WorkSettingsUpdate) -> WorkSettings:
         with self.connect(write=True) as db:
-            now = utc_now()
-            updated = WorkSettings(
-                default_permission_mode=value.default_permission_mode,
-                updated_at=now,
+            row = db.execute("SELECT data FROM work_settings WHERE id = 1").fetchone()
+            current = (
+                WorkSettings.model_validate_json(row[0]) if row else WorkSettings()
             )
+            now = utc_now()
+            changes = value.model_dump(exclude_unset=True)
+            changes = {k: v for k, v in changes.items() if v is not None}
+            updated = current.model_copy(update={**changes, "updated_at": now})
             db.execute(
                 """INSERT INTO work_settings (id, updated_at, data)
                 VALUES (1, ?, ?)
@@ -7132,9 +7188,17 @@ class Repository:
             thread_id_map: dict[UUID, UUID] = {}
             synced_thread_ids: list[UUID] = []
 
-            for thread in value.threads:
+            for thread in sorted(
+                value.threads,
+                key=lambda item: (item.subagent_depth, item.created_at, str(item.id)),
+            ):
                 resolved_project_id = project_id_map.get(
                     thread.project_id, thread.project_id
+                )
+                resolved_parent_id = (
+                    thread_id_map.get(thread.parent_thread_id, thread.parent_thread_id)
+                    if thread.parent_thread_id is not None
+                    else None
                 )
                 project = self._work_project(db, resolved_project_id)
                 if project.machine_id != value.machine_id:
@@ -7224,6 +7288,10 @@ class Repository:
                         origin_conversation_id=thread.origin_conversation_id,
                         origin_run_id=thread.origin_run_id,
                         origin_participant_id=thread.origin_participant_id,
+                        parent_thread_id=resolved_parent_id,
+                        parent_run_id=thread.parent_run_id,
+                        subagent_role=thread.subagent_role,
+                        subagent_depth=thread.subagent_depth,
                         harness_session_id=thread.harness_session_id,
                         pending_requests=thread.pending_requests,
                         error=thread.error,

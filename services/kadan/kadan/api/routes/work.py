@@ -264,11 +264,19 @@ async def list_threads(
     bucket: WorkBucket | None = None,
     project_id: UUID | None = None,
     machine_id: UUID | None = None,
+    parent_thread_id: UUID | None = None,
+    include_subagents: bool = False,
     q: str = "",
     limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ):
     return await work_client(request).list_threads(
-        bucket=bucket, project_id=project_id, machine_id=machine_id, q=q, limit=limit
+        bucket=bucket,
+        project_id=project_id,
+        machine_id=machine_id,
+        parent_thread_id=parent_thread_id,
+        include_subagents=include_subagents,
+        q=q,
+        limit=limit,
     )
 
 

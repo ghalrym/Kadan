@@ -1123,6 +1123,10 @@ export default function App() {
               window.history.replaceState(null, "", `#work/${threadId}`);
               show({ name: "work-thread", threadId });
             }}
+            onOpenThread={(nextThreadId) => {
+              window.history.replaceState(null, "", `#work/${nextThreadId}`);
+              show({ name: "work-thread", threadId: nextThreadId });
+            }}
             onOpenSettings={(section) => {
               if (window.location.hash.startsWith("#work/")) {
                 window.history.replaceState(null, "", window.location.pathname + window.location.search);

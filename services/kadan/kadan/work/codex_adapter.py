@@ -32,6 +32,7 @@ from .contract import (
     fingerprint_secret,
     split_image_data_url,
 )
+from .mcp_bridge import PREFER_KADAN_SUBAGENTS_PROMPT, build_stdio_mcp_spec
 from .stdio_jsonrpc import JsonRpcStdioClient, ProcessFactory, StdioProcess
 
 if TYPE_CHECKING:
@@ -156,6 +157,19 @@ class CodexHarnessSession(HarnessSession):
             env.pop("OPENAI_API_KEY", None)
 
         cmd = [self.binary, "app-server", "--listen", "stdio://"]
+        if self.config.mcp_url and self.config.mcp_token:
+            spec = build_stdio_mcp_spec(self.config.mcp_url, self.config.mcp_token)
+            env.update(spec["env"])
+            cmd.extend(
+                [
+                    "-c",
+                    f"mcp_servers.kadan_work.command={json.dumps(spec['command'])}",
+                    "-c",
+                    f"mcp_servers.kadan_work.args={json.dumps(spec['args'])}",
+                    "-c",
+                    f"mcp_servers.kadan_work.env_vars={json.dumps(list(spec['env'].keys()))}",
+                ]
+            )
         if self._process_factory is not None:
             transport = await self._process_factory(cmd, self.config.working_dir, env)
         else:
@@ -188,6 +202,12 @@ class CodexHarnessSession(HarnessSession):
         }
         if self.config.permission_mode == "full_auto":
             thread_params["sandbox"] = "danger-full-access"
+        if (
+            self.config.prefer_kadan_subagents
+            and self.config.mcp_url
+            and self.config.mcp_token
+        ):
+            thread_params["developerInstructions"] = PREFER_KADAN_SUBAGENTS_PROMPT
         if self.config.model:
             thread_params["model"] = self.config.model
         effort = self.config.model_options.get("effort")

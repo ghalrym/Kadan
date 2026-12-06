@@ -6,7 +6,15 @@ export type WorkPermissionMode = "ask" | "full_auto";
 
 export interface WorkSettings {
   default_permission_mode: WorkPermissionMode;
+  max_subagent_depth?: number;
+  prefer_kadan_subagents?: boolean;
   updated_at: string | null;
+}
+
+export interface WorkSettingsUpdate {
+  default_permission_mode?: WorkPermissionMode;
+  max_subagent_depth?: number;
+  prefer_kadan_subagents?: boolean;
 }
 
 export function permissionModeOf(
@@ -92,6 +100,12 @@ export interface WorkThread {
   origin_conversation_id: string | null;
   origin_run_id: string | null;
   origin_participant_id?: string | null;
+  parent_thread_id?: string | null;
+  parent_run_id?: string | null;
+  subagent_role?: string | null;
+  subagent_depth?: number;
+  subagent_count?: number;
+  active_subagent_count?: number;
   harness_session_id: string | null;
   pending_requests: WorkPendingRequest[];
   error: string | null;
@@ -140,6 +154,8 @@ export interface WorkThreadDetail {
   project: WorkProject | null;
   runs: WorkRun[];
   activity: WorkActivityItem[];
+  children?: WorkThread[];
+  ancestors?: WorkThread[];
 }
 
 export interface WorkHarnessModel {
@@ -368,7 +384,26 @@ export function classifyTool(toolName: string, args: Record<string, unknown> = {
 
 /** A plain summary of a finished tool step, such as "Ran a command" or "Read app.ts". */
 export function describeToolStep(toolName: string, args: Record<string, unknown> = {}): string {
-  const lower = toolName.trim().toLowerCase();
+  const lower = toolName
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:mcp__)?kadan_work(?:__|\/|:)/, "");
+  if (lower === "list_capabilities") {
+    return "Checked available coding tools";
+  }
+  if (lower === "delegate_task") {
+    const title = typeof args.title === "string" && args.title.trim() ? args.title.trim() : "";
+    return title ? `Started helper: ${title}` : "Started a helper";
+  }
+  if (lower === "task_status") {
+    return "Checked helper progress";
+  }
+  if (lower === "message_task") {
+    return "Messaged a helper";
+  }
+  if (lower === "cancel_task") {
+    return "Stopped a helper";
+  }
   if (lower === "run_subagents") {
     const tasks = Array.isArray(args.tasks) ? args.tasks : [];
     return tasks.length === 1 ? "Started a helper" : `Started ${tasks.length || "parallel"} helpers`;
@@ -762,8 +797,14 @@ function buildSteps(items: WorkActivityItem[]): WorkStep[] {
       step("thinking", item);
     } else if (item.kind === "assistant_message") {
       step("message", item);
-    } else if (item.kind === "status" && item.data?.subagent) {
-      // Rendered in the dedicated collapsible helpers tree instead of duplicating notes.
+    } else if (
+      item.kind === "status" &&
+      (item.data?.subagent ||
+        /^(?:Queued|Started|Completed|Cancelled|Answered|Resumed|Sent steering message to running)\b.*\bsubagent\b/i.test(
+          item.text,
+        ))
+    ) {
+      // Rendered in the dedicated clickable helpers list instead of raw status lines.
       continue;
     } else {
       step("note", item);
@@ -1239,7 +1280,7 @@ export const signOutHarness = (harnessId: string) =>
   api<WorkHarnessAuth>(`/work/harnesses/${encodeURIComponent(harnessId)}/sign-in`, undefined, "DELETE");
 
 export const getWorkSettings = () => api<WorkSettings>("/work/settings");
-export const updateWorkSettings = (body: { default_permission_mode: WorkPermissionMode }) =>
+export const updateWorkSettings = (body: WorkSettingsUpdate) =>
   api<WorkSettings>("/work/settings", body, "PUT");
 
 export const listWorkThreads = () => api<WorkThread[]>("/work/threads");
