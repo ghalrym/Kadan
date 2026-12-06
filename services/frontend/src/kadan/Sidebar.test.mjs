@@ -83,6 +83,7 @@ function renderSidebar(overrides = {}, stateOverrides = []) {
     "./sidebarLabels": labelsExports,
     "./ui": { Button: "Button" },
     "./ProblemMessage": { default: "ProblemMessage" },
+    "./SidebarPetStage": { default: "SidebarPetStage" },
   };
   const exports = {};
   runInNewContext(source, {
@@ -127,45 +128,39 @@ function textOf(node) {
   return [node.props?.children, node.props?.actions, node.props?.action].flat(Infinity).map(textOf).join("");
 }
 
-test("sidebar opens chat from the agent row at the top of navigation, without multi-chat controls or Tsuchi/Hikari links", () => {
+test("sidebar opens chat from the Agents tab and Settings from the top nav, without multi-chat controls or Tsuchi/Hikari links", () => {
   const pages = [];
-  const tree = renderSidebar({ onPage: name => pages.push(name), page: { name: "chat" } });
+  const tree = renderSidebar({ onPage: name => pages.push(name), page: { name: "chat" }, sidebarMode: "agents" });
   const nodes = elements(tree);
   assert.equal(nodes.some(node => node.props?.to === "/tsuchi" || node.props?.to === "/hikari/settings"), false);
-  const nav = nodes.find(node => node.type === "nav");
-  const navLabels = elements(nav)
-    .filter(node => node.type === "button")
-    .map(textOf);
-  assert.deepEqual(navLabels, ["Mi", "Group Chat", "Space", "Plugins"]);
-  const agentRow = elements(nav).find(node => node.type === "button");
+  const viewsNav = nodes.find(node => node.type === "nav" && node.props?.["aria-label"] === "Views");
+  const agentsNav = nodes.find(node => node.type === "nav" && node.props?.["aria-label"] === "Agents");
+  assert.deepEqual(
+    elements(viewsNav).filter(node => node.type === "button").map(textOf),
+    ["Space", "Plugins", "Settings"],
+  );
+  assert.deepEqual(
+    elements(agentsNav).filter(node => node.type === "button").map(textOf),
+    ["Mi", "Group Chat"],
+  );
+  const agentRow = elements(agentsNav).find(node => node.type === "button");
   assert.ok(agentRow.props.className.includes("agent-link"));
   assert.ok(agentRow.props.className.includes("selected"));
   assert.equal(agentRow.props["aria-current"], "page");
   agentRow.props.onClick();
   assert.deepEqual(pages, ["chat"]);
 
-  const footer = nodes.find(node => node.type === "footer");
-  const footerChildren = [footer.props.children].flat(Infinity).filter(Boolean);
-  assert.equal(footerChildren.some(child => child.props?.className?.includes?.("agent-link")), false);
-  assert.equal(footerChildren[0].props.className, "profile-link");
-  assert.equal(textOf(footerChildren[0]), "AndrewYou");
-  const settingsRow = footerChildren[1];
-  assert.equal(settingsRow.props.className, "sidebar-settings");
-  const rowNodes = elements(settingsRow);
-  const trigger = rowNodes.find(node => typeof node.props?.className === "string" && node.props.className.includes("server-settings-trigger"));
+  const trigger = nodes.find(node => typeof node.props?.className === "string" && node.props.className.includes("server-settings-trigger"));
   assert.equal(textOf(trigger), "Settings");
   assert.equal(trigger.props.title, undefined);
-  assert.equal(textOf(settingsRow), "Settings");
-  assert.equal(rowNodes.some(node => node.type === "small"), false);
-  assert.equal(rowNodes.some(node => node.props?.["aria-label"]?.includes?.("Refresh")), false);
+  assert.equal(nodes.some(node => node.props?.["aria-label"]?.includes?.("Refresh")), false);
   trigger.props.onClick();
   assert.deepEqual(pages, ["chat", "settings"]);
 });
 
 function settingsRowFor(status, overrides = {}) {
   const tree = renderSidebar({ status, ...overrides });
-  const footer = elements(tree).find(node => node.type === "footer");
-  return elements(footer).find(node => node.props?.className === "sidebar-settings");
+  return elements(tree).find(node => node.props?.className?.includes?.("sidebar-mobile-attention")) ?? tree;
 }
 
 test("the Settings button shows one plain line with the fix only when chat needs setting up", () => {
@@ -364,15 +359,14 @@ test("sidebar collapses Later and Done by default, hides empty shelves, and sear
   assert.ok(text.includes("No tasks found"));
 });
 
-test("Group Chat row stacks member pets, counts the rest, flags unread messages, and the profile row opens the profile", () => {
+test("Group Chat row in Agents tab uses one icon, counts members, and flags unread messages", () => {
   const pages = [];
-  const profiles = [];
   const member = (handle, extra = {}) => ({
     handle, kind: "external_agent", agent_key: null, pet: null, enabled: true, revoked_at: null, ...extra,
   });
   const tree = renderSidebar({
+    sidebarMode: "agents",
     onPage: name => pages.push(name),
-    onProfile: () => profiles.push(true),
     groupChatUnread: true,
     chatUnread: true,
     groupChat: {
@@ -398,9 +392,6 @@ test("Group Chat row stacks member pets, counts the rest, flags unread messages,
 
   const agentRow = nodes.find(node => node.type === "button" && node.props?.className?.includes("agent-link"));
   assert.ok(elements(agentRow).some(node => node.props?.className === "unread-dot"));
-
-  nodes.find(node => node.props?.className === "profile-link").props.onClick();
-  assert.equal(profiles.length, 1);
 });
 
 test("Space and Plugins rows each show one icon, with the plugin count and a trouble dot", () => {
@@ -420,23 +411,24 @@ test("Space and Plugins rows each show one icon, with the plugin count and a tro
   assert.ok(elements(plugins).some(node => node.props?.className === "unread-dot warn"));
 });
 
-test("private chats with external agents come first, open on click and show unread dots", () => {
+test("private chats with external agents appear in Agents, open on click and show unread dots", () => {
   const opened = [];
   const chat = (id, name) => ({ participant: { id, handle: id, display_name: name, kind: "external_agent", pet: null }, room_id: null, latest_seq: 0, last_message_at: null });
   const nodes = elements(renderSidebar({
+    sidebarMode: "agents",
     page: { name: "direct", participantId: "sol" },
     directChats: [chat("dot", "Dot"), chat("sol", "Sol")],
     directUnread: new Set(["dot"]),
     onOpenDirect: id => opened.push(id),
   }));
-  const nav = nodes.find(node => node.type === "nav");
-  const buttons = elements(nav).filter(node => node.type === "button");
-  assert.deepEqual(buttons.map(textOf), ["Dot", "Sol", "Mi", "Group Chat", "Space", "Plugins"]);
-  assert.ok(elements(buttons[0]).some(node => node.props?.className === "unread-dot"));
-  assert.equal(elements(buttons[1]).some(node => node.props?.className === "unread-dot"), false);
-  assert.ok(buttons[1].props.className.includes("selected"));
-  assert.equal(buttons[2].props.className.includes("selected"), false);
-  buttons[0].props.onClick();
+  const agentsNav = nodes.find(node => node.type === "nav" && node.props?.["aria-label"] === "Agents");
+  const buttons = elements(agentsNav).filter(node => node.type === "button");
+  assert.deepEqual(buttons.map(textOf), ["Mi", "Dot", "Sol", "Group Chat"]);
+  assert.ok(elements(buttons[1]).some(node => node.props?.className === "unread-dot"));
+  assert.equal(elements(buttons[2]).some(node => node.props?.className === "unread-dot"), false);
+  assert.ok(buttons[2].props.className.includes("selected"));
+  assert.equal(buttons[0].props.className.includes("selected"), false);
+  buttons[1].props.onClick();
   assert.deepEqual(opened, ["dot"]);
 });
 
@@ -545,11 +537,12 @@ test("sidebar shows Tasks/Routines toggle with unread failed dot and renders Run
     onSidebarModeChange: m => modeChanges.push(m),
   });
   const tabs = elements(threadsTree).filter(n => n.props?.role === "tab");
-  assert.deepEqual(tabs.map(t => textOf(t)), ["Tasks", "Routines"]);
-  assert.equal(tabs[0].props["aria-selected"], true);
-  assert.equal(tabs[1].props["aria-selected"], false);
-  assert.ok(elements(tabs[1]).some(n => n.props?.className === "routine-error-dot"));
-  tabs[1].props.onClick();
+  assert.deepEqual(tabs.map(t => textOf(t)), ["Agents", "Tasks", "Routines"]);
+  assert.equal(tabs[0].props["aria-selected"], false);
+  assert.equal(tabs[1].props["aria-selected"], true);
+  assert.equal(tabs[2].props["aria-selected"], false);
+  assert.ok(elements(tabs[2]).some(n => n.props?.className === "routine-error-dot"));
+  tabs[2].props.onClick();
   assert.deepEqual(modeChanges, ["routines"]);
 
   // In Routines mode with Settled expanded: Running, Upcoming, Later, Settled with error badge and Show more.
@@ -611,8 +604,8 @@ test("sidebar Routines mode searches across routines and reveals matching past r
   const text = textOf(searched);
   assert.ok(text.includes("Quiet check-in"), "search expands Past runs for matching runs");
   assert.ok(!text.includes("Monthly budget review"));
-  const agentPet = nodes.find(n => n.type === "Pet");
-  assert.equal(agentPet.props.state, "waiting", "sidebar agent pet enters waiting state during heartbeat pulse");
+  const petStage = nodes.find(n => n.type === "SidebarPetStage");
+  assert.equal(petStage.props.heartbeatPulsing, true, "sidebar pet stage receives heartbeat pulse");
 });
 
 test("sidebar routine row tooltips use plain language for once_exact instead of raw ISO or IANA timezone strings", () => {
@@ -738,7 +731,7 @@ test("the agent's screens show the Tasks | Routines pill with Tasks selected and
     const nodes = elements(tree);
     assert.ok(nodes.some(node => node.props?.className === "sidebar-mode-bar"), name);
     const tabs = nodes.filter(node => node.props?.role === "tab");
-    assert.deepEqual(tabs.map(tab => tab.props["aria-selected"]), [true, false], name);
+    assert.deepEqual(tabs.map(tab => tab.props["aria-selected"]), [false, true, false], name);
     assert.ok(textOf(tree).includes("Fix bug"), name);
     // No unselected launcher pill anywhere.
     assert.equal(nodes.some(node => node.type === "nav" && node.props?.["aria-label"] === "Tasks and routines"), false, name);
@@ -783,6 +776,21 @@ test("routines that loaded empty still say No routines yet", () => {
 test("disconnected sidebar shows main agent as Not connected, keeps New task enabled, and offers Sign in when auth_required", () => {
   let signIns = 0;
   const pages = [];
+  const agentsTree = renderSidebar({
+    sidebarMode: "agents",
+    agent: null,
+    status: null,
+    rememberedAgentName: "Mi",
+    serverConnection: { state: "disconnected", retry() {}, openSignIn() { signIns += 1; } },
+    onPage: name => pages.push(name),
+  });
+  const agentsNav = elements(agentsTree).find(node => node.type === "nav" && node.props?.["aria-label"] === "Agents");
+  const navButtons = elements(agentsNav).filter(node => node.type === "button");
+  assert.equal(textOf(navButtons[0]), "MiNot connected");
+  assert.equal(navButtons[0].props.disabled, false);
+  navButtons[0].props.onClick();
+  assert.deepEqual(pages, ["chat"]);
+
   const tree = renderSidebar({
     agent: null,
     status: null,
@@ -791,19 +799,11 @@ test("disconnected sidebar shows main agent as Not connected, keeps New task ena
     onPage: name => pages.push(name),
   });
   const nodes = elements(tree);
-  const nav = nodes.find(node => node.type === "nav");
-  const navButtons = elements(nav).filter(node => node.type === "button");
-  assert.equal(textOf(navButtons[0]), "MiNot connected");
-  assert.equal(navButtons[0].props.disabled, false);
-  navButtons[0].props.onClick();
-  assert.deepEqual(pages, ["chat"]);
-
   const newTask = nodes.find(node => node.type === "Button");
   assert.equal(newTask.props["aria-label"], "New task");
   assert.equal(newTask.props.disabled, false);
 
-  const footer = nodes.find(node => node.type === "footer");
-  const attention = elements(footer).find(node => node.props?.className === "sidebar-attention");
+  const attention = nodes.find(node => node.props?.className === "sidebar-attention");
   assert.equal(textOf(attention), "Not connected.Try again");
 
   // Routines tab disables New routine when no agent is connected.

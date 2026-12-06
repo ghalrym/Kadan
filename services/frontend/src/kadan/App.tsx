@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { Menu } from "lucide-react";
+import { Menu, PanelLeftOpen } from "lucide-react";
 import { agentPath, api, setAgentApiTarget } from "./api";
 import {
   getDesktopServerConfig,
@@ -193,6 +193,23 @@ export default function App() {
   const desktopMode = isDesktopApp();
   // Help on any problem opens a new task with the problem quoted, ready for a working coding tool.
   const [helpDraft, setHelpDraft] = useState<{ id: number; text: string } | null>(null);
+  const [leftCollapsed, setLeftCollapsed] = useState(() => {
+    try { return localStorage.getItem("kadan:left-sidebar-collapsed") === "1"; } catch { return false; }
+  });
+  const lastNonSettingsPage = useRef<Page>({ name: "chat" });
+  useEffect(() => {
+    if (page.name !== "settings") lastNonSettingsPage.current = page;
+  }, [page]);
+  const toggleLeftCollapsed = () => {
+    setLeftCollapsed((prev) => {
+      const next = !prev;
+      try { localStorage.setItem("kadan:left-sidebar-collapsed", next ? "1" : "0"); } catch {}
+      return next;
+    });
+  };
+  const settingsTakeover = !mobile && page.name === "settings";
+  const sidebarHidden = (!mobile && leftCollapsed) || settingsTakeover;
+  const sidebarPetDocked = !mobile && !sidebarHidden;
   const visibleNetworkAgents: NetworkAgentPublic[] = (() => {
     if (!desktopMode || !localAgentEnabled || !serverConnection.machineId) {
       return networkAgents;
@@ -886,7 +903,6 @@ export default function App() {
       <aside
         id="navigation"
         ref={navigation}
-        inert={mobile && !menu}
         role={mobile && menu ? "dialog" : undefined}
         aria-modal={mobile && menu ? true : undefined}
         onKeyDown={(event) => {
@@ -909,10 +925,15 @@ export default function App() {
             }
           }
         }}
-        className={`sidebar ${menu ? "is-open" : ""}`}
+        className={`sidebar ${menu ? "is-open" : ""} ${sidebarHidden ? "is-collapsed" : ""}`}
         aria-label="Navigation"
+        aria-hidden={sidebarHidden ? true : undefined}
+        inert={sidebarHidden ? true : (mobile && !menu)}
       >
         <Sidebar
+          onCollapse={toggleLeftCollapsed}
+          busy={busy}
+          onEditPet={() => setEditingPet(true)}
           agent={agent}
           profile={profile}
           onProfile={() => setEditingProfile(true)}
@@ -939,11 +960,11 @@ export default function App() {
             void refreshWorkThreads();
             void refreshRoutines(undefined, true);
           }}
-          onOpenSettings={(section) => {
+          onOpenSettings={(section, view) => {
             if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
               window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
             }
-            show({ name: "settings", section, linked: true });
+            openSettings(section, view);
           }}
           onPage={(name) => {
             if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
@@ -1056,6 +1077,17 @@ export default function App() {
         >
           <Menu size={20} />
         </button>
+        {!mobile && leftCollapsed && !settingsTakeover && (
+          <button
+            type="button"
+            className="icon rail-expand-btn rail-expand-left"
+            aria-label="Show sidebar"
+            title="Show sidebar"
+            onClick={toggleLeftCollapsed}
+          >
+            <PanelLeftOpen size={16} aria-hidden="true" />
+          </button>
+        )}
         {updateNotice && (
           <Notice>{updateNotice}</Notice>
         )}
@@ -1138,30 +1170,26 @@ export default function App() {
             );
           })()
         ) : page.name === "settings" ? (
-          <>
-            {(!page.section || page.section === "your-agent") && visibleNetworkAgents.length > 1 && (
-              <NetworkAgentSwitcher
-                agents={visibleNetworkAgents}
-                selectedMachineId={selectedMachineId}
-                onSelect={selectNetworkMachine}
-                label="Agent"
-              />
-            )}
-            <SettingsPage
-              desktopMode={desktopMode}
-              desktopHost={desktopHost}
-              status={status}
-              section={page.section}
-              linked={page.linked}
-              onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
-              onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
-              onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
-              onChanged={() => {
-                void refreshWorkThreads();
-                void refreshNetworkAgents();
-              }}
-            />
-          </>
+          <SettingsPage
+            desktopMode={desktopMode}
+            desktopHost={desktopHost}
+            status={status}
+            section={page.section}
+            linked={page.linked}
+            networkAgents={visibleNetworkAgents}
+            selectedMachineId={selectedMachineId}
+            onSelectMachine={selectNetworkMachine}
+            profile={profile}
+            onProfile={() => setEditingProfile(true)}
+            onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
+            onClose={() => show(lastNonSettingsPage.current)}
+            onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
+            onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
+            onChanged={() => {
+              void refreshWorkThreads();
+              void refreshNetworkAgents();
+            }}
+          />
         ) : agentDisconnected && !key ? (
           <div className="center-stage">
             <Pet sheet={agentPet("kadan")} state="waiting" size={144} look grounded className="hero-pet" />
@@ -1237,6 +1265,7 @@ export default function App() {
             agentKey={key}
             status={status}
             heartbeat={heartbeat?.agent_key === key ? heartbeat : null}
+            companionRailOpen={sidebarPetDocked}
             onReply={() => requestHeartbeat.current()}
             onSnapshot={directChats.onSnapshot}
             onOpenSettings={(section) => openSettings(section)}
@@ -1248,6 +1277,7 @@ export default function App() {
             initialDrawerOpen={Boolean(page.openDrawer)}
             onSnapshot={groupChat.onSnapshot} onEditProfile={() => setEditingProfile(true)}
             onEditAgentPet={() => setEditingPet(true)}
+            onOpenSettings={(section) => openSettings(section)}
             onOpenRemoteAccess={() => show({ name: "settings", section: "remote-access", linked: true, returnToGroupChat: true })} />
         ) : page.name === "routine" ? (
           <RoutineDetailView
@@ -1360,6 +1390,7 @@ export default function App() {
             onUnreadFailedRoutineRuns={setUnreadFailedRoutineRuns}
             blocked={loading}
             refreshStatus={refreshStatus}
+            companionRailOpen={sidebarPetDocked}
             onOpenSpace={(itemId) => show({ name: "space", itemId })}
           />
         ) : (

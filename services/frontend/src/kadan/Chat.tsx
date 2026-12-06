@@ -45,6 +45,8 @@ interface Props {
   onUnreadFailedRoutineRuns?: (count: number) => void;
   blocked: boolean;
   refreshStatus: () => Promise<void>;
+  /** True when the desktop right-hand Companion Rail is showing the active pet. */
+  companionRailOpen?: boolean;
   /** Opens Space, where saved replies live. */
   onOpenSpace?: (itemId?: string) => void;
 }
@@ -118,6 +120,7 @@ export default function Chat({
   onUnreadFailedRoutineRuns,
   blocked,
   refreshStatus,
+  companionRailOpen = false,
   onOpenSettings,
   onOpenSpace,
 }: Props) {
@@ -627,12 +630,30 @@ export default function Chat({
   const empty = items.length === 0 && !streamingDraft;
   const working = modelLoading || typing || (sleepPhase !== "sleeping" && generating) || imagePending;
   const sleepPresence = sleepPresenceLabel(sleepPhase, wakeAtLocal, dreamingStage);
+  const downloadingChat =
+    status?.hikari?.state === "model_required" &&
+    status.hikari.download_state === "downloading";
+  const downloadPct =
+    downloadingChat &&
+    typeof status?.hikari?.downloaded_bytes === "number" &&
+    typeof status?.hikari?.total_bytes === "number" &&
+    status.hikari.total_bytes > 0
+      ? Math.min(100, Math.round((status.hikari.downloaded_bytes / status.hikari.total_bytes) * 100))
+      : null;
+  const presenceText = sleepPresence
+    ?? (downloadingChat
+      ? downloadPct !== null
+        ? `Getting ready · ${downloadPct}%`
+        : "Getting ready…"
+      : working && statusLine
+        ? statusLine.text
+        : activeLabel(saved));
   const agentCard = card && (
     <AgentCard
       agentName={agentName}
       sheet={petSheet}
       mood={mood}
-      presence={sleepPresence ?? (working && statusLine ? statusLine.text : activeLabel(saved))}
+      presence={presenceText}
       onClose={closeCard}
       onOpenSettings={() => {
         setCard(false);
@@ -682,27 +703,22 @@ export default function Chat({
     setAway(false);
     jumpRequested.current = true;
   }
+  const chatMenuEl = (
+    <ChatMenu chain={chain} agentName={agentName} buttonRef={findButton}
+      searchDisabled={!saved.length && !find.open} onSearch={() => setFind(find.open ? find : { ...closedFind, open: true })} />
+  );
   return (
-    <section className={`chat ${find.open ? "finding" : ""} ${!empty ? "has-lookout" : ""}`} aria-label={`Messages with ${agentName}`}>
-      <header className="screen-head chat-head">
-        <div className={`lookout ${(generating || imagePending) ? "working" : ""}`}>
-          {!empty && (
-            <button type="button" className="lookout-pet" aria-label={`Open ${agentName}’s card`}
-              title={agentName} aria-expanded={card} aria-haspopup="dialog" onClick={toggleCard}>
-              <Pet sheet={petSheet} state={mood} size={36} look={mood === "idle"} className="hero-pet" />
-            </button>
-          )}
-          <span className="lookout-ledge screen-title">
-            {(generating || imagePending) && <i aria-hidden="true" />}
-            {agentName}
-          </span>
-          {!empty && agentCard}
-        </div>
-        <div className="screen-actions">
-          <ChatMenu chain={chain} agentName={agentName} buttonRef={findButton}
-            searchDisabled={!saved.length && !find.open} onSearch={() => setFind(find.open ? find : { ...closedFind, open: true })} />
-        </div>
+    <section className={`chat ${find.open ? "finding" : ""} ${!empty && !companionRailOpen ? "has-perch" : ""}`} aria-label={`Messages with ${agentName}`}>
+      <header className="screen-head chat-head chat-mobile-head">
+        <span className="screen-title">
+          {(generating || imagePending) && <i aria-hidden="true" />}
+          {agentName}
+        </span>
+        <div className="screen-actions">{chatMenuEl}</div>
       </header>
+      <div className="chat-top-actions desktop-only">
+        {chatMenuEl}
+      </div>
       {find.open && (
         <div className="conversation-find" onKeyDown={(event) => {
           if (event.key === "Escape") { event.preventDefault(); closeFind(); }
@@ -728,6 +744,7 @@ export default function Chat({
           </form>
         </div>
       )}
+      <div className="messages-stage">
       <div className="messages" ref={messages} role="region" aria-label="Chat messages" tabIndex={-1}
         onScroll={(event) => {
           const element = event.currentTarget;
@@ -822,6 +839,30 @@ export default function Chat({
       {(away || query) && <button type="button" className="jump-latest" onClick={jumpToLatest}>
         <ArrowDown size={14} aria-hidden="true" />{find.open ? CLOSE_SEARCH_AND_JUMP : JUMP_TO_LATEST}
       </button>}
+      </div>
+      {!empty && !companionRailOpen && (
+        <div className="chat-perch-bar">
+          <div className={`lookout ${(generating || imagePending) ? "working" : ""}`}>
+            <button type="button" className="lookout-pet" aria-label={`Open ${agentName}’s card`}
+              title={agentName} aria-expanded={card} aria-haspopup="dialog" onClick={toggleCard}>
+              <Pet sheet={petSheet} state={mood} size={76} look={mood === "idle"} grounded className="hero-pet" />
+            </button>
+            <div className="perch-meta desktop-only">
+              <span className="lookout-ledge">
+                {(generating || imagePending) && <i aria-hidden="true" />}
+                {agentName}
+              </span>
+              {!downloadingChat && presenceText && (
+                <span className="companion-presence">{presenceText}</span>
+              )}
+            </div>
+            {!downloadingChat && presenceText && (
+              <span className="mobile-only mobile-perch-status">{presenceText}</span>
+            )}
+            {agentCard}
+          </div>
+        </div>
+      )}
       <Composer
         agentName={agentName}
         attachments={attachments}

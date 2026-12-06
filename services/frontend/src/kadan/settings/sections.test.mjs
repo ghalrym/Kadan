@@ -106,6 +106,7 @@ function renderSettings(props) {
   const SettingsPage = loadTs(new URL("../SettingsPage.tsx", import.meta.url), {
     react: { useState: initial => [initial, () => {}] },
     "./ui": { ScreenHeader: "ScreenHeader" },
+    "./PetAvatar": { UserAvatar: "UserAvatar" },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
     "./settings/registry": { SECTION_COMPONENTS: components },
@@ -157,4 +158,30 @@ test("on a phone, Settings opens at the list of sections and a picked section op
   const head = elements(linked).find(node => node.type === "ScreenHeader");
   assert.equal(head.props.leading.props["aria-label"], "All settings");
   assert.ok(textOf(head).includes("Appearance"));
+});
+
+test("when multiple agents exist, Settings lists one General tab per agent", () => {
+  const pickedMachines = [];
+  const pickedSections = [];
+  const agents = [
+    { machine_id: "m-mi", effective_display_name: "Mi", online: true },
+    { machine_id: "m-yu", effective_display_name: "Yu", online: true },
+  ];
+  const tree = renderSettings({
+    section: "your-agent",
+    networkAgents: agents,
+    selectedMachineId: "m-yu",
+    onSelectMachine: id => pickedMachines.push(id),
+    onSection: id => pickedSections.push(id),
+  });
+  const nodes = elements(tree);
+  const nav = nodes.find(node => node.type === "nav");
+  const buttons = elements(nav).filter(node => node.type === "button");
+  assert.deepEqual(buttons.slice(0, 2).map(textOf), ["Your agent: Mi", "Your agent: Yu"]);
+  const current = buttons.filter(button => button.props["aria-current"] === "page");
+  assert.deepEqual(current.map(textOf), ["Your agent: Yu"]);
+  assert.equal(nodes.find(node => node.props?.id === "settings-section-title").props.children, "Your agent: Yu");
+  buttons[0].props.onClick();
+  assert.deepEqual(pickedMachines, ["m-mi"]);
+  assert.deepEqual(pickedSections, ["your-agent"]);
 });

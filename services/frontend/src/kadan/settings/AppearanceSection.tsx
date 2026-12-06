@@ -76,7 +76,7 @@ export default function AppearanceSection(_props: SettingsSectionProps) {
       <section className="page-card settings-card appearance-switches" aria-label="Motion">
         <label className="switch-row">
           <span className="settings-setting-text">
-            <strong>Reduce motion</strong>
+            <h3>Reduce motion</h3>
             <span className="field-hint">Turns off sliding, bouncing, and animated pets.</span>
           </span>
           <input

@@ -16,11 +16,11 @@
   justify-content: flex-start;
   gap: 10px;
   width: 100%;
-  min-height: 38px;
+  min-height: 36px;
   padding: 6px 10px;
   border-radius: var(--r-sm);
   color: var(--muted);
-  font-size: var(--text-md);
+  font-size: var(--type-nav);
   font-weight: 500;
   text-decoration: none;
 }
@@ -29,8 +29,9 @@
   color: var(--text);
 }
 :root .srv-app .srv-nav-link.selected {
-  background: var(--raised);
-  color: var(--text);
+  background: var(--selected-bg);
+  color: var(--selected-text);
+  border: 1px solid var(--accent-line);
 }
 :root .srv-app .srv-nav-link svg {
   flex-shrink: 0;

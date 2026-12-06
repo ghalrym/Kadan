@@ -75,7 +75,17 @@ function renderGroupChat({ stateValues = [], props = {}, desktop } = {}) {
     "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
     "./Dialog": { default: "Dialog" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
+    "./agentRuns": {
+      readinessStatus: (name, status) => {
+        if (!status || status.hikari?.state === "ready") return null;
+        if (status.hikari?.state === "model_required" && status.hikari?.download_state === "downloading") {
+          return { text: `${name} can chat as soon as its download finishes.`, tone: "busy", fix: "progress" };
+        }
+        return { text: `${name} isn't ready yet.`, tone: "warn", fix: "ai-models" };
+      },
+    },
     "./ChatComposer": { default: "ChatComposer", useUndoDiscard: () => ({ discard() {}, clear() {}, notice: null }) },
+    "./ChatStatusLine": { default: "ChatStatusLine" },
     "./popover": { usePopover: () => "down" },
     "./confirmLabels": { busyLabel: (label) => `${label}…`, confirmBusyLabel: (label) => `${label}…` },
     "./problem": { retryable: (cause, retry) => ({ cause, retry }) },
@@ -769,4 +779,30 @@ test("a Group Chat message that didn't send shows in the shared composer, with p
   assert.equal(composer.props.problem.type, "ProblemMessage");
   assert.equal(all.filter(node => node.type === "ProblemMessage" && node.props.error === stateValues[5]).length, 1);
   assert.equal(all.some(node => typeof node.props?.children === "string" && node.props.children.includes("may not have been sent")), false);
+});
+
+test("Group Chat shows the local agent's readiness strip in the composer while downloading", () => {
+  const stateValues = [];
+  stateValues[0] = {
+    room: { id: "room-1", title: "Group Chat", consecutive_agent_turns: 0, max_consecutive_agent_turns: 6, version: 1, created_at: "2026-11-27T12:00:00Z", updated_at: "2026-11-27T12:00:00Z" },
+    participants: SAMPLE_PARTICIPANTS,
+    messages: [],
+    has_more: false,
+  };
+  stateValues[3] = false;
+  const onOpenSettings = () => {};
+  const all = elements(renderGroupChat({
+    stateValues,
+    props: {
+      onOpenSettings,
+      status: {
+        tsuchi: { state: "ready", message: "Connected" },
+        hikari: { state: "model_required", download_state: "downloading", message: "Downloading" },
+      },
+    },
+  }));
+  const composer = all.find(node => node.type === "ChatComposer");
+  assert.equal(composer.props.status.type, "ChatStatusLine");
+  assert.match(composer.props.status.props.status.text, /Kadan can chat as soon as its download finishes/);
+  assert.equal(composer.props.status.props.onFix, onOpenSettings);
 });

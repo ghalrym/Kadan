@@ -47,16 +47,29 @@ export default function ProblemMessage({
   if (!hasProblem(error)) return null;
   const { message, detail } = describeProblem(error, about);
   const retry = onRetry ?? (isRetryable(error) ? error.retry : undefined);
+  const detailText = detail ? plainServiceText(detail) : null;
+  const showHelpInActions = Boolean(detailText && helpAvailable());
   return (
     <div className={className ? `problem ${className}` : "problem"} role="alert">
       <AlertCircle size={18} className="problem-icon" aria-hidden="true" />
       <p className="problem-message">{message}</p>
-      {(retry || actions || onDismiss) && (
+      {(retry || actions || showHelpInActions || onDismiss) && (
         <div className="problem-actions">
           {retry && (
             <button type="button" className="problem-retry" disabled={retrying} onClick={retry}>{retryLabel}</button>
           )}
           {actions}
+          {showHelpInActions && detailText && (
+            <button
+              type="button"
+              className="problem-help"
+              title="Start a task that asks an agent to fix this"
+              onClick={() => requestHelp({ message, detail: detailText })}
+            >
+              <LifeBuoy size={14} aria-hidden="true" />
+              Help
+            </button>
+          )}
           {onDismiss && (
             <button type="button" className="icon problem-dismiss" aria-label="Close" title="Close" onClick={onDismiss}>
               <X size={16} aria-hidden="true" />
@@ -64,7 +77,7 @@ export default function ProblemMessage({
           )}
         </div>
       )}
-      <ProblemDetails detail={detail} message={message} open={technical} label={detailsLabel} />
+      <ProblemDetails detail={detail} message={message} open={technical} label={detailsLabel} hideHelp={showHelpInActions} />
     </div>
   );
 }
@@ -73,32 +86,39 @@ export default function ProblemMessage({
  * The service's own text behind a collapsed **Details**, for status lines that keep their own plain
  * wording. **Help** beside it starts a task that asks an agent to find and fix the problem.
  */
-export function ProblemDetails({ detail, message, open = false, label = "Details" }: {
+export function ProblemDetails({ detail, message, open = false, label = "Details", hideHelp = false }: {
   detail?: string | null;
   /** The plain sentence the person saw, quoted in the Help task. */
   message?: string;
   open?: boolean;
   label?: string;
+  hideHelp?: boolean;
 }) {
   if (!detail) return null;
   const text = plainServiceText(detail);
+  const showHelp = !hideHelp && helpAvailable();
+  const showCopy = !hideHelp && !helpAvailable();
   return (
     <details className="problem-details" open={open || undefined}>
       <summary>{label}</summary>
       <div className="problem-details-body">
-        <p>{text}</p>
-        {helpAvailable() ? (
-          <button
-            type="button"
-            className="problem-help"
-            title="Start a task that asks an agent to fix this"
-            onClick={() => requestHelp({ message, detail: text })}
-          >
-            <LifeBuoy size={14} aria-hidden="true" />
-            Help
-          </button>
-        ) : (
-          <CopyText text={text} />
+        <p className="problem-details-text">{text}</p>
+        {(showHelp || showCopy) && (
+          <div className="problem-details-actions">
+            {showHelp ? (
+              <button
+                type="button"
+                className="problem-help"
+                title="Start a task that asks an agent to fix this"
+                onClick={() => requestHelp({ message, detail: text })}
+              >
+                <LifeBuoy size={14} aria-hidden="true" />
+                Help
+              </button>
+            ) : (
+              <CopyText text={text} />
+            )}
+          </div>
         )}
       </div>
     </details>

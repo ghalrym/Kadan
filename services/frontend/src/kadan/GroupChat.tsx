@@ -57,10 +57,13 @@ import Markdown from "./Markdown";
 import ProblemMessage, { ProblemDetails } from "./ProblemMessage";
 import { retryable } from "./problem";
 import { Notice, StatusPill } from "./ui";
+import { readinessStatus } from "./agentRuns";
 import ChatComposer, { useUndoDiscard } from "./ChatComposer";
+import ChatStatusLine from "./ChatStatusLine";
+import type { SettingsSectionId } from "./settings/sections";
 import { busyLabel } from "./confirmLabels";
 import { usePopover } from "./popover";
-import Pet, { useMood } from "./Pet.tsx";
+import { useMood } from "./Pet.tsx";
 import { ParticipantAvatar, UserAvatar } from "./PetAvatar";
 import { useAgentPet, usePetRefJob } from "./PetContext";
 import PetEditor from "./PetEditor";
@@ -87,6 +90,8 @@ interface Props {
   onEditAgentPet: () => void;
   /** Open Settings → Remote access so the user can finish Tailscale / Funnel setup. */
   onOpenRemoteAccess?: () => void;
+  /** Opens a Settings section from the composer's readiness strip (e.g. AI models). */
+  onOpenSettings?: (section: SettingsSectionId) => void;
   /** Set for a private 1-on-1 chat with this external agent instead of the shared room. */
   directParticipantId?: string;
 }
@@ -159,6 +164,7 @@ export default function GroupChat({
   onEditProfile,
   onEditAgentPet,
   onOpenRemoteAccess,
+  onOpenSettings,
   directParticipantId,
 }: Props) {
   const direct = !!directParticipantId;
@@ -273,6 +279,10 @@ export default function GroupChat({
     : replyTargets(taggedIds, replier?.id ?? null, noReply);
   const typedTags = !direct && resolveTaggedParticipantIds(draft, [], participants).length > 0;
   const capBanner = snapshot ? turnCapNotice(snapshot.room) : null;
+  const groupReadiness =
+    !direct && replier && effectiveTags.includes(replier.id)
+      ? readinessStatus(replier.display_name, status)
+      : null;
 
   const scrollToLatest = useCallback(() => {
     const node = listRef.current;
@@ -729,7 +739,7 @@ export default function GroupChat({
           )}
         </header>
       ) : (
-      <header className="screen-head group-chat-head">
+      <header className="screen-head group-chat-head group-chat-mobile-head">
         <span className="member-stack gc-head-members" aria-hidden="true">
           <UserAvatar profile={profile} size={28} />
           {activeParticipants.slice(0, 4).map((participant) => (
@@ -738,10 +748,6 @@ export default function GroupChat({
         </span>
         <div className="group-chat-title">
           <h1 className="screen-title">{snapshot?.room.title || "Group Chat"}</h1>
-          <span className="quiet">
-            {activeParticipants.length}{" "}
-            {activeParticipants.length === 1 ? "agent" : "agents"}
-          </span>
         </div>
         <button
           type="button"
@@ -751,6 +757,9 @@ export default function GroupChat({
         >
           <Users size={16} />
           People & agents
+          <span className="gc-head-count">
+            {activeParticipants.length} {activeParticipants.length === 1 ? "agent" : "agents"}
+          </span>
         </button>
       </header>
       )}
@@ -765,6 +774,27 @@ export default function GroupChat({
 
       <div className={`group-chat-body ${drawerOpen ? "with-drawer" : ""}`}>
         <div className="group-chat-main">
+          {!direct && (
+            <div className="chat-top-actions gc-top-actions desktop-only">
+              <span className="member-stack gc-head-members" aria-hidden="true">
+                <UserAvatar profile={profile} size={24} />
+                {activeParticipants.slice(0, 4).map((participant) => (
+                  <ParticipantAvatar key={participant.id} participant={participant} size={24} />
+                ))}
+              </span>
+              <button
+                type="button"
+                className={`gc-top-people ${drawerOpen ? "selected" : ""}`}
+                aria-expanded={drawerOpen}
+                onClick={() => setDrawerOpen((open) => !open)}
+              >
+                People & agents
+                <span className="gc-head-count">
+                  {activeParticipants.length} {activeParticipants.length === 1 ? "agent" : "agents"}
+                </span>
+              </button>
+            </div>
+          )}
           <div
             className="group-chat-stream"
             ref={listRef}
@@ -805,17 +835,19 @@ export default function GroupChat({
               </div>
             ) : !messages.length ? (
               <div className="group-chat-empty">
-                <Pet sheet={petSheet} state={petMood === "idle" ? "waving" : petMood} size={72} />
+                <span className="gc-empty-emblem" aria-hidden="true">
+                  <Users size={26} />
+                </span>
                 <h2>Say hello to the group</h2>
                 <p className="quiet">
                   {!replier
                     ? "Type @ to ask an agent to reply."
                     : activeParticipants.length > 1
                       ? "Type @ to ask a different agent to reply."
-                      : `Messages here go to ${replier.display_name}. Add more agents from People & agents.`}
+                      : `Messages here go to ${replier.display_name}. Invite another agent to chat as a group.`}
                 </p>
                 {activeParticipants.length <= 1 && (
-                  <button type="button" className="button" onClick={() => setDrawerOpen(true)}>
+                  <button type="button" className="primary" onClick={() => setDrawerOpen(true)}>
                     Invite an agent
                   </button>
                 )}
@@ -1031,7 +1063,7 @@ export default function GroupChat({
                   </ul>
                 )}
               </>}
-              status={replier && replierReplying && (
+              status={replier && replierReplying ? (
                 <div className="gc-replying" role="status">
                   <ParticipantAvatar participant={replier} size={20} state={localPet ? petMood : "running"} />
                   <span>
@@ -1039,7 +1071,9 @@ export default function GroupChat({
                   </span>
                   <span className="gc-replying-dots" aria-hidden="true"><i /><i /><i /></span>
                 </div>
-              )}
+              ) : groupReadiness ? (
+                <ChatStatusLine status={groupReadiness} onFix={onOpenSettings} />
+              ) : undefined}
               context={replyTo && (
                 <div className="gc-replying-to">
                   <CornerUpLeft size={14} aria-hidden="true" />

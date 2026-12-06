@@ -238,7 +238,9 @@ export default function RoutineRunView({
       <header className="screen-head work-thread-header routine-header">
         <div className="work-thread-heading">
           <h2 title={detail.routine_title_snapshot}>{detail.routine_title_snapshot}</h2>
-          <StatusPill tone={runStatusTone(detail.status)}>{statusLabel}</StatusPill>
+          {detail.status !== "completed" && (
+            <StatusPill tone={runStatusTone(detail.status)}>{statusLabel}</StatusPill>
+          )}
           {detail.source === "routine" && detail.routine_exists && detail.routine_id ? (
             <button
               type="button"

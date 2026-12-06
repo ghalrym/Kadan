@@ -1486,7 +1486,7 @@ test("ProjectPicker groups projects under computers with online/offline indicato
   assert.deepEqual(added, ["m-host"]);
 });
 
-test("WorkThreadView shows unavailable harness notice, offline notice, computer header, and Started by attribution", () => {
+test("WorkThreadView shows unavailable harness notice, offline notice, and clean computer header without Finished or Started by clutter", () => {
   const jsx = (type, props) => ({ type, props });
   const detail = {
     thread: {
@@ -1561,7 +1561,8 @@ test("WorkThreadView shows unavailable harness notice, offline notice, computer 
   });
   const fullText = textOf(tree);
   assert.ok(fullText.includes("Work Laptop"));
-  assert.ok(fullText.includes("Started by Dot"));
+  assert.equal(fullText.includes("Started by"), false);
+  assert.equal(fullText.includes("Finished"), false);
   assert.ok(fullText.includes("Work Laptop is offline."));
   assert.equal(elements(tree).find(n => n.type === "ChatComposer").props.canSend, false);
 

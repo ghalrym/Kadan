@@ -77,6 +77,7 @@ async function app(petResponses = [], agentResponses = [[agent]]) {
     "react-dom": { flushSync: callback => callback() },
     "lucide-react": {},
     "./Chat": { default: "Chat" },
+    "./CompanionRail": { default: "CompanionRail" },
     "./GroupChat.tsx": { default: "GroupChat" },
     "./DirectChat": { default: "DirectChat" },
     "./Plugins": { default: "Plugins" },

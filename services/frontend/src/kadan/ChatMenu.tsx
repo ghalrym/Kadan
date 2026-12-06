@@ -1,4 +1,5 @@
 import { useState, type Ref } from "react";
+import { Download, Search } from "lucide-react";
 import ActionMenu from "./ActionMenu";
 import { CHAT_MENU_LABEL, DOWNLOAD_FAILED, DOWNLOAD_LABEL, NOTHING_YET, SEARCH_LABEL } from "./chatActions";
 import { chatFileName, conversationMarkdown } from "./chatExport";
@@ -40,8 +41,8 @@ export default function ChatMenu({ chain, agentName, onSearch, searchDisabled, b
   return (
     <div className="chat-menu">
       <ActionMenu label={CHAT_MENU_LABEL} buttonRef={buttonRef} items={[
-        { label: SEARCH_LABEL, onSelect: onSearch, disabled: searchDisabled, title: searchDisabled ? NOTHING_YET : undefined },
-        { label: DOWNLOAD_LABEL, onSelect: download, disabled: empty, title: empty ? NOTHING_YET : undefined },
+        { label: SEARCH_LABEL, icon: <Search size={14} aria-hidden="true" />, onSelect: onSearch, disabled: searchDisabled, title: searchDisabled ? NOTHING_YET : undefined },
+        { label: DOWNLOAD_LABEL, icon: <Download size={14} aria-hidden="true" />, onSelect: download, disabled: empty, title: empty ? NOTHING_YET : undefined },
       ]} />
       <ProblemMessage error={error} onDismiss={() => setError("")} />
     </div>

@@ -141,7 +141,7 @@ function AgentCard({ settings, disabled }: { settings: AgentSettings; disabled: 
     <section className="page-card settings-card" aria-label={agent.name}>
       <div className="agent-settings-who">
         <div className="agent-settings-pet">
-          <PetAvatar sheet={useAgentPet(agent.key)} seed={agent.key} size={64} state="waving" />
+          <PetAvatar sheet={useAgentPet(agent.key)} seed={agent.key} size={72} state="waving" />
           <Button onClick={settings.onEditAgentPet}>
             <PawPrint size={15} />
             Change pet

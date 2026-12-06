@@ -489,10 +489,10 @@ export default function SpaceLibrary({ agentKey, openId }: Props) {
       </ScreenHeader>
       <aside className="space-panel" aria-label="Space sections">
         <nav className="space-panel-nav">
-          <button className={section === "items" && !folderId && !openItem ? "selected" : ""} onClick={() => showSection("items")}>
+          <button className={section === "items" && !folderId ? "selected" : ""} onClick={() => showSection("items")}>
             <Files size={16} />Your items
           </button>
-          <button className={section === "pinned" && !openItem ? "selected" : ""} onClick={() => showSection("pinned")}>
+          <button className={section === "pinned" ? "selected" : ""} onClick={() => showSection("pinned")}>
             <Pin size={16} />Pinned{pinnedCount > 0 && <span className="count">{pinnedCount}</span>}
           </button>
         </nav>

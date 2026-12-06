@@ -1131,7 +1131,8 @@ test("RoutineRunView keeps live polling with retry on transient errors while a r
   await new Promise(resolve => setImmediate(resolve));
   const doneTree = render();
   assert.equal(textOf(doneTree).includes("Trying again…"), false);
-  assert.ok(textOf(doneTree).includes("Done"));
+  assert.equal(textOf(doneTree).includes("Running"), false);
+  assert.ok(textOf(doneTree).includes("Finished:"));
   assert.equal(changedCalls, 1);
   assert.equal(timers.length, 0);
 });

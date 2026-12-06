@@ -8,7 +8,7 @@ import { retryable } from "./problem";
 import ProblemMessage from "./ProblemMessage";
 import { Button, EmptyState, Loading } from "./ui";
 import { applyFormat, insertLink, normalizeLink, type Edit, type PageFormat } from "./pageFormat";
-import { childrenOf, fileKind, folderTrail, formatSize, itemDate, TYPE_LABEL } from "./spaceItems";
+import { childrenOf, editedLabel, fileKind, folderTrail, formatSize, itemDate, TYPE_LABEL } from "./spaceItems";
 import { ItemIcon, contentUrl } from "./SpaceIcon";
 import type { SpaceItem, SpacePageContent, SpaceSlides } from "./types";
 
@@ -208,7 +208,7 @@ function PageView({ agentKey, item, items, startEditing, onOpen, onSaved }: Omit
         <h1>{page.title}</h1>
         <button onClick={() => setEditing(true)}><Pencil size={15} />Edit</button>
       </header>
-      <p className="page-view-meta">Page · Edited {itemDate(page.updated_at)}</p>
+      <p className="page-view-meta">Page · {editedLabel(page.updated_at)}</p>
       {page.markdown.trim() ? <Markdown>{withoutRepeatedTitle(page.markdown, page.title)}</Markdown> : <p className="quiet">Choose Edit to start writing.</p>}
       {subpages.length > 0 && (
         <section className="page-subpages" aria-label="Pages inside this page">

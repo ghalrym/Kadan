@@ -3,8 +3,6 @@ import {
   AlertTriangle,
   AlarmClock,
   ArrowLeft,
-  Bot,
-  Check,
   Brain,
   ChevronRight,
   Ellipsis,
@@ -630,15 +628,12 @@ function TurnView({
   status,
   showSteps,
   onRetry,
-  onMarkDone,
 }: {
   turn: WorkTurn;
   status: WorkRunStatus;
   showSteps: boolean;
   /** Sends this turn's request again; offered on the last turn when it failed. */
   onRetry?: () => void;
-  /** Marks the whole task done; offered under the last reply once the run finished. */
-  onMarkDone?: () => void;
 }) {
   const running = status === "preparing" || status === "queued" || status === "running";
   const lastStep = turn.steps[turn.steps.length - 1];
@@ -676,7 +671,7 @@ function TurnView({
           <Markdown>{item.text}</Markdown>
         </article>
       ))}
-      {onMarkDone && turn.replies.length > 0 && (
+      {turn.replies.length > 0 && (changeStats || changedFiles) && (
         <div className="work-turn-actions">
           {changeStats && (
             <span className="work-change-stats" aria-label={`${changeStats.files} ${changeStats.files === 1 ? "file" : "files"} changed, ${changeStats.added} lines added, ${changeStats.removed} removed`}>
@@ -691,10 +686,6 @@ function TurnView({
               Review changes
             </Button>
           )}
-          <Button variant={changedFiles ? undefined : "primary"} onClick={onMarkDone}>
-            <Check size={14} aria-hidden="true" />
-            Mark done
-          </Button>
         </div>
       )}
       {turn.problems.map((item) => (
@@ -704,6 +695,12 @@ function TurnView({
           error={{ message: problemMessage, detail: item.text }}
           onRetry={onRetry}
           retryLabel="Run this request again"
+          actions={changedFiles ? (
+            <Button onClick={(event) => openChanges(event.currentTarget)}>
+              <FileCode2 size={14} aria-hidden="true" />
+              Review changes
+            </Button>
+          ) : undefined}
           detailsLabel="Coding tool crash log"
           technical
         />
@@ -717,8 +714,6 @@ export default function WorkThreadView({
   newThreadHeader,
   initialDraft,
   serverConnectionState,
-  agentName,
-  participantNames,
   onThreadCreated,
   onOpenSettings,
   onStartNew,
@@ -1380,14 +1375,6 @@ export default function WorkThreadView({
   const followUpMode =
     currentHarness?.supports_steer && attachedImages.length === 0 ? "steer" : "queue";
 
-  const startedByLabel = thread
-    ? thread.origin_participant_id
-      ? (participantNames?.[thread.origin_participant_id] ?? "External agent")
-      : thread.origin_agent_key
-        ? (agentName || thread.origin_agent_key)
-        : null
-    : null;
-
   const runsOn = runsOnLabel(machines, currentHarness, targetMachineName);
   const settingsLocked = busy || active;
   const lockedTitle = active ? "You can change this when the current step finishes." : undefined;
@@ -1696,13 +1683,9 @@ export default function WorkThreadView({
                 )}
               </span>
             )}
-            {startedByLabel && (
-              <StatusPill>
-                <Bot size={12} aria-hidden="true" />
-                Started by {startedByLabel}
-              </StatusPill>
+            {thread.run_status !== "completed" && thread.run_status !== "idle" && (
+              <StatusPill tone={runStatusTone(thread.run_status)}>{workStatusLabel(thread.run_status)}</StatusPill>
             )}
-            <StatusPill tone={runStatusTone(thread.run_status)}>{workStatusLabel(thread.run_status)}</StatusPill>
             {thread.bucket === "snoozed" && (
               <StatusPill>
                 <AlarmClock size={12} aria-hidden="true" />
@@ -1863,12 +1846,6 @@ export default function WorkThreadView({
                 turn={turn}
                 status={turnStatus(turn, index)}
                 showSteps={appearance.workSteps === "shown"}
-                onMarkDone={
-                  index === turns.length - 1 && !busy && thread && thread.bucket !== "settled" &&
-                  (thread.run_status === "idle" || thread.run_status === "completed")
-                    ? () => void handleOrganize("settle")
-                    : undefined
-                }
                 onRetry={
                   index === turns.length - 1 && turn.prompt && !busy && thread && !isThreadActive(thread.run_status)
                     ? () => void handleSend("send", { text: turn.prompt!.text, images: [], mode: "send" })

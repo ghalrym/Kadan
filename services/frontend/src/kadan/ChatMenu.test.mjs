@@ -22,6 +22,7 @@ function loadMenu() {
     window: globalThis.window, document: globalThis.document,
     require: name => ({
       react: { useState: value => [value, next => updates.push(next)] },
+      "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
       "react/jsx-runtime": { jsx, jsxs: jsx },
       "./ActionMenu": { default: "ActionMenu" },
       "./ProblemMessage": { default: "ProblemMessage" },
@@ -148,7 +149,7 @@ test("Chat passes saved history to export while its draft and optimistic outgoin
     "./problem": problem,
     "./SaveChatResult": {},
     "./AgentCard": {}, "./ChatMenu": { default: "ChatMenu" }, "./ChatWelcome": { default: "ChatWelcome" }, "./chatActions": chatActions,
-    "./presence": {}, "./PetContext": { useAgentPet: () => null },
+    "./presence": { activeLabel: () => "" }, "./PetContext": { useAgentPet: () => null },
     "./api": {}, "./uuid": {},
     "./agentRuns": agentRuns,
     "./dreaming": {

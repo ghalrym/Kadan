@@ -174,7 +174,8 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
     );
   }
 
-  const language = rows?.find((row) => row.capability.id === "inkling-2-mini")?.model ?? null;
+  const languageRow = rows?.find((row) => row.capability.id === "inkling-2-mini") ?? null;
+  const language = languageRow?.model ?? null;
   const family = language ? llmFamily(language.id) : null;
   const inklingVariant = language && family === "inkling-2-mini" ? llmVariantParts(language.id) : null;
   const qwen4Variant = language && family === "qwen4-35b" ? qwen4Parts(language.id) : null;
@@ -229,8 +230,8 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
               <h3 id="models-summary-title" className="models-summary-title" aria-live="polite">
                 <StatusPill tone={summary.tone}>
                   {languageAbility?.state === "downloading" || languageAbility?.state === "waiting"
-                    ? downloading
-                      ? `Getting chat ready · ${modelsProgress(rows)}%`
+                    ? languageRow && modelsDownloading([languageRow])
+                      ? `Getting chat ready · ${modelsProgress([languageRow])}%`
                       : "Getting chat ready"
                     : downloading
                       ? `Downloading… ${modelsProgress(rows)}%`

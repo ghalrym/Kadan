@@ -57,6 +57,8 @@ interface Props {
   heartbeat?: AgentHeartbeatView | null;
   onReply?: () => void;
   onSnapshot?: (snapshot: GroupChatSnapshot) => void;
+  /** True when the desktop right-hand Companion Rail is showing this external agent's pet. */
+  companionRailOpen?: boolean;
   /** Opens Settings, where chat gets set up. */
   onOpenSettings?: (section: SettingsSectionId) => void;
 }
@@ -164,6 +166,7 @@ export default function DirectChat({
   heartbeat,
   onReply,
   onSnapshot,
+  companionRailOpen = false,
   onOpenSettings,
 }: Props) {
   const draftKey = DRAFT_KEY_PREFIX + participantId;
@@ -595,42 +598,31 @@ export default function DirectChat({
   const empty = !loading && items.length === 0;
   const discardedMessage = useUndoDiscard<PendingDirectMessage>(restorePending);
 
+  const chatMenuEl = (
+    <ChatMenu
+      chain={exportResource}
+      agentName={displayName}
+      buttonRef={findButton}
+      searchDisabled={!messages.length && !find.open}
+      onSearch={() => setFind((current) => current.open ? current : { open: true, query: "", messageId: "" })}
+    />
+  );
+
   return (
     <section
-      className={`chat ${find.open ? "finding" : ""}`}
+      className={`chat ${find.open ? "finding" : ""} ${!empty && !loading && !companionRailOpen ? "has-perch" : ""}`}
       aria-label={`Chat with ${displayName}`}
     >
-      <header className="screen-head chat-head">
-        <div className={`lookout ${working ? "working" : ""}`}>
-          {!empty && !loading && (
-            <button
-              type="button"
-              className="lookout-pet"
-              aria-label={`Open ${displayName}’s card`}
-              title={displayName}
-              aria-expanded={card}
-              aria-haspopup="dialog"
-              onClick={toggleCard}
-            >
-              <Pet sheet={agentSheet} state={mood} size={36} look={mood === "idle"} className="hero-pet" />
-            </button>
-          )}
-          <span className="lookout-ledge screen-title">
-            {working && <i aria-hidden="true" />}
-            {displayName}
-          </span>
-          {!empty && !loading && agentCard}
-        </div>
-        <div className="screen-actions">
-          <ChatMenu
-            chain={exportResource}
-            agentName={displayName}
-            buttonRef={findButton}
-            searchDisabled={!messages.length && !find.open}
-            onSearch={() => setFind((current) => current.open ? current : { open: true, query: "", messageId: "" })}
-          />
-        </div>
+      <header className="screen-head chat-head chat-mobile-head">
+        <span className="screen-title">
+          {working && <i aria-hidden="true" />}
+          {displayName}
+        </span>
+        <div className="screen-actions">{chatMenuEl}</div>
       </header>
+      <div className="chat-top-actions desktop-only">
+        {chatMenuEl}
+      </div>
 
       {find.open && (
         <div
@@ -701,6 +693,7 @@ export default function DirectChat({
         </div>
       )}
 
+      <div className="messages-stage">
       <div
         className="messages"
         ref={listRef}
@@ -860,6 +853,40 @@ export default function DirectChat({
           <ArrowDown size={14} aria-hidden="true" />
           {find.open ? CLOSE_SEARCH_AND_JUMP : JUMP_TO_LATEST}
         </button>
+      )}
+      </div>
+
+      {!empty && !loading && !companionRailOpen && (
+        <div className="chat-perch-bar">
+          <div className={`lookout ${working ? "working" : ""}`}>
+            <button
+              type="button"
+              className="lookout-pet"
+              aria-label={`Open ${displayName}’s card`}
+              title={displayName}
+              aria-expanded={card}
+              aria-haspopup="dialog"
+              onClick={toggleCard}
+            >
+              <Pet sheet={agentSheet} state={mood} size={76} look={mood === "idle"} grounded className="hero-pet" />
+            </button>
+            <div className="perch-meta desktop-only">
+              <span className="lookout-ledge">
+                {working && <i aria-hidden="true" />}
+                {displayName}
+              </span>
+              {!working && (
+                <span className="companion-presence">{directAgent?.description || "External agent"}</span>
+              )}
+            </div>
+            {!working && (
+              <span className="mobile-only mobile-perch-status">
+                {directAgent?.description || "External agent"}
+              </span>
+            )}
+            {agentCard}
+          </div>
+        </div>
       )}
 
       <ChatComposer

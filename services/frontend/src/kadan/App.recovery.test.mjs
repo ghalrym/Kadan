@@ -37,7 +37,7 @@ const mocks = {
   react: reactUrl,
   "react/jsx-runtime": jsxUrl,
   "react-dom": moduleUrl("export const flushSync = callback => callback();"),
-  "lucide-react": moduleUrl("export const Menu='';"),
+  "lucide-react": moduleUrl("export const Menu=''; export const PanelLeftOpen='';"),
   "./api": moduleUrl("export const agentPath = () => ''; export const setAgentApiTarget = () => {}; export const api = (...args) => { if (globalThis.__appApi) return globalThis.__appApi(...args); throw Error('Unexpected request'); }; export const allResources = api;"),
   "./networkAgents": moduleUrl("export const listNetworkAgents = async () => []; export const agentApiTargetForMachine = () => ({ kind: 'default' });"),
   "./NetworkAgentChat": moduleUrl("export default 'NetworkAgentChat';"),
