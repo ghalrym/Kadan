@@ -55,6 +55,7 @@ class _FakeRoutinesTsuchi:
         self.fail_routine_runs = False
         self.concurrent_bump_on_put: set[str] = set()
         self.wrong_agent_on_list = False
+        self.trigger_requests: list[dict[str, Any]] = []
 
         # Owner auth state (mirrors test_owner_auth.py)
         self.password: str | None = None
@@ -447,6 +448,46 @@ class _FakeRoutinesTsuchi:
                         "next_cursor": next_cursor,
                         "unread_failed_count": self._unread_failed_count(agent_key),
                     },
+                )
+
+            # Trigger a routine (Run now)
+            if (
+                len(parts) == 4
+                and parts[1] == "routines"
+                and parts[3] == "trigger"
+                and method == "POST"
+            ):
+                rid = parts[2]
+                current = self.routines.get(rid)
+                if current is None or current["agent_key"] != agent_key:
+                    return httpx.Response(
+                        404, json={"detail": "Agent routine not found"}
+                    )
+                body = json.loads(request.content or b"{}")
+                active = [
+                    r
+                    for r in self.runs.values()
+                    if r["routine_id"] == rid and r["status"] in {"queued", "running"}
+                ]
+                if active:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "triggered": False,
+                            "skipped_reason": "already_running",
+                            "routine": current,
+                            "run": active[0],
+                        },
+                    )
+                run = self.add_run(
+                    routine_id=rid,
+                    title=current["title"],
+                    trigger_reason=body.get("trigger_reason", "scheduled"),
+                    status="queued",
+                )
+                self.trigger_requests.append(body)
+                return httpx.Response(
+                    200, json={"triggered": True, "routine": current, "run": run}
                 )
 
             # Single routine run + actions
@@ -1337,5 +1378,44 @@ def test_owner_remote_auth_protects_all_routine_and_heartbeat_routes():
             ).status_code
             == 200
         )
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_run_now_queues_one_run_and_keeps_the_schedule():
+    tsuchi = _FakeRoutinesTsuchi(now=datetime.now(UTC))
+    client = _make_client(tsuchi)
+    try:
+        created = client.post(
+            "/api/agents/kadan/routines",
+            json={
+                "instructions": "Check my notes and tell me anything urgent.",
+                "schedule": {
+                    "kind": "recurring_fixed",
+                    "cadence": "daily",
+                    "time_of_day": "08:30",
+                    "timezone": "UTC",
+                },
+            },
+        ).json()
+
+        first = client.post(f"/api/agents/kadan/routines/{created['id']}/run-now")
+        assert first.status_code == 202
+        run = first.json()
+        assert run["status"] == "queued"
+        assert run["routine_id"] == created["id"]
+        assert run["trigger_reason"] == "Run now"
+        sent = tsuchi.trigger_requests[0]
+        assert sent["next_run_at"].startswith(created["next_run_at"][:16])
+        assert sent["advance_on_skip"] is False
+        assert sent["idempotency_key"].startswith(f"routine:{created['id']}:manual:")
+
+        # A routine that is already running is refused rather than stacked.
+        second = client.post(f"/api/agents/kadan/routines/{created['id']}/run-now")
+        assert second.status_code == 409
+        assert "already running" in second.json()["detail"]
+
+        missing = client.post(f"/api/agents/kadan/routines/{uuid4()}/run-now")
+        assert missing.status_code == 404
     finally:
         client.__exit__(None, None, None)

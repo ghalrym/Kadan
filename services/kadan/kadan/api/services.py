@@ -461,10 +461,13 @@ class LocalServices:
                 and item.id.endswith("-q8-0") == model.id.endswith("-q8-0")
                 for item in catalog.models
             )
+            downloading = model.status == "downloading" and bool(model.total_bytes)
             return InferenceState(
                 state="ready" if model.status == "complete" else "model_required",
                 model_id=model.id,
                 download_state=model.status,
+                downloaded_bytes=model.downloaded_bytes if downloading else None,
+                total_bytes=model.total_bytes if downloading else None,
                 context_limit=model.context_limit or model.architecture_context_limit,
                 abliterated_available=abliterated_available,
                 message=(

@@ -64,6 +64,7 @@ All timestamps stored in indexed SQLite columns are formatted via `iso_utc` as f
   - `POST /api/agents/{key}/routine-runs/{run_id}/primary-chat-deliveries`: lease-fenced idempotent recording of `posted_to_primary_chat = True` and `primary_chat_message_ids`.
   - `POST /api/agents/{key}/routine-runs/{run_id}/stop`: cancels a queued/running run and clears its lease.
   - `POST /api/agents/{key}/routine-runs/{run_id}/acknowledge`: sets `error_seen_at` on a failed run (`409` if not failed).
+- **Run now (Kadan API `POST /api/agents/{key}/routines/{routine_id}/run-now`):** Calls Tsuchi `trigger_routine` with a unique `routine:{id}:manual:{uuid}` idempotency key, `trigger_reason="Run now"`, `scheduled_for=now`, the routine's current `next_run_at` (so a recurring schedule is unchanged), its `expected_version`, and `advance_on_skip=False`. It returns the queued `RoutineRunSummary` with `202`; the runner's `RoutineRunExecutor` claims it on its next poll. An active run for the same routine yields `409 already_running` instead of a second run, matching scheduled triggers. One-time routines are removed by the trigger, as they are when they fire on schedule.
 - **Ownership handoff, backup, and deletion:**
   - Runner handoff (`_expire_agent_runs`) expires active `agent_routine_runs` leases alongside `agent_runs`.
   - `ExportManifest` includes `agent_routines`, `agent_routine_runs`, and `heartbeat_state`.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Self
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
@@ -33,6 +33,7 @@ from ...pydantic_models.routines import (
     RoutineRunSource,
     RoutineRunStatus,
     RoutineSchedule,
+    RoutineTriggerInput,
     Title,
 )
 from ...routine_schedules import (
@@ -712,6 +713,50 @@ async def update_routine(
         )
     _wake_scheduler(services)
     return _to_routine_view(updated)
+
+
+@router.post(
+    "/api/agents/{key}/routines/{routine_id}/run-now",
+    response_model=RoutineRunSummary,
+    status_code=202,
+)
+async def run_routine_now(
+    key: AgentKey,
+    routine_id: UUID,
+    request: Request,
+) -> RoutineRunSummary:
+    """Queue one run of a routine right away, leaving its schedule as it was.
+
+    The runner picks the queued run up on its next poll. A routine that is already running
+    is refused rather than stacked, the same rule scheduled runs follow.
+    """
+    services = request.app.state.services
+    try:
+        current = await services.routines.get_routine(key, routine_id)
+        now = datetime.now(UTC)
+        result = await services.routines.trigger_routine(
+            key,
+            routine_id,
+            RoutineTriggerInput(
+                idempotency_key=f"routine:{routine_id}:manual:{uuid4()}",
+                trigger_reason="Run now",
+                scheduled_for=now,
+                next_run_at=current.next_run_at,
+                expected_version=current.version,
+                advance_on_skip=False,
+            ),
+        )
+    except ServiceError as error:
+        raise _translate_error(error, resource="routine") from error
+
+    if not result.triggered or result.run is None:
+        raise ServiceError(
+            "This routine is already running. Wait for it to finish, then try again.",
+            409,
+            "already_running",
+        )
+    _wake_scheduler(services)
+    return _to_run_summary(result.run)
 
 
 @router.delete("/api/agents/{key}/routines/{routine_id}", status_code=204)
