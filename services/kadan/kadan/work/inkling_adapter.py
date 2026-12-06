@@ -2166,8 +2166,10 @@ class KadanHarnessSession(HarnessSession):
                         try:
                             if tool_name == "list_capabilities":
                                 assert isinstance(validated, ListCapabilitiesArgs)
-                                payload_dict = await self._orchestrator.list_capabilities(
-                                    self._caller
+                                payload_dict = (
+                                    await self._orchestrator.list_capabilities(
+                                        self._caller
+                                    )
                                 )
                             elif tool_name == "delegate_task":
                                 assert isinstance(validated, DelegateTaskArgs)

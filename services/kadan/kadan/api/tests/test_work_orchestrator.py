@@ -102,7 +102,9 @@ class FakeAdapter(HarnessAdapter):
             description=self.description,
             installed=True,
             binary_path=f"/usr/bin/{self.harness_id}",
-            auth=HarnessAuthStatus(status="ready", login_method="local", message="Ready"),
+            auth=HarnessAuthStatus(
+                status="ready", login_method="local", message="Ready"
+            ),
             models=[HarnessModelInfo(id=m, label=m) for m in self._models],
             default_model=self._models[0],
             supports_steer=True,
@@ -118,7 +120,9 @@ class FakeAdapter(HarnessAdapter):
         self, config: SessionConfig, services: LocalServices
     ) -> HarnessSession:
         self.opened.append(config)
-        return FakeSession(self._handler, session_id=f"{self.harness_id}-{config.thread_id}")
+        return FakeSession(
+            self._handler, session_id=f"{self.harness_id}-{config.thread_id}"
+        )
 
 
 @asynccontextmanager
@@ -227,7 +231,9 @@ def test_orchestrator_cross_harness_delegation_permissions_and_depth(tmp_path):
             assert exc_info.value.code == "max_subagent_depth_exceeded"
 
             # Raising max_subagent_depth in settings immediately unlocks deeper nesting.
-            await services.work.update_settings(WorkSettingsUpdate(max_subagent_depth=3))
+            await services.work.update_settings(
+                WorkSettingsUpdate(max_subagent_depth=3)
+            )
             nested = await orchestrator.delegate_task(
                 deep_caller, title="Depth 3 worker", task="Allowed now"
             )
@@ -401,9 +407,7 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                     await asyncio.sleep(0.05)
 
                 wakeup_turns = [
-                    p
-                    for p in parent_prompts
-                    if "Subagent updates (2 completed):" in p
+                    p for p in parent_prompts if "Subagent updates (2 completed):" in p
                 ]
                 assert len(wakeup_turns) == 1
                 assert "Used answer: Inspect README.md" in wakeup_turns[0]
@@ -573,7 +577,10 @@ def test_external_adapters_inject_kadan_mcp_and_preference_prompt(tmp_path):
                 "-m",
                 "kadan.work.mcp_stdio",
             ]
-            assert mcp_json["mcpServers"]["kadan_work"]["env"]["KADAN_WORK_MCP_TOKEN"] == "tok-secret"
+            assert (
+                mcp_json["mcpServers"]["kadan_work"]["env"]["KADAN_WORK_MCP_TOKEN"]
+                == "tok-secret"
+            )
             assert "--append-system-prompt" in cmd
         finally:
             await claude_session.close()
@@ -620,7 +627,9 @@ def test_external_adapters_inject_kadan_mcp_and_preference_prompt(tmp_path):
         )
         with pytest.raises(RuntimeError, match="stop-after-capture"):
             await codex_session._ensure_started()
-        assert any("mcp_servers.kadan_work.command=" in arg for arg in captured_codex["cmd"])
+        assert any(
+            "mcp_servers.kadan_work.command=" in arg for arg in captured_codex["cmd"]
+        )
         assert all("tok-secret" not in arg for arg in captured_codex["cmd"])
         assert captured_codex["env"]["KADAN_WORK_MCP_TOKEN"] == "tok-secret"
 

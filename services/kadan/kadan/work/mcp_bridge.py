@@ -126,7 +126,9 @@ class WorkMcpBridge:
             return _jsonrpc_error(None, -32600, "Invalid JSON-RPC request.")
         method = payload.get("method")
         msg_id = payload.get("id")
-        params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+        params = (
+            payload.get("params") if isinstance(payload.get("params"), dict) else {}
+        )
 
         if method == "initialize":
             return _jsonrpc_result(
@@ -287,7 +289,11 @@ class WorkMcpBridge:
             413: "Payload Too Large",
             500: "Internal Server Error",
         }
-        raw = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else b""
+        raw = (
+            json.dumps(body, ensure_ascii=False).encode("utf-8")
+            if body is not None
+            else b""
+        )
         head = (
             f"HTTP/1.1 {status} {reasons.get(status, 'OK')}\r\n"
             "Content-Type: application/json\r\n"

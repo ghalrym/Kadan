@@ -1229,8 +1229,12 @@ class WorkRunner:
                 else "Subagent update:"
             ]
             for child, run in settled:
-                model_tag = f"{child.harness}/{child.model}" if child.model else child.harness
-                role_tag = f", role={child.subagent_role}" if child.subagent_role else ""
+                model_tag = (
+                    f"{child.harness}/{child.model}" if child.model else child.harness
+                )
+                role_tag = (
+                    f", role={child.subagent_role}" if child.subagent_role else ""
+                )
                 lines.append(
                     f"- {child.title} (task_id: {child.id}, {model_tag}{role_tag}) [{run.status}]"
                 )

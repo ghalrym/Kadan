@@ -311,7 +311,9 @@ class WorkOrchestrator:
         clean_title = (title or "").strip()
         clean_task = (task or "").strip()
         if not clean_task:
-            raise ServiceError("Subagent task prompt cannot be empty.", 422, "empty_task")
+            raise ServiceError(
+                "Subagent task prompt cannot be empty.", 422, "empty_task"
+            )
         if not clean_title:
             clean_title = clean_task.splitlines()[0][:80].strip() or "Helper"
 
@@ -432,7 +434,9 @@ class WorkOrchestrator:
             "depth": child.subagent_depth,
             "active_subagent_count": child.active_subagent_count,
             "summary": latest_run.final_message if latest_run else None,
-            "error": (latest_run.error if latest_run and latest_run.error else child.error),
+            "error": (
+                latest_run.error if latest_run and latest_run.error else child.error
+            ),
             "pending_questions": pending_questions,
             "pending_approvals": pending_approvals,
         }
@@ -481,9 +485,7 @@ class WorkOrchestrator:
             run_mode = "queue"
         else:
             run_mode = (
-                "steer"
-                if child.run_status in {"preparing", "running"}
-                else "send"
+                "steer" if child.run_status in {"preparing", "running"} else "send"
             )
         run = await self.services.work.send_message(
             child.id, WorkRunCreate(prompt=clean_message, mode=run_mode)

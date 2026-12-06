@@ -410,9 +410,7 @@ class AcpHarnessSession(HarnessSession):
                     "name": "kadan_work",
                     "command": spec["command"],
                     "args": spec["args"],
-                    "env": [
-                        {"name": k, "value": v} for k, v in spec["env"].items()
-                    ],
+                    "env": [{"name": k, "value": v} for k, v in spec["env"].items()],
                 }
             )
         base_session_params: dict[str, Any] = {
@@ -599,9 +597,7 @@ class AcpHarnessSession(HarnessSession):
             and not getattr(self, "_prefer_prompt_sent", False)
         ):
             self._prefer_prompt_sent = True
-            effective_prompt = (
-                f"{PREFER_KADAN_SUBAGENTS_PROMPT}\n\n{prompt}"
-            )
+            effective_prompt = f"{PREFER_KADAN_SUBAGENTS_PROMPT}\n\n{prompt}"
         prompt_task = asyncio.create_task(
             rpc.request(
                 "session/prompt",

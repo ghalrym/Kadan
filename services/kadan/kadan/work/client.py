@@ -809,9 +809,7 @@ class WorkClient:
                     or child.active_subagent_count > 0
                 ):
                     with suppress(ServiceError):
-                        await self.interrupt_thread(
-                            child.id, cascade=True, _seen=seen
-                        )
+                        await self.interrupt_thread(child.id, cascade=True, _seen=seen)
         return await self.get_thread(thread_id)
 
     async def respond_pending_request(
