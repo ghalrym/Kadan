@@ -5233,8 +5233,9 @@ label.space-filter {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 30px;
-  padding: 4px 10px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
   background: transparent;
@@ -6299,6 +6300,40 @@ label.space-filter {
 .work-meta-btn.is-open {
   color: var(--text);
 }
+.composer-tools .work-meta-btn,
+.work-folder-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  height: 32px;
+  max-width: 240px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--type-control);
+  font-weight: 500;
+  line-height: 1;
+  transition: background 140ms, border-color 140ms, color 140ms;
+}
+.composer-tools .work-meta-btn:hover:not(:disabled),
+.composer-tools .work-meta-btn.is-open {
+  background: var(--hover);
+  color: var(--text);
+}
+.composer-tools .work-meta-btn svg:first-child,
+.work-folder-pill svg {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.work-folder-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .work-meta-btn-label {
   max-width: 220px;
   overflow: hidden;
@@ -6377,7 +6412,7 @@ label.space-filter {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding-bottom: 8vh;
+  padding-bottom: 4vh;
   animation: rise 360ms var(--out);
 }
 .work-new-title {
