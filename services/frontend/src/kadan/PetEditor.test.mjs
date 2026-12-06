@@ -33,7 +33,7 @@ const imported = {
 
 // Call the component with in-memory hooks, files, image probes and API boundaries.
 // No mounted UI, browser, service or image decoding is involved.
-async function editor(t, jobs = []) {
+async function editor(t, jobs = [], extraProps = {}) {
   const slots = [], effects = [], probes = [], urls = [], revoked = [], requests = [], selections = [];
   let cursor = 0, tree, uuid = 0, importResponse = imported, mounted = true, lateWrites = 0;
   const react = {
@@ -119,6 +119,7 @@ async function editor(t, jobs = []) {
   const props = {
     agentKey: "guide", agentName: "Guide", selected: null,
     onSelect: async id => { selections.push(id); }, onRefreshSelection: async () => {}, onClose() {},
+    ...extraProps,
   };
   function render() {
     cursor = 0;
@@ -149,6 +150,7 @@ async function editor(t, jobs = []) {
   render();
   return {
     probes, urls, revoked, requests, selections, unmount, render, find, button,
+    get tree() { return tree; },
     get lateWrites() { return lateWrites; },
     async flush() { await settle(); render(); },
     pick(files, folder = false) {
@@ -570,4 +572,17 @@ test("the pet in use shows a badge instead of a button", async t => {
   const view = await editor(t, [{ ...imported }]);
   assert.equal(view.button("Use pet").props.disabled, false);
   assert.equal(view.button("In use"), undefined);
+});
+
+test("inline mode renders a settings card section instead of a modal dialog", async t => {
+  const view = await editor(t, [{
+    ...imported, origin: "generated", status: "running", stage: "generating_idle_strip",
+    completed_steps: 2, total_steps: 12, manifest: null,
+  }], { inline: true, onClose: undefined });
+  assert.equal(view.tree.type, "section");
+  assert.match(view.tree.props.className, /pet-editor-inline/);
+  assert.equal(view.find(node => node.type === "Dialog"), undefined);
+  const text = JSON.stringify(view.tree);
+  assert.match(text, /Choose, draw, or import how /);
+  assert.match(text, /You can leave this page while it draws\./);
 });

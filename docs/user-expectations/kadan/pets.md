@@ -4,7 +4,7 @@ Every agent in Kadan starts with a built-in animated pet featuring core animatio
 
 ## Browsing and selecting pets
 
-Open the pet editor by clicking **Change pet** on the [agent card](navigation.md#agent-card) in chat or in [Settings › Your agent](../settings/your-agent.md):
+Manage your agent's pet directly under **Pet** in [Settings › Your agent](../settings/your-agent.md) (right after **Personality**), or open the pet window by clicking **Change pet** on the [agent card](navigation.md#agent-card) in chat:
 
 - **Preview:** Automatically cycles through every animation and labels what the pet is doing. Choose **See all animations** to inspect them grouped under **Everyday**, **Sleep and activity**, **Feelings**, and (when supported) **Look around**; choose **Play all** to return to the automatic preview.
 - **Explicit selection:** Drawing or importing a pet creates a candidate without changing your active pet. Choose **Use pet** to apply it across the agent's identity, home, and chat, or **Use default pet** to switch back to Kadan's default pet.
