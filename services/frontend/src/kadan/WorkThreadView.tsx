@@ -25,6 +25,7 @@ import ConfirmDialog from "./ConfirmDialog";
 import FolderPickerDialog from "./FolderPickerDialog";
 import Markdown from "./Markdown";
 import ModelPicker from "./ModelPicker";
+import ProviderIcon from "./ProviderIcon";
 import { retryable, SOMETHING_WENT_WRONG } from "./problem";
 import ProblemMessage, { ProblemDetails } from "./ProblemMessage";
 import ProjectPicker from "./ProjectPicker";
@@ -83,6 +84,7 @@ import {
   type WorkProject,
   type WorkRunStatus,
   type WorkStep,
+  type WorkThread,
   type WorkThreadDetail,
   type WorkTurn,
   turnChangeStats,
@@ -113,6 +115,8 @@ interface Props {
   agentName?: string;
   participantNames?: Record<string, string>;
   onThreadCreated?: (threadId: string) => void;
+  /** Opens another task or child helper thread (used for clickable subagent rows and breadcrumbs). */
+  onOpenThread?: (threadId: string) => void;
   /** Opens one Settings section: Coding tools for tool problems, Computers & folders for folders. */
   onOpenSettings?: (section: SettingsSectionId) => void;
   /** Opens the new-task screen. */
@@ -311,6 +315,22 @@ function PendingCard({
 }
 
 function UserMessage({ item }: { item: WorkActivityItem }) {
+  const source = typeof item.data?.source === "string" ? item.data.source : "";
+  if (source === "subagent_wakeup" || source === "subagent_question") {
+    const label =
+      source === "subagent_question"
+        ? "Helper asked a question · resumed automatically"
+        : "Helpers finished · resumed automatically";
+    return (
+      <details className="work-wakeup-handoff">
+        <summary>
+          <span className="work-step-label">{label}</span>
+          <ChevronRight size={13} className="work-step-chevron" aria-hidden="true" />
+        </summary>
+        <pre className="work-code-block">{item.text}</pre>
+      </details>
+    );
+  }
   const steered = item.data?.mode === "steer";
   const imageCount = Number(item.data?.image_count ?? 0);
   return (
@@ -495,16 +515,23 @@ function StepRow({ step, live }: { step: WorkStep; live: boolean }) {
   );
 }
 
-function subagentRoleLabel(role: string): string {
+function subagentRoleLabel(role: string | null | undefined): string {
   switch (role) {
+    case "research":
     case "researcher":
       return "Research";
+    case "implementation":
+    case "coder":
+      return "Build";
+    case "review":
     case "reviewer":
       return "Review";
+    case "test":
+      return "Tests";
     case "lead":
       return "Lead";
     default:
-      return "Coding";
+      return "Helper";
   }
 }
 
@@ -527,17 +554,134 @@ function subagentStatusDisplay(
   }
 }
 
-function subagentModelLabel(modelId: string | null): string | null {
-  if (!modelId) return null;
-  if (modelId.startsWith("qwen4-")) {
-    if (modelId.includes("-q2-")) return "Qwen 4 35B (Compact)";
-    if (modelId.includes("-q8-")) return "Qwen 4 35B (Higher quality)";
-    return "Qwen 4 35B";
+function subagentModelLabel(modelId: string | null, harness?: string): string | null {
+  if (modelId) {
+    if (modelId.startsWith("qwen4-")) {
+      if (modelId.includes("-q2-")) return "Qwen 4 35B (Compact)";
+      if (modelId.includes("-q8-")) return "Qwen 4 35B (Higher quality)";
+      return "Qwen 4 35B";
+    }
+    if (modelId.startsWith("inkling-")) {
+      return modelId.includes("q8-0") ? "Inkling 2 Mini (Q8)" : "Inkling 2 Mini";
+    }
+    return modelId;
   }
-  if (modelId.startsWith("inkling-")) {
-    return modelId.includes("q8-0") ? "Inkling 2 Mini (Q8)" : "Inkling 2 Mini";
+  switch (harness) {
+    case "kadan":
+    case "inkling":
+      return "Kadan";
+    case "claude":
+      return "Claude Code";
+    case "codex":
+      return "Codex";
+    case "antigravity":
+      return "Antigravity";
+    case "grok":
+      return "Grok";
+    default:
+      return harness ?? null;
   }
-  return modelId;
+}
+
+function childThreadBadge(child: WorkThread): {
+  label: string;
+  tone: "ok" | "busy" | "warn" | "problem" | "muted";
+  spinning: boolean;
+} {
+  const hasApproval = pendingRequestsFor(child).some((req) => req.kind === "approval");
+  if (hasApproval) {
+    return { label: "Needs approval", tone: "warn", spinning: false };
+  }
+  if (child.run_status === "waiting") {
+    return { label: "Waiting", tone: "warn", spinning: false };
+  }
+  if (
+    child.run_status === "preparing" ||
+    child.run_status === "queued" ||
+    child.run_status === "running" ||
+    (child.active_subagent_count ?? 0) > 0
+  ) {
+    return {
+      label: child.run_status === "queued" ? "Queued" : "Working",
+      tone: "busy",
+      spinning: true,
+    };
+  }
+  if (child.run_status === "completed" || child.run_status === "idle") {
+    return { label: "Done", tone: "ok", spinning: false };
+  }
+  if (child.run_status === "failed") {
+    return { label: "Failed", tone: "problem", spinning: false };
+  }
+  return { label: "Stopped", tone: "muted", spinning: false };
+}
+
+function ChildSubagentList({
+  subagents,
+  onOpenThread,
+}: {
+  subagents: WorkThread[];
+  onOpenThread?: (threadId: string) => void;
+}) {
+  if (subagents.length === 0) return null;
+  const activeCount = subagents.filter(
+    (child) => isThreadActive(child.run_status) || (child.active_subagent_count ?? 0) > 0,
+  ).length;
+  const heading =
+    activeCount > 0
+      ? `Helpers · ${activeCount} working of ${subagents.length}`
+      : `Helpers · ${subagents.length} ${subagents.length === 1 ? "helper" : "helpers"}`;
+  return (
+    <div className="work-subagents-section" role="region" aria-label={heading}>
+      <div className="work-subagents-header">
+        {activeCount > 0 && <span className="work-step-spinner small" aria-hidden="true" />}
+        <span>{heading}</span>
+      </div>
+      <div className="work-subagents-cards">
+        {subagents.map((child) => {
+          const badge = childThreadBadge(child);
+          const modelText = subagentModelLabel(child.model, child.harness);
+          const nestedCount = child.subagent_count ?? 0;
+          return (
+            <button
+              key={child.id}
+              type="button"
+              className={`work-subagent-row is-${badge.tone}`}
+              onClick={() => onOpenThread?.(child.id)}
+              disabled={!onOpenThread}
+            >
+              <span className="work-subagent-row-main">
+                {badge.spinning ? (
+                  <span className="work-step-spinner small" aria-hidden="true" />
+                ) : (
+                  <span className={`work-subagent-dot is-${badge.tone}`} aria-hidden="true" />
+                )}
+                <span className="work-subagent-row-title">{child.title}</span>
+                {child.subagent_role && (
+                  <span className="work-subagent-chip">{subagentRoleLabel(child.subagent_role)}</span>
+                )}
+                {modelText && (
+                  <span className="work-subagent-chip work-subagent-model-chip">
+                    <ProviderIcon harness={child.harness} size={12} />
+                    <span>{modelText}</span>
+                  </span>
+                )}
+                {nestedCount > 0 && (
+                  <span className="work-subagent-chip">
+                    {nestedCount} nested
+                  </span>
+                )}
+              </span>
+              <span className="work-subagent-row-trail">
+                <StatusPill tone={badge.tone}>{badge.label}</StatusPill>
+                {onOpenThread && <ChevronRight size={14} className="work-subagent-open-icon" aria-hidden="true" />}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 function SubagentCards({ subagents, live }: { subagents: SubagentSnapshot[]; live: boolean }) {
@@ -627,11 +771,15 @@ function TurnView({
   turn,
   status,
   showSteps,
+  childThreads = [],
+  onOpenThread,
   onRetry,
 }: {
   turn: WorkTurn;
   status: WorkRunStatus;
   showSteps: boolean;
+  childThreads?: WorkThread[];
+  onOpenThread?: (threadId: string) => void;
   /** Sends this turn's request again; offered on the last turn when it failed. */
   onRetry?: () => void;
 }) {
@@ -646,7 +794,9 @@ function TurnView({
       {turn.updates.map((item) => (
         <UserMessage key={item.id} item={item} />
       ))}
-      {turn.subagents.length > 0 && <SubagentCards subagents={turn.subagents} live={running} />}
+      {childThreads.length === 0 && turn.subagents.length > 0 && (
+        <SubagentCards subagents={turn.subagents} live={running} />
+      )}
       {turn.steps.length > 0 && (
         <details
           className={`work-progress ${running ? "is-live" : ""}`}
@@ -668,6 +818,9 @@ function TurnView({
               ))}
           </div>
         </details>
+      )}
+      {childThreads.length > 0 && (
+        <ChildSubagentList subagents={childThreads} onOpenThread={onOpenThread} />
       )}
       {turn.replies.map((item) => (
         <article key={item.id} className="work-item work-item-assistant">
@@ -717,6 +870,7 @@ export default function WorkThreadView({
   initialDraft,
   serverConnectionState,
   onThreadCreated,
+  onOpenThread,
   onOpenSettings,
   onStartNew,
   onChanged,
@@ -975,7 +1129,9 @@ export default function WorkThreadView({
     };
   }, [refreshHarnesses]);
 
-  const active = detail ? isThreadActive(detail.thread.run_status) : false;
+  const active = detail
+    ? isThreadActive(detail.thread.run_status) || (detail.thread.active_subagent_count ?? 0) > 0
+    : false;
 
   useEffect(() => {
     if (isNew) return;
@@ -1302,6 +1458,8 @@ export default function WorkThreadView({
   }
 
   const thread = detail?.thread ?? null;
+  const childThreads = detail?.children ?? [];
+  const ancestorThreads = detail?.ancestors ?? [];
   const project = detail?.project ?? projects.find((p) => p.id === selectedProjectId) ?? null;
   const rawActivity = mergeWorkActivity(earlierActivity, detail?.activity ?? []);
   const earliestPosition =
@@ -1658,7 +1816,33 @@ export default function WorkThreadView({
       {thread && (
         <header className="screen-head work-thread-header">
           <div className="work-thread-heading">
+            {ancestorThreads.length > 0 && (
+              <nav className="work-breadcrumbs" aria-label="Task hierarchy">
+                {ancestorThreads.map((ancestor, idx) => (
+                  <span key={ancestor.id} className="work-breadcrumb-item">
+                    {idx > 0 && <ChevronRight size={12} aria-hidden="true" />}
+                    <button
+                      type="button"
+                      className="work-breadcrumb-link"
+                      onClick={() => onOpenThread?.(ancestor.id)}
+                    >
+                      {idx === 0 && <ArrowLeft size={13} aria-hidden="true" />}
+                      <span>{ancestor.title}</span>
+                    </button>
+                  </span>
+                ))}
+                <ChevronRight size={12} aria-hidden="true" />
+              </nav>
+            )}
             <h2 title={thread.title}>{thread.title}</h2>
+            {thread.parent_thread_id && (
+              <StatusPill tone="muted">
+                {subagentRoleLabel(thread.subagent_role)}
+                {subagentModelLabel(thread.model, thread.harness)
+                  ? ` · ${subagentModelLabel(thread.model, thread.harness)}`
+                  : ""}
+              </StatusPill>
+            )}
             {project && (
               <span className="work-header-project">
                 {project.title}
@@ -1677,9 +1861,14 @@ export default function WorkThreadView({
                 )}
               </span>
             )}
-            {thread.run_status !== "completed" && thread.run_status !== "idle" && (
+            {thread.run_status !== "completed" && thread.run_status !== "idle" ? (
               <StatusPill tone={runStatusTone(thread.run_status)}>{workStatusLabel(thread.run_status)}</StatusPill>
-            )}
+            ) : (thread.active_subagent_count ?? 0) > 0 ? (
+              <StatusPill tone="busy">
+                {thread.active_subagent_count}{" "}
+                {thread.active_subagent_count === 1 ? "helper working" : "helpers working"}
+              </StatusPill>
+            ) : null}
             {thread.bucket === "snoozed" && (
               <StatusPill>
                 <AlarmClock size={12} aria-hidden="true" />
@@ -1833,20 +2022,52 @@ export default function WorkThreadView({
           )}
           {turns.length === 0 ? (
             <p className="work-empty-feed">Send a message to get started.</p>
-          ) : (
-            turns.map((turn, index) => (
-              <TurnView
-                key={turn.id}
-                turn={turn}
-                status={turnStatus(turn, index)}
-                showSteps={appearance.workSteps === "shown"}
-                onRetry={
-                  index === turns.length - 1 && turn.prompt && !busy && thread && !isThreadActive(thread.run_status)
-                    ? () => void handleSend("send", { text: turn.prompt!.text, images: [], mode: "send" })
-                    : undefined
-                }
-              />
-            ))
+          ) : (() => {
+            const matchedChildIds = new Set<string>();
+            const turnNodes = turns.map((turn, index) => {
+              const forTurn = turn.runId
+                ? childThreads.filter((child) => {
+                    if (child.parent_run_id === turn.runId) {
+                      matchedChildIds.add(child.id);
+                      return true;
+                    }
+                    return false;
+                  })
+                : [];
+              return (
+                <TurnView
+                  key={turn.id}
+                  turn={turn}
+                  status={turnStatus(turn, index)}
+                  showSteps={appearance.workSteps === "shown"}
+                  childThreads={forTurn}
+                  onOpenThread={onOpenThread}
+                  onRetry={
+                    index === turns.length - 1 && turn.prompt && !busy && thread && !isThreadActive(thread.run_status)
+                      ? () => void handleSend("send", { text: turn.prompt!.text, images: [], mode: "send" })
+                      : undefined
+                  }
+                />
+              );
+            });
+            const unmatchedChildren = childThreads.filter((child) => !matchedChildIds.has(child.id));
+            return (
+              <>
+                {turnNodes}
+                {unmatchedChildren.length > 0 && (
+                  <ChildSubagentList subagents={unmatchedChildren} onOpenThread={onOpenThread} />
+                )}
+              </>
+            );
+          })()}
+          {thread && !isThreadActive(thread.run_status) && (thread.active_subagent_count ?? 0) > 0 && (
+            <div className="work-helpers-waiting" role="status">
+              <span className="work-step-spinner small" aria-hidden="true" />
+              <span>
+                Waiting on {thread.active_subagent_count}{" "}
+                {thread.active_subagent_count === 1 ? "helper" : "helpers"}…
+              </span>
+            </div>
           )}
           {pending.length > 0 && (
             <div className="work-pending-stack">

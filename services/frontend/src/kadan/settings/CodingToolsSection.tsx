@@ -46,6 +46,8 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
     useState<WorkPermissionMode>("full_auto");
   const [confirmSignOut, setConfirmSignOut] = useState<WorkHarness | null>(null);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [maxSubagentDepth, setMaxSubagentDepth] = useState<number>(2);
+  const [preferKadanSubagents, setPreferKadanSubagents] = useState<boolean>(false);
   const active = useRef(true);
   const inputId = useId();
 
@@ -63,12 +65,16 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
         listWorkHarnesses(),
         getWorkSettings().catch(() => ({
           default_permission_mode: "full_auto" as WorkPermissionMode,
+          max_subagent_depth: 2,
+          prefer_kadan_subagents: false,
           updated_at: null,
         })),
       ]);
       if (!active.current) return;
       setHarnesses(harnessList);
       setDefaultPermissionMode(workSettings.default_permission_mode);
+      setMaxSubagentDepth(workSettings.max_subagent_depth ?? 2);
+      setPreferKadanSubagents(Boolean(workSettings.prefer_kadan_subagents));
       setError("");
     } catch (err) {
       if (active.current) setError(retryable(err, () => void refresh()));
@@ -190,6 +196,36 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
       onChanged();
     } catch (err) {
       setError(retryable(err, () => void handleAskFirstChange(askFirst)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleMaxSubagentDepthChange(depth: number) {
+    if (depth === maxSubagentDepth || depth < 1 || depth > 10) return;
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await updateWorkSettings({ max_subagent_depth: depth });
+      setMaxSubagentDepth(updated.max_subagent_depth ?? depth);
+      onChanged();
+    } catch (err) {
+      setError(retryable(err, () => void handleMaxSubagentDepthChange(depth)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePreferKadanSubagentsChange(prefer: boolean) {
+    if (prefer === preferKadanSubagents) return;
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await updateWorkSettings({ prefer_kadan_subagents: prefer });
+      setPreferKadanSubagents(Boolean(updated.prefer_kadan_subagents));
+      onChanged();
+    } catch (err) {
+      setError(retryable(err, () => void handlePreferKadanSubagentsChange(prefer)));
     } finally {
       setBusy(false);
     }
@@ -348,6 +384,42 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
             role="switch"
             checked={appearance.workSteps === "shown"}
             onChange={(event) => setAppearance({ ...appearance, workSteps: event.target.checked ? "shown" : "collapsed" })}
+          />
+        </label>
+        <div className="switch-row settings-access-switch settings-select-row">
+          <label className="settings-setting-text" htmlFor={`${inputId}-helper-depth`}>
+            <strong>Helper nesting depth</strong>
+            <span className="field-hint">
+              How many levels deep helpers can start their own helpers on large tasks.
+            </span>
+          </label>
+          <select
+            id={`${inputId}-helper-depth`}
+            className="settings-depth-select"
+            value={maxSubagentDepth}
+            disabled={busy || loading}
+            onChange={(e) => void handleMaxSubagentDepthChange(Number(e.target.value))}
+          >
+            {[1, 2, 3, 4, 5, 6, 8, 10].map((level) => (
+              <option key={level} value={level}>
+                {level} {level === 1 ? "level" : "levels"}
+              </option>
+            ))}
+          </select>
+        </div>
+        <label className="switch-row settings-access-switch">
+          <span className="settings-setting-text">
+            <strong>Prefer Kadan helpers in external coding tools</strong>
+            <span className="field-hint">
+              Asks Claude Code, Codex, and other tools to start helpers through Kadan so every helper is clickable and can use local models. May change how those tools count usage.
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={preferKadanSubagents}
+            disabled={busy || loading}
+            onChange={(e) => void handlePreferKadanSubagentsChange(e.target.checked)}
           />
         </label>
       </section>

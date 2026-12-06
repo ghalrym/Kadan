@@ -127,6 +127,7 @@ test("WorkThreadView renders streamed activity, inline approval card, and active
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -252,6 +253,7 @@ test("WorkThreadView opens directly to chat with project and model pickers when 
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -460,6 +462,17 @@ test("the Coding tools section shows one switch and one status and button per to
   assert.equal(toggle.props.checked, false);
   toggle.props.onChange({ target: { checked: true } });
   assert.equal(JSON.stringify(savedSettings), JSON.stringify([{ default_permission_mode: "ask" }]));
+
+  const depthSelect = elements(tree).find(n => n.type === "select" && n.props?.className === "settings-depth-select");
+  assert.equal(depthSelect.props.value, 2);
+  depthSelect.props.onChange({ target: { value: "5" } });
+  assert.equal(JSON.stringify(savedSettings.at(-1)), JSON.stringify({ max_subagent_depth: 5 }));
+
+  const switches = elements(tree).filter(n => n.props?.role === "switch");
+  const preferSwitch = switches.at(-1);
+  assert.equal(preferSwitch.props.checked, false);
+  preferSwitch.props.onChange({ target: { checked: true } });
+  assert.equal(JSON.stringify(savedSettings.at(-1)), JSON.stringify({ prefer_kadan_subagents: true }));
 });
 
 test("the Coding tools section guides sign-in with a code to copy, a labelled field, and a confirmed sign-out", () => {
@@ -577,6 +590,7 @@ test("WorkThreadView enables screenshot attachment control and queues image foll
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -919,6 +933,7 @@ test("coalesceWorkActivity merges adjacent reasoning rows and WorkThreadView kee
       "./FolderPickerDialog": { default: "FolderPickerDialog" },
       "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
       "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
       "./popover": { usePopover: () => "down" },
       "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./popover": { usePopover: () => "down" },
@@ -1055,6 +1070,7 @@ test("telemetry status rows stay out of the feed and a long task shows a plain n
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -1232,6 +1248,7 @@ test("WorkThreadView defaults to Full access, toggles Supervised mode, and prese
       "./FolderPickerDialog": { default: "FolderPickerDialog" },
       "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
       "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
       "./popover": { usePopover: () => "down" },
       "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./popover": { usePopover: () => "down" },
@@ -1367,6 +1384,7 @@ test("mergeWorkActivity orders by position and WorkThreadView offers Show earlie
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -1541,6 +1559,7 @@ test("WorkThreadView shows unavailable harness notice, offline notice, and clean
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -1602,6 +1621,7 @@ test("WorkThreadView shows unavailable harness notice, offline notice, and clean
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -1951,6 +1971,7 @@ test("a Work message that fails to send moves to the didn't-send banner and free
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -1992,6 +2013,7 @@ function loadWorkView(stateByIndex, organizeCalls = []) {
     "./FolderPickerDialog": { default: "FolderPickerDialog" },
     "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
     "./ModelPicker": { default: function ModelPicker() { return null; } },
+    "./ProviderIcon": { default: function ProviderIcon() { return null; } },
     "./popover": { usePopover: () => "down" },
     "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
     "./ProjectPicker": { default: function ProjectPicker() { return null; } },
@@ -2412,4 +2434,195 @@ test("destructive commands are flagged before they are approved", () => {
   assert.equal(work.destructiveCommandWarning("rm -rf build"), "Deletes files");
   assert.equal(work.destructiveCommandWarning("git reset --hard HEAD~1"), "Can't be undone");
   assert.equal(work.destructiveCommandWarning("npm test"), null);
+});
+
+test("unified orchestrator tools format cleanly with or without MCP prefixes and drop raw subagent status noise", () => {
+  assert.equal(work.describeToolStep("list_capabilities", {}), "Checked available coding tools");
+  assert.equal(
+    work.describeToolStep("mcp__kadan_work__delegate_task", { title: "Say hello (Qwen 1)" }),
+    "Started helper: Say hello (Qwen 1)",
+  );
+  assert.equal(work.describeToolStep("delegate_task", {}), "Started a helper");
+  assert.equal(work.describeToolStep("kadan_work:task_status", { task_id: "x" }), "Checked helper progress");
+  assert.equal(work.describeToolStep("mcp__kadan_work__message_task", { task_id: "x" }), "Messaged a helper");
+  assert.equal(work.describeToolStep("cancel_task", { task_id: "x" }), "Stopped a helper");
+
+  const turns = work.groupWorkTurns([
+    {
+      id: "u1",
+      thread_id: "t1",
+      run_id: "r1",
+      position: 0,
+      kind: "user_message",
+      text: "Spin up 5 helpers",
+      data: {},
+      created_at: "2026-12-06T00:00:00Z",
+    },
+    {
+      id: "s1",
+      thread_id: "t1",
+      run_id: "r1",
+      position: 1,
+      kind: "status",
+      text: "Queued researcher subagent 'qwen1' (wave 0).",
+      data: {},
+      created_at: "2026-12-06T00:00:01Z",
+    },
+    {
+      id: "s2",
+      thread_id: "t1",
+      run_id: "r1",
+      position: 2,
+      kind: "status",
+      text: "Completed researcher subagent 'qwen1'.",
+      data: {},
+      created_at: "2026-12-06T00:00:02Z",
+    },
+  ]);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].steps.length, 0);
+});
+
+test("WorkThreadView renders clickable subagent rows, nested breadcrumbs, and wakeup handoffs", () => {
+  const renderTree = (detail, onOpenThread) => {
+    const jsx = (type, props) => (typeof type === "function" ? type(props) : { type, props });
+    let idx = 0;
+    const states = { 0: detail, 1: slimHarnesses, 5: false };
+    const WorkThreadView = loadTs("./WorkThreadView.tsx", {
+      react: {
+        useCallback: fn => fn,
+        useEffect() {},
+        useRef: current => ({ current }),
+        useState: initial => {
+          const i = idx++;
+          const val = i in states ? states[i] : (typeof initial === "function" ? initial() : initial);
+          return [val, () => {}];
+        },
+      },
+      "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+      "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
+      "./ConfirmDialog": { default: "ConfirmDialog" },
+      "./FolderPickerDialog": { default: "FolderPickerDialog" },
+      "./Markdown": { default: ({ children }) => ({ type: "md", props: { children } }) },
+      "./ModelPicker": { default: () => null },
+      "./ProviderIcon": { default: () => null },
+      "./popover": { usePopover: () => "down" },
+      "./appearance": { useAppearance: () => [{ theme: "system", textSize: "default", reduceMotion: false, workSteps: "shown" }, () => {}] },
+      "./ProjectPicker": { default: () => null },
+      "./ProblemMessage": { default: "ProblemMessage", ProblemDetails: "ProblemDetails" },
+      "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
+      "./ChatComposer": { default: "ChatComposer", useUndoDiscard: () => ({ discard() {}, clear() {}, notice: null }) },
+      "./confirmLabels": { busyLabel: (label) => `${label}…`, confirmBusyLabel: (label) => `${label}…` },
+      "./problem": { retryable: (cause, retry) => ({ cause, retry }) },
+      "./desktop": { isDesktopApp: () => false, pickDesktopFolder: async () => ({ path: null, cancelled: false, supported: false }) },
+      "./work": { ...work, getWorkThreadDetail: async () => detail },
+    }).default;
+    return WorkThreadView({ threadId: detail.thread.id, onOpenThread, onChanged() {}, onDeleted() {} });
+  };
+
+  const opened = [];
+  const baseThread = {
+    id: "t-parent",
+    client_request_id: null,
+    project_id: "p1",
+    title: "Parent task",
+    harness: "claude",
+    model: "claude-sonnet-4-6",
+    model_options: { permission_mode: "full_auto" },
+    run_status: "completed",
+    bucket: "working",
+    snoozed_until: null,
+    origin_agent_key: null,
+    origin_conversation_id: null,
+    origin_run_id: null,
+    harness_session_id: null,
+    pending_requests: [],
+    error: null,
+    subagent_count: 2,
+    active_subagent_count: 1,
+    version: 1,
+    created_at: "2026-12-06T00:00:00Z",
+    updated_at: "2026-12-06T00:00:05Z",
+  };
+  const child1 = {
+    ...baseThread,
+    id: "t-child-1",
+    title: "Qwen greeter",
+    harness: "kadan",
+    model: "qwen4-35b-q4-engram-q8",
+    parent_thread_id: "t-parent",
+    parent_run_id: "r1",
+    subagent_role: "research",
+    subagent_depth: 1,
+    subagent_count: 0,
+    active_subagent_count: 0,
+    run_status: "completed",
+  };
+  const child2 = {
+    ...baseThread,
+    id: "t-child-2",
+    title: "Inkling greeter",
+    harness: "kadan",
+    model: "inkling-2-mini-iq4-nl",
+    parent_thread_id: "t-parent",
+    parent_run_id: "r1",
+    subagent_role: "research",
+    subagent_depth: 1,
+    subagent_count: 2,
+    active_subagent_count: 1,
+    run_status: "running",
+  };
+
+  const parentTree = renderTree(
+    {
+      thread: baseThread,
+      project: { id: "p1", title: "Kadan", root_path: "/repo", version: 1, created_at: "2026-12-06T00:00:00Z", updated_at: "2026-12-06T00:00:00Z" },
+      runs: [{ id: "r1", thread_id: "t-parent", ordinal: 1, mode: "send", prompt: "Test helpers", status: "completed", error: null, final_message: null, version: 1, created_at: "2026-12-06T00:00:00Z", updated_at: "2026-12-06T00:00:05Z" }],
+      activity: [
+        { id: "a1", thread_id: "t-parent", position: 0, run_id: "r1", kind: "user_message", text: "Test helpers", data: {}, created_at: "2026-12-06T00:00:00Z" },
+        { id: "a2", thread_id: "t-parent", position: 1, run_id: "r2", kind: "user_message", text: "Subagent updates (2 completed):", data: { source: "subagent_wakeup" }, created_at: "2026-12-06T00:00:06Z" },
+      ],
+      children: [child1, child2],
+      ancestors: [],
+    },
+    (id) => opened.push(id),
+  );
+  const parentNodes = elements(parentTree);
+  const rows = parentNodes.filter((n) => n.type === "button" && String(n.props?.className ?? "").includes("work-subagent-row"));
+  assert.equal(rows.length, 2);
+  assert.ok(textOf(rows[0]).includes("Qwen greeter"));
+  assert.ok(textOf(rows[0]).includes("Qwen 4 35B"));
+  assert.ok(textOf(rows[1]).includes("Inkling greeter"));
+  assert.ok(textOf(rows[1]).includes("2 nested"));
+  rows[0].props.onClick();
+  assert.deepEqual(opened, ["t-child-1"]);
+
+  // Wakeup prompt renders as a collapsed handoff, not a user bubble.
+  const handoffs = parentNodes.filter((n) => n.type === "details" && n.props?.className === "work-wakeup-handoff");
+  assert.equal(handoffs.length, 1);
+  assert.ok(textOf(handoffs[0]).includes("Helpers finished · resumed automatically"));
+
+  // Waiting banner appears while active children are still running.
+  const waiting = parentNodes.find((n) => n.props?.className === "work-helpers-waiting");
+  assert.ok(waiting);
+  assert.ok(textOf(waiting).includes("Waiting on 1 helper"));
+
+  // Child view shows clickable breadcrumb back to parent.
+  const childOpened = [];
+  const childTree = renderTree(
+    {
+      thread: child1,
+      project: { id: "p1", title: "Kadan", root_path: "/repo", version: 1, created_at: "2026-12-06T00:00:00Z", updated_at: "2026-12-06T00:00:00Z" },
+      runs: [],
+      activity: [],
+      children: [],
+      ancestors: [baseThread],
+    },
+    (id) => childOpened.push(id),
+  );
+  const crumbs = elements(childTree).filter((n) => n.type === "button" && n.props?.className === "work-breadcrumb-link");
+  assert.equal(crumbs.length, 1);
+  assert.ok(textOf(crumbs[0]).includes("Parent task"));
+  crumbs[0].props.onClick();
+  assert.deepEqual(childOpened, ["t-parent"]);
 });
