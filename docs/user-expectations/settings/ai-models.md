@@ -6,22 +6,24 @@ When more than one computer is running a Kadan agent, a computer switcher at the
 
 ## Readiness
 
-A summary line at the top shows **Everything is ready**, **Downloading…**, or **More downloads needed**, along with how many abilities are ready and the total disk space all AI models require. Kadan checks status every few seconds while downloads are running, and less often when idle. If Kadan can't be reached, the page shows the problem with **Try again** instead of outdated readiness info.
+A summary line at the top shows **Everything is ready**, **Downloading…**, **Getting chat ready** (while the **Chat & thinking** model downloads), or **More downloads needed**, along with how many abilities are ready and the total disk space all AI models require. Kadan checks status every few seconds while downloads are running, and less often when idle. If Kadan can't be reached, the page shows the problem with **Try again** instead of outdated readiness info.
 
-Below the summary, each ability is listed by what it does (**Chat & thinking**, **Images**, **Dictation**, and **Reading aloud**), with a one-line description and the model's name and download size underneath. Each row shows one status:
+Until **Chat & thinking** is ready, the summary reads **Getting chat ready** while it downloads, says the agent can chat as soon as it finishes, and lists the other abilities under **Optional abilities**, with **Download all optional** there in place of **Download everything**.
+
+Below the summary, each ability is listed by what it does (**Chat & thinking**, **Images**, **Dictation**, and **Reading aloud**), with a one-line description and its download size underneath (the model's name shows when you point at the size, and under **More options**). Each row shows one status:
 
 - **Ready**
 - **Waiting to download** (with a **Download** button)
 - A download percentage and progress bar
 - **Can't check**
 
-If a download stops before finishing, the row shows "The download didn't finish." with **Try again**, and puts the reason under **Details**.
+If a download stops before finishing, the row shows **Didn't finish** with **Try again** in its own action slot, and puts the reason under **Details** beneath it. While a download runs, the row shows its progress bar and percentage.
 
 **Can't check** means the part of Kadan that manages AI models isn't running. The row says "Restart Kadan to see if this ability is ready." and offers **Open Advanced**, where you can restart Kadan.
 
 ## Downloading
 
-- **Download everything** starts downloading all missing AI models right away and shows overall progress while running; each missing ability's **Download** button starts that model directly without an extra confirmation popup.
+- **Download everything** starts downloading all missing AI models right away, and the summary line shows overall progress while downloads run; each missing ability's **Download** button starts that model directly without an extra confirmation popup.
 - Downloads continue in the background if you close Settings or use other parts of Kadan. Progress percentages are estimates until a download finishes.
 - Finishing a download saves the AI model to disk. Kadan still loads the model on demand, and each request requires enough free memory.
 - If starting a download fails or times out, the page says "Some downloads may have started." and offers **Try again**, which rechecks current status before retrying.

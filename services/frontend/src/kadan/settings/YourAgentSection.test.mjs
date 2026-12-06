@@ -63,7 +63,7 @@ function open(overrides = {}) {
     "../DeleteAgent": { default: "DeleteAgent" },
     "../DreamJournalView": { default: "DreamJournalView" },
     "../PersonaEditor": { default: "PersonaEditor" },
-    "../PetAvatar": { default: "PetAvatar" },
+    "../PetAvatar": { default: "PetAvatar", UserAvatar: "UserAvatar" },
     "../PetContext": { useAgentPet: () => null, usePetRefSheet: () => null },
     "../ProblemMessage": { default: "ProblemMessage" },
     "../problem": { retryable: (cause, retry) => ({ cause, retry }) },
@@ -101,24 +101,24 @@ function open(overrides = {}) {
   };
 }
 
-test("Your agent shows the name, pet, personality, sleep schedule, saved things, You and Delete", () => {
+test("Your agent shows the name, pet, personality, sleep schedule, saved things and Delete", () => {
   const view = open();
   assert.equal(view.find(node => node.type === "RenameAgent").props.agent.name, "Mi");
   assert.equal(view.find(node => node.type === "PersonaEditor").props.agentName, "Mi");
   assert.equal(view.find(node => node.type === "SleepDreamingCard").props.agentName, "Mi");
   const rows = view.elements().filter(node => node.type === "strong").map(view.text);
-  assert.deepEqual(rows, ["Memories", "Dream journal", "Chat history", "Trash", "Backup", "Delete Mi"]);
+  assert.deepEqual(rows, ["Memories", "Chat history", "Trash", "Backup", "Delete Mi"]);
   assert.equal(view.find(node => node.type === "AgentBackup").props.agent.key, "mi");
-  assert.equal(view.find(node => node.type === "h2").props.children, "You");
+  assert.deepEqual(view.elements().filter(node => node.type === "h2").map(view.text), ["Memories and data"]);
   assert.equal(view.find(node => node.type === "DeleteAgent"), undefined);
 });
 
-test("Change pet opens the agent's or the person's pet editor", () => {
+test("Change pet opens the agent's pet editor; the person's own pet lives in their profile", () => {
   const view = open();
-  const buttons = view.elements().filter(node => node.type === "Button" && view.text(node).includes("Change pet"));
-  assert.equal(buttons.length, 2);
+  const buttons = view.elements().filter(node => node.type === "Button" && /Change pet|Choose a pet/.test(view.text(node)));
+  assert.equal(buttons.length, 1);
   buttons.forEach(button => button.props.onClick());
-  assert.deepEqual(view.log, ["agent pet", "user pet"]);
+  assert.deepEqual(view.log, ["agent pet"]);
 });
 
 test("Memories, Dream journal, Chat history and Trash open in the section with a way back", () => {
@@ -129,7 +129,9 @@ test("Memories, Dream journal, Chat history and Trash open in the section with a
     ["Chat history", "AgentHistory"],
     ["Trash", "AgentTrash"],
   ]) {
-    view.button(label).props.onClick();
+    // Dream journal opens from Sleep & Dreaming; the others are rows under Memories and data.
+    if (label === "Dream journal") view.find(node => node.type === "SleepDreamingCard").props.onOpenJournal();
+    else view.button(label).props.onClick();
     view.render();
     const target = view.find(node => node.type === type);
     assert.equal(target.props.agent?.key ?? target.props.agentKey, "mi");
@@ -157,17 +159,6 @@ test("Delete asks for the agent's name in its own dialog and tells the app when 
   dialog.props.onClose();
   view.render();
   assert.equal(view.find(node => node.type === "DeleteAgent"), undefined);
-});
-
-test("your own name saves from the You card", async () => {
-  const view = open();
-  const input = () => view.find(node => node.type === "input");
-  input().props.onChange({ target: { value: " Alex " } });
-  view.render();
-  await view.find(node => node.type === "form").props.onSubmit({ preventDefault() {} });
-  await settle();
-  assert.equal(JSON.stringify(view.saves), JSON.stringify([[1, { display_name: "Alex" }]]));
-  assert.deepEqual(view.log, [["profile", "Alex"]]);
 });
 
 test("Your agent shows a calm Not connected notice instead of spinning when disconnected", () => {

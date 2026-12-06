@@ -524,9 +524,14 @@ test("RoutineDetailView renders schedule, instructions, past runs, Edit and Dele
     ],
   };
 
+  const ranNow = [];
   const apiMocks = {
     ...routines,
     getRoutine: async () => routineDetail,
+    runRoutineNow: async (agent, id) => {
+      ranNow.push([agent, id]);
+      return { ...routineDetail.recent_runs[0], id: "run-now-1", status: "queued" };
+    },
   };
 
   const RoutineDetailView = loadTs("./RoutineDetailView.tsx", {
@@ -549,6 +554,7 @@ test("RoutineDetailView renders schedule, instructions, past runs, Edit and Dele
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
     "./api": recorder.module,
+    "./ActionMenu": { default: "ActionMenu" },
     "./ConfirmDialog": { default: "ConfirmDialog" },
     "./sidebarLabels": loadTs("./sidebarLabels.ts", {}),
     "./RoutineForm": { default: "RoutineForm" },
@@ -582,6 +588,7 @@ test("RoutineDetailView renders schedule, instructions, past runs, Edit and Dele
   assert.ok(text.includes("Skips a run while you're chatting or a task is running."));
   assert.ok(text.includes("Past runs"));
   assert.ok(text.includes("Edit"));
+  assert.ok(text.includes("Run now"));
   assert.equal(text.includes("Cancel"), false, "Deleting must never be called Cancel");
   assert.equal(text.includes("Pause"), false, "Routines must never expose a Pause button");
 
@@ -589,7 +596,18 @@ test("RoutineDetailView renders schedule, instructions, past runs, Edit and Dele
   runRow.props.onClick();
   assert.deepEqual(openedRuns, ["run-9"]);
 
-  elements(tree).find(n => n.type === "button" && textOf(n).includes("Delete")).props.onClick();
+  // Run now starts one run and opens it so its progress is visible.
+  elements(tree).find(n => n.type === "button" && textOf(n).includes("Run now")).props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ranNow, [["mi", "r1"]]);
+  assert.deepEqual(openedRuns, ["run-9", "run-now-1"]);
+
+  // Delete lives in the header's More menu, never beside Run now.
+  assert.equal(elements(tree).some(n => n.type === "button" && textOf(n).includes("Delete")), false);
+  const more = elements(tree).find(n => n.type === "ActionMenu");
+  const remove = more.props.items.find(item => item.label === "Delete routine");
+  assert.equal(remove.danger, true);
+  remove.onSelect();
   const dialog = elements(render()).find(n => n.type === "ConfirmDialog");
   assert.equal(dialog.props.title, 'Delete "Morning digest"?');
   assert.equal(dialog.props.message, "It won't run again. This can't be undone.");
@@ -868,6 +886,7 @@ test("RoutineDetailView reloads the routine on a 409 version conflict and asks t
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
     "./api": recorder.module,
+    "./ActionMenu": { default: "ActionMenu" },
     "./ConfirmDialog": { default: "ConfirmDialog" },
     "./sidebarLabels": loadTs("./sidebarLabels.ts", {}),
     "./RoutineForm": { default: "RoutineForm" },
@@ -1112,7 +1131,8 @@ test("RoutineRunView keeps live polling with retry on transient errors while a r
   await new Promise(resolve => setImmediate(resolve));
   const doneTree = render();
   assert.equal(textOf(doneTree).includes("Trying again…"), false);
-  assert.ok(textOf(doneTree).includes("Done"));
+  assert.equal(textOf(doneTree).includes("Running"), false);
+  assert.ok(textOf(doneTree).includes("Finished:"));
   assert.equal(changedCalls, 1);
   assert.equal(timers.length, 0);
 });
@@ -1236,6 +1256,7 @@ test("RoutineDetailView surfaces inline reload error and offers Back to routines
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
     "./api": recorder.module,
+    "./ActionMenu": { default: "ActionMenu" },
     "./ConfirmDialog": { default: "ConfirmDialog" },
     "./sidebarLabels": loadTs("./sidebarLabels.ts", {}),
     "./RoutineForm": { default: "RoutineForm" },

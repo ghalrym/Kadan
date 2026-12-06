@@ -101,6 +101,9 @@ export interface Status {
     message: string;
     model_id: string | null;
     download_state?: "not_downloaded" | "downloading" | "cancelling" | "cancelled" | "failed" | "complete" | null;
+    /** Bytes downloaded so far and in total while the chat model downloads. */
+    downloaded_bytes?: number | null;
+    total_bytes?: number | null;
     /** Whether the selected language model is resident in Hikari; null when unknown. */
     model_state?: "unloaded" | "loading" | "ready" | "offloaded" | "unloading" | "error" | null;
     /** Active language inference stage reported by Hikari; null when idle or unknown. */

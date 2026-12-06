@@ -34,18 +34,27 @@ function textOf(node) {
 
 const ready = { tsuchi: { state: "ready", message: "" }, hikari: { state: "ready", message: "", model_id: "m" } };
 
-test("Settings has six sections in the agreed order with stable ids", () => {
+test("Settings has seven sections in the agreed order and groups with stable ids", () => {
   assert.deepEqual(
-    [...sections.SETTINGS_SECTIONS].map(section => [section.id, section.title]),
+    [...sections.SETTINGS_SECTIONS].map(section => [section.id, section.title, section.group]),
     [
-      ["your-agent", "Your agent"],
-      ["ai-models", "AI models"],
-      ["coding-tools", "Coding tools"],
-      ["computers", "Computers & folders"],
-      ["remote-access", "Access from other devices"],
-      ["advanced", "Advanced"],
+      ["your-agent", "Your agent", "personal"],
+      ["appearance", "Appearance", "personal"],
+      ["ai-models", "AI models", "personal"],
+      ["coding-tools", "Coding tools", "work"],
+      ["computers", "Computers & folders", "work"],
+      ["remote-access", "Access from other devices", "system"],
+      ["advanced", "Advanced", "system"],
     ],
   );
+  assert.deepEqual([...sections.SETTINGS_GROUPS].map(group => [group.id, group.title]), [
+    ["personal", "General"],
+    ["work", "Tasks"],
+    ["system", "Connections & app"],
+  ]);
+  for (const section of sections.SETTINGS_SECTIONS) {
+    assert.ok(sections.settingsSectionDescription(section.id).length > 0, section.id);
+  }
   assert.equal(sections.DEFAULT_SETTINGS_SECTION, "your-agent");
   assert.equal(sections.isSettingsSectionId("remote-access"), true);
   assert.equal(sections.isSettingsSectionId("kadan-server"), false);
@@ -82,12 +91,12 @@ test("settingsAttention speaks only when something needs fixing", () => {
     sections.settingsAttention({ ...ready, hikari: { state: "unavailable", message: "", model_id: null } }).message,
     "Chat isn't ready yet.",
   );
-  assert.deepEqual(
-    { ...sections.settingsAttention({
+  assert.equal(
+    sections.settingsAttention({
       ...ready,
       hikari: { state: "model_required", message: "", model_id: null, download_state: "downloading" },
-    }) },
-    { message: "Chat is getting ready…" },
+    }),
+    null,
   );
 });
 
@@ -95,7 +104,11 @@ function renderSettings(props) {
   const jsx = (type, p) => ({ type, props: p });
   const components = Object.fromEntries(sections.SETTINGS_SECTIONS.map(section => [section.id, `Section:${section.id}`]));
   const SettingsPage = loadTs(new URL("../SettingsPage.tsx", import.meta.url), {
+    react: { useState: initial => [initial, () => {}] },
+    "./ui": { ScreenHeader: "ScreenHeader" },
+    "./PetAvatar": { UserAvatar: "UserAvatar" },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+    "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
     "./settings/registry": { SECTION_COMPONENTS: components },
     "./settings/sections": sections,
   }).default;
@@ -114,8 +127,16 @@ test("the Settings page lists every section and shows only the chosen one", () =
   const shown = nodes.filter(node => typeof node.type === "string" && node.type.startsWith("Section:"));
   assert.deepEqual(shown.map(node => node.type), ["Section:coding-tools"]);
   assert.equal(nodes.find(node => node.props?.id === "settings-section-title").props.children, "Coding tools");
+  assert.equal(
+    nodes.find(node => node.props?.className === "settings-section-description").props.children,
+    sections.settingsSectionDescription("coding-tools"),
+  );
+  assert.deepEqual(
+    nodes.filter(node => node.props?.className === "settings-nav-heading").map(textOf),
+    ["General", "Tasks", "Connections & app"],
+  );
   assert.equal(nodes.some(node => node.props?.["aria-label"] === "Refresh settings"), false);
-  buttons[4].props.onClick();
+  buttons[5].props.onClick();
   assert.deepEqual(opened, ["remote-access"]);
 });
 
@@ -127,4 +148,40 @@ test("the Settings page opens at Your agent and passes direct links and Group Ch
     .find(node => node.type === "Section:remote-access");
   assert.equal(linked.props.linked, true);
   assert.equal(linked.props.onBackToGroupChat, back);
+});
+
+test("on a phone, Settings opens at the list of sections and a picked section opens on its own page", () => {
+  const list = renderSettings({});
+  assert.ok(list.props.className.includes("is-phone-list"));
+  const linked = renderSettings({ section: "appearance" });
+  assert.ok(linked.props.className.includes("is-phone-section"));
+  const head = elements(linked).find(node => node.type === "ScreenHeader");
+  assert.equal(head.props.leading.props["aria-label"], "All settings");
+  assert.ok(textOf(head).includes("Appearance"));
+});
+
+test("when multiple agents exist, Settings lists one General tab per agent", () => {
+  const pickedMachines = [];
+  const pickedSections = [];
+  const agents = [
+    { machine_id: "m-mi", effective_display_name: "Mi", online: true },
+    { machine_id: "m-yu", effective_display_name: "Yu", online: true },
+  ];
+  const tree = renderSettings({
+    section: "your-agent",
+    networkAgents: agents,
+    selectedMachineId: "m-yu",
+    onSelectMachine: id => pickedMachines.push(id),
+    onSection: id => pickedSections.push(id),
+  });
+  const nodes = elements(tree);
+  const nav = nodes.find(node => node.type === "nav");
+  const buttons = elements(nav).filter(node => node.type === "button");
+  assert.deepEqual(buttons.slice(0, 2).map(textOf), ["Your agent: Mi", "Your agent: Yu"]);
+  const current = buttons.filter(button => button.props["aria-current"] === "page");
+  assert.deepEqual(current.map(textOf), ["Your agent: Yu"]);
+  assert.equal(nodes.find(node => node.props?.id === "settings-section-title").props.children, "Your agent: Yu");
+  buttons[0].props.onClick();
+  assert.deepEqual(pickedMachines, ["m-mi"]);
+  assert.deepEqual(pickedSections, ["your-agent"]);
 });

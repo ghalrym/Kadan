@@ -80,6 +80,7 @@ async function editor(t, jobs = []) {
     "./uuid": { randomUuid: () => `import-${++uuid}` },
     "./problem": problem,
     "./ProblemMessage": { default: "ProblemMessage" },
+    "./Dialog": { default: "Dialog" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
     "./confirmLabels": { busyLabel: (label) => `${label}…`, confirmBusyLabel: (label) => `${label}…` },
     "./api": {
@@ -144,7 +145,7 @@ async function editor(t, jobs = []) {
   render();
   await settle();
   render();
-  if (!jobs.length) button("Have a pet file?").props.onClick();
+  if (!jobs.length) button("Use a pet you saved").props.onClick();
   render();
   return {
     probes, urls, revoked, requests, selections, unmount, render, find, button,
@@ -561,7 +562,7 @@ test("New pet needs a description and one button; a pet file is behind a small l
   const draw = view.find(node => node.type === "Button" && node.props.children === "Draw pet");
   assert.equal(draw.props.busyLabel, undefined, "Button works out \"Drawing pet…\" from the label");
   assert.equal(draw.props.type, "submit");
-  assert.ok(view.button("Have a pet file?"));
+  assert.ok(view.button("Use a pet you saved"));
   assert.equal(view.find(node => node.props?.id === "pet-import-name"), undefined);
 });
 

@@ -292,7 +292,7 @@ function Hardware({ hardware }: { hardware: HostStatus["hardware"] }) {
 export function Troubleshooting({ children }: { children: ReactNode }) {
   return (
     <section className="page-card settings-card advanced-troubleshooting">
-      <Collapsible title="Troubleshooting" hint="Restart parts of Kadan or see what the AI models did.">
+      <Collapsible title="Troubleshooting" hint="Restart parts of Kadan, check memory use, and see recent AI activity.">
         {children}
       </Collapsible>
     </section>

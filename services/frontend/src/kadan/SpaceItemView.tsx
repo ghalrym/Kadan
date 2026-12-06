@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Bold, ChevronLeft, ChevronRight, Download, Heading, Link, List, Pencil } from "lucide-react";
 import { agentPath, api } from "./api";
 import ConfirmDialog from "./ConfirmDialog";
+import Dialog from "./Dialog";
 import Markdown from "./Markdown";
 import { retryable } from "./problem";
 import ProblemMessage from "./ProblemMessage";
 import { Button, EmptyState, Loading } from "./ui";
 import { applyFormat, insertLink, normalizeLink, type Edit, type PageFormat } from "./pageFormat";
-import { childrenOf, fileKind, folderTrail, formatSize, itemDate, TYPE_LABEL } from "./spaceItems";
+import { childrenOf, editedLabel, fileKind, folderTrail, formatSize, itemDate, TYPE_LABEL } from "./spaceItems";
 import { ItemIcon, contentUrl } from "./SpaceIcon";
 import type { SpaceItem, SpacePageContent, SpaceSlides } from "./types";
 
@@ -33,10 +34,8 @@ function LinkDialog({ needsWords, onAdd, onClose }: {
   onAdd: (address: string, words: string) => void;
   onClose: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [address, setAddress] = useState("");
   const [words, setWords] = useState("");
-  useEffect(() => { dialog.current?.showModal(); }, []);
   function add(event: React.FormEvent) {
     event.preventDefault();
     event.stopPropagation();
@@ -44,10 +43,8 @@ function LinkDialog({ needsWords, onAdd, onClose }: {
     onAdd(address, words);
   }
   return (
-    <dialog ref={dialog} className="confirm-dialog" aria-labelledby="link-dialog-title"
-      onCancel={(event) => { event.preventDefault(); onClose(); }}>
+    <Dialog title="Insert link" onClose={onClose}>
       <form onSubmit={add}>
-        <h2 id="link-dialog-title">Insert link</h2>
         <label>
           Web address
           <input autoFocus required type="text" inputMode="url" placeholder="example.com" value={address}
@@ -64,7 +61,7 @@ function LinkDialog({ needsWords, onAdd, onClose }: {
           <Button variant="primary" type="submit" disabled={!address.trim()}>Insert link</Button>
         </div>
       </form>
-    </dialog>
+    </Dialog>
   );
 }
 
@@ -211,8 +208,8 @@ function PageView({ agentKey, item, items, startEditing, onOpen, onSaved }: Omit
         <h1>{page.title}</h1>
         <button onClick={() => setEditing(true)}><Pencil size={15} />Edit</button>
       </header>
-      <p className="page-view-meta">Edited {itemDate(page.updated_at)}</p>
-      {page.markdown.trim() ? <Markdown>{page.markdown}</Markdown> : <p className="quiet">Choose Edit to start writing.</p>}
+      <p className="page-view-meta">Page · {editedLabel(page.updated_at)}</p>
+      {page.markdown.trim() ? <Markdown>{withoutRepeatedTitle(page.markdown, page.title)}</Markdown> : <p className="quiet">Choose Edit to start writing.</p>}
       {subpages.length > 0 && (
         <section className="page-subpages" aria-label="Pages inside this page">
           <h2 className="page-section-title">Pages inside this page</h2>
@@ -301,6 +298,15 @@ function FileView({ agentKey, item }: { agentKey: string; item: SpaceItem }) {
 }
 
 /** One open Space item, with a path back to where it lives. */
+
+/** A page that opens with its own title as a heading would show the title twice; drop that heading. */
+function withoutRepeatedTitle(markdown: string, title: string): string {
+  const match = /^\s*#\s+(.+?)\s*(?:\r?\n|$)/.exec(markdown);
+  return match && match[1].trim().toLowerCase() === title.trim().toLowerCase()
+    ? markdown.slice(match[0].length)
+    : markdown;
+}
+
 export default function SpaceItemView(props: Props) {
   const { agentKey, item, items, onBack, onOpen } = props;
   const parent = item.parent_id ? items.find((row) => row.id === item.parent_id) : undefined;
@@ -316,7 +322,7 @@ export default function SpaceItemView(props: Props) {
         {parent?.type === "page" && (
           <span><ChevronRight size={13} aria-hidden="true" /><button onClick={() => onOpen(parent)}>{parent.title}</button></span>
         )}
-        <span className="space-crumb-type">{TYPE_LABEL[item.type]}</span>
+        {item.type !== "page" && <span className="space-crumb-type">{TYPE_LABEL[item.type]}</span>}
       </nav>
       {item.type === "page" ? <PageView {...props} />
         : item.type === "slides" ? <SlidesView agentKey={agentKey} item={item} />

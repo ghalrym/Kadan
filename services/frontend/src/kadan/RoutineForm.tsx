@@ -351,6 +351,7 @@ export default function RoutineForm({
       </details>
 
       <div className="routine-form-actions">
+        {!instructions.trim() && <span className="form-reason">Add instructions to save</span>}
         {onCancel && (
           <Button disabled={busy} onClick={onCancel}>
             Cancel

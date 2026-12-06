@@ -100,6 +100,34 @@ Rules for the document root attach to `html` itself. The `/server` pages share
 Kadan's stylesheet and add their own `srv-*` rules; see
 [Agent pages for a browser](../kadan-server/management-pages.md#styling).
 
+### Design tokens and appearance
+
+Shared theme colors, fonts and text sizes in `styles.css` live as custom
+properties on `:root`, so one place decides how Kadan looks. Text sizes use a
+small rem scale (`--type-caption` through `--type-title`, aliased as
+`--text-2xs` through `--text-4xl`) rather than pixels, and the root font size is
+`calc(16px * var(--text-scale))`; the Text size setting changes only that
+multiplier, so all text scales together while layout stays consistent. Colors
+come in a dark set (the default) and a light set under `:root[data-theme="light"]`;
+hue-tinted badges read their lightness from `--tint-*` tokens instead of fixed
+values so the same rule works on both backgrounds. New rules should use these
+tokens rather than literal colors or pixel font sizes.
+
+`src/kadan/appearance.ts` owns Settings › Appearance. The choice is per device
+(`localStorage` key `kadan:appearance`) because a phone and a desktop often want
+different text sizes, and appearance is not something the agent or another device
+needs to know. It writes `data-theme`, `data-text-size` and `data-motion` on
+`<html>`; `index.html` applies the saved values before the first paint, and
+`watchAppearance` keeps them current when the computer switches between light and
+dark or another window changes them. Inter and JetBrains Mono ship with the app
+(`@fontsource-variable/*`) so Windows, macOS and Linux render the same type
+instead of whatever fonts happen to be installed.
+
+Every disabled button, whatever its variant, uses one neutral style (`--disabled-bg`,
+`--disabled-text`, a 1px `--line` border, and `not-allowed` cursor) so unavailable
+actions always read the same. When the reason is not obvious, the form states it
+next to the button (for example "Add instructions to save").
+
 ## Tests and tooling
 
 Unit tests stay beside the code (`src/**/*.test.mjs`) and run with one

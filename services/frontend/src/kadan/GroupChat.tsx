@@ -10,7 +10,7 @@ import {
   Copy,
   KeyRound,
   MoreHorizontal,
-  Palette,
+  PawPrint,
   Pause,
   Pencil,
   Play,
@@ -57,10 +57,13 @@ import Markdown from "./Markdown";
 import ProblemMessage, { ProblemDetails } from "./ProblemMessage";
 import { retryable } from "./problem";
 import { Notice, StatusPill } from "./ui";
+import { readinessStatus } from "./agentRuns";
 import ChatComposer, { useUndoDiscard } from "./ChatComposer";
+import ChatStatusLine from "./ChatStatusLine";
+import type { SettingsSectionId } from "./settings/sections";
 import { busyLabel } from "./confirmLabels";
 import { usePopover } from "./popover";
-import Pet, { useMood } from "./Pet.tsx";
+import { useMood } from "./Pet.tsx";
 import { ParticipantAvatar, UserAvatar } from "./PetAvatar";
 import { useAgentPet, usePetRefJob } from "./PetContext";
 import PetEditor from "./PetEditor";
@@ -68,6 +71,9 @@ import { USER_SEED, type PetRef, type UserProfile } from "./profile";
 import { agentHue } from "./pet";
 import type { Status } from "./types";
 import { randomUuid } from "./uuid";
+import Dialog from "./Dialog";
+
+const CHATGPT_STEP_TITLES = ["Open ChatGPT", "Paste Kadan's address", "Sign in to Kadan", "Send the setup message"];
 
 interface Props {
   agentKey: string;
@@ -84,6 +90,8 @@ interface Props {
   onEditAgentPet: () => void;
   /** Open Settings → Remote access so the user can finish Tailscale / Funnel setup. */
   onOpenRemoteAccess?: () => void;
+  /** Opens a Settings section from the composer's readiness strip (e.g. AI models). */
+  onOpenSettings?: (section: SettingsSectionId) => void;
   /** Set for a private 1-on-1 chat with this external agent instead of the shared room. */
   directParticipantId?: string;
 }
@@ -156,6 +164,7 @@ export default function GroupChat({
   onEditProfile,
   onEditAgentPet,
   onOpenRemoteAccess,
+  onOpenSettings,
   directParticipantId,
 }: Props) {
   const direct = !!directParticipantId;
@@ -270,6 +279,10 @@ export default function GroupChat({
     : replyTargets(taggedIds, replier?.id ?? null, noReply);
   const typedTags = !direct && resolveTaggedParticipantIds(draft, [], participants).length > 0;
   const capBanner = snapshot ? turnCapNotice(snapshot.room) : null;
+  const groupReadiness =
+    !direct && replier && effectiveTags.includes(replier.id)
+      ? readinessStatus(replier.display_name, status)
+      : null;
 
   const scrollToLatest = useCallback(() => {
     const node = listRef.current;
@@ -708,10 +721,10 @@ export default function GroupChat({
   return (
     <section className="group-chat" aria-label={direct ? `Chat with ${directAgent?.display_name ?? "agent"}` : "Group Chat"}>
       {direct ? (
-        <header className="group-chat-head">
+        <header className="screen-head group-chat-head">
           {directAgent && <ParticipantAvatar participant={directAgent} size={32} />}
           <div className="group-chat-title">
-            <h1>{directAgent?.display_name ?? "Private chat"}</h1>
+            <h1 className="screen-title">{directAgent?.display_name ?? "Private chat"}</h1>
             {directAgent && (
               <span className="quiet">
                 {participantStatusBadge(directAgent).label} · {formatLastSeen(directAgent.last_seen_at)}
@@ -720,13 +733,13 @@ export default function GroupChat({
           </div>
           {directAgent && directAgent.revoked_at === null && (
             <button type="button" onClick={() => setPetFor(directAgent)}>
-              <Palette size={16} />
+              <PawPrint size={16} />
               Edit pet
             </button>
           )}
         </header>
       ) : (
-      <header className="group-chat-head">
+      <header className="screen-head group-chat-head group-chat-mobile-head">
         <span className="member-stack gc-head-members" aria-hidden="true">
           <UserAvatar profile={profile} size={28} />
           {activeParticipants.slice(0, 4).map((participant) => (
@@ -734,11 +747,7 @@ export default function GroupChat({
           ))}
         </span>
         <div className="group-chat-title">
-          <h1>{snapshot?.room.title || "Group Chat"}</h1>
-          <span className="quiet">
-            {activeParticipants.length}{" "}
-            {activeParticipants.length === 1 ? "agent" : "agents"}
-          </span>
+          <h1 className="screen-title">{snapshot?.room.title || "Group Chat"}</h1>
         </div>
         <button
           type="button"
@@ -748,6 +757,9 @@ export default function GroupChat({
         >
           <Users size={16} />
           People & agents
+          <span className="gc-head-count">
+            {activeParticipants.length} {activeParticipants.length === 1 ? "agent" : "agents"}
+          </span>
         </button>
       </header>
       )}
@@ -762,6 +774,27 @@ export default function GroupChat({
 
       <div className={`group-chat-body ${drawerOpen ? "with-drawer" : ""}`}>
         <div className="group-chat-main">
+          {!direct && (
+            <div className="chat-top-actions gc-top-actions desktop-only">
+              <span className="member-stack gc-head-members" aria-hidden="true">
+                <UserAvatar profile={profile} size={24} />
+                {activeParticipants.slice(0, 4).map((participant) => (
+                  <ParticipantAvatar key={participant.id} participant={participant} size={24} />
+                ))}
+              </span>
+              <button
+                type="button"
+                className={`gc-top-people ${drawerOpen ? "selected" : ""}`}
+                aria-expanded={drawerOpen}
+                onClick={() => setDrawerOpen((open) => !open)}
+              >
+                People & agents
+                <span className="gc-head-count">
+                  {activeParticipants.length} {activeParticipants.length === 1 ? "agent" : "agents"}
+                </span>
+              </button>
+            </div>
+          )}
           <div
             className="group-chat-stream"
             ref={listRef}
@@ -802,13 +835,22 @@ export default function GroupChat({
               </div>
             ) : !messages.length ? (
               <div className="group-chat-empty">
-                <Pet sheet={petSheet} state={petMood === "idle" ? "waving" : petMood} size={72} />
+                <span className="gc-empty-emblem" aria-hidden="true">
+                  <Users size={26} />
+                </span>
                 <h2>Say hello to the group</h2>
                 <p className="quiet">
-                  {replier
-                    ? `Your messages ask ${replier.display_name} to reply by default. Type @ to ask another agent.`
-                    : "Type @ to ask an agent to reply."}
+                  {!replier
+                    ? "Type @ to ask an agent to reply."
+                    : activeParticipants.length > 1
+                      ? "Type @ to ask a different agent to reply."
+                      : `Messages here go to ${replier.display_name}. Invite another agent to chat as a group.`}
                 </p>
+                {activeParticipants.length <= 1 && (
+                  <button type="button" className="primary" onClick={() => setDrawerOpen(true)}>
+                    Invite an agent
+                  </button>
+                )}
               </div>
             ) : (
               groupChatRows(messages).map(({ message: msg, startsBlock, dayLabel }) => {
@@ -1021,7 +1063,7 @@ export default function GroupChat({
                   </ul>
                 )}
               </>}
-              status={replier && replierReplying && (
+              status={replier && replierReplying ? (
                 <div className="gc-replying" role="status">
                   <ParticipantAvatar participant={replier} size={20} state={localPet ? petMood : "running"} />
                   <span>
@@ -1029,7 +1071,9 @@ export default function GroupChat({
                   </span>
                   <span className="gc-replying-dots" aria-hidden="true"><i /><i /><i /></span>
                 </div>
-              )}
+              ) : groupReadiness ? (
+                <ChatStatusLine status={groupReadiness} onFix={onOpenSettings} />
+              ) : undefined}
               context={replyTo && (
                 <div className="gc-replying-to">
                   <CornerUpLeft size={14} aria-hidden="true" />
@@ -1042,7 +1086,8 @@ export default function GroupChat({
                   </button>
                 </div>
               )}
-              hint={
+              // The "Ask to reply" chips already show who will answer; the hint stays only when no one will.
+              hint={!direct && activeParticipants.length > 0 && effectiveTags.length > 0 ? undefined : (
                 <span className="quiet gc-composer-hint">
                   {effectiveTags.length > 0 ? (
                     <>
@@ -1058,7 +1103,7 @@ export default function GroupChat({
                     replyHint([])
                   )}
                 </span>
-              }
+              )}
               more={direct ? undefined : effectiveTags.length > 0 ? [
                 {
                   label: "Don't ask anyone to reply",
@@ -1109,11 +1154,11 @@ export default function GroupChat({
                 const isExternal = participant.kind === "external_agent";
                 const isRevoked = participant.revoked_at !== null;
                 const items: CardMenuItem[] = !isExternal
-                  ? [{ label: "Edit pet", icon: <Palette size={14} />, onSelect: onEditAgentPet }]
+                  ? [{ label: "Edit pet", icon: <PawPrint size={14} />, onSelect: onEditAgentPet }]
                   : isRevoked
                     ? []
                     : [
-                        { label: "Edit pet", icon: <Palette size={14} />, onSelect: () => setPetFor(participant) },
+                        { label: "Edit pet", icon: <PawPrint size={14} />, onSelect: () => setPetFor(participant) },
                         {
                           label: "Rename",
                           icon: <Pencil size={14} />,
@@ -1261,6 +1306,7 @@ export default function GroupChat({
       </div>
       {chatgptStep !== null && snapshot && (
         <FormDialog
+          title={CHATGPT_STEP_TITLES[chatgptStep]}
           labelledBy="gc-chatgpt-setup-title"
           className="gc-chatgpt-dialog"
           onClose={() => setChatgptStep(null)}
@@ -1276,7 +1322,6 @@ export default function GroupChat({
             </p>
             {chatgptStep === 0 && (
               <>
-                <h2 id="gc-chatgpt-setup-title">Open ChatGPT</h2>
                 <p>
                   In ChatGPT, open <strong>Plugins</strong>, select <strong>+</strong>, then select{" "}
                   <strong>Add custom MCP server</strong>.
@@ -1288,7 +1333,6 @@ export default function GroupChat({
             )}
             {chatgptStep === 1 && (
               <>
-                <h2 id="gc-chatgpt-setup-title">Paste Kadan's address</h2>
                 <span className="field-hint">Address to paste</span>
                 <div className="gc-copy-row">
                   <code>{snapshot.plugin_readiness?.mcp_url || snapshot.mcp_url}</code>
@@ -1310,14 +1354,12 @@ export default function GroupChat({
             )}
             {chatgptStep === 2 && (
               <>
-                <h2 id="gc-chatgpt-setup-title">Sign in to Kadan</h2>
                 <p>When ChatGPT asks, sign in with your Kadan password.</p>
                 <p>Choose or create an AI agent in ChatGPT, then turn on the Kadan plugin for that agent.</p>
               </>
             )}
             {chatgptStep === 3 && (
               <>
-                <h2 id="gc-chatgpt-setup-title">Send the setup message</h2>
                 <p>Send this message to the agent you chose in ChatGPT.</p>
                 <div className="gc-prompt-box">
                   <p className="gc-prompt-text">{CHATGPT_WAKEUP_MESSAGE}</p>
@@ -1348,9 +1390,8 @@ export default function GroupChat({
         </FormDialog>
       )}
       {adding && (
-        <FormDialog labelledBy="gc-add-agent-title" onClose={closeAdding}>
+        <FormDialog title="Connect an AI agent" labelledBy="gc-add-agent-title" onClose={closeAdding}>
           <form onSubmit={(e) => void handleAddExternalAgent(e)}>
-            <h2 id="gc-add-agent-title">Connect an AI agent</h2>
             <label>
               Name
               <input
@@ -1384,7 +1425,11 @@ export default function GroupChat({
         </FormDialog>
       )}
       {editingParticipant && (
-        <FormDialog labelledBy="gc-rename-title" onClose={() => !managing && setEditingId(null)}>
+        <FormDialog
+          title={`Rename "${editingParticipant.display_name}"`}
+          labelledBy="gc-rename-title"
+          onClose={() => !managing && setEditingId(null)}
+        >
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -1396,7 +1441,6 @@ export default function GroupChat({
               );
             }}
           >
-            <h2 id="gc-rename-title">Rename "{editingParticipant.display_name}"</h2>
             <label>
               Name
               <input
@@ -1431,6 +1475,9 @@ export default function GroupChat({
       )}
       {credential && (
         <FormDialog
+          title={credential.rotated
+            ? `New connection code for "${credential.participantName}"`
+            : `Connect "${credential.participantName}"`}
           labelledBy="gc-code-title"
           className="gc-code-dialog"
           onClose={() => (codeCopied ? closeCode() : setConfirmCloseCode(true))}
@@ -1442,11 +1489,6 @@ export default function GroupChat({
               else setConfirmCloseCode(true);
             }}
           >
-            <h2 id="gc-code-title">
-              {credential.rotated
-                ? `New connection code for "${credential.participantName}"`
-                : `Connect "${credential.participantName}"`}
-            </h2>
             <p className="field-hint">
               Paste this code where {credential.participantName} asks for it in the other app. You'll only see it once.
             </p>
@@ -1541,34 +1583,23 @@ export default function GroupChat({
   );
 }
 
-/** A modal form dialog that opens on mount; Escape runs `onClose`. */
+/** Group Chat's forms in the shared dialog; the title shows top left with × beside it. */
 function FormDialog({
-  labelledBy,
+  title,
   className = "",
   onClose,
   children,
 }: {
-  labelledBy: string;
+  title: React.ReactNode;
+  labelledBy?: string;
   className?: string;
   onClose: () => void;
   children: React.ReactNode;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    dialog.current?.showModal();
-  }, []);
   return (
-    <dialog
-      ref={dialog}
-      className={`form-dialog ${className}`.trim()}
-      aria-labelledby={labelledBy}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-    >
+    <Dialog title={title} onClose={onClose} className={`form-dialog ${className}`.trim()}>
       {children}
-    </dialog>
+    </Dialog>
   );
 }
 

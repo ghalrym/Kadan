@@ -92,8 +92,8 @@ export const SETUP_STEPS: readonly SetupStepId[] = ["password", "install", "sign
 /** The current step's heading, and the ticked line it collapses to once finished. */
 export const SETUP_STEP_TITLES: Record<SetupStepId, { todo: string; done: string }> = {
   password: { todo: "Create a Kadan password", done: "Kadan password created" },
-  install: { todo: "Install Tailscale", done: "Tailscale installed" },
-  signin: { todo: "Sign in to Tailscale", done: "Signed in to Tailscale" },
+  install: { todo: "Install Tailscale", done: "Private connection app (Tailscale) installed" },
+  signin: { todo: "Sign in to Tailscale", done: "Signed in to the private connection app" },
   sharing: { todo: "Choose who can reach Kadan", done: "Sharing is on" },
 };
 

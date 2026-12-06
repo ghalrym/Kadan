@@ -2,7 +2,7 @@
 
 Kadan lets users save text and [attachments](chat-attachments.md) in an agent's chat without asking for a reply. Saving requires Kadan and Tsuchi to be available, but does not require Hikari or a downloaded model.
 
-Choose **Save as note** in the message box's **More options** menu. When the agent can't reply yet, the message box says "Write a note", its send button becomes **Save note**, and Enter saves a note. Making the AI model ready later does not answer old notes; send a new message when a reply is wanted.
+Choose **Save as note** in the message box's **More options** menu. When the agent can't reply yet, the message box says "Leave a note for {name} to read later", its send button becomes **Save note**, and Enter saves a note. Making the AI model ready later does not answer old notes; send a new message when a reply is wanted.
 
 A confirmed note stays in the conversation and appears as an ordinary message. It can influence later replies within the agent's limited recent context, but it does not create a saved [Memory](memories.md) or guarantee future recall.
 

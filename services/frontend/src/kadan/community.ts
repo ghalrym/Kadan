@@ -3,8 +3,7 @@ import { agentPath, api } from "./api";
 import { sortDirectChats, type GroupChatDirectChat, type GroupChatParticipant, type GroupChatSnapshot } from "./groupChat";
 import { DEFAULT_PROFILE, type UserProfile } from "./profile";
 import type { McpServer } from "./integrations";
-import { recentItems } from "./spaceItems";
-import type { ConversationSummary, SpaceItem } from "./types";
+import type { ConversationSummary } from "./types";
 
 const READ_KEY = "kadan:group-chat:read-seq";
 const SUMMARY_POLL_MS = 15000;
@@ -145,24 +144,13 @@ export function useChatUnread(agentKey: string, chatId: string | null, shownCoun
 }
 
 export interface NavPreviews {
-  recentSpace: SpaceItem[];
   plugins: McpServer[];
 }
 
-/** Recent Space items and installed plugins for the sidebar, refreshed after leaving those pages. */
+/** Installed plugins for the sidebar count and status dot, refreshed after leaving Plugins. */
 export function useNavPreviews(agentKey: string, pageName: string): NavPreviews {
-  const [recentSpace, setRecentSpace] = useState<SpaceItem[]>([]);
   const [plugins, setPlugins] = useState<McpServer[]>([]);
-  const onSpace = pageName === "space";
   const onPlugins = pageName === "plugins";
-  useEffect(() => {
-    if (!agentKey || onSpace) return;
-    let alive = true;
-    api<SpaceItem[]>(`${agentPath(agentKey)}/space/items`)
-      .then((items) => { if (alive) setRecentSpace(recentItems(items, 3)); })
-      .catch(() => {});
-    return () => { alive = false; };
-  }, [agentKey, onSpace]);
   useEffect(() => {
     if (!agentKey || onPlugins) return;
     let alive = true;
@@ -171,7 +159,7 @@ export function useNavPreviews(agentKey: string, pageName: string): NavPreviews 
       .catch(() => {});
     return () => { alive = false; };
   }, [agentKey, onPlugins]);
-  return { recentSpace, plugins };
+  return { plugins };
 }
 
 const DIRECT_SEEN_KEY = "kadan:direct:seen:";

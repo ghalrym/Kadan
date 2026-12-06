@@ -1112,3 +1112,23 @@ def test_inference_status_detects_downloaded_abliterated_companion():
         Boundary(settings=base_only), lambda service: service.inference_status()
     )
     assert status_base.abliterated_available is False
+
+
+def test_readiness_reports_chat_model_download_progress():
+    settings = ready_models(status="downloading")
+    settings["models"][0].update(
+        {"downloaded_bytes": 4_200_000_000, "total_bytes": 10_000_000_000}
+    )
+    status = run(
+        Boundary(settings=settings), lambda service: service.inference_status()
+    )
+    assert status.download_state == "downloading"
+    assert (status.downloaded_bytes, status.total_bytes) == (
+        4_200_000_000,
+        10_000_000_000,
+    )
+
+    finished = run(
+        Boundary(settings=ready_models()), lambda service: service.inference_status()
+    )
+    assert (finished.downloaded_bytes, finished.total_bytes) == (None, None)

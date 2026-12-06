@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { Menu } from "lucide-react";
+import { Menu, PanelLeftOpen } from "lucide-react";
 import { agentPath, api, setAgentApiTarget } from "./api";
 import {
   getDesktopServerConfig,
   installDesktopUpdate,
+  getHostLogs,
   isDesktopApp,
   type DesktopLocalAgentStatus,
   type ServerUpdateStatus,
@@ -59,7 +60,7 @@ import ProfileDialog from "./ProfileDialog";
 import { AgentSettingsContext, type AgentSettings, type AgentSettingsView } from "./agentSettings";
 import ProblemMessage, { ProblemDetails } from "./ProblemMessage";
 import { Loading, Notice } from "./ui";
-import { describeProblem, hasProblem } from "./problem";
+import { describeProblem, hasProblem, helpTaskPrompt, setHelpHandler, type HelpRequest } from "./problem";
 import { useChatUnread, useDirectChats, useGroupChatSummary, useNavPreviews, useProfile } from "./community";
 import { saveProfile } from "./profile";
 import { useReloadOnReturn } from "./reloadOnReturn";
@@ -71,7 +72,11 @@ import {
 
 /** Animate a view change, letting the agent's pet glide between layouts. */
 function transition(update: () => void) {
-  if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches)
+  // Settings › Appearance › Reduce motion, or the computer's own setting.
+  const reduced =
+    document.documentElement?.dataset?.motion === "reduced" ||
+    matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!document.startViewTransition || reduced)
     return update();
   document.startViewTransition(() => flushSync(update));
 }
@@ -186,6 +191,25 @@ export default function App() {
     page.name === "chat",
   );
   const desktopMode = isDesktopApp();
+  // Help on any problem opens a new task with the problem quoted, ready for a working coding tool.
+  const [helpDraft, setHelpDraft] = useState<{ id: number; text: string } | null>(null);
+  const [leftCollapsed, setLeftCollapsed] = useState(() => {
+    try { return localStorage.getItem("kadan:left-sidebar-collapsed") === "1"; } catch { return false; }
+  });
+  const lastNonSettingsPage = useRef<Page>({ name: "chat" });
+  useEffect(() => {
+    if (page.name !== "settings") lastNonSettingsPage.current = page;
+  }, [page]);
+  const toggleLeftCollapsed = () => {
+    setLeftCollapsed((prev) => {
+      const next = !prev;
+      try { localStorage.setItem("kadan:left-sidebar-collapsed", next ? "1" : "0"); } catch {}
+      return next;
+    });
+  };
+  const settingsTakeover = !mobile && page.name === "settings";
+  const sidebarHidden = (!mobile && leftCollapsed) || settingsTakeover;
+  const sidebarPetDocked = !mobile && !sidebarHidden;
   const visibleNetworkAgents: NetworkAgentPublic[] = (() => {
     if (!desktopMode || !localAgentEnabled || !serverConnection.machineId) {
       return networkAgents;
@@ -781,8 +805,28 @@ export default function App() {
   }
   function show(next: Page) {
     setMenu(false);
+    if (next.name !== "work-new") setHelpDraft(null);
     transition(() => setPage(next));
   }
+  useEffect(() => {
+    setHelpHandler((request: HelpRequest) => {
+      void (async () => {
+        let logs: string[] = [];
+        if (desktopMode) {
+          try {
+            logs = (await getHostLogs()).slice(-40).map((entry) => `[${entry.service}] ${entry.line}`);
+          } catch {
+            // The task still opens with the problem quoted; the agent can ask for the logs.
+          }
+        }
+        const text = helpTaskPrompt(request, logs);
+        setHelpDraft((previous) => ({ id: (previous?.id ?? 0) + 1, text }));
+        setMenu(false);
+        transition(() => setPage({ name: "work-new", mode: "work" }));
+      })();
+    });
+    return () => setHelpHandler(null);
+  }, [desktopMode]);
   function openSettings(section: SettingsSectionId, view?: AgentSettingsView) {
     setAgentSettingsView(view ?? null);
     show({ name: "settings", section, linked: true });
@@ -859,7 +903,6 @@ export default function App() {
       <aside
         id="navigation"
         ref={navigation}
-        inert={mobile && !menu}
         role={mobile && menu ? "dialog" : undefined}
         aria-modal={mobile && menu ? true : undefined}
         onKeyDown={(event) => {
@@ -882,10 +925,15 @@ export default function App() {
             }
           }
         }}
-        className={`sidebar ${menu ? "is-open" : ""}`}
+        className={`sidebar ${menu ? "is-open" : ""} ${sidebarHidden ? "is-collapsed" : ""}`}
         aria-label="Navigation"
+        aria-hidden={sidebarHidden ? true : undefined}
+        inert={sidebarHidden ? true : (mobile && !menu)}
       >
         <Sidebar
+          onCollapse={toggleLeftCollapsed}
+          busy={busy}
+          onEditPet={() => setEditingPet(true)}
           agent={agent}
           profile={profile}
           onProfile={() => setEditingProfile(true)}
@@ -912,11 +960,11 @@ export default function App() {
             void refreshWorkThreads();
             void refreshRoutines(undefined, true);
           }}
-          onOpenSettings={(section) => {
+          onOpenSettings={(section, view) => {
             if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
               window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
             }
-            show({ name: "settings", section, linked: true });
+            openSettings(section, view);
           }}
           onPage={(name) => {
             if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
@@ -946,6 +994,8 @@ export default function App() {
             if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
               window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
             }
+            setHelpDraft(null);
+            setSidebarMode(initialMode === "routine" ? "routines" : "threads");
             show({ name: "work-new", mode: initialMode ?? "work" });
           }}
           onSettleWorkThread={(threadId) => {
@@ -1027,6 +1077,17 @@ export default function App() {
         >
           <Menu size={20} />
         </button>
+        {!mobile && leftCollapsed && !settingsTakeover && (
+          <button
+            type="button"
+            className="icon rail-expand-btn rail-expand-left"
+            aria-label="Show sidebar"
+            title="Show sidebar"
+            onClick={toggleLeftCollapsed}
+          >
+            <PanelLeftOpen size={16} aria-hidden="true" />
+          </button>
+        )}
         {updateNotice && (
           <Notice>{updateNotice}</Notice>
         )}
@@ -1040,8 +1101,9 @@ export default function App() {
         )}
         {page.name === "work-thread" || (page.name === "work-new" && creationMode === "work") ? (
           <WorkThreadView
-            key={page.name === "work-thread" ? page.threadId : "work-new"}
+            key={page.name === "work-thread" ? page.threadId : `work-new:${helpDraft?.id ?? 0}`}
             threadId={page.name === "work-thread" ? page.threadId : null}
+            initialDraft={page.name === "work-new" ? helpDraft?.text : undefined}
             newThreadHeader={page.name === "work-new" ? creationModeToggle : undefined}
             serverConnectionState={serverConnection.state}
             agentName={agent?.name || key || readRememberedAgentName()}
@@ -1053,6 +1115,7 @@ export default function App() {
                 : undefined
             }
             onThreadCreated={(threadId) => {
+              setHelpDraft(null);
               window.history.replaceState(null, "", `#work/${threadId}`);
               show({ name: "work-thread", threadId });
             }}
@@ -1066,6 +1129,7 @@ export default function App() {
               if (window.location.hash.startsWith("#work/")) {
                 window.history.replaceState(null, "", window.location.pathname + window.location.search);
               }
+              setHelpDraft(null);
               show({ name: "work-new" });
             }}
             onChanged={() => void refreshWorkThreads()}
@@ -1074,6 +1138,7 @@ export default function App() {
               if (window.location.hash.startsWith("#work/")) {
                 window.history.replaceState(null, "", window.location.pathname + window.location.search);
               }
+              setHelpDraft(null);
               show({ name: "work-new" });
             }}
           />
@@ -1105,30 +1170,26 @@ export default function App() {
             );
           })()
         ) : page.name === "settings" ? (
-          <>
-            {(!page.section || page.section === "your-agent") && visibleNetworkAgents.length > 1 && (
-              <NetworkAgentSwitcher
-                agents={visibleNetworkAgents}
-                selectedMachineId={selectedMachineId}
-                onSelect={selectNetworkMachine}
-                label="Agent"
-              />
-            )}
-            <SettingsPage
-              desktopMode={desktopMode}
-              desktopHost={desktopHost}
-              status={status}
-              section={page.section}
-              linked={page.linked}
-              onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
-              onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
-              onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
-              onChanged={() => {
-                void refreshWorkThreads();
-                void refreshNetworkAgents();
-              }}
-            />
-          </>
+          <SettingsPage
+            desktopMode={desktopMode}
+            desktopHost={desktopHost}
+            status={status}
+            section={page.section}
+            linked={page.linked}
+            networkAgents={visibleNetworkAgents}
+            selectedMachineId={selectedMachineId}
+            onSelectMachine={selectNetworkMachine}
+            profile={profile}
+            onProfile={() => setEditingProfile(true)}
+            onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
+            onClose={() => show(lastNonSettingsPage.current)}
+            onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
+            onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
+            onChanged={() => {
+              void refreshWorkThreads();
+              void refreshNetworkAgents();
+            }}
+          />
         ) : agentDisconnected && !key ? (
           <div className="center-stage">
             <Pet sheet={agentPet("kadan")} state="waiting" size={144} look grounded className="hero-pet" />
@@ -1195,7 +1256,7 @@ export default function App() {
                 Connection settings
               </button>
             )}
-            {hasProblem(error) && <ProblemDetails detail={describeProblem(error).detail} />}
+            {hasProblem(error) && <ProblemDetails detail={describeProblem(error).detail} message={describeProblem(error).message} />}
           </div>
         ) : page.name === "direct" ? (
           <DirectChat
@@ -1204,6 +1265,7 @@ export default function App() {
             agentKey={key}
             status={status}
             heartbeat={heartbeat?.agent_key === key ? heartbeat : null}
+            companionRailOpen={sidebarPetDocked}
             onReply={() => requestHeartbeat.current()}
             onSnapshot={directChats.onSnapshot}
             onOpenSettings={(section) => openSettings(section)}
@@ -1215,6 +1277,7 @@ export default function App() {
             initialDrawerOpen={Boolean(page.openDrawer)}
             onSnapshot={groupChat.onSnapshot} onEditProfile={() => setEditingProfile(true)}
             onEditAgentPet={() => setEditingPet(true)}
+            onOpenSettings={(section) => openSettings(section)}
             onOpenRemoteAccess={() => show({ name: "settings", section: "remote-access", linked: true, returnToGroupChat: true })} />
         ) : page.name === "routine" ? (
           <RoutineDetailView
@@ -1262,6 +1325,7 @@ export default function App() {
             agentName={agent?.name || key}
             hostTimezone={routineHostTimezone}
             headerSlot={creationModeToggle}
+            firstRoutine={routinesLoaded && routines.length === 0}
             onCreated={(created) => {
               setSidebarMode("routines");
               void refreshRoutines(key);
@@ -1326,6 +1390,7 @@ export default function App() {
             onUnreadFailedRoutineRuns={setUnreadFailedRoutineRuns}
             blocked={loading}
             refreshStatus={refreshStatus}
+            companionRailOpen={sidebarPetDocked}
             onOpenSpace={(itemId) => show({ name: "space", itemId })}
           />
         ) : (
@@ -1357,6 +1422,7 @@ export default function App() {
         agentKey={key}
         agentName={profile.display_name}
         title="Your pet"
+        forPerson
         selected={userPetJob}
         onSelect={selectUserPet}
         onRefreshSelection={reloadProfile}

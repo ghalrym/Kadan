@@ -16,11 +16,11 @@
   justify-content: flex-start;
   gap: 10px;
   width: 100%;
-  min-height: 38px;
+  min-height: 36px;
   padding: 6px 10px;
   border-radius: var(--r-sm);
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--type-nav);
   font-weight: 500;
   text-decoration: none;
 }
@@ -29,8 +29,9 @@
   color: var(--text);
 }
 :root .srv-app .srv-nav-link.selected {
-  background: var(--raised);
-  color: var(--text);
+  background: var(--selected-bg);
+  color: var(--selected-text);
+  border: 1px solid var(--accent-line);
 }
 :root .srv-app .srv-nav-link svg {
   flex-shrink: 0;
@@ -64,7 +65,7 @@
 }
 :root .srv-app .srv-page-head h1 {
   margin: 0;
-  font-size: 26px;
+  font-size: var(--text-3xl);
   font-weight: 650;
   letter-spacing: -0.02em;
 }
@@ -99,13 +100,13 @@
 }
 :root .srv-app .srv-card-head h2 {
   margin: 0;
-  font-size: 16px;
+  font-size: var(--text-lg);
   font-weight: 650;
 }
 :root .srv-app .srv-card-head p {
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 13.5px;
+  font-size: var(--text-sm);
   line-height: 1.5;
 }
 :root .srv-app .srv-link-button {
@@ -126,7 +127,7 @@
   min-height: 160px;
   resize: vertical;
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 400;
   line-height: 1.55;
 }

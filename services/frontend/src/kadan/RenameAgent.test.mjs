@@ -83,12 +83,14 @@ beforeEach(() => {
   updates = [];
 });
 
-test("shows one Name field and Save, with no permanent key", () => {
+test("shows one Name field with no permanent key, and Save appears once the name changes", () => {
   const tree = render();
   assert.equal(nodes(tree, "input").length, 1);
   assert.equal(nodes(tree, "label")[0].props.children[0], "Name");
+  assert.equal(button(), undefined);
+  draft("New");
   assert.equal(button().props.children, "Save");
-  assert.equal(button().props.disabled, true);
+  assert.equal(button().props.disabled, false);
 });
 
 test("save sends the trimmed name and hands back the saved agent", async () => {
@@ -110,7 +112,7 @@ test("a blank or unchanged name cannot be saved", async () => {
   draft("Old");
   await save();
   assert.deepEqual(calls, []);
-  assert.equal(button().props.disabled, true);
+  assert.equal(button(), undefined);
 });
 
 test("a name changed elsewhere loads quietly and keeps what was typed, ready to try again", async () => {

@@ -45,6 +45,7 @@ function openDialog(agent = { key: "mi", name: "Mi" }, apiImpl = async () => und
     "lucide-react": { Trash2: "Trash2" },
     "./agentSettings": { deleteConfirmed: (typed, name) => typed.trim().toLowerCase() === name.trim().toLowerCase() },
     "./ProblemMessage": { default: function ProblemMessage() {} },
+    "./Dialog": { default: "Dialog" },
     "./ui": { Notice: "Notice", StatusPill: "StatusPill", EmptyState: "EmptyState", Loading: "Loading", Button: "Button", Choice: "Choice" },
     "./confirmLabels": { busyLabel: (label) => `${label}…`, confirmBusyLabel: (label) => `${label}…` },
     "./api": {
@@ -88,7 +89,7 @@ test("delete stays disabled until the agent's name is typed in any letter case, 
   const submitBtn = () => view.find(node => node.props?.className === "button danger");
   const input = () => view.find(node => node.type === "input");
 
-  assert.equal(view.find(node => node.type === "h2").props.children.join(""), 'Delete "Mi"?');
+  assert.equal(view.find(node => node.type === "Dialog").props.title, 'Delete “Mi”?');
   assert.equal(submitBtn().props.disabled, true);
 
   input().props.onChange({ target: { value: "M" } });

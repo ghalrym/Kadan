@@ -141,7 +141,8 @@ export default function ModelPicker({
     [controlled, onOpenChange],
   );
   const close = useCallback(() => setOpen(false), [setOpen]);
-  const placement = usePopover(open, close, rootRef, 420);
+  // Opens below when there is room so it never covers the page heading or the message being written.
+  const placement = usePopover(open, close, rootRef, 340, "down");
 
   const currentHarness =
     harnesses.find((h) => h.id === harnessId) ??
@@ -293,8 +294,6 @@ export default function ModelPicker({
           "",
       )
     : "";
-  const statusHarness = activeItem?.harness ?? railHarness ?? currentHarness;
-  const statusReady = statusHarness?.auth.status === "ready";
 
   const currentUnavailable = Boolean(
     currentHarness && (currentHarness.auth.status !== "ready" || currentModel?.available === false),
@@ -339,7 +338,8 @@ export default function ModelPicker({
                   aria-pressed={!searching && rail === FAVORITES_RAIL}
                   onClick={() => selectRail(FAVORITES_RAIL)}
                 >
-                  <Star size={18} fill="currentColor" />
+                  <Star size={16} fill="currentColor" />
+                  <span className="model-picker-rail-name">Favorites</span>
                 </button>
               </div>
               <span className="model-picker-rail-divider" aria-hidden="true" />
@@ -356,7 +356,9 @@ export default function ModelPicker({
                       aria-pressed={!searching && rail === h.id}
                       onClick={() => selectRail(h.id)}
                     >
-                      <ProviderIcon harness={h.id} size={20} />
+                      <ProviderIcon harness={h.id} size={18} />
+                      <span className="model-picker-rail-name">{h.display_name}</span>
+                      {!ready && <i className="model-picker-rail-dot" aria-hidden="true" />}
                     </button>
                   </div>
                 );
@@ -380,6 +382,11 @@ export default function ModelPicker({
                   onKeyDown={onSearchKey}
                 />
               </label>
+              {!searching && (
+                <p className="model-picker-group">
+                  {rail === FAVORITES_RAIL ? "Favorites" : railHarness?.display_name ?? ""}
+                </p>
+              )}
               <div className="model-picker-list" role="listbox" aria-label="AI models">
                 {!searching && railHarness && railHarness.auth.status !== "ready" && (
                   <Notice
@@ -445,9 +452,7 @@ export default function ModelPicker({
                           >
                             <Star size={14} fill={favorite ? "currentColor" : "none"} />
                           </button>
-                          {item.ready ? (
-                            index < 9 && <kbd className="model-picker-kbd">Ctrl+{index + 1}</kbd>
-                          ) : (
+                          {!item.ready && (
                             <span className="model-picker-item-provider">
                               {item.model.unavailable_reason || "Offline"}
                             </span>
@@ -463,7 +468,6 @@ export default function ModelPicker({
             <div className="model-picker-effort">
               <div className="model-picker-effort-head">
                 <span>Thinking level</span>
-                {activeItem && <span className="model-picker-effort-model">{activeItem.model.label}</span>}
               </div>
               {activeLevels.length === 0 ? (
                 <p className="model-picker-effort-empty">You can't change this AI model's thinking level.</p>
@@ -479,7 +483,6 @@ export default function ModelPicker({
                       onClick={() => activeItem && choose(activeItem, level)}
                     >
                       <span>{effortLabel(level)}</span>
-                      {level === activeDefault && <span className="model-picker-default">Default</span>}
                       {activeSelectedEffort === level && <Check size={15} className="model-picker-check" />}
                     </button>
                   ))}
@@ -488,17 +491,8 @@ export default function ModelPicker({
             </div>
           </div>
 
-          <div className="model-picker-foot">
-            <span className="model-picker-status">
-              <span className={`dot ${statusReady ? "ready" : "warn"}`} aria-hidden="true" />
-              {statusHarness
-                ? `${statusHarness.display_name} · ${harnessMachineStatus(statusHarness).label}`
-                : ""}
-              {statusHarness?.auth.account_label && (
-                <span className="model-picker-account">{statusHarness.auth.account_label}</span>
-              )}
-            </span>
-            {onOpenSettings && (
+          {onOpenSettings && (
+            <div className="model-picker-foot">
               <button
                 type="button"
                 className="model-picker-link"
@@ -510,8 +504,8 @@ export default function ModelPicker({
                 <Settings size={13} />
                 Manage coding tools
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
     </div>

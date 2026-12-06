@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { BookOpen, ChevronRight, Moon, RotateCcw, Sun } from "lucide-react";
+import { BookOpen, ChevronRight, Moon, Sun } from "lucide-react";
 import {
   dreamDomainLabel,
   formatClock24To12,
@@ -381,15 +381,18 @@ export default function SleepDreamingCard({
           <ProblemMessage error={error} retrying={saving || loading || recoveryBusy} onDismiss={() => setError("")} />
 
           <div className="sleep-settings-actions">
-            <Button
-              variant="primary"
-              type="submit"
-              busy={saving}
-              busyLabel="Saving…"
-              disabled={disabled || !dirty || Boolean(scheduleError)}
-            >
-              Save schedule
-            </Button>
+            {/* Nothing to save while sleep stays off; turning it off is a change that shows the button. */}
+            {(enabled || dirty) && (
+              <Button
+                variant="primary"
+                type="submit"
+                busy={saving}
+                busyLabel="Saving…"
+                disabled={disabled || !dirty || Boolean(scheduleError)}
+              >
+                Save schedule
+              </Button>
+            )}
             {status?.phase === "sleeping" && (
               <Button
                 type="button"
@@ -411,6 +414,7 @@ export default function SleepDreamingCard({
 
           {supportsDeepDreaming && (
             <div className="sleep-recovery">
+            <div className="sleep-recovery-row">
             <button
               type="button"
               className="sleep-recovery-toggle"
@@ -425,9 +429,10 @@ export default function SleepDreamingCard({
                 className={`dream-journal-chevron ${recoveryOpen ? "is-open" : ""}`}
                 aria-hidden="true"
               />
-              <RotateCcw size={13} aria-hidden="true" />
               <span>Recovery</span>
             </button>
+            {!recoveryOpen && <span className="sleep-recovery-hint">Undo last night's changes to its memory and habits</span>}
+            </div>
 
             {recoveryOpen && (
               <div className="sleep-recovery-panel">

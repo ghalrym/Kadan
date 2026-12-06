@@ -6,22 +6,23 @@ import {
   ChevronDown,
   HeartPulse,
   LayoutGrid,
-  Loader2,
   MoreHorizontal,
+  PanelLeftClose,
   Plus,
   Puzzle,
   Repeat,
   RotateCcw,
   Search,
   Settings,
+  Users,
   X,
 } from "lucide-react";
+import type { AgentSettingsView } from "./agentSettings";
 import type { GroupChatSummary, NavPreviews } from "./community";
 import { isParticipantActive, type GroupChatDirectChat } from "./groupChat";
 import Pet from "./Pet.tsx";
-import { NavTile, SpaceItemTile } from "./NavTile";
-import { ParticipantAvatar, UserAvatar } from "./PetAvatar";
-import PluginIcon from "./PluginIcon";
+import { NavTile } from "./NavTile";
+import { ParticipantAvatar } from "./PetAvatar";
 import type { UserProfile } from "./profile";
 import { settingsAttention, type SettingsSectionId } from "./settings/sections";
 import { useAgentPet } from "./PetContext";
@@ -42,6 +43,7 @@ import { aroundLabel, backInLabel, failedRunsLabel } from "./sidebarLabels";
 import type { DesktopServerState } from "./desktop";
 import NetworkAgentPet from "./NetworkAgentPet";
 import type { NetworkAgentPublic } from "./networkAgents";
+import SidebarPetStage from "./SidebarPetStage";
 import type { Agent, Status } from "./types";
 import { Button } from "./ui";
 import ProblemMessage from "./ProblemMessage";
@@ -51,15 +53,13 @@ import {
   listWorkProjects,
   matchesThreadQuery,
   pendingRequestsFor,
-  projectHue,
-  projectInitials,
   snoozeRemaining,
   workStatusLabel,
   type WorkProject,
   type WorkThread,
 } from "./work";
 
-export type SidebarMode = "threads" | "routines";
+export type SidebarMode = "agents" | "threads" | "routines";
 
 export type Page =
   | { name: "chat" }
@@ -130,10 +130,6 @@ function bySnoozeAsc(a: WorkThread, b: WorkThread): number {
 }
 
 /** Avatars shown on the Group Chat row before the rest are counted. */
-const STACK = 3;
-
-/** A lone preview fills the row's full tile; several shrink so they can overlap. */
-const stackSize = (count: number) => (count > 1 ? 22 : 30);
 
 /** The "…" menu on a task row, holding the one way to move it between sections. */
 function TaskRowMenu({ title, label, icon, onSelect }: {
@@ -209,7 +205,7 @@ interface Props {
   closeRef: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   /** Opens Settings at a section, from the attention line under the Settings button. */
-  onOpenSettings: (section: SettingsSectionId) => void;
+  onOpenSettings: (section: SettingsSectionId, view?: AgentSettingsView) => void;
   /** Reloads Kadan's status and the agent after Kadan could not be reached. */
   onRetry: () => void;
   onPage: (page: Page["name"]) => void;
@@ -255,6 +251,12 @@ interface Props {
   thisMachineId?: string;
   localAgentEnabled?: boolean;
   onOpenNetworkAgent?: (machineId: string) => void;
+  /** Live busy/sleep state and pet-editor trigger for the docked Pet Stage. */
+  busy?: boolean;
+  sleepPresence?: string | null;
+  onEditPet?: () => void;
+  /** Desktop collapse action so agent-first users can hide the sidebar. */
+  onCollapse?: () => void;
 }
 
 export default function Sidebar(props: Props) {
@@ -264,7 +266,7 @@ export default function Sidebar(props: Props) {
   const serverDisconnected = Boolean(
     props.serverConnection && props.serverConnection.state !== "connected",
   );
-  const { recentSpace, plugins } = props.navPreviews;
+  const { plugins } = props.navPreviews;
   const pluginTrouble = plugins.some((server) => server.enabled && server.status === "error");
   // Until Group Chat answers, the agent is the only other member worth showing.
   const groupMembers = props.groupChat
@@ -338,6 +340,19 @@ export default function Sidebar(props: Props) {
     return routineShelves[shelf] || (searching && items.length > 0);
   };
 
+  /** How many tasks need the person (or are working), shown on the pill's Tasks half. */
+  function tasksBadge() {
+    if (needsYouCount > 0) {
+      const label = `${needsYouCount} ${needsYouCount === 1 ? "needs" : "need"} you`;
+      return <span className="mode-badge needs-you" role="status" aria-label={label} title={label}>{needsYouCount}</span>;
+    }
+    if (workingCount > 0) {
+      const label = `${workingCount} working`;
+      return <span className="mode-badge" role="status" aria-label={label} title={label}>{workingCount}</span>;
+    }
+    return null;
+  }
+
   function selectMode(next: SidebarMode) {
     setLocalMode(next);
     props.onSidebarModeChange?.(next);
@@ -359,40 +374,41 @@ export default function Sidebar(props: Props) {
     });
   }
 
-  const attention =
+  const fullAttention =
     props.localAgentEnabled === false && (!props.networkAgents || props.networkAgents.length === 0)
       ? null
       : settingsAttention(status);
+  // The agent chat already shows the same setup step with its own button, so the sidebar
+  // stays quiet there instead of offering a second one.
+  const attention = page.name === "chat" && fullAttention && !fullAttention.retry ? null : fullAttention;
 
+  const workingCount = workThreads.filter(
+    (thread) => isThreadActive(thread.run_status) && thread.run_status !== "waiting",
+  ).length;
+  // Matches the "Needs you" group, plus any task elsewhere that is paused waiting on an answer.
+  const defaultBucketIds = new Set(groupThreadsByBucket(workThreads).default.map((thread) => thread.id));
+  const needsYouCount = workThreads.filter(
+    (thread) => pendingRequestsFor(thread).length > 0 || defaultBucketIds.has(thread.id),
+  ).length;
   const selectedWorkId = page.name === "work-thread" ? page.threadId : null;
   const selectedRoutineId = page.name === "routine" ? page.routineId : null;
   const selectedRoutineRunId = page.name === "routine-run" ? page.runId : null;
 
+  /** A task's status as one small mark; its words are the tooltip and what screen readers say. */
   function renderStatus(thread: WorkThread) {
-    if (pendingRequestsFor(thread).length > 0) {
-      return (
-        <span className="work-row-status is-warn">
-          <span className="work-row-dot" aria-hidden="true" />
-          {workStatusLabel("waiting")}
-        </span>
-      );
-    }
-    if (isThreadActive(thread.run_status)) {
-      return (
-        <span className="work-row-status is-active">
-          <Loader2 size={11} className="spin" aria-hidden="true" />
-          {workStatusLabel(thread.run_status)}
-        </span>
-      );
-    }
+    const mark = (tone: string, label: string, spinner = false) => (
+      <span className={`work-row-status ${tone}`} role="img" aria-label={label} title={label}>
+        {spinner ? <span className="work-step-spinner small" aria-hidden="true" /> : <span className="work-row-dot" aria-hidden="true" />}
+      </span>
+    );
+    if (pendingRequestsFor(thread).length > 0) return mark("is-warn", workStatusLabel("waiting"));
+    if (isThreadActive(thread.run_status)) return mark("is-active", workStatusLabel(thread.run_status), true);
     if (thread.bucket === "snoozed") {
-      const left = snoozeRemaining(thread.snoozed_until);
-      return <span className="work-row-status">{backInLabel(left)}</span>;
+      return <span className="work-row-status">{backInLabel(snoozeRemaining(thread.snoozed_until))}</span>;
     }
-    if (thread.run_status === "failed") {
-      return <span className="work-row-status is-error">{workStatusLabel("failed")}</span>;
-    }
-    return <span className="work-row-status">{workStatusLabel(thread.run_status)}</span>;
+    if (thread.run_status === "failed") return mark("is-error", workStatusLabel("failed"));
+    const review = thread.run_status === "idle" || thread.run_status === "completed";
+    return mark(review ? "is-review" : "", workStatusLabel(thread.run_status));
   }
 
   function renderThreadRow(thread: WorkThread) {
@@ -446,13 +462,7 @@ export default function Sidebar(props: Props) {
         >
           <span className="work-row-title">{thread.title}</span>
           <span className="work-row-meta">
-            <span
-              className="work-project-badge"
-              style={{ "--project-h": projectHue(thread.project_id) } as React.CSSProperties}
-              aria-hidden="true"
-            >
-              {projectInitials(projectTitle)}
-            </span>
+            {renderStatus(thread)}
             <span className="work-row-project">
               {multiComputer && computerName ? `${projectTitle} · ${computerName}` : projectTitle}
             </span>
@@ -463,8 +473,6 @@ export default function Sidebar(props: Props) {
                 aria-label={`${computerName ?? "Computer"} is offline.`}
               />
             )}
-            <span className="work-row-sep" aria-hidden="true">·</span>
-            {renderStatus(thread)}
           </span>
         </button>
         {menu}
@@ -548,7 +556,7 @@ export default function Sidebar(props: Props) {
           <span className="work-row-meta">
             {active ? (
               <span className="work-row-status is-active">
-                <Loader2 size={11} className="spin" aria-hidden="true" />
+                <span className="work-step-spinner small" aria-hidden="true" />
                 {routineRunStatusLabel(run.status)}
               </span>
             ) : failed ? (
@@ -663,135 +671,22 @@ export default function Sidebar(props: Props) {
           <span className="logo" aria-hidden="true"><i /><i /><i /><i /></span>
           Kadan
         </span>
+        {props.onCollapse && (
+          <button
+            type="button"
+            className="icon desktop-only sidebar-collapse-btn"
+            aria-label="Hide sidebar"
+            title="Hide sidebar"
+            onClick={props.onCollapse}
+          >
+            <PanelLeftClose size={16} aria-hidden="true" />
+          </button>
+        )}
         <button className="icon mobile-only" aria-label="Close menu" title="Close menu" ref={props.closeRef} onClick={props.onClose}>
           <X size={18} />
         </button>
       </div>
       <nav className="panel-nav" aria-label="Views">
-        {props.directChats.map(({ participant }) => {
-          const current = page.name === "direct" && page.participantId === participant.id;
-          return (
-            <button key={participant.id} className={`agent-link direct-link ${current ? "selected" : ""}`}
-              aria-current={current ? "page" : undefined} onClick={() => props.onOpenDirect(participant.id)}>
-              <ParticipantAvatar participant={participant} size={30} />
-              <span className="agent-link-name">{participant.display_name}</span>
-              {props.directUnread.has(participant.id) && (
-                <span className="unread-dot" role="status" aria-label={`New messages from ${participant.display_name}`} />
-              )}
-            </button>
-          );
-        })}
-        {props.networkAgents && props.networkAgents.length > 0 ? (
-          props.networkAgents.map((netAgent) => {
-            const isOwnLocal =
-              Boolean(props.thisMachineId && netAgent.machine_id === props.thisMachineId) ||
-              (!props.thisMachineId && netAgent.role === "host");
-            const isSelectedMachine = props.activeMachineId
-              ? props.activeMachineId === netAgent.machine_id
-              : isOwnLocal;
-            const selected =
-              (page.name === "chat" && isSelectedMachine) ||
-              (page.name === "network-chat" && page.machineId === netAgent.machine_id);
-            const showComputerSub = (props.networkAgents?.length ?? 0) > 1;
-            const isOnline = isOwnLocal ? !serverDisconnected || Boolean(props.localAgentEnabled) : netAgent.online;
-            return (
-              <button
-                key={netAgent.machine_id}
-                className={`agent-link ${selected ? "selected" : ""} ${!isOnline ? "is-disconnected" : ""}`}
-                aria-current={selected ? "page" : undefined}
-                onClick={() => {
-                  if (props.onOpenNetworkAgent) {
-                    props.onOpenNetworkAgent(netAgent.machine_id);
-                  } else if (isOwnLocal) {
-                    props.onPage("chat");
-                  }
-                }}
-              >
-                <span className="agent-link-pet" aria-hidden="true">
-                  {netAgent.has_cached_pet && netAgent.pet_url ? (
-                    <NetworkAgentPet
-                      agent={netAgent}
-                      state={!isOnline || (isSelectedMachine && props.heartbeatPulsing) ? "waiting" : "idle"}
-                      size={28}
-                    />
-                  ) : isSelectedMachine ? (
-                    <Pet
-                      sheet={sheet}
-                      state={!isOnline || props.heartbeatPulsing ? "waiting" : "idle"}
-                      size={28}
-                    />
-                  ) : (
-                    <NetworkAgentPet
-                      agent={netAgent}
-                      state={isOnline ? "idle" : "waiting"}
-                      size={28}
-                    />
-                  )}
-                </span>
-                <span className="agent-link-text">
-                  <span className="agent-link-name">{netAgent.display_name}</span>
-                  {showComputerSub && (
-                    <span className="agent-link-sub">{netAgent.computer_name}</span>
-                  )}
-                </span>
-                {!isOnline ? (
-                  <span className="agent-link-hint">Offline</span>
-                ) : netAgent.queued_count > 0 ? (
-                  <span className="agent-link-hint">{netAgent.queued_count} queued</span>
-                ) : (
-                  isSelectedMachine && props.chatUnread && (
-                    <span className="unread-dot" role="status" aria-label="New messages" />
-                  )
-                )}
-              </button>
-            );
-          })
-        ) : props.localAgentEnabled === false ? null : (
-          (agent || serverDisconnected) && (
-            <button
-              className={`agent-link ${page.name === "chat" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
-              disabled={!key && !serverDisconnected}
-              aria-current={page.name === "chat" ? "page" : undefined}
-              onClick={() => props.onPage("chat")}
-            >
-              <span className="agent-link-pet" aria-hidden="true">
-                <Pet
-                  sheet={sheet}
-                  state={serverDisconnected || props.heartbeatPulsing ? "waiting" : "idle"}
-                  size={28}
-                />
-              </span>
-              <span className="agent-link-name">
-                {agent?.name || props.rememberedAgentName || "Kadan"}
-              </span>
-              {serverDisconnected ? (
-                <span className="agent-link-hint">Not connected</span>
-              ) : (
-                props.chatUnread && <span className="unread-dot" role="status" aria-label="New messages" />
-              )}
-            </button>
-          )
-        )}
-        <button
-          className={`rich-nav-link group-chat-link ${page.name === "group-chat" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
-          disabled={!key && !serverDisconnected}
-          aria-current={page.name === "group-chat" ? "page" : undefined}
-          onClick={() => props.onPage("group-chat")}
-        >
-          <span className="member-stack" aria-hidden="true">
-            <UserAvatar profile={props.profile} size={22} />
-            {groupMembers.slice(0, STACK - 1).map((member) => (
-              <ParticipantAvatar key={member.handle} participant={member} size={22} />
-            ))}
-          </span>
-          <span className="rich-nav-name">Group Chat</span>
-          {groupMembers.length > STACK - 1 && (
-            <span className="member-count" title={`${groupMembers.length + 1} members`}>
-              +{groupMembers.length - (STACK - 1)}
-            </span>
-          )}
-          {props.groupChatUnread && <span className="unread-dot" role="status" aria-label="New messages" />}
-        </button>
         <button
           className={`rich-nav-link ${page.name === "space" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
           disabled={!key && !serverDisconnected}
@@ -799,11 +694,7 @@ export default function Sidebar(props: Props) {
           onClick={() => props.onPage("space")}
         >
           <span className="member-stack" aria-hidden="true">
-            {recentSpace.length ? recentSpace.map((item) => (
-              <SpaceItemTile key={item.id} agentKey={key} item={item} size={stackSize(recentSpace.length)} />
-            )) : (
-              <NavTile hue={174}><LayoutGrid size={16} /></NavTile>
-            )}
+            <NavTile hue={174} size={24}><LayoutGrid size={14} /></NavTile>
           </span>
           <span className="rich-nav-name">Space</span>
         </button>
@@ -814,22 +705,40 @@ export default function Sidebar(props: Props) {
           onClick={() => props.onPage("plugins")}
         >
           <span className="member-stack" aria-hidden="true">
-            {plugins.length ? plugins.slice(0, STACK).map((server) => (
-              <PluginIcon key={server.id} preset={server.preset} name={server.name} size={stackSize(plugins.length)} />
-            )) : (
-              <NavTile hue={38}><Puzzle size={16} /></NavTile>
-            )}
+            <NavTile hue={38} size={24}><Puzzle size={14} /></NavTile>
           </span>
           <span className="rich-nav-name">Plugins</span>
-          {plugins.length > STACK && <span className="member-count">+{plugins.length - STACK}</span>}
+          {plugins.length > 0 && <span className="member-count">{plugins.length}</span>}
           {pluginTrouble && (
             <span className="unread-dot warn" role="status" aria-label="A plugin needs attention." title="A plugin needs attention." />
           )}
         </button>
+        <button
+          className={`rich-nav-link server-settings-trigger ${page.name === "settings" ? "selected" : ""}`}
+          aria-current={page.name === "settings" ? "page" : undefined}
+          onClick={() => props.onPage("settings")}
+        >
+          <span className="member-stack" aria-hidden="true">
+            <NavTile hue={252} size={24}><Settings size={14} /></NavTile>
+          </span>
+          <span className="rich-nav-name">Settings</span>
+        </button>
       </nav>
 
       <div className="sidebar-mode-bar">
-        <div className="choice sidebar-mode-choice" role="tablist" aria-label="Tasks and routines">
+        <div className="choice sidebar-mode-choice" role="tablist" aria-label="Agents, tasks, and routines">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === "agents"}
+            className={activeMode === "agents" ? "selected" : ""}
+            onClick={() => selectMode("agents")}
+          >
+            <span>Agents</span>
+            {activeMode !== "agents" && (props.chatUnread || props.groupChatUnread || props.directUnread.size > 0) && (
+              <span className="unread-dot" role="status" aria-label="New messages" />
+            )}
+          </button>
           <button
             type="button"
             role="tab"
@@ -837,7 +746,8 @@ export default function Sidebar(props: Props) {
             className={activeMode === "threads" ? "selected" : ""}
             onClick={() => selectMode("threads")}
           >
-            Tasks
+            <span>Tasks</span>
+            {activeMode !== "threads" && tasksBadge()}
           </button>
           <button
             type="button"
@@ -857,33 +767,174 @@ export default function Sidebar(props: Props) {
             )}
           </button>
         </div>
-        <Button
-          className={`sidebar-new-btn ${page.name === "work-new" ? "selected" : ""}`}
-          disabled={activeMode === "routines" && !key}
-          onClick={() => props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work")}
-        >
-          <Plus size={15} aria-hidden="true" />
-          {activeMode === "routines" ? "New routine" : "New task"}
-        </Button>
       </div>
-      <label className="sidebar-search">
-        <Search size={15} aria-hidden="true" />
-        <input
-          type="search"
-          aria-label={activeMode === "routines" ? "Search routines" : "Search tasks"}
-          placeholder={activeMode === "routines" ? "Search routines" : "Search tasks"}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-      </label>
+      {activeMode !== "agents" && (
+        <div className="sidebar-search-row">
+          <label className="sidebar-search">
+            <Search size={15} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label={activeMode === "routines" ? "Search routines" : "Search tasks"}
+              placeholder={activeMode === "routines" ? "Search routines" : "Search tasks"}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+          <Button
+            className={`sidebar-new-btn ${page.name === "work-new" ? "selected" : ""}`}
+            aria-label={activeMode === "routines" ? "New routine" : "New task"}
+            title={activeMode === "routines" ? "New routine" : "New task"}
+            disabled={activeMode === "routines" && !key}
+            onClick={() => props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work")}
+          >
+            <Plus size={15} aria-hidden="true" />
+          </Button>
+        </div>
+      )}
 
-      {activeMode === "threads" ? (
+      {activeMode === "agents" ? (
+        <nav className="panel-scroll panel-nav sidebar-agents" aria-label="Agents">
+          {props.networkAgents && props.networkAgents.length > 0 ? (
+            props.networkAgents.map((netAgent) => {
+              const isOwnLocal =
+                Boolean(props.thisMachineId && netAgent.machine_id === props.thisMachineId) ||
+                (!props.thisMachineId && netAgent.role === "host");
+              const isSelectedMachine = props.activeMachineId
+                ? props.activeMachineId === netAgent.machine_id
+                : isOwnLocal;
+              const selected =
+                (page.name === "chat" && isSelectedMachine) ||
+                (page.name === "network-chat" && page.machineId === netAgent.machine_id);
+              const showComputerSub = (props.networkAgents?.length ?? 0) > 1;
+              const isOnline = isOwnLocal ? !serverDisconnected || Boolean(props.localAgentEnabled) : netAgent.online;
+              return (
+                <button
+                  key={netAgent.machine_id}
+                  className={`agent-link ${selected ? "selected" : ""} ${!isOnline ? "is-disconnected" : ""}`}
+                  aria-current={selected ? "page" : undefined}
+                  onClick={() => {
+                    if (props.onOpenNetworkAgent) {
+                      props.onOpenNetworkAgent(netAgent.machine_id);
+                    } else if (isOwnLocal) {
+                      props.onPage("chat");
+                    }
+                  }}
+                >
+                  <span className="agent-link-pet" aria-hidden="true">
+                    {netAgent.has_cached_pet && netAgent.pet_url ? (
+                      <NetworkAgentPet
+                        agent={netAgent}
+                        state={!isOnline || (isSelectedMachine && props.heartbeatPulsing) ? "waiting" : "idle"}
+                        size={24}
+                      />
+                    ) : isSelectedMachine ? (
+                      <Pet
+                        sheet={sheet}
+                        state={!isOnline || props.heartbeatPulsing ? "waiting" : "idle"}
+                        size={24}
+                      />
+                    ) : (
+                      <NetworkAgentPet
+                        agent={netAgent}
+                        state={isOnline ? "idle" : "waiting"}
+                        size={24}
+                      />
+                    )}
+                  </span>
+                  <span className="agent-link-text">
+                    <span className="agent-link-name">{netAgent.display_name}</span>
+                    {showComputerSub && (
+                      <span className="agent-link-sub">{netAgent.computer_name}</span>
+                    )}
+                  </span>
+                  {!isOnline ? (
+                    <span className="agent-link-hint">Offline</span>
+                  ) : netAgent.queued_count > 0 ? (
+                    <span className="agent-link-hint">{netAgent.queued_count} queued</span>
+                  ) : (
+                    isSelectedMachine && props.chatUnread && (
+                      <span className="unread-dot" role="status" aria-label="New messages" />
+                    )
+                  )}
+                </button>
+              );
+            })
+          ) : props.localAgentEnabled === false ? null : (
+            (agent || serverDisconnected) && (
+              <button
+                className={`agent-link ${page.name === "chat" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
+                disabled={!key && !serverDisconnected}
+                aria-current={page.name === "chat" ? "page" : undefined}
+                onClick={() => props.onPage("chat")}
+              >
+                <span className="agent-link-pet" aria-hidden="true">
+                  <Pet
+                    sheet={sheet}
+                    state={serverDisconnected || props.heartbeatPulsing ? "waiting" : "idle"}
+                    size={24}
+                  />
+                </span>
+                <span className="agent-link-name">
+                  {agent?.name || props.rememberedAgentName || "Kadan"}
+                </span>
+                {serverDisconnected ? (
+                  <span className="agent-link-hint">Not connected</span>
+                ) : (
+                  props.chatUnread && <span className="unread-dot" role="status" aria-label="New messages" />
+                )}
+              </button>
+            )
+          )}
+          {props.directChats.map(({ participant }) => {
+            const current = page.name === "direct" && page.participantId === participant.id;
+            return (
+              <button
+                key={participant.id}
+                className={`agent-link direct-link ${current ? "selected" : ""}`}
+                aria-current={current ? "page" : undefined}
+                onClick={() => props.onOpenDirect(participant.id)}
+              >
+                <ParticipantAvatar participant={participant} size={30} />
+                <span className="agent-link-name">{participant.display_name}</span>
+                {props.directUnread.has(participant.id) && (
+                  <span className="unread-dot" role="status" aria-label={`New messages from ${participant.display_name}`} />
+                )}
+              </button>
+            );
+          })}
+          <div className="sidebar-agents-pinned">
+            <button
+              className={`rich-nav-link group-chat-link ${page.name === "group-chat" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
+              disabled={!key && !serverDisconnected}
+              aria-current={page.name === "group-chat" ? "page" : undefined}
+              onClick={() => props.onPage("group-chat")}
+            >
+              <span className="member-stack" aria-hidden="true">
+                <NavTile hue={205} size={30}><Users size={15} /></NavTile>
+              </span>
+              <span className="rich-nav-name">Group Chat</span>
+              {groupMembers.length > 1 && (
+                <span className="member-count" title={`You and ${groupMembers.length} agents`}>
+                  {groupMembers.length + 1}
+                </span>
+              )}
+              {props.groupChatUnread && <span className="unread-dot" role="status" aria-label="New messages" />}
+            </button>
+          </div>
+        </nav>
+      ) : activeMode === "threads" ? (
         <section className="panel-scroll work-sidebar" aria-label="Tasks">
           {props.tasksLoaded === false ? (
             <ProblemMessage error={props.tasksProblem} onRetry={props.onRetry} />
           ) : (
             <>
               <div className="work-active" data-bucket="default">
+                {buckets.default.length > 0 && (
+                  <p className="work-group-heading">
+                    <span>Needs you</span>
+                    <span className="work-shelf-count">{buckets.default.length}</span>
+                  </p>
+                )}
                 {buckets.default.length === 0 ? (
                   <p className="panel-hint work-empty-hint">
                     {searching ? "No tasks found" : "No tasks yet"}
@@ -943,21 +994,28 @@ export default function Sidebar(props: Props) {
         </section>
       )}
 
-      <footer className="panel-foot">
-        <button className="profile-link" onClick={props.onProfile} title="Your name and pet">
-          <UserAvatar profile={props.profile} size={30} className="profile-link-pet" />
-          <span className="profile-link-name">{props.profile.display_name}</span>
-          <span className="agent-link-hint">You</span>
-        </button>
-        <div className="sidebar-settings">
-          <button
-            className={`server-settings-trigger ${page.name === "settings" ? "selected" : ""}`}
-            aria-current={page.name === "settings" ? "page" : undefined}
-            onClick={() => props.onPage("settings")}
-          >
-            <Settings size={15} />
-            <span>Settings</span>
-          </button>
+      <SidebarPetStage
+        agent={agent}
+        page={page}
+        status={status}
+        busy={props.busy}
+        heartbeatPulsing={props.heartbeatPulsing}
+        sleepPresence={props.sleepPresence}
+        groupChat={props.groupChat}
+        directChats={props.directChats}
+        rememberedAgentName={props.rememberedAgentName}
+        attention={attention}
+        serverConnection={props.serverConnection}
+        onRetry={props.onRetry}
+        onPage={(name) => props.onPage(name)}
+        onOpenDirect={props.onOpenDirect}
+        onOpenNetworkAgent={props.onOpenNetworkAgent}
+        onOpenSettings={props.onOpenSettings}
+        onEditPet={props.onEditPet ?? (() => {})}
+      />
+
+      {(serverDisconnected || attention) && (
+        <div className="sidebar-mobile-attention mobile-only">
           {serverDisconnected ? (
             <div className="sidebar-attention" role="status">
               <span>
@@ -999,7 +1057,7 @@ export default function Sidebar(props: Props) {
             </div>
           )}
         </div>
-      </footer>
+      )}
     </>
   );
 }

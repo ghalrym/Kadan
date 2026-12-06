@@ -51,6 +51,8 @@ export default function RenameAgent({ agent, disabled = false, onUpdated }: Prop
     if (result.error) setError(retryable(result.error, () => void save()));
   }
 
+  const dirty = Boolean(trimmed && trimmed !== agent.name);
+
   return (
     <form className="agent-name-form" onSubmit={save}>
       <div className="agent-name-row">
@@ -59,10 +61,11 @@ export default function RenameAgent({ agent, disabled = false, onUpdated }: Prop
           <input required maxLength={500} value={name} disabled={busy || disabled}
             onChange={(event) => setName(event.target.value)} />
         </label>
-        <Button variant="primary" type="submit" busy={busy}
-          disabled={disabled || !trimmed || trimmed === agent.name}>
-          Save
-        </Button>
+        {(busy || dirty) && (
+          <Button variant="primary" type="submit" busy={busy} disabled={disabled || !dirty}>
+            Save
+          </Button>
+        )}
       </div>
       <ProblemMessage error={error} about={{ item: "agent" }} retrying={busy} onDismiss={() => setError("")} />
     </form>

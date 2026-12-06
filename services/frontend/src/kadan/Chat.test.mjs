@@ -706,16 +706,16 @@ test("chat that can't reply yet shows one plain line with a way to fix it, ahead
     hikari: { state: "model_required", message: "Download the model", model_id: null, download_state: "not_downloaded" },
   };
   const view = await chat([run("queued", "queued")], chain, null, { status, onOpenSettings: () => opened++ });
-  assert.deepEqual(view.notices(), ["Guide needs your help to reply."]);
+  assert.deepEqual(view.notices(), ["Guide needs its chat AI model before it can reply."]);
   const line = view.statusLine();
   assert.equal(line.status.fix, "set-up");
-  assert.equal(line.status.detail, "Download the model");
+  assert.equal(line.status.detail, undefined);
   line.onFix();
   assert.equal(opened, 1);
 
   view.setStatus({ ...status, hikari: { ...status.hikari, download_state: "downloading" } });
-  assert.deepEqual(view.notices(), ["Guide is getting ready…"]);
-  assert.equal(view.statusLine().status.fix, undefined);
+  assert.deepEqual(view.notices(), ["Guide can chat as soon as its download finishes. Notes you leave now are kept."]);
+  assert.equal(view.statusLine().status.fix, "progress");
 
   view.setStatus({ ...status, hikari: { ...status.hikari, state: "ready", model_state: "ready" } });
   await view.poll([run("running", "running")]);

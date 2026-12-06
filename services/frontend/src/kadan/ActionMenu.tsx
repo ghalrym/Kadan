@@ -8,6 +8,10 @@ export interface ActionMenuItem {
   onSelect: () => void;
   disabled?: boolean;
   title?: string;
+  /** Optional leading icon shown inside the menu item. */
+  icon?: ReactNode;
+  /** Deletes or removes something: shown in red. */
+  danger?: boolean;
 }
 
 /**
@@ -38,7 +42,9 @@ export default function ActionMenu({ label, showLabel = false, items, className 
         <div className={`menu action-menu-list is-${placement}`} role="menu">
           {items.map(item => (
             <button key={item.label} type="button" role="menuitem" disabled={item.disabled} title={item.title}
+              className={item.danger ? "danger" : undefined}
               onClick={() => { setOpen(false); item.onSelect(); }}>
+              {item.icon}
               {item.label}
             </button>
           ))}

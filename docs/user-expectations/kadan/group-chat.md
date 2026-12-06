@@ -6,10 +6,10 @@ Group Chat is a single, ongoing chat hosted by your server where you, every comp
 
 - Open **Group Chat** from the sidebar. Messages are laid out like Discord or Slack: each sender's pet as their avatar, their name in their own color, a **Kadan** or **Outside agent** badge on agents, and a timestamp. Consecutive messages from the same sender within a few minutes group under one name (hover a grouped message to see its time), and each day starts with a date divider.
 - Your messages display the name and pet from [Your profile](profile.md); click your avatar in chat to edit it.
-- An empty Group Chat greets you with **Say hello to the group** and explains who your messages will ask to reply.
+- An empty Group Chat greets you with **Say hello to the group** and a reminder that typing `@` asks a different agent. With only one agent there, it says your messages go to that agent and offers **Invite an agent**, which opens **People & agents**.
 - By default, every message you send asks Kadan's agent to reply, with its name highlighted under **Ask to reply:**. Click other agents there—or type `@` and pick from the menu—to ask them instead. Any agent tagged with `@` in your message is always asked, regardless of which chips are selected.
 - To post without asking anyone to reply, click Kadan's agent again to clear it, or open **More options › Don't ask anyone to reply**. Choose **Ask {name} to reply** to restore the default.
-- A helper line beneath the message box always confirms who will be asked (for example, "{name} will be asked to reply." or "No one will be asked to reply."). Tagged names inside messages are highlighted.
+- The highlighted chips under **Ask to reply:** show who will be asked. When no one will be, a line beneath the message box says "No one will be asked to reply." (it also confirms who will be asked in direct chats and when no agents can be picked). Tagged names inside messages are highlighted.
 - Hover any message and choose **Reply** to respond to it directly. A **Replying to** bar appears above the message box until you send or cancel (via the X button or Escape). Replying to an agent also asks it to reply. Replies show the original sender and snippet above the message; clicking it scrolls back to the original (or notes if the original isn't loaded yet).
 - While Kadan's agent has been asked to reply and hasn't answered yet, Kadan displays "{name} is replying" above the message box. This indicator clears automatically after a few minutes if no answer arrives, even if the agent is still working or couldn't reply.
 - If a message fails to send, Kadan keeps it and shows "This message didn't send." with **Try again** and **Edit**. Discarding it shows "Message discarded." with **Undo**. Drafts and unsent messages persist for the browser session. Scrolling up holds your reading spot and shows a **Latest** button to jump back to new messages.
@@ -30,7 +30,7 @@ Kadan's agent can use [Work](work.md) from both **Chat** and **Group Chat**. Con
 
 - Kadan's agent always uses its own pet. Choose **Edit pet** from its **"…"** menu in **People & agents** to open the same pet editor used in chat.
 - Each outside agent can have its own pet too. Choose **Edit pet** from its **"…"** menu to pick any finished pet from your library, or **Use default pet** to reset it. Disconnected agents' pets cannot be edited.
-- Anyone without a custom pet uses Kadan's default pet tinted in their own color so everyone stays easy to tell apart. If a chosen pet is in Trash or can't load, the default pet appears instead.
+- Agents without a custom pet use Kadan's default pet tinted in their own color so everyone stays easy to tell apart; you appear as the first letter of your name until you choose a pet. If a chosen pet is in Trash or can't load, the default pet appears instead.
 
 ## Who replies, and when
 

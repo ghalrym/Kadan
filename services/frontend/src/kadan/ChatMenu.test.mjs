@@ -22,6 +22,7 @@ function loadMenu() {
     window: globalThis.window, document: globalThis.document,
     require: name => ({
       react: { useState: value => [value, next => updates.push(next)] },
+      "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
       "react/jsx-runtime": { jsx, jsxs: jsx },
       "./ActionMenu": { default: "ActionMenu" },
       "./ProblemMessage": { default: "ProblemMessage" },
@@ -74,7 +75,7 @@ test("one labelled chat menu offers Search this chat and Download chat", () => {
   const view = render([saved], { onSearch: () => searched++ });
   assert.equal(view.menu.type, "ActionMenu");
   assert.equal(view.menu.props.label, "Chat options");
-  assert.equal(view.menu.props.showLabel, true);
+  assert.equal(view.menu.props.showLabel, undefined);
   assert.deepEqual(Array.from(view.menu.props.items, item => item.label), ["Search this chat", "Download chat"]);
   view.item("Search this chat").onSelect();
   assert.equal(searched, 1);
@@ -148,7 +149,7 @@ test("Chat passes saved history to export while its draft and optimistic outgoin
     "./problem": problem,
     "./SaveChatResult": {},
     "./AgentCard": {}, "./ChatMenu": { default: "ChatMenu" }, "./ChatWelcome": { default: "ChatWelcome" }, "./chatActions": chatActions,
-    "./presence": {}, "./PetContext": { useAgentPet: () => null },
+    "./presence": { activeLabel: () => "" }, "./PetContext": { useAgentPet: () => null },
     "./api": {}, "./uuid": {},
     "./agentRuns": agentRuns,
     "./dreaming": {

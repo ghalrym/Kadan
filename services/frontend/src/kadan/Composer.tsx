@@ -61,8 +61,8 @@ export default function Composer({
   return (
     <ChatComposer
       id="message"
-      label={ready.chat ? `Message ${agentName}` : "Write a note"}
-      placeholder={ready.chat ? `Message ${agentName}` : "Write a note"}
+      label={ready.chat ? `Message ${agentName}` : `Leave a note for ${agentName}`}
+      placeholder={ready.chat ? `Message ${agentName}` : `Leave a note for ${agentName} to read later`}
       value={value}
       onChange={onChange}
       onSubmit={() => onSend(ready.chat)}
