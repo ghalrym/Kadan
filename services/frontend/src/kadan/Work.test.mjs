@@ -2036,20 +2036,34 @@ const twoMachines = [
   { id: "m-laptop", display_name: "Work Laptop", role: "remote", online: true, harnesses: [] },
 ];
 
-test("Work composer shows only the text box, Send and the folder until there is a second computer", () => {
+test("Work composer shows only the text box, Send and the folder pill until there is a second computer", () => {
   const oneComputer = loadWorkView({ 0: slimDetail(), 1: slimHarnesses, 5: false, 18: [twoMachines[1]] })({ threadId: "thr-slim", onChanged() {}, onDeleted() {} });
   const composer = elements(oneComputer).find(n => n.type === "ChatComposer");
   assert.equal(composer.props.attach, undefined);
   assert.equal(composer.props.placeholder, "Ask a question or request a change…");
   assert.deepEqual(plain(composer.props.more), []);
-  const footerText = textOf(composer.props.footer);
-  assert.equal(footerText, "Kadan");
+  const toolNodes = elements(composer.props.tools);
+  const folderIdx = toolNodes.findIndex(n => n.props?.className === "work-folder-pill");
+  const accessIdx = toolNodes.findIndex(n => n.props?.className?.includes?.("work-access-btn"));
+  assert.ok(folderIdx >= 0 && accessIdx > folderIdx, "folder pill sits inside the composer to the left of the access button");
+  assert.equal(textOf(toolNodes[folderIdx]), "Kadan");
+  assert.equal(composer.props.footer, undefined);
   assert.ok(!textOf(oneComputer).includes("Work Laptop"));
 
   const twoComputers = loadWorkView({ 0: slimDetail(), 1: slimHarnesses, 5: false, 18: twoMachines })({ threadId: "thr-slim", onChanged() {}, onDeleted() {} });
   const footer = elements(twoComputers).find(n => n.type === "ChatComposer").props.footer;
   assert.ok(textOf(footer).includes("On Work Laptop"));
   assert.ok(!JSON.stringify(plain(twoComputers)).includes("/home/someone"));
+
+  // New task docks the composer at the bottom outside .work-new-stage with ProjectPicker to the left of the access button.
+  const newTask = loadWorkView({ 0: null, 1: slimHarnesses, 2: [{ id: "p1", title: "Kadan", root_path: "/home/someone/Kadan", version: 1 }], 3: "p1", 5: false, 18: [twoMachines[1]] })({ threadId: null, onChanged() {}, onDeleted() {} });
+  const stage = elements(newTask).find(n => n.props?.className === "work-new-stage");
+  assert.equal(elements(stage).find(n => n.type === "ChatComposer"), undefined, "new-task composer sits at the bottom outside the centered greeting stage");
+  const newComposer = elements(newTask).find(n => n.type === "ChatComposer");
+  const newTools = elements(newComposer.props.tools);
+  const pickerIdx = newTools.findIndex(n => typeof n.type === "function" && n.type.name === "ProjectPicker");
+  const newAccessIdx = newTools.findIndex(n => n.props?.className?.includes?.("work-access-btn"));
+  assert.ok(pickerIdx >= 0 && newAccessIdx > pickerIdx, "ProjectPicker sits inside the composer to the left of the access button");
 });
 
 test("Work task menu offers Move to Later, Mark done and Delete, with presets and Pick a time", async () => {

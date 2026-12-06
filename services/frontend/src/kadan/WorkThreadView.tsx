@@ -1450,6 +1450,27 @@ export default function WorkThreadView({
             }}
           />
         )}
+        {isNew ? (
+          <ProjectPicker
+            projects={projects}
+            machines={machines}
+            value={selectedProjectId}
+            disabled={busy}
+            onChange={(id) => {
+              setSelectedProjectId(id);
+              writeStorage(LAST_PROJECT_KEY, id);
+            }}
+            onAddFolder={(machineId) => void handleChooseFolder(machineId)}
+            onManage={onOpenSettings && (() => onOpenSettings("computers"))}
+          />
+        ) : (
+          project && (
+            <span className="work-folder-pill">
+              <Folder size={14} aria-hidden="true" />
+              <span className="work-folder-pill-label">{project.title}</span>
+            </span>
+          )
+        )}
         <button
           type="button"
           className={`work-access-btn ${fullAccess ? "is-full-access" : ""}`}
@@ -1564,31 +1585,12 @@ export default function WorkThreadView({
         </div>
       )}
       footer={
-        <div className="work-composer-meta">
-          {isNew ? (
-            <ProjectPicker
-              projects={projects}
-              machines={machines}
-              value={selectedProjectId}
-              disabled={busy}
-              onChange={(id) => {
-                setSelectedProjectId(id);
-                writeStorage(LAST_PROJECT_KEY, id);
-              }}
-              onAddFolder={(machineId) => void handleChooseFolder(machineId)}
-              onManage={onOpenSettings && (() => onOpenSettings("computers"))}
-            />
-          ) : (
-            project && (
-              <span className="work-meta-item">
-                <Folder size={14} aria-hidden="true" />
-                {project.title}
-              </span>
-            )
-          )}
-          <span className="work-meta-spacer" />
-          {runsOn && <span className="work-meta-item">{runsOn}</span>}
-        </div>
+        runsOn ? (
+          <div className="work-composer-meta">
+            <span className="work-meta-spacer" />
+            <span className="work-meta-item">{runsOn}</span>
+          </div>
+        ) : undefined
       }
     />
   );
@@ -1644,8 +1646,8 @@ export default function WorkThreadView({
               Choose a folder
             </button>
           ) : null}
-          {composer}
         </div>
+        {composer}
         {dialogs}
       </div>
     );
