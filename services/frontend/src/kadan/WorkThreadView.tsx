@@ -648,7 +648,10 @@ function TurnView({
       ))}
       {turn.subagents.length > 0 && <SubagentCards subagents={turn.subagents} live={running} />}
       {turn.steps.length > 0 && (
-        <details className={`work-progress ${running ? "is-live" : ""}`} open={showSteps || undefined}>
+        <details
+          className={`work-progress ${running ? "is-live" : ""}`}
+          open={(showSteps && (running || status === "waiting" || status === "failed")) || undefined}
+        >
           <summary>
             {running && <span className="work-step-spinner" aria-hidden="true" />}
             <span className="work-step-label">
@@ -702,7 +705,6 @@ function TurnView({
             </Button>
           ) : undefined}
           detailsLabel="Coding tool crash log"
-          technical
         />
       ))}
     </section>
@@ -987,10 +989,14 @@ export default function WorkThreadView({
     ? `${lastActivity.id}:${lastActivity.position ?? ""}:${lastActivity.text.length}`
     : "";
 
+  const pendingScrollKey = detail?.thread
+    ? pendingRequestsFor(detail.thread).map((req) => req.id).join(",")
+    : "";
+
   useEffect(() => {
-    if (!lastActivityScrollKey) return;
+    if (!lastActivityScrollKey && !pendingScrollKey) return;
     feedEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [lastActivityScrollKey]);
+  }, [lastActivityScrollKey, pendingScrollKey]);
 
   function handleSelectImages(files: File[]) {
     if (files.length === 0) return;
@@ -1507,20 +1513,6 @@ export default function WorkThreadView({
         <p className="composer-status" role="status">{progressStatus}</p>
       )}
       notices={<>
-        {pending.length > 0 && (
-          <div className="work-pending-stack">
-            {pending.map((req) => (
-              <PendingCard
-                key={req.id}
-                request={req}
-                codingTool={currentHarness?.display_name ?? null}
-                folder={detail?.project?.title ?? null}
-                busy={busy}
-                onRespond={handleRespond}
-              />
-            ))}
-          </div>
-        )}
         {!isNew && contextNearlyFull && (
           <Notice
             tone="warning"
@@ -1853,6 +1845,20 @@ export default function WorkThreadView({
                 }
               />
             ))
+          )}
+          {pending.length > 0 && (
+            <div className="work-pending-stack">
+              {pending.map((req) => (
+                <PendingCard
+                  key={req.id}
+                  request={req}
+                  codingTool={currentHarness?.display_name ?? null}
+                  folder={detail?.project?.title ?? null}
+                  busy={busy}
+                  onRespond={handleRespond}
+                />
+              ))}
+            </div>
           )}
           <div ref={feedEndRef} />
         </div>

@@ -31,6 +31,7 @@ Kadan ships as one Tauri v2 desktop application in `apps/kadan/` (Rust backend i
 - In `host` mode ("This computer", the default), the desktop app supervises the Combined API (`services/api/`), agent runner (`python -m kadan.runner`), local Work sidecar (`work_sidecar.rs`), and native `kadan-worker` processes, and stays running in the system tray when closed.
 - In `connect` mode ("Another computer"), the desktop app proxies to another computer running Kadan without starting heavy local services.
 - Do not treat Kadan as a standalone browser-only web app or direct users to launch backend services manually. `services/frontend/` is the embedded UI compiled into the desktop app (and optionally served at `/server` on a host for browser access to Kadan Server management pages).
+- Read `docs/architecture/frontend/visual-design.md` before changing Kadan's UI: keep adult, disciplined layout structure paired with vibrant color and crisp high luminance contrast — never wash Kadan out into monochrome low-contrast corporate minimalism.
 
 ## Documentation
 
