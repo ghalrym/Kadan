@@ -23,6 +23,7 @@ from .contract import (
     NormalizedEvent,
     SessionConfig,
 )
+from .mcp_bridge import PREFER_KADAN_SUBAGENTS_PROMPT, build_stdio_mcp_spec
 from .stdio_jsonrpc import JsonRpcStdioClient, ProcessFactory, StdioProcess
 
 logger = logging.getLogger(__name__)
@@ -401,9 +402,22 @@ class AcpHarnessSession(HarnessSession):
 
         await self._initialize_protocol(rpc)
 
+        mcp_servers: list[dict[str, Any]] = []
+        if self.config.mcp_url and self.config.mcp_token:
+            spec = build_stdio_mcp_spec(self.config.mcp_url, self.config.mcp_token)
+            mcp_servers.append(
+                {
+                    "name": "kadan_work",
+                    "command": spec["command"],
+                    "args": spec["args"],
+                    "env": [
+                        {"name": k, "value": v} for k, v in spec["env"].items()
+                    ],
+                }
+            )
         base_session_params: dict[str, Any] = {
             "cwd": self.config.working_dir,
-            "mcpServers": [],
+            "mcpServers": mcp_servers,
         }
         if self.config.model:
             base_session_params["model"] = self.config.model
@@ -577,12 +591,23 @@ class AcpHarnessSession(HarnessSession):
         assert self._session_id is not None
         yield NormalizedEvent(kind="session_started", session_id=self._session_id)
 
+        effective_prompt = prompt
+        if (
+            self.config.prefer_kadan_subagents
+            and self.config.mcp_url
+            and self.config.mcp_token
+            and not getattr(self, "_prefer_prompt_sent", False)
+        ):
+            self._prefer_prompt_sent = True
+            effective_prompt = (
+                f"{PREFER_KADAN_SUBAGENTS_PROMPT}\n\n{prompt}"
+            )
         prompt_task = asyncio.create_task(
             rpc.request(
                 "session/prompt",
                 {
                     "sessionId": self._session_id,
-                    "prompt": [{"type": "text", "text": prompt}],
+                    "prompt": [{"type": "text", "text": effective_prompt}],
                 },
                 timeout=3600.0,
             )

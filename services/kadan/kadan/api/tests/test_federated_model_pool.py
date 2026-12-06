@@ -674,7 +674,7 @@ def test_kadan_harness_session_routes_to_server_and_falls_back_to_local_on_outag
     asyncio.run(_run())
 
 
-def test_run_subagents_supports_per_subagent_model_selection_across_pool(
+def test_delegate_task_supports_per_subagent_model_selection_across_pool(
     tmp_path: Path,
 ) -> None:
     async def _run() -> None:
@@ -727,96 +727,31 @@ def test_run_subagents_supports_per_subagent_model_selection_across_pool(
             if request.url.path == "/kadan/api/network/inference/chat/completions":
                 body = json.loads(request.content)
                 seen_requests.append(body)
-                conv_id = str(body.get("conversation_id") or "")
-                if ":sub:" not in conv_id and len(seen_requests) == 1:
-                    # Coordinator spawns 2 parallel helpers on different models!
-                    args = {
-                        "tasks": [
-                            {
-                                "id": "scan",
-                                "role": "researcher",
-                                "model": "inkling-2-mini-iq4-nl",
-                                "task": "Inspect the repo quickly.",
-                            },
-                            {
-                                "id": "impl",
-                                "role": "coder",
-                                "model": "qwen4-35b-q4-engram-q8",
-                                "owned_paths": ["app.py"],
-                                "task": "Draft app.py changes.",
-                            },
-                        ]
-                    }
-                    return httpx.Response(
-                        200,
-                        headers={"content-type": "text/event-stream"},
-                        content=_sse_reply(
-                            "",
-                            tool_calls=[
-                                {
-                                    "index": 0,
-                                    "id": "call-sub-1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "run_subagents",
-                                        "arguments": json.dumps(args),
-                                    },
-                                }
-                            ],
-                        ),
-                    )
-                if ":sub:scan" in conv_id:
-                    return httpx.Response(
-                        200,
-                        headers={"content-type": "text/event-stream"},
-                        content=_sse_reply("Inkling scan complete."),
-                    )
-                if ":sub:impl" in conv_id:
-                    return httpx.Response(
-                        200,
-                        headers={"content-type": "text/event-stream"},
-                        content=_sse_reply("Qwen implementation complete."),
-                    )
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    content=_sse_reply("Coordinator merged both helper results."),
+                    content=_sse_reply(f"Completed on {body.get('model')}."),
                 )
             return httpx.Response(404)
 
         services = _make_services(handler, kadan_server_url="http://server/kadan")
-        cfg = SessionConfig(
-            thread_id=uuid4(),
-            working_dir=str(tmp_path),
-            model="qwen4-35b-q4-engram-q8",
-            model_options={"reasoning_effort": "high"},
-        )
-        session = KadanHarnessSession(cfg, services)
-        events = [
-            ev async for ev in session.start_turn("Split this across both models")
-        ]
+        # Each delegated child thread runs its own KadanHarnessSession with its chosen model.
+        for model_id in ("inkling-2-mini-iq4-nl", "qwen4-35b-q4-engram-q8"):
+            cfg = SessionConfig(
+                thread_id=uuid4(),
+                working_dir=str(tmp_path),
+                model=model_id,
+                model_options={"reasoning_effort": "high"},
+                subagent_depth=1,
+            )
+            session = KadanHarnessSession(cfg, services)
+            _ = [ev async for ev in session.start_turn(f"Run on {model_id}")]
+            await session.close()
 
-        assert session._pool.max_parallel == 3
-        sub_reqs = {
-            str(r.get("conversation_id", "")).split(":sub:")[-1]: r
-            for r in seen_requests
-            if ":sub:" in str(r.get("conversation_id", ""))
-        }
-        assert sub_reqs["scan"]["model"] == "inkling-2-mini-iq4-nl"
-        assert sub_reqs["scan"]["temperature"] == 1.0  # Inkling sampling
-        assert sub_reqs["impl"]["model"] == "qwen4-35b-q4-engram-q8"
-        assert sub_reqs["impl"]["temperature"] == 0.6  # Qwen 4 coding sampling
-        assert "weight_variant" not in sub_reqs["impl"]
-
-        # Subagent status events report each helper's model.
-        sub_status_models = {
-            ev.raw["subagent"]["id"]: ev.raw["subagent"].get("model")
-            for ev in events
-            if ev.kind == "status" and isinstance(ev.raw.get("subagent"), dict)
-        }
-        assert sub_status_models["scan"] == "inkling-2-mini-iq4-nl"
-        assert sub_status_models["impl"] == "qwen4-35b-q4-engram-q8"
-        await session.close()
+        by_model = {str(r.get("model")): r for r in seen_requests}
+        assert by_model["inkling-2-mini-iq4-nl"]["temperature"] == 1.0
+        assert by_model["qwen4-35b-q4-engram-q8"]["temperature"] == 0.6
+        assert "weight_variant" not in by_model["qwen4-35b-q4-engram-q8"]
         await services.client.aclose()
 
     asyncio.run(_run())

@@ -155,46 +155,34 @@ class AskUserArgs(_InklingToolArgs):
     options: list[str] = Field(default_factory=list, max_length=8)
 
 
-class AskParentArgs(_InklingToolArgs):
-    question: str = Field(min_length=1, max_length=4000)
-    title: str = Field(default="Subagent question", min_length=1, max_length=120)
-    options: list[str] = Field(default_factory=list, max_length=8)
+SubagentRole = Literal["research", "implementation", "review", "test", "general"]
 
 
-SubagentRole = Literal["researcher", "coder", "reviewer", "lead"]
-SubagentEffort = Literal["auto", "none", "minimal", "low", "medium", "high", "xhigh"]
+class ListCapabilitiesArgs(_InklingToolArgs):
+    pass
 
 
-class SubagentTaskSpec(_InklingToolArgs):
-    id: str | None = Field(default=None, min_length=1, max_length=64)
-    role: SubagentRole = Field(default="coder")
-    task: str = Field(min_length=1, max_length=16_000)
-    depends_on: list[str] = Field(default_factory=list, max_length=16)
-    owned_paths: list[str] = Field(default_factory=list, max_length=32)
-    reasoning_effort: SubagentEffort = Field(default="auto")
-    model: str | None = Field(default=None, min_length=1, max_length=200)
+class DelegateTaskArgs(_InklingToolArgs):
+    title: str = Field(min_length=1, max_length=200)
+    task: str = Field(min_length=1, max_length=200_000)
+    role: SubagentRole | None = Field(default=None)
+    harness: str | None = Field(default=None, min_length=1, max_length=64)
+    model: str | None = Field(default=None, min_length=1, max_length=256)
+    model_options: dict[str, Any] | None = Field(default=None)
 
 
-class RunSubagentsArgs(_InklingToolArgs):
-    tasks: list[SubagentTaskSpec] = Field(min_length=1, max_length=12)
+class TaskStatusArgs(_InklingToolArgs):
+    task_id: str = Field(min_length=1, max_length=128)
 
 
-class SubagentAnswerItem(_InklingToolArgs):
-    id: str = Field(min_length=1, max_length=64)
-    answer: str = Field(min_length=1, max_length=8000)
+class MessageTaskArgs(_InklingToolArgs):
+    task_id: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=200_000)
+    mode: Literal["auto", "steer", "queue"] = Field(default="auto")
 
 
-class AnswerSubagentsArgs(_InklingToolArgs):
-    answers: list[SubagentAnswerItem] = Field(min_length=1, max_length=12)
-
-
-class MessageSubagentArgs(_InklingToolArgs):
-    id: str = Field(min_length=1, max_length=64)
-    message: str = Field(min_length=1, max_length=16_000)
-
-
-class CancelSubagentArgs(_InklingToolArgs):
-    id: str = Field(min_length=1, max_length=64)
+class CancelTaskArgs(_InklingToolArgs):
+    task_id: str = Field(min_length=1, max_length=128)
     reason: str | None = Field(default=None, max_length=500)
 
 
@@ -208,11 +196,11 @@ TOOL_ARG_MODELS: dict[str, type[BaseModel]] = {
     "git_inspect": GitInspectArgs,
     "view_image": ViewImageArgs,
     "ask_user": AskUserArgs,
-    "ask_parent": AskParentArgs,
-    "run_subagents": RunSubagentsArgs,
-    "answer_subagents": AnswerSubagentsArgs,
-    "message_subagent": MessageSubagentArgs,
-    "cancel_subagent": CancelSubagentArgs,
+    "list_capabilities": ListCapabilitiesArgs,
+    "delegate_task": DelegateTaskArgs,
+    "task_status": TaskStatusArgs,
+    "message_task": MessageTaskArgs,
+    "cancel_task": CancelTaskArgs,
 }
 
 
@@ -400,141 +388,99 @@ INKLING_TOOL_NAMES: tuple[str, ...] = tuple(
     item["function"]["name"] for item in INKLING_TOOL_SCHEMAS
 )
 
-ASK_PARENT_TOOL_SCHEMA: dict[str, Any] = _fn_schema(
-    "ask_parent",
-    "Pause and ask your parent coordinator a clarifying question or request a scope change.",
-    {
-        "question": {
-            "type": "string",
-            "description": "Concise question for the parent.",
-        },
-        "title": {"type": "string", "description": "Short heading."},
-        "options": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Optional suggested answers.",
-        },
-    },
-    required=["question"],
-)
-
-SUBAGENT_PARENT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+ORCHESTRATOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     _fn_schema(
-        "run_subagents",
+        "list_capabilities",
+        "List coding harnesses, selectable models, options, and subagent nesting limits available for delegate_task.",
+        {},
+    ),
+    _fn_schema(
+        "delegate_task",
         (
-            "Launch one or more subagents in parallel or in ordered dependency waves. "
-            "Assign disjoint owned_paths to concurrent writers, or use depends_on for sequential ordering."
+            "Start a child subagent asynchronously in the same project folder. "
+            "Omit harness/model to inherit yours, or specify any ready harness and model "
+            "(for example Qwen 4, Inkling, Codex, Claude Code, Antigravity, or Grok). "
+            "End your turn after delegating; Kadan wakes you automatically when subagents finish or ask a question."
         ),
         {
-            "tasks": {
-                "type": "array",
-                "description": "Subagent tasks to run as a dependency DAG.",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["task"],
-                    "properties": {
-                        "id": {
-                            "type": "string",
-                            "description": "Short task ID used by depends_on and follow-ups.",
-                        },
-                        "role": {
-                            "type": "string",
-                            "enum": ["researcher", "coder", "reviewer", "lead"],
-                            "description": "researcher/reviewer are read-only; coder edits owned_paths; lead can also spawn subagents.",
-                        },
-                        "task": {
-                            "type": "string",
-                            "description": "Self-contained instructions and acceptance criteria.",
-                        },
-                        "depends_on": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Task IDs that must finish before this task starts.",
-                        },
-                        "owned_paths": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Files or folders this task may edit (empty = read-only).",
-                        },
-                        "reasoning_effort": {
-                            "type": "string",
-                            "enum": [
-                                "auto",
-                                "none",
-                                "minimal",
-                                "low",
-                                "medium",
-                                "high",
-                                "xhigh",
-                            ],
-                            "description": "Thinking effort ('auto' picks low for researcher, high for coder/lead/reviewer).",
-                        },
-                        "model": {
-                            "type": "string",
-                            "description": "Optional model ID from available pool models (defaults to parent model).",
-                        },
-                    },
-                },
+            "title": {
+                "type": "string",
+                "description": "Short human-readable label for the subagent card (2-6 words).",
+            },
+            "task": {
+                "type": "string",
+                "description": "Complete, self-contained instructions for the subagent.",
+            },
+            "role": {
+                "type": "string",
+                "enum": ["research", "implementation", "review", "test", "general"],
+                "description": "Optional role label for the subagent.",
+            },
+            "harness": {
+                "type": "string",
+                "description": "Optional harness ID ('kadan', 'codex', 'claude', 'antigravity', 'grok'). Defaults to yours.",
+            },
+            "model": {
+                "type": "string",
+                "description": "Optional model ID supported by the target harness.",
+            },
+            "model_options": {
+                "type": "object",
+                "description": "Optional model options such as reasoning effort.",
             },
         },
-        required=["tasks"],
+        required=["title", "task"],
     ),
     _fn_schema(
-        "answer_subagents",
-        "Answer paused subagents' ask_parent questions and wait for the next batch update.",
+        "task_status",
+        "Read the current state, final summary, error, or pending question of a subagent you delegated.",
         {
-            "answers": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["id", "answer"],
-                    "properties": {
-                        "id": {"type": "string", "description": "Subagent ID."},
-                        "answer": {
-                            "type": "string",
-                            "description": "Your answer or guidance.",
-                        },
-                    },
-                },
-                "description": "Answers keyed by paused subagent ID.",
+            "task_id": {
+                "type": "string",
+                "description": "The task_id returned by delegate_task.",
             },
         },
-        required=["answers"],
+        required=["task_id"],
     ),
     _fn_schema(
-        "message_subagent",
-        "Send a follow-up instruction or revision request to an existing subagent, reusing its context.",
+        "message_task",
+        "Send a follow-up instruction, steering update, or answer to a paused question for a subagent you delegated.",
         {
-            "id": {"type": "string", "description": "Existing subagent ID."},
-            "message": {"type": "string", "description": "Follow-up task or feedback."},
+            "task_id": {
+                "type": "string",
+                "description": "The task_id returned by delegate_task.",
+            },
+            "message": {
+                "type": "string",
+                "description": "Follow-up prompt or answer to deliver to the subagent.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "steer", "queue"],
+                "description": "Delivery mode when not answering a pending question (default 'auto').",
+            },
         },
-        required=["id", "message"],
+        required=["task_id", "message"],
     ),
     _fn_schema(
-        "cancel_subagent",
-        "Cancel a running, paused, or queued subagent and any dependent tasks.",
+        "cancel_task",
+        "Stop a running, queued, or waiting subagent and any nested subagents it started.",
         {
-            "id": {"type": "string", "description": "Subagent ID to cancel."},
-            "reason": {"type": "string", "description": "Optional brief reason."},
+            "task_id": {
+                "type": "string",
+                "description": "The task_id returned by delegate_task.",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Optional brief reason.",
+            },
         },
-        required=["id"],
+        required=["task_id"],
     ),
-)
-
-_CORE_WORK_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = tuple(
-    item for item in INKLING_TOOL_SCHEMAS if item["function"]["name"] != "ask_user"
 )
 
 COORDINATOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    INKLING_TOOL_SCHEMAS + SUBAGENT_PARENT_TOOL_SCHEMAS
-)
-SUBAGENT_LEAF_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = _CORE_WORK_TOOL_SCHEMAS + (
-    ASK_PARENT_TOOL_SCHEMA,
-)
-SUBAGENT_LEAD_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    SUBAGENT_LEAF_TOOL_SCHEMAS + SUBAGENT_PARENT_TOOL_SCHEMAS
+    INKLING_TOOL_SCHEMAS + ORCHESTRATOR_TOOL_SCHEMAS
 )
 
 ALL_KADAN_TOOL_NAMES: tuple[str, ...] = tuple(TOOL_ARG_MODELS.keys())

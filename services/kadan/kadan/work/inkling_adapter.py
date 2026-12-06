@@ -91,29 +91,19 @@ from .inkling_tools import (
     IGNORED_DIRS,
     INKLING_TOOL_SCHEMAS,
     READ_ONLY_TOOLS,
-    SUBAGENT_LEAD_TOOL_SCHEMAS,
-    SUBAGENT_LEAF_TOOL_SCHEMAS,
-    AnswerSubagentsArgs,
-    AskParentArgs,
     AskUserArgs,
-    CancelSubagentArgs,
+    CancelTaskArgs,
+    DelegateTaskArgs,
     InklingToolset,
-    MessageSubagentArgs,
+    ListCapabilitiesArgs,
+    MessageTaskArgs,
     RunCommandArgs,
-    RunSubagentsArgs,
+    TaskStatusArgs,
     ToolExecutionResult,
     canonical_tool_schemas_json,
     validate_tool_arguments,
 )
-from .kadan_subagents import (
-    DEFAULT_MAX_ACTIVE_SUBAGENTS,
-    DEFAULT_MAX_PARALLEL_SUBAGENTS,
-    DEFAULT_MAX_SUBAGENT_DEPTH,
-    SubagentExecutionPool,
-    SubagentManager,
-    ValidatedSubagentTask,
-    resolve_subagent_effort,
-)
+from .orchestrator import OrchestratorCaller, WorkOrchestrator
 
 if TYPE_CHECKING:
     from ..api.services import LocalServices
@@ -174,25 +164,9 @@ STATIC_SYSTEM_PROMPT = (
 COORDINATOR_SYSTEM_PROMPT = (
     STATIC_SYSTEM_PROMPT + "\n"
     "Subagent coordination:\n"
-    "- For multi-part tasks, break the project into focused slices and delegate with run_subagents so each subagent works in a fresh, clean context.\n"
-    "- Use depends_on to enforce strict ordering between dependent changes (e.g. schema/types wave -> parallel backend + frontend wave -> verification wave).\n"
-    "- Assign strictly disjoint owned_paths to concurrent writers (use role='researcher' or 'reviewer' with empty owned_paths for read-only work).\n"
-    "- When a subagent pauses with ask_parent, answer it with answer_subagents (or call ask_user first if only the user can decide). Use message_subagent for targeted follow-ups so its context stays warm."
-)
-
-SUBAGENT_LEAF_SYSTEM_PROMPT = (
-    "You are a focused Kadan subagent working inside the project directory for your parent coordinator.\n"
-    "Guidelines:\n"
-    "- Complete your assigned slice thoroughly without expanding scope beyond your assignment.\n"
-    "- You may read any file in the project, but only edit or write files inside your assigned owned_paths.\n"
-    "- Batch independent read-only tool calls in parallel when useful, and verify your changes when appropriate.\n"
-    "- If blocked by a missing contract, ambiguity, or a needed edit outside your owned_paths, call ask_parent concisely instead of guessing.\n"
-    "- Return a concise, factual summary listing changed files, key symbols, checks run, and any open issues."
-)
-
-SUBAGENT_LEAD_SYSTEM_PROMPT = (
-    SUBAGENT_LEAF_SYSTEM_PROMPT + "\n"
-    "- As a lead subagent, you may further split work within your own owned_paths using run_subagents, depends_on, and answer_subagents."
+    "- For multi-part or parallel tasks, call list_capabilities (when you want to choose specific harnesses or models) and delegate_task to spin up child subagents asynchronously in the same project folder.\n"
+    "- After calling delegate_task, end your turn without polling; Kadan will automatically wake you when your subagents finish or ask a question.\n"
+    "- When a subagent asks a question, answer it directly with message_task(task_id=..., message=...) if you know, or call ask_user if only the user can decide."
 )
 
 _STATIC_TOOLS_JSON = canonical_tool_schemas_json(INKLING_TOOL_SCHEMAS)
@@ -200,12 +174,6 @@ _STATIC_TOOLS_TOKENS = estimate_text_tokens(_STATIC_TOOLS_JSON)
 
 _COORDINATOR_TOOLS_JSON = canonical_tool_schemas_json(COORDINATOR_TOOL_SCHEMAS)
 _COORDINATOR_TOOLS_TOKENS = estimate_text_tokens(_COORDINATOR_TOOLS_JSON)
-
-_SUBAGENT_LEAF_TOOLS_JSON = canonical_tool_schemas_json(SUBAGENT_LEAF_TOOL_SCHEMAS)
-_SUBAGENT_LEAF_TOOLS_TOKENS = estimate_text_tokens(_SUBAGENT_LEAF_TOOLS_JSON)
-
-_SUBAGENT_LEAD_TOOLS_JSON = canonical_tool_schemas_json(SUBAGENT_LEAD_TOOL_SCHEMAS)
-_SUBAGENT_LEAD_TOOLS_TOKENS = estimate_text_tokens(_SUBAGENT_LEAD_TOOLS_JSON)
 
 _DETECTED_TOOLS_PROBE: tuple[str, ...] = (
     "git",
@@ -237,12 +205,6 @@ def compute_static_prefix_digest(
 STATIC_PREFIX_DIGEST = compute_static_prefix_digest()
 COORDINATOR_PREFIX_DIGEST = compute_static_prefix_digest(
     COORDINATOR_SYSTEM_PROMPT, _COORDINATOR_TOOLS_JSON
-)
-SUBAGENT_LEAF_PREFIX_DIGEST = compute_static_prefix_digest(
-    SUBAGENT_LEAF_SYSTEM_PROMPT, _SUBAGENT_LEAF_TOOLS_JSON
-)
-SUBAGENT_LEAD_PREFIX_DIGEST = compute_static_prefix_digest(
-    SUBAGENT_LEAD_SYSTEM_PROMPT, _SUBAGENT_LEAD_TOOLS_JSON
 )
 
 
@@ -925,80 +887,49 @@ class KadanHarnessSession(HarnessSession):
         context_limit: int | None = None,
         toolset: InklingToolset | None = None,
         max_steps: int | None = None,
-        depth: int = 0,
-        role: str = "coordinator",
-        subagent_id: str | None = None,
-        parent_id: str | None = None,
-        owned_paths: tuple[str, ...] | None = None,
-        pool: SubagentExecutionPool | None = None,
         enable_subagents: bool | None = None,
         active_model_id: str | None = None,
         pool_models: Sequence[PooledModelSummary] | None = None,
     ):
         self.config = config
         self.services = services
-        self._depth = max(0, int(depth))
-        self._role = role
-        self._subagent_id = subagent_id
-        self._parent_id = parent_id
-        self._owned_paths = owned_paths
+        self._depth = max(0, int(config.subagent_depth))
+        self._max_subagent_depth = max(1, int(config.max_subagent_depth))
+        self._caller: OrchestratorCaller | None = (
+            config.orchestrator_caller
+            if isinstance(config.orchestrator_caller, OrchestratorCaller)
+            else None
+        )
+        self._orchestrator = WorkOrchestrator(services)
 
         opts = config.model_options if isinstance(config.model_options, dict) else {}
-        self._explicit_parallel_override = "max_parallel_subagents" in opts
-        if pool is not None:
-            self._pool = pool
-        else:
-            self._pool = SubagentExecutionPool(
-                max_parallel=_int_option(
-                    opts, "max_parallel_subagents", DEFAULT_MAX_PARALLEL_SUBAGENTS
-                ),
-                max_depth=_int_option(
-                    opts, "max_subagent_depth", DEFAULT_MAX_SUBAGENT_DEPTH
-                ),
-                max_active_subagents=_int_option(
-                    opts, "max_active_subagents", DEFAULT_MAX_ACTIVE_SUBAGENTS
-                ),
-            )
-
         if enable_subagents is None:
             raw_enabled = opts.get("enable_subagents")
             root_enabled = True if raw_enabled is None else bool(raw_enabled)
             self._can_spawn_subagents = (
-                (root_enabled and self._pool.max_depth >= 1)
-                if self._depth == 0
-                else (self._role == "lead" and self._depth < self._pool.max_depth)
+                root_enabled
+                and self._caller is not None
+                and self._depth < self._max_subagent_depth
             )
         else:
-            self._can_spawn_subagents = bool(enable_subagents) and (
-                self._depth < self._pool.max_depth
+            self._can_spawn_subagents = (
+                bool(enable_subagents)
+                and self._caller is not None
+                and self._depth < self._max_subagent_depth
             )
 
-        if self._depth == 0:
-            if self._can_spawn_subagents:
-                self._system_prompt = COORDINATOR_SYSTEM_PROMPT
-                self._tool_schemas = COORDINATOR_TOOL_SCHEMAS
-                self._tools_json = _COORDINATOR_TOOLS_JSON
-                self._tools_tokens = _COORDINATOR_TOOLS_TOKENS
-                self._expected_prefix_digest = COORDINATOR_PREFIX_DIGEST
-            else:
-                self._system_prompt = STATIC_SYSTEM_PROMPT
-                self._tool_schemas = INKLING_TOOL_SCHEMAS
-                self._tools_json = _STATIC_TOOLS_JSON
-                self._tools_tokens = _STATIC_TOOLS_TOKENS
-                self._expected_prefix_digest = STATIC_PREFIX_DIGEST
+        if self._can_spawn_subagents:
+            self._system_prompt = COORDINATOR_SYSTEM_PROMPT
+            self._tool_schemas = COORDINATOR_TOOL_SCHEMAS
+            self._tools_json = _COORDINATOR_TOOLS_JSON
+            self._tools_tokens = _COORDINATOR_TOOLS_TOKENS
+            self._expected_prefix_digest = COORDINATOR_PREFIX_DIGEST
         else:
-            if self._can_spawn_subagents:
-                self._system_prompt = SUBAGENT_LEAD_SYSTEM_PROMPT
-                self._tool_schemas = SUBAGENT_LEAD_TOOL_SCHEMAS
-                self._tools_json = _SUBAGENT_LEAD_TOOLS_JSON
-                self._tools_tokens = _SUBAGENT_LEAD_TOOLS_TOKENS
-                self._expected_prefix_digest = SUBAGENT_LEAD_PREFIX_DIGEST
-            else:
-                self._system_prompt = SUBAGENT_LEAF_SYSTEM_PROMPT
-                self._tool_schemas = SUBAGENT_LEAF_TOOL_SCHEMAS
-                self._tools_json = _SUBAGENT_LEAF_TOOLS_JSON
-                self._tools_tokens = _SUBAGENT_LEAF_TOOLS_TOKENS
-                self._expected_prefix_digest = SUBAGENT_LEAF_PREFIX_DIGEST
+            self._system_prompt = STATIC_SYSTEM_PROMPT
+            self._tool_schemas = INKLING_TOOL_SCHEMAS
+            self._tools_json = _STATIC_TOOLS_JSON
+            self._tools_tokens = _STATIC_TOOLS_TOKENS
+            self._expected_prefix_digest = STATIC_PREFIX_DIGEST
 
         self._allowed_tool_names: tuple[str, ...] = tuple(
             item["function"]["name"] for item in self._tool_schemas
@@ -1044,75 +975,13 @@ class KadanHarnessSession(HarnessSession):
         self._weight_variant: Literal["base", "abliterated"] | None = (
             _checkpoint_weight_variant(self._active_model_id)
         )
-        self._toolset = toolset or InklingToolset(
-            config.working_dir,
-            owned_paths=owned_paths,
-            command_lock=self._pool.command_lock if self._depth > 0 else None,
-        )
+        self._toolset = toolset or InklingToolset(config.working_dir)
         self._max_steps = max_steps
         self._session_id = config.harness_session_id or f"kadan:{config.thread_id}"
         self._interrupted = asyncio.Event()
         self._steer_queue: list[str] = []
         self._pending_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._pending_responses: dict[str, dict[str, Any]] = {}
-        self._live_subagent_events: asyncio.Queue[NormalizedEvent] = asyncio.Queue()
-        self._subagents: SubagentManager | None = (
-            SubagentManager(
-                working_dir=Path(config.working_dir).resolve(),
-                parent_id=self._subagent_id,
-                parent_depth=self._depth,
-                parent_owned_paths=self._owned_paths,
-                pool=self._pool,
-                session_factory=self._spawn_child_session,
-                emit_event=self._live_subagent_events.put_nowait,
-            )
-            if self._can_spawn_subagents
-            else None
-        )
-
-    def _spawn_child_session(
-        self, spec: ValidatedSubagentTask, sub_id: str
-    ) -> KadanHarnessSession:
-        resolved_effort = resolve_subagent_effort(
-            spec.reasoning_effort,
-            spec.role,
-            parent_effort=self._reasoning_effort(),
-        )
-        child_model = spec.model or self._active_model_id or self.config.model
-        child_ctx = self._resolved_context_limit
-        if spec.model and self._pool_models:
-            matched = _match_pool_model(self._pool_models, spec.model)
-            if matched is not None:
-                child_model = matched.id
-                child_ctx = clamp_context_limit(
-                    matched.context_limit or matched.architecture_context_limit
-                )
-        child_opts = dict(self.config.model_options)
-        child_opts["reasoning_effort"] = resolved_effort
-        child_config = SessionConfig(
-            thread_id=self.config.thread_id,
-            working_dir=self.config.working_dir,
-            model=child_model,
-            model_options=child_opts,
-            harness_session_id=f"{self._session_id}:sub:{sub_id}",
-            permission_mode=self.config.permission_mode,
-            priority="background",
-            agent_key=self.config.agent_key,
-        )
-        return KadanHarnessSession(
-            child_config,
-            self.services,
-            context_limit=child_ctx,
-            max_steps=self._max_steps,
-            depth=self._depth + 1,
-            role=spec.role,
-            subagent_id=sub_id,
-            parent_id=self._subagent_id,
-            owned_paths=spec.owned_paths,
-            pool=self._pool,
-            active_model_id=child_model,
-            pool_models=self._pool_models,
-        )
 
     @property
     def session_id(self) -> str | None:
@@ -1131,8 +1000,6 @@ class KadanHarnessSession(HarnessSession):
 
     async def interrupt(self) -> None:
         self._interrupted.set()
-        if self._subagents is not None:
-            await self._subagents.cancel_all()
         for fut in list(self._pending_waiters.values()):
             if not fut.done():
                 fut.cancel()
@@ -1147,8 +1014,6 @@ class KadanHarnessSession(HarnessSession):
             self._pending_responses[request_id] = payload
 
     async def close(self) -> None:
-        if self._subagents is not None:
-            await self._subagents.close_all()
         await self._toolset.cancel_running()
         for fut in list(self._pending_waiters.values()):
             if not fut.done():
@@ -1157,18 +1022,10 @@ class KadanHarnessSession(HarnessSession):
         self._pending_responses.clear()
 
     async def _resolve_context_limit(self) -> int:
-        # Subagents inherit the already-resolved model & context from their parent.
-        if self._depth > 0 and self._resolved_context_limit is not None:
-            return clamp_context_limit(self._resolved_context_limit)
         # 1. Server-first: fetch unified multi-worker model pool when connected.
         pool = await _fetch_network_model_pool(self.services)
         if pool is not None and pool.models:
             self._pool_models = list(pool.models)
-            if (
-                not self._explicit_parallel_override
-                and pool.total_recommended_parallel_slots >= 1
-            ):
-                await self._pool.set_max_parallel(pool.total_recommended_parallel_slots)
             matched = _match_pool_model(
                 pool.models, self._active_model_id or self.config.model
             )
@@ -1184,11 +1041,6 @@ class KadanHarnessSession(HarnessSession):
         # 2. Fallback to local Hikari model store only.
         catalog = await _fetch_local_hikari_models(self.services)
         if catalog is not None:
-            if (
-                not self._explicit_parallel_override
-                and catalog.recommended_parallel_slots is not None
-            ):
-                await self._pool.set_max_parallel(catalog.recommended_parallel_slots)
             ckpt = _select_local_checkpoint(catalog)
             if ckpt is not None:
                 self._active_model_id = ckpt.id
@@ -1429,13 +1281,12 @@ class KadanHarnessSession(HarnessSession):
         }
         if not is_qwen4 and self._weight_variant is not None:
             payload["weight_variant"] = self._weight_variant
-        async with self._pool.inference_slot():
-            response = await self.services.client.post(
-                self.services.settings.hikari_url.rstrip("/") + "/v1/chat/completions",
-                json=payload,
-                headers=self.services.auth_headers() or None,
-                timeout=INFERENCE_TIMEOUT,
-            )
+        response = await self.services.client.post(
+            self.services.settings.hikari_url.rstrip("/") + "/v1/chat/completions",
+            json=payload,
+            headers=self.services.auth_headers() or None,
+            timeout=INFERENCE_TIMEOUT,
+        )
         if not response.is_success:
             raise HarnessError(f"Compaction failed (HTTP {response.status_code}).")
         data = response.json()
@@ -1670,10 +1521,7 @@ class KadanHarnessSession(HarnessSession):
                 payload = _build_payload()
                 effort = str(payload["reasoning_effort"])
                 retry_compat = False
-                async with (
-                    self._pool.inference_slot(),
-                    self._open_inference_stream(payload) as response,
-                ):
+                async with self._open_inference_stream(payload) as response:
                     if not response.is_success:
                         body_text = (await response.aread()).decode(
                             "utf-8", errors="replace"
@@ -1968,32 +1816,6 @@ class KadanHarnessSession(HarnessSession):
                 )
         return budget, events
 
-    async def _run_subagent_op(
-        self, op_coro: Any
-    ) -> AsyncIterator[NormalizedEvent | dict[str, Any]]:
-        """Await a SubagentManager operation while streaming live child events immediately."""
-        task: asyncio.Task[Any] = asyncio.create_task(op_coro)
-        try:
-            while not task.done():
-                event_wait = asyncio.create_task(self._live_subagent_events.get())
-                done_set, _pending = await asyncio.wait(
-                    {task, event_wait}, return_when=asyncio.FIRST_COMPLETED
-                )
-                if event_wait in done_set:
-                    yield event_wait.result()
-                else:
-                    event_wait.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await event_wait
-            while not self._live_subagent_events.empty():
-                yield self._live_subagent_events.get_nowait()
-            yield {"_subagent_op_result": task.result()}
-        finally:
-            if not task.done():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-
     async def start_turn(
         self,
         prompt: str,
@@ -2010,21 +1832,17 @@ class KadanHarnessSession(HarnessSession):
         if not self._state.workspace_context_injected:
             subagent_note: str | None = None
             if self._can_spawn_subagents:
-                remaining_depth = max(0, self._pool.max_depth - self._depth)
+                remaining_depth = max(0, self._max_subagent_depth - self._depth)
                 subagent_note = (
-                    f"up to {self._pool.max_parallel} parallel, "
-                    f"max_active={self._pool.max_active_subagents}, "
-                    f"remaining_depth={remaining_depth}"
+                    f"delegate_task available (remaining_depth={remaining_depth}; "
+                    "call list_capabilities to inspect all ready harnesses and models)"
                 )
                 if self._pool_models:
                     model_bits = ", ".join(
                         f"{m.id} ({m.label}, {m.recommended_parallel_slots} slot{'s' if m.recommended_parallel_slots != 1 else ''})"
                         for m in self._pool_models
                     )
-                    subagent_note += (
-                        f"; available_models=[{model_bits}]"
-                        " (pass optional `model` on any run_subagents task to run different models in parallel across workers)"
-                    )
+                    subagent_note += f"; local_models=[{model_bits}]"
             workspace_ctx = await asyncio.to_thread(
                 build_workspace_context,
                 self.config.working_dir,
@@ -2335,98 +2153,56 @@ class KadanHarnessSession(HarnessSession):
 
                     consecutive_validation_errors = 0
 
-                    # Upward coordination: subagent pauses and asks its parent coordinator.
-                    if tool_name == "ask_parent":
-                        assert isinstance(validated, AskParentArgs)
-                        req_id = f"kadan-parent-q-{step}-{call_id}"
-                        options_payload = [
-                            {"label": opt, "value": opt} for opt in validated.options
-                        ]
-                        yield NormalizedEvent(
-                            kind="pending_question",
-                            request_id=req_id,
-                            title=validated.title,
-                            text=validated.question,
-                            tool_name="ask_parent",
-                            options=options_payload,
-                        )
-                        answer = await self._wait_for_pending(req_id)
-                        if answer is None or self._interrupted.is_set():
-                            yield NormalizedEvent(
-                                kind="turn_completed",
-                                text=final_text,
-                                terminal_status="interrupted",
-                            )
-                            return
-                        answer_text = str(
-                            answer.get("answer")
-                            or answer.get("text")
-                            or json.dumps(answer, ensure_ascii=False)
-                        )
-                        self._state.messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": call_id,
-                                "name": "ask_parent",
-                                "content": f"Parent answered: {answer_text}",
-                            }
-                        )
-                        self._state.recent_steps.append(
-                            StepRecord(
-                                tool_name="ask_parent",
-                                signature=f"ask_parent:{validated.question[:60]}",
-                                is_error=False,
-                                summary=f"parent answered: {answer_text[:120]}",
-                            )
-                        )
-                        nudges_since_progress = 0
-                        yield NormalizedEvent(
-                            kind="tool_result",
-                            call_id=call_id,
-                            tool_name="ask_parent",
-                            text=f"Parent answered: {answer_text}",
-                            is_error=False,
-                        )
-                        continue
-
-                    # Downward parallel DAG subagent orchestration.
+                    # Unified cross-harness subagent orchestration via WorkOrchestrator.
                     if tool_name in (
-                        "run_subagents",
-                        "answer_subagents",
-                        "message_subagent",
-                        "cancel_subagent",
+                        "list_capabilities",
+                        "delegate_task",
+                        "task_status",
+                        "message_task",
+                        "cancel_task",
                     ):
-                        assert self._subagents is not None
-                        op_result: Any = None
-                        if tool_name == "run_subagents":
-                            assert isinstance(validated, RunSubagentsArgs)
-                            coro = self._subagents.run_batch(
-                                validated.tasks, interrupt_event=self._interrupted
-                            )
-                        elif tool_name == "answer_subagents":
-                            assert isinstance(validated, AnswerSubagentsArgs)
-                            coro = self._subagents.answer_batch(
-                                [(item.id, item.answer) for item in validated.answers],
-                                interrupt_event=self._interrupted,
-                            )
-                        elif tool_name == "message_subagent":
-                            assert isinstance(validated, MessageSubagentArgs)
-                            coro = self._subagents.message_one(
-                                validated.id,
-                                validated.message,
-                                interrupt_event=self._interrupted,
-                            )
-                        else:
-                            assert isinstance(validated, CancelSubagentArgs)
-                            coro = self._subagents.cancel_one(
-                                validated.id, reason=validated.reason
-                            )
-
-                        async for item in self._run_subagent_op(coro):
-                            if isinstance(item, NormalizedEvent):
-                                yield item
+                        assert self._caller is not None
+                        is_err = False
+                        try:
+                            if tool_name == "list_capabilities":
+                                assert isinstance(validated, ListCapabilitiesArgs)
+                                payload_dict = await self._orchestrator.list_capabilities(
+                                    self._caller
+                                )
+                            elif tool_name == "delegate_task":
+                                assert isinstance(validated, DelegateTaskArgs)
+                                payload_dict = await self._orchestrator.delegate_task(
+                                    self._caller,
+                                    title=validated.title,
+                                    task=validated.task,
+                                    role=validated.role,
+                                    harness=validated.harness,
+                                    model=validated.model,
+                                    model_options=validated.model_options,
+                                )
+                            elif tool_name == "task_status":
+                                assert isinstance(validated, TaskStatusArgs)
+                                payload_dict = await self._orchestrator.task_status(
+                                    self._caller, task_id=validated.task_id
+                                )
+                            elif tool_name == "message_task":
+                                assert isinstance(validated, MessageTaskArgs)
+                                payload_dict = await self._orchestrator.message_task(
+                                    self._caller,
+                                    task_id=validated.task_id,
+                                    message=validated.message,
+                                    mode=validated.mode,
+                                )
                             else:
-                                op_result = item["_subagent_op_result"]
+                                assert isinstance(validated, CancelTaskArgs)
+                                payload_dict = await self._orchestrator.cancel_task(
+                                    self._caller,
+                                    task_id=validated.task_id,
+                                    reason=validated.reason,
+                                )
+                        except ServiceError as exc:
+                            is_err = True
+                            payload_dict = {"error": str(exc), "code": exc.code}
 
                         if self._interrupted.is_set():
                             yield NormalizedEvent(
@@ -2436,16 +2212,6 @@ class KadanHarnessSession(HarnessSession):
                             )
                             return
 
-                        if isinstance(op_result, tuple):
-                            payload_dict, sub_changes = op_result
-                        else:
-                            payload_dict, sub_changes = op_result, []
-
-                        for rel_path, change_type in sub_changes:
-                            self._state.working_memory.record_file_change(
-                                rel_path, change_type
-                            )
-                        is_err = not bool(payload_dict.get("ok", True))
                         out_text = json.dumps(payload_dict, ensure_ascii=False)
                         self._state.messages.append(
                             {
@@ -2477,7 +2243,6 @@ class KadanHarnessSession(HarnessSession):
                             tool_name=tool_name,
                             text=out_text,
                             is_error=is_err,
-                            raw={"subagent_batch": payload_dict},
                         )
                         continue
 

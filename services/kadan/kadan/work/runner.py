@@ -42,6 +42,8 @@ from .contract import (
     HarnessSession,
     SessionConfig,
 )
+from .mcp_bridge import WorkMcpBridge
+from .orchestrator import OrchestratorCaller
 
 if TYPE_CHECKING:
     from ..api.services import LocalServices
@@ -324,6 +326,7 @@ class WorkRunner:
         self._loop_task: asyncio.Task[None] | None = None
         self._active: dict[UUID, _ActiveExecution] = {}  # keyed by thread_id
         self._wakeup_locks: dict[UUID, asyncio.Lock] = {}
+        self._mcp_bridge = WorkMcpBridge(services)
         # False while the sidecar is winding down: running turns finish, new ones wait.
         self.accepting_runs = True
 
@@ -353,6 +356,7 @@ class WorkRunner:
                 return_exceptions=True,
             )
             self._active.clear()
+        await self._mcp_bridge.close()
 
     async def run(self) -> None:
         while True:
@@ -647,6 +651,7 @@ class WorkRunner:
         heartbeat = asyncio.create_task(self._lease_heartbeat(active))
         reasoning_buf: _StreamingActivityBuffer | None = None
         assistant_buf: _StreamingActivityBuffer | None = None
+        mcp_token: str | None = None
 
         async def flush_buffers(
             *, finalize_reasoning: bool = True, finalize_assistant: bool = True
@@ -700,15 +705,37 @@ class WorkRunner:
             priority = (
                 "background" if thread.origin_agent_key is not None else "interactive"
             )
+            work_settings = None
+            with suppress(ServiceError):
+                work_settings = await self.services.work.get_settings()
             raw_perm = thread.model_options.get("permission_mode")
             if raw_perm in ("ask", "auto_edit", "full_auto"):
                 permission_mode: Literal["ask", "auto_edit", "full_auto"] = raw_perm
             else:
-                permission_mode = "full_auto"
-                with suppress(ServiceError):
-                    permission_mode = (
-                        await self.services.work.get_settings()
-                    ).default_permission_mode
+                permission_mode = (
+                    work_settings.default_permission_mode
+                    if work_settings is not None
+                    else "full_auto"
+                )
+            max_depth = work_settings.max_subagent_depth if work_settings else 2
+            prefer_kadan = (
+                work_settings.prefer_kadan_subagents if work_settings else False
+            )
+            caller = OrchestratorCaller(
+                thread_id=thread.id,
+                run_id=run.id,
+                project_id=thread.project_id,
+                machine_id=thread.machine_id,
+                harness=thread.harness,
+                model=thread.model,
+                model_options=dict(thread.model_options),
+                permission_mode=permission_mode,
+                depth=thread.subagent_depth,
+            )
+            mcp_url: str | None = None
+            if thread.harness not in {"kadan", "inkling"}:
+                with suppress(Exception):
+                    mcp_url, mcp_token = await self._mcp_bridge.register_caller(caller)
             config = SessionConfig(
                 thread_id=thread.id,
                 working_dir=working_dir,
@@ -718,6 +745,12 @@ class WorkRunner:
                 permission_mode=permission_mode,
                 agent_key=thread.origin_agent_key,
                 priority=priority,
+                orchestrator_caller=caller,
+                mcp_url=mcp_url,
+                mcp_token=mcp_token,
+                prefer_kadan_subagents=prefer_kadan,
+                subagent_depth=thread.subagent_depth,
+                max_subagent_depth=max_depth,
             )
             session = await adapter.open_session(config, self.services)
             active.session = session
@@ -984,6 +1017,7 @@ class WorkRunner:
                 with suppress(Exception):
                     await session.close()
                 active.session = None
+            self._mcp_bridge.unregister_token(mcp_token)
 
             await self._finish_run(active, thread, final_status, final_text, error_msg)
 

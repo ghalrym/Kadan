@@ -421,3 +421,206 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 await runner.close()
 
     asyncio.run(scenario())
+
+
+def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path):
+    async def scenario():
+        import json
+        import os
+
+        from kadan.work.mcp_bridge import WorkMcpBridge, build_stdio_mcp_spec
+
+        claude = FakeAdapter("claude", "Claude Code", ["claude-sonnet-4-6"])
+        kadan = FakeAdapter(
+            "kadan", "Kadan", ["qwen4-35b-q4-engram-q8", "inkling-2-mini-iq4-nl"]
+        )
+        async with _make_env(tmp_path, [claude, kadan]) as (
+            services,
+            machine_id,
+            project,
+        ):
+            parent, parent_run = await services.work.create_thread(
+                WorkThreadCreate(
+                    project_id=project.id,
+                    title="MCP parent",
+                    harness="claude",
+                    prompt="Go",
+                )
+            )
+            bridge = WorkMcpBridge(services)
+            try:
+                caller = OrchestratorCaller(
+                    thread_id=parent.id,
+                    run_id=parent_run.id if parent_run else None,
+                    project_id=project.id,
+                    machine_id=machine_id,
+                    harness="claude",
+                    model="claude-sonnet-4-6",
+                    permission_mode="full_auto",
+                    depth=0,
+                )
+                url, token = await bridge.register_caller(caller)
+                spec = build_stdio_mcp_spec(url, token)
+
+                # Invalid token is rejected with HTTP 401.
+                async with httpx.AsyncClient() as http:
+                    denied = await http.post(
+                        url,
+                        headers={"Authorization": "Bearer wrong-token"},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    )
+                    assert denied.status_code == 401
+
+                # Spawn the actual stdlib stdio MCP shim and speak JSON-RPC over stdin/stdout.
+                proc_env = {**os.environ, **spec["env"]}
+                proc = await asyncio.create_subprocess_exec(
+                    spec["command"],
+                    *spec["args"],
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=proc_env,
+                )
+                assert proc.stdin and proc.stdout
+
+                async def rpc_call(payload: dict) -> dict:
+                    assert proc.stdin and proc.stdout
+                    proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+                    await proc.stdin.drain()
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=10.0)
+                    return json.loads(line.decode("utf-8"))
+
+                init = await rpc_call(
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+                )
+                assert init["result"]["serverInfo"]["name"] == "kadan_work"
+
+                listed = await rpc_call(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+                )
+                names = [t["name"] for t in listed["result"]["tools"]]
+                assert names == [
+                    "list_capabilities",
+                    "delegate_task",
+                    "task_status",
+                    "message_task",
+                    "cancel_task",
+                ]
+
+                delegated = await rpc_call(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "delegate_task",
+                            "arguments": {
+                                "title": "Inkling greeter",
+                                "task": "Say hi",
+                                "role": "research",
+                                "harness": "kadan",
+                                "model": "inkling-2-mini-iq4-nl",
+                            },
+                        },
+                    }
+                )
+                assert delegated["result"]["isError"] is False
+                created_payload = json.loads(delegated["result"]["content"][0]["text"])
+                assert created_payload["harness"] == "kadan"
+                assert created_payload["model"] == "inkling-2-mini-iq4-nl"
+
+                proc.stdin.close()
+                await asyncio.wait_for(proc.wait(), timeout=10.0)
+
+                # Revoking token denies subsequent requests.
+                bridge.unregister_token(token)
+                async with httpx.AsyncClient() as http:
+                    revoked = await http.post(
+                        url,
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+                    )
+                    assert revoked.status_code == 401
+            finally:
+                await bridge.close()
+
+    asyncio.run(scenario())
+
+
+def test_external_adapters_inject_kadan_mcp_and_preference_prompt(tmp_path):
+    async def scenario():
+        import json
+        from uuid import uuid4
+
+        from kadan.work.claude_adapter import ClaudeHarnessSession
+        from kadan.work.codex_adapter import CodexHarnessSession
+
+        cfg_pref_on = SessionConfig(
+            thread_id=uuid4(),
+            working_dir=str(tmp_path),
+            mcp_url="http://127.0.0.1:45123/mcp",
+            mcp_token="tok-secret",
+            prefer_kadan_subagents=True,
+        )
+        claude_session = ClaudeHarnessSession(cfg_pref_on, binary="claude")
+        try:
+            cmd, _env = claude_session._build_command()
+            assert "--mcp-config" in cmd
+            cfg_path = Path(cmd[cmd.index("--mcp-config") + 1])
+            mcp_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+            assert mcp_json["mcpServers"]["kadan_work"]["args"] == [
+                "-m",
+                "kadan.work.mcp_stdio",
+            ]
+            assert mcp_json["mcpServers"]["kadan_work"]["env"]["KADAN_WORK_MCP_TOKEN"] == "tok-secret"
+            assert "--append-system-prompt" in cmd
+        finally:
+            await claude_session.close()
+            assert not cfg_path.exists()
+
+        cfg_pref_off = SessionConfig(
+            thread_id=uuid4(),
+            working_dir=str(tmp_path),
+            mcp_url="http://127.0.0.1:45123/mcp",
+            mcp_token="tok-secret",
+            prefer_kadan_subagents=False,
+        )
+        claude_no_pref = ClaudeHarnessSession(cfg_pref_off, binary="claude")
+        try:
+            cmd_off, _ = claude_no_pref._build_command()
+            assert "--mcp-config" in cmd_off
+            assert "--append-system-prompt" not in cmd_off
+        finally:
+            await claude_no_pref.close()
+
+        # Verify Codex passes MCP server via -c overrides and keeps token in env, not argv.
+        captured_codex: dict = {}
+
+        class _DummyTransport:
+            async def write_json(self, obj):
+                pass
+
+            async def readline(self):
+                return b""
+
+            async def close(self):
+                pass
+
+            async def error_summary(self):
+                return ""
+
+        async def fake_factory(cmd, cwd, env):
+            captured_codex["cmd"] = list(cmd)
+            captured_codex["env"] = dict(env)
+            raise RuntimeError("stop-after-capture")
+
+        codex_session = CodexHarnessSession(
+            cfg_pref_on, binary="codex", process_factory=fake_factory
+        )
+        with pytest.raises(RuntimeError, match="stop-after-capture"):
+            await codex_session._ensure_started()
+        assert any("mcp_servers.kadan_work.command=" in arg for arg in captured_codex["cmd"])
+        assert all("tok-secret" not in arg for arg in captured_codex["cmd"])
+        assert captured_codex["env"]["KADAN_WORK_MCP_TOKEN"] == "tok-secret"
+
+    asyncio.run(scenario())

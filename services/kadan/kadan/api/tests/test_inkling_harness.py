@@ -1072,9 +1072,9 @@ async def test_inkling_session_full_loop_uncapped_live_thinking_parallel_tools_a
         assert req["conversation_id"] == f"kadan:{config.thread_id}"
         assert req["messages"][0] == {
             "role": "system",
-            "content": COORDINATOR_SYSTEM_PROMPT,
+            "content": STATIC_SYSTEM_PROMPT,
         }
-        assert req["tools"] == list(COORDINATOR_TOOL_SCHEMAS)
+        assert req["tools"] == list(INKLING_TOOL_SCHEMAS)
 
     # First user message has Turn-1 <workspace_context> AND multimodal image_url part.
     first_user_msg = chat_requests[0]["messages"][1]

@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -34,6 +35,7 @@ from .contract import (
     fingerprint_secret,
     split_image_data_url,
 )
+from .mcp_bridge import PREFER_KADAN_SUBAGENTS_PROMPT, build_stdio_mcp_spec
 from .stdio_jsonrpc import ProcessFactory, StdioProcess
 
 if TYPE_CHECKING:
@@ -197,11 +199,42 @@ class ClaudeHarnessSession(HarnessSession):
         self._transport: StdioProcess | None = None
         self._session_id: str | None = config.harness_session_id
         self._pending_controls: dict[str, dict[str, Any]] = {}
+        self._mcp_config_path: Path | None = None
         self._interrupted = False
 
     @property
     def session_id(self) -> str | None:
         return self._session_id
+
+    def _ensure_mcp_config_file(self) -> Path | None:
+        if not (self.config.mcp_url and self.config.mcp_token):
+            return None
+        if self._mcp_config_path is not None and self._mcp_config_path.exists():
+            return self._mcp_config_path
+        payload = {
+            "mcpServers": {
+                "kadan_work": build_stdio_mcp_spec(
+                    self.config.mcp_url, self.config.mcp_token
+                )
+            }
+        }
+        handle = tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="kadan-claude-mcp-",
+            suffix=".json",
+            encoding="utf-8",
+            delete=False,
+        )
+        try:
+            json.dump(payload, handle)
+            handle.flush()
+        finally:
+            handle.close()
+        path = Path(handle.name)
+        with suppress(OSError):
+            os.chmod(path, 0o600)
+        self._mcp_config_path = path
+        return path
 
     def _build_command(self) -> tuple[list[str], dict[str, str]]:
         env = dict(os.environ)
@@ -226,6 +259,11 @@ class ClaudeHarnessSession(HarnessSession):
             "--permission-mode",
             _claude_permission_mode(self.config.permission_mode),
         ]
+        mcp_config = self._ensure_mcp_config_file()
+        if mcp_config is not None:
+            cmd.extend(["--mcp-config", str(mcp_config)])
+            if self.config.prefer_kadan_subagents:
+                cmd.extend(["--append-system-prompt", PREFER_KADAN_SUBAGENTS_PROMPT])
         if self.config.model:
             cmd.extend(["--model", self.config.model])
         effort = self.config.model_options.get("effort")
@@ -773,6 +811,10 @@ class ClaudeHarnessSession(HarnessSession):
         if self._transport is not None:
             await self._transport.close()
             self._transport = None
+        if self._mcp_config_path is not None:
+            with suppress(OSError):
+                self._mcp_config_path.unlink(missing_ok=True)
+            self._mcp_config_path = None
 
 
 class ClaudeHarnessAdapter(HarnessAdapter):
