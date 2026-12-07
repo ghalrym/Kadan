@@ -1122,7 +1122,10 @@ export default function WorkThreadView({
     if (typeof window === "undefined") return;
     const onFocus = () => void refreshHarnesses();
     window.addEventListener("focus", onFocus);
-    const timer = setInterval(() => void refreshHarnesses(), 15000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshHarnesses();
+    }, 15000);
     return () => {
       window.removeEventListener("focus", onFocus);
       clearInterval(timer);
@@ -1136,8 +1139,18 @@ export default function WorkThreadView({
   useEffect(() => {
     if (isNew) return;
     const intervalMs = active ? 700 : 6000;
-    const timer = setInterval(() => void load(false), intervalMs);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void load(false);
+    }, intervalMs);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void load(false);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [isNew, active, load]);
 
   const lastActivity = detail?.activity[detail.activity.length - 1] ?? null;
@@ -1589,6 +1602,7 @@ export default function WorkThreadView({
       }
       onSubmit={() => void handleSend(active ? followUpMode : "send")}
       canSend={canSend}
+      voice={serverConnectionState === "connected"}
       onStop={active ? () => void handleInterrupt() : undefined}
       stopDisabled={busy}
       more={composerMenu}

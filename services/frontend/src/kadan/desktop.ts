@@ -3,10 +3,21 @@ export interface SavedServer {
   id: string;
   label: string;
   host: string;
+  fallback_host?: string | null;
 }
 
 /** "host": Kadan runs its services on this computer. "connect": it uses another computer's. */
 export type RunMode = "host" | "connect";
+
+export interface KadanClientCapabilities {
+  platform: "web" | "desktop" | "mobile";
+  os?: "ios" | "android" | "macos" | "windows" | "linux" | "web";
+  canHost: boolean;
+  canRunWork: boolean;
+  canSelfUpdate: boolean;
+  canPickLocalFolder: boolean;
+  canManageConnections: boolean;
+}
 
 export interface DesktopServerConfig {
   mode?: RunMode | null;
@@ -23,14 +34,186 @@ export interface ServerTestResult {
   latency_ms?: number | null;
 }
 
+export interface MobilePairingPayload {
+  hostName: string;
+  tailscaleUrl: string;
+  lanUrl: string;
+  code: string;
+}
+
 declare global {
   interface Window {
     __KADAN_DESKTOP__?: boolean;
+    __KADAN_CLIENT__?: Partial<KadanClientCapabilities>;
+    __KADAN_PENDING_PAIR__?: string;
   }
 }
 
+export function getClientCapabilities(): KadanClientCapabilities {
+  if (typeof window === "undefined") {
+    return {
+      platform: "web",
+      os: "web",
+      canHost: false,
+      canRunWork: false,
+      canSelfUpdate: false,
+      canPickLocalFolder: false,
+      canManageConnections: false,
+    };
+  }
+  const raw = window.__KADAN_CLIENT__;
+  if (raw?.platform === "mobile") {
+    return {
+      platform: "mobile",
+      os: raw.os ?? "ios",
+      canHost: false,
+      canRunWork: false,
+      canSelfUpdate: false,
+      canPickLocalFolder: false,
+      canManageConnections: raw.canManageConnections ?? true,
+    };
+  }
+  if (raw?.platform === "desktop" || window.__KADAN_DESKTOP__) {
+    return {
+      platform: "desktop",
+      os: raw?.os,
+      canHost: raw?.canHost ?? true,
+      canRunWork: raw?.canRunWork ?? true,
+      canSelfUpdate: raw?.canSelfUpdate ?? true,
+      canPickLocalFolder: raw?.canPickLocalFolder ?? true,
+      canManageConnections: raw?.canManageConnections ?? true,
+    };
+  }
+  return {
+    platform: "web",
+    os: "web",
+    canHost: false,
+    canRunWork: false,
+    canSelfUpdate: false,
+    canPickLocalFolder: false,
+    canManageConnections: false,
+  };
+}
+
 export function isDesktopApp(): boolean {
-  return typeof window !== "undefined" && Boolean(window.__KADAN_DESKTOP__);
+  return getClientCapabilities().platform === "desktop";
+}
+
+export function isMobileApp(): boolean {
+  return getClientCapabilities().platform === "mobile";
+}
+
+export function canManageConnections(): boolean {
+  return getClientCapabilities().canManageConnections;
+}
+
+export function buildKadanPairUri(payload: MobilePairingPayload): string {
+  const params = new URLSearchParams();
+  params.set("v", "1");
+  if (payload.hostName.trim()) params.set("n", payload.hostName.trim());
+  if (payload.tailscaleUrl.trim()) params.set("t", payload.tailscaleUrl.trim());
+  if (payload.lanUrl.trim()) params.set("l", payload.lanUrl.trim());
+  params.set("c", payload.code.trim());
+  return `kadan://pair?${params.toString()}`;
+}
+
+export function parseKadanPairUri(raw: string): MobilePairingPayload | null {
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith("kadan://pair")) return null;
+  const queryStart = trimmed.indexOf("?");
+  if (queryStart < 0) return null;
+  const params = new URLSearchParams(trimmed.slice(queryStart + 1));
+  const code = (params.get("c") ?? "").trim();
+  const tailscaleUrl = (params.get("t") ?? "").trim();
+  const lanUrl = (params.get("l") ?? "").trim();
+  const hostName = (params.get("n") ?? "").trim();
+  if (!code || (!tailscaleUrl && !lanUrl)) return null;
+  return { hostName, tailscaleUrl, lanUrl, code };
+}
+
+export async function redeemMobilePairing(
+  payload: MobilePairingPayload,
+): Promise<{
+  configured: boolean;
+  authenticated: boolean;
+  is_local: boolean;
+  can_setup: boolean;
+  session_id: string | null;
+  password_updated_at: string | null;
+  active_host?: string;
+  label?: string;
+}> {
+  const response = await fetch("/__kadan_desktop__/pair-redeem", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      host_name: payload.hostName,
+      tailscale_url: payload.tailscaleUrl || null,
+      lan_url: payload.lanUrl || null,
+      code: payload.code,
+    }),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(
+      body?.detail || "Could not connect to that computer.",
+      response.status,
+      body?.code,
+    );
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("kadan:auth-changed"));
+  }
+  return body;
+}
+
+export async function loginMobileApp(
+  password: string,
+  label?: string,
+): Promise<{
+  configured: boolean;
+  authenticated: boolean;
+  is_local: boolean;
+  can_setup: boolean;
+  session_id: string | null;
+  password_updated_at: string | null;
+}> {
+  const response = await fetch("/__kadan_desktop__/mobile-login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(label ? { password, label } : { password }),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(
+      body?.detail || "Incorrect password. Try again.",
+      response.status,
+      body?.code,
+    );
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("kadan:auth-changed"));
+  }
+  return body;
+}
+
+export async function logoutMobileApp(): Promise<void> {
+  await fetch("/__kadan_desktop__/mobile-logout", { method: "POST" }).catch(() => {});
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("kadan:auth-changed"));
+  }
+}
+
+export async function consumePendingMobilePairUri(): Promise<string | null> {
+  if (!isMobileApp()) return null;
+  try {
+    const response = await fetch("/__kadan_desktop__/pending-pair", { cache: "no-store" });
+    if (!response.ok) return null;
+    const body = (await response.json().catch(() => null)) as { uri?: string | null } | null;
+    return body?.uri ? String(body.uri) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -313,7 +496,7 @@ export async function updateDesktopLocalAgent(
 }
 
 export async function getDesktopConnection(): Promise<DesktopConnectionStatus | null> {
-  if (!isDesktopApp()) return null;
+  if (!canManageConnections()) return null;
   try {
     const response = await fetch("/__kadan_desktop__/connection", { cache: "no-store" });
     if (!response.ok) return null;

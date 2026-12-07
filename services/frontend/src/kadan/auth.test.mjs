@@ -300,3 +300,37 @@ test("OwnerAuthGate enters offline Tasks mode in desktop app when disconnected, 
   assert.equal(browserTree.props.mode, "connecting");
   assert.equal(browserTree.props.onContinueOffline, undefined);
 });
+
+test("kadan://pair URIs round-trip host name, Tailscale/LAN URLs, and pairing code", () => {
+  const desktop = loadTs("./desktop.ts", { "./api": { ApiError: class ApiError extends Error {} } }, { URLSearchParams });
+  const uri = desktop.buildKadanPairUri({
+    hostName: "Living Room PC",
+    tailscaleUrl: "https://living-room.tail123.ts.net",
+    lanUrl: "http://192.168.1.40:8000",
+    code: "abc123SECRET",
+  });
+  assert.match(uri, /^kadan:\/\/pair\?/);
+  const parsed = desktop.parseKadanPairUri(uri);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed)), {
+    hostName: "Living Room PC",
+    tailscaleUrl: "https://living-room.tail123.ts.net",
+    lanUrl: "http://192.168.1.40:8000",
+    code: "abc123SECRET",
+  });
+  assert.equal(desktop.parseKadanPairUri("https://example.com"), null);
+  assert.equal(desktop.parseKadanPairUri("kadan://pair?v=1&c=onlycode"), null);
+});
+
+test("mobile client capabilities disable desktop host/Work features while keeping connection switching", () => {
+  const desktop = loadTs(
+    "./desktop.ts",
+    { "./api": { ApiError: class ApiError extends Error {} } },
+    { window: { __KADAN_CLIENT__: { platform: "mobile", os: "ios" } } },
+  );
+  assert.equal(desktop.isMobileApp(), true);
+  assert.equal(desktop.isDesktopApp(), false);
+  assert.equal(desktop.canManageConnections(), true);
+  assert.equal(desktop.getClientCapabilities().canHost, false);
+  assert.equal(desktop.getClientCapabilities().canRunWork, false);
+  assert.equal(desktop.getClientCapabilities().canSelfUpdate, false);
+});

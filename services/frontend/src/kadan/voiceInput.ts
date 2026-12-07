@@ -63,6 +63,11 @@ export class VoiceInput {
     try {
       const unavailable = microphoneUnavailable();
       if (unavailable) throw new PlainError(unavailable);
+      // Create and resume AudioContext synchronously inside the tap gesture so iOS Safari unlocks it.
+      if (!this.context) {
+        this.context = new AudioContext();
+        void this.context.resume?.().catch(() => {});
+      }
       this.onState("requesting");
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } });
       if (this.closed) { stream.getTracks().forEach((track) => track.stop()); return; }
@@ -106,8 +111,9 @@ export class VoiceInput {
     this.stream?.getTracks().forEach((track) => { track.onended = null; track.stop(); });
     this.onState("transcribing");
     try {
-      this.context = new AudioContext();
-      const recording = await new Blob(this.chunks).arrayBuffer();
+      if (!this.context) this.context = new AudioContext();
+      const mimeType = this.recorder?.mimeType || this.chunks[0]?.type || "";
+      const recording = await new Blob(this.chunks, mimeType ? { type: mimeType } : undefined).arrayBuffer();
       if (this.closed) return;
       const audio = await this.context.decodeAudioData(recording);
       if (this.closed) return;

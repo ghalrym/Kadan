@@ -339,10 +339,19 @@ export default function GroupChat({
   useEffect(() => {
     activeRef.current = true;
     void refresh(false);
-    const timer = setInterval(() => void refresh(true), POLL_MS);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refresh(true);
+    };
+    const timer = setInterval(tick, POLL_MS);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void refresh(true);
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       activeRef.current = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [refresh]);
 
@@ -975,6 +984,7 @@ export default function GroupChat({
               canSend={!!draft.trim() && !sending && storageReady}
               disabled={!storageReady || sending}
               sending={sending}
+              voice={storageReady}
               onKeyDown={(event) => {
                 if (mention && mentionCandidates.length > 0) {
                   if (event.key === "ArrowDown") {
@@ -1049,10 +1059,13 @@ export default function GroupChat({
                         <button
                           type="button"
                           className={index === safeMentionIndex ? "active" : ""}
-                          onMouseDown={(event) => {
-                            event.preventDefault();
-                            selectMention(candidate);
+                          onPointerDown={(event) => {
+                            if (event.pointerType === "mouse") {
+                              event.preventDefault();
+                              selectMention(candidate);
+                            }
                           }}
+                          onClick={() => selectMention(candidate)}
                         >
                           <ParticipantAvatar participant={candidate} size={22} />
                           <strong>{candidate.display_name}</strong>
@@ -1122,7 +1135,16 @@ export default function GroupChat({
         </div>
 
         {drawerOpen && (
-          <aside className="group-chat-drawer" aria-label="People and agents">
+          <>
+            <button
+              type="button"
+              className="gc-drawer-scrim"
+              tabIndex={-1}
+              aria-label="Close panel"
+              title="Close panel"
+              onClick={() => setDrawerOpen(false)}
+            />
+            <aside className="group-chat-drawer" aria-label="People and agents">
             <header className="gc-drawer-head">
               <h2>People & agents</h2>
               <button
@@ -1302,6 +1324,7 @@ export default function GroupChat({
             )}
 
           </aside>
+          </>
         )}
       </div>
       {chatgptStep !== null && snapshot && (

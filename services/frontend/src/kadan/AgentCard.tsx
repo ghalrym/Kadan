@@ -55,16 +55,25 @@ export default function AgentCard({
     };
   }, [onClose]);
   useLayoutEffect(() => {
-    // The card hangs below its pet, so its room depends on where the pet sits.
+    // Clamp the card height to whichever side of the viewport it opens into (downward on desktop, upward from mobile perch).
     const fit = () => {
       const element = card.current;
       if (!element) return;
-      const top = element.getBoundingClientRect().top;
-      element.style.maxHeight = `${Math.max(0, window.innerHeight - top - VIEWPORT_MARGIN)}px`;
+      const rect = element.getBoundingClientRect();
+      const viewportH = window.visualViewport?.height ?? window.innerHeight;
+      const opensUpward = element.closest(".chat-perch-bar") !== null;
+      const room = opensUpward
+        ? rect.bottom - VIEWPORT_MARGIN
+        : viewportH - rect.top - VIEWPORT_MARGIN;
+      element.style.maxHeight = `${Math.max(120, Math.min(viewportH - VIEWPORT_MARGIN * 2, room))}px`;
     };
     fit();
     window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
+    window.visualViewport?.addEventListener("resize", fit);
+    return () => {
+      window.removeEventListener("resize", fit);
+      window.visualViewport?.removeEventListener("resize", fit);
+    };
   }, []);
 
   return (

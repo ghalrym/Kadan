@@ -143,8 +143,15 @@
     flex-direction: column;
   }
   :root .srv-app .srv-sidebar {
+    position: static;
+    inset: auto;
+    z-index: auto;
+    max-width: none;
+    transform: none;
+    visibility: visible;
     width: 100%;
     height: auto;
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }

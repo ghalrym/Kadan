@@ -34,7 +34,7 @@ function isSigningIn(harness: WorkHarness): boolean {
   return status === "starting" || status === "waiting" || status === "verifying";
 }
 
-export default function CodingToolsSection({ onChanged, onOpenSection }: SettingsSectionProps) {
+export default function CodingToolsSection({ desktopMode, onChanged, onOpenSection }: SettingsSectionProps) {
   const [appearance, setAppearance] = useAppearance();
   const [harnesses, setHarnesses] = useState<WorkHarness[]>([]);
   const [loading, setLoading] = useState(true);
@@ -449,7 +449,7 @@ export default function CodingToolsSection({ onChanged, onOpenSection }: Setting
 
                   {status.kind === "missing" && (
                     <p className="field-hint settings-row-note">
-                      Install {harness.display_name} on this computer, and Kadan will find it.
+                      Install {harness.display_name} on {desktopMode ? "this computer" : "the computer running Kadan"}, and Kadan will find it.
                     </p>
                   )}
 

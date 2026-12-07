@@ -106,14 +106,27 @@ export default function Pet({
     let frame = 0;
     let timer = 0;
     const advance = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       show(frame);
       timer = window.setTimeout(() => {
         frame = (frame + 1) % durations.length;
         advance();
       }, durations[frame]);
     };
+    const onVis = () => {
+      clearTimeout(timer);
+      if (document.visibilityState !== "hidden") advance();
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
     advance();
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
+    };
   }, [row, durations, sheet.version, reduceMotion, lookDirection]);
 
   useEffect(() => {

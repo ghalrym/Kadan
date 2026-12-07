@@ -5,8 +5,10 @@ import ProblemMessage from "../ProblemMessage";
 import ServerSettings from "../ServerSettings";
 import { retryable } from "../problem";
 import {
+  canManageConnections,
   getDesktopLocalAgent,
   getDesktopWorkComputer,
+  isMobileApp,
   pickDesktopFolder,
   updateDesktopLocalAgent,
   updateDesktopWorkComputer,
@@ -217,13 +219,21 @@ export default function ComputersSection({
     <>
       <ProblemMessage error={error} onDismiss={loaded ? () => setError("") : undefined} />
 
-      {desktopMode && (
+      {(desktopMode || (typeof canManageConnections === "function" && canManageConnections())) && (
         <section className="page-card settings-card" aria-labelledby="where-kadan-runs-title">
           <header className="settings-section-head where-kadan-runs-head">
-            <h2 id="where-kadan-runs-title">Where Kadan runs</h2>
+            <h2 id="where-kadan-runs-title">
+              {typeof isMobileApp === "function" && isMobileApp() ? "Connected computer" : "Where Kadan runs"}
+            </h2>
             <span className="where-kadan-runs-status">
               <span className={`dot ${serverDot}`} aria-hidden="true" />
-              <span>{!desktopHost || desktopHost === "This computer" ? "This computer" : desktopHost}</span>
+              <span>
+                {typeof isMobileApp === "function" && isMobileApp()
+                  ? desktopHost || "Another computer"
+                  : !desktopHost || desktopHost === "This computer"
+                    ? "This computer"
+                    : desktopHost}
+              </span>
             </span>
           </header>
           <ServerSettings

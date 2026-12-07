@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, Check, ChevronDown, Copy, Laptop } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Copy, Laptop, QrCode, RefreshCw, Smartphone } from "lucide-react";
 import ConfirmDialog from "./ConfirmDialog";
 import ProblemMessage from "./ProblemMessage";
 import { PlainError, retryable } from "./problem";
+import QrCodeSvg from "./QrCodeSvg";
 import { Button, Choice, Loading, Notice, StatusPill } from "./ui";
 import TailscaleSetupSection from "./TailscaleSetupSection";
+import { buildKadanPairUri, isMobileApp } from "./desktop";
 import {
   activeRemoteAddress,
   getRemoteAccessStatus,
@@ -25,6 +27,7 @@ import {
 } from "./remoteAccess";
 import {
   changeOwnerPassword,
+  createMobilePairingCode,
   deleteOwnerPassword,
   describePasswordProblem,
   formatSessionWhen,
@@ -36,6 +39,7 @@ import {
   revokeOwnerSession,
   setupOwnerPassword,
   signedOutLabel,
+  type MobilePairingCode,
   type OwnerAuthStatus,
   type OwnerSession,
 } from "./auth";
@@ -119,6 +123,10 @@ export function AddressCard({ address, children }: { address: string; children: 
           className="button"
           aria-label="Copy address"
           onClick={() => {
+            if (!navigator.clipboard?.writeText) {
+              setFailed(true);
+              return;
+            }
             navigator.clipboard.writeText(address).then(() => {
               setCopied(true);
               setFailed(false);
@@ -132,6 +140,113 @@ export function AddressCard({ address, children }: { address: string; children: 
       </div>
       {failed && (
         <span className="field-hint" role="alert">Can't copy the address. Select it and copy it.</span>
+      )}
+    </div>
+  );
+}
+
+/** Shows a short-lived QR code and pairing link for connecting the Kadan phone app. */
+function PairPhoneCard({
+  tailscaleAddress,
+  lanAddress,
+}: {
+  tailscaleAddress: string | null;
+  lanAddress?: string;
+}) {
+  const [pairing, setPairing] = useState<MobilePairingCode | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>("");
+  const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+
+  async function generateCode() {
+    setBusy(true);
+    setError("");
+    setCopied(false);
+    setCopyFailed(false);
+    try {
+      const issued = await createMobilePairingCode();
+      setPairing(issued);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const pairUri = pairing
+    ? buildKadanPairUri({
+        hostName: pairing.host_name,
+        tailscaleUrl: pairing.tailscale_url || tailscaleAddress || "",
+        lanUrl: lanAddress && !lanAddress.startsWith("http://127.0.0.1") ? lanAddress : "",
+        code: pairing.code,
+      })
+    : "";
+
+  return (
+    <div className="remote-access-pair" aria-labelledby="pair-phone-title">
+      <div className="remote-access-pair-head">
+        <div>
+          <strong id="pair-phone-title">
+            <Smartphone size={15} aria-hidden="true" /> Connect a phone
+          </strong>
+          <p className="field-hint">
+            Point your phone’s camera at a QR code to connect the Kadan app without typing an address or password.
+          </p>
+        </div>
+        {!pairing ? (
+          <Button variant="primary" busy={busy} busyLabel="Creating…" onClick={() => void generateCode()}>
+            <QrCode size={14} aria-hidden="true" />
+            Show QR code
+          </Button>
+        ) : (
+          <Button busy={busy} busyLabel="Refreshing…" onClick={() => void generateCode()}>
+            <RefreshCw size={14} aria-hidden="true" />
+            New code
+          </Button>
+        )}
+      </div>
+
+      <ProblemMessage error={error} onDismiss={() => setError("")} />
+
+      {pairing && pairUri && (
+        <div className="remote-access-qr-panel">
+          <div className="remote-access-qr-frame">
+            <QrCodeSvg value={pairUri} size={192} />
+          </div>
+          <div className="remote-access-qr-copy">
+            <p className="field-hint">
+              Scan with your phone’s camera or paste this link in the Kadan app. Works once and expires in 5 minutes.
+            </p>
+            <div className="remote-access-actions">
+              <Button
+                onClick={() => {
+                  if (!navigator.clipboard?.writeText) {
+                    setCopyFailed(true);
+                    return;
+                  }
+                  navigator.clipboard.writeText(pairUri).then(
+                    () => {
+                      setCopied(true);
+                      setCopyFailed(false);
+                      setTimeout(() => setCopied(false), 1800);
+                    },
+                    () => setCopyFailed(true),
+                  );
+                }}
+              >
+                {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                {copied ? "Copied" : "Copy link"}
+              </Button>
+              <Button onClick={() => setPairing(null)}>Hide</Button>
+            </div>
+            {copyFailed && (
+              <span className="field-hint" role="alert">
+                Can’t copy here. Scan the QR code with your phone instead.
+              </span>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );
@@ -531,11 +646,18 @@ export default function RemoteAccessSettings({
 
       {auth && passwordSet && address && (
         <AddressCard address={address}>
-          {tailscaleAddress ? "On your phone, open this address in your browser. On another computer, open Kadan. " : "On another computer on the same network, open Kadan. "}
+          {tailscaleAddress ? "On your phone, open this address in your browser or scan the QR code below. On another computer, open Kadan. " : "On another computer on the same network, open Kadan. "}
           Under <strong>Where should Kadan run?</strong>, choose <strong>Another computer</strong> and paste{" "}
           {tailscaleAddress ? "the address" : "this address"} into <strong>Address from the other computer</strong>.
         </AddressCard>
       )}
+
+      {auth &&
+        passwordSet &&
+        Boolean(tailscaleAddress || (serverAddress && !serverAddress.startsWith("http://127.0.0.1"))) &&
+        !(typeof isMobileApp === "function" && isMobileApp()) && (
+          <PairPhoneCard tailscaleAddress={tailscaleAddress} lanAddress={serverAddress} />
+        )}
 
       {auth && passwordSet && (
         <div className="remote-access-manage">

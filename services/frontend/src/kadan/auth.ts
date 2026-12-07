@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { isMobileApp, loginMobileApp, logoutMobileApp } from "./desktop";
 
 export const AUTH_REQUIRED_EVENT = "kadan:auth-required";
 export const AUTH_CHANGED_EVENT = "kadan:auth-changed";
@@ -12,6 +13,7 @@ export function describePasswordProblem(error: unknown): unknown {
   const detail = typeof error === "object" && error !== null ? String((error as { message?: unknown }).message ?? "") : "";
   const plain = (message: string) => (detail ? { message, detail } : { message });
   if (code === "invalid_credentials") return plain("Wrong Kadan password.");
+  if (code === "invalid_pairing_code") return plain("That code expired or was already used. Show a new QR code on your computer and try again.");
   if (code === "rate_limited") return plain("Too many sign-in attempts. Wait a few minutes, then try again.");
   if (code === "auth_not_configured") return plain("Create a Kadan password on the computer you want to connect to.");
   if (code === "local_only") return plain("Create a Kadan password on the computer you want to connect to.");
@@ -59,10 +61,24 @@ export async function setupOwnerPassword(password: string): Promise<OwnerAuthSta
   return status;
 }
 
+export interface MobilePairingCode {
+  code: string;
+  expires_at: string;
+  host_name: string;
+  tailscale_url: string | null;
+}
+
+export function createMobilePairingCode(): Promise<MobilePairingCode> {
+  return api<MobilePairingCode>("/auth/pair", {}, "POST");
+}
+
 export async function loginOwner(
   password: string,
   label?: string,
 ): Promise<OwnerAuthStatus> {
+  if (typeof isMobileApp === "function" && isMobileApp()) {
+    return loginMobileApp(password, label);
+  }
   const status = await api<OwnerAuthStatus>(
     "/auth/login",
     label ? { password, label } : { password },
@@ -73,6 +89,10 @@ export async function loginOwner(
 }
 
 export async function logoutOwner(): Promise<void> {
+  if (typeof isMobileApp === "function" && isMobileApp()) {
+    await logoutMobileApp();
+    return;
+  }
   await api<{ ok: boolean }>("/auth/logout", {}, "POST");
   notifyAuthChanged();
 }

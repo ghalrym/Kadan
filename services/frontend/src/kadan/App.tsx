@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import { Menu, PanelLeftOpen } from "lucide-react";
 import { agentPath, api, setAgentApiTarget } from "./api";
 import {
+  canManageConnections,
   getDesktopServerConfig,
   installDesktopUpdate,
   getHostLogs,
@@ -191,6 +192,8 @@ export default function App() {
     page.name === "chat",
   );
   const desktopMode = isDesktopApp();
+  const canSwitchComputer =
+    desktopMode || (typeof canManageConnections === "function" && canManageConnections());
   // Help on any problem opens a new task with the problem quoted, ready for a working coding tool.
   const [helpDraft, setHelpDraft] = useState<{ id: number; text: string } | null>(null);
   const [leftCollapsed, setLeftCollapsed] = useState(() => {
@@ -310,8 +313,22 @@ export default function App() {
   useEffect(() => {
     if (serverDisconnected) return;
     void refreshNetworkAgents();
-    const timer = setInterval(() => void refreshNetworkAgents(), 15000);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshNetworkAgents();
+    }, 15000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refreshNetworkAgents();
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVisible);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+        document.removeEventListener("visibilitychange", onVisible);
+      }
+    };
   }, [serverDisconnected, refreshNetworkAgents]);
 
   useEffect(() => {
@@ -442,11 +459,25 @@ export default function App() {
   }, [key, reloadProfile, setProfile]);
 
   useEffect(() => {
-    if (!desktopMode) return;
+    if (!canSwitchComputer) return;
     void getDesktopServerConfig()
       .then((cfg) => setDesktopHost(runLocationLabel(cfg)))
       .catch(() => {});
-  }, [desktopMode]);
+  }, [canSwitchComputer]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      document.documentElement.style.setProperty("--visual-vh", `${Math.round(vv.height)}px`);
+    };
+    syncViewport();
+    vv.addEventListener("resize", syncViewport);
+    return () => {
+      vv.removeEventListener("resize", syncViewport);
+      document.documentElement.style.removeProperty("--visual-vh");
+    };
+  }, []);
 
   useEffect(() => {
     if (!desktopMode) return;
@@ -637,11 +668,15 @@ export default function App() {
     }
     void refreshWorkThreads();
     const statusTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       if (serverConnectionRef.current.state === "connected") {
         void refreshStatus();
       }
     }, 30000);
-    const workTimer = setInterval(() => void refreshWorkThreads(), 5000);
+    const workTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshWorkThreads();
+    }, 5000);
     // A Settings link is followed once; the address does not keep pointing at it.
     const clearSettingsHash = () => {
       if (typeof window !== "undefined" && parseSettingsHash(window.location?.hash ?? "")) {
@@ -713,7 +748,10 @@ export default function App() {
         : sidebarMode === "routines" || page.name === "routine"
           ? 15000
           : 30000;
-    const timer = setInterval(() => void refreshRoutines(key), pollMs);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshRoutines(key);
+    }, pollMs);
     return () => clearInterval(timer);
   }, [key, selectedMachineId, refreshRoutines, sidebarMode, page.name, runningRoutineRuns.length]);
 
@@ -739,7 +777,10 @@ export default function App() {
       followUp = setTimeout(() => void pollHeartbeat(), 500);
     };
     void pollHeartbeat();
-    const timer = setInterval(() => void pollHeartbeat(), 5000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void pollHeartbeat();
+    }, 5000);
     return () => {
       cancelled = true;
       clearTimeout(followUp);
@@ -804,11 +845,31 @@ export default function App() {
     if (agentKey.current !== key) return;
     setChain((current) => current ? latestConversation(current, value) : current);
   }
-  function show(next: Page) {
+  function show(next: Page, opts?: { fromPopState?: boolean }) {
     setMenu(false);
     if (next.name !== "work-new") setHelpDraft(null);
+    if (!opts?.fromPopState && typeof window !== "undefined" && window.history?.pushState) {
+      const currentHash = window.location?.hash ?? "";
+      window.history.pushState({ kadanPage: next }, "", window.location.pathname + window.location.search + currentHash);
+    }
     transition(() => setPage(next));
   }
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPopState = (event: PopStateEvent) => {
+      if (menu) {
+        setMenu(false);
+        return;
+      }
+      const saved = event.state?.kadanPage as Page | undefined;
+      if (saved && typeof saved === "object" && "name" in saved) {
+        setMenu(false);
+        transition(() => setPage(saved));
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [menu]);
   useEffect(() => {
     setHelpHandler((request: HelpRequest) => {
       void (async () => {
@@ -1097,7 +1158,7 @@ export default function App() {
         )}
         {key && page.name !== "network-chat" && (
           <ProblemMessage error={error} onRetry={() => void refreshAgent()} retrying={disabled}
-            actions={desktopMode && <button type="button" onClick={() => setServerSettingsOpen(true)}>Connection settings</button>} />
+            actions={canSwitchComputer && <button type="button" onClick={() => setServerSettingsOpen(true)}>Connection settings</button>} />
         )}
         {petError?.key === key && (
           <ProblemMessage error={petError.error} about={{ item: "pet" }}
@@ -1192,8 +1253,8 @@ export default function App() {
             onSection={(section) => show({ name: "settings", section, returnToGroupChat: page.returnToGroupChat })}
             onClose={() => show(lastNonSettingsPage.current)}
             onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
-            onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
-            onServerConnected={desktopMode ? (nextHost) => {
+            onOpenServerSettings={canSwitchComputer ? () => setServerSettingsOpen(true) : undefined}
+            onServerConnected={canSwitchComputer ? (nextHost) => {
               setDesktopHost(nextHost);
               setAgent(null);
               setChain(null);
@@ -1242,17 +1303,17 @@ export default function App() {
                 Open Tasks
               </button>
             </div>
-            {desktopMode && (
+            {canSwitchComputer && (
               <button
                 type="button"
                 className="text-link"
                 onClick={() =>
-                  serverConnection.mode === "host"
+                  desktopMode && serverConnection.mode === "host"
                     ? openSettings("advanced")
                     : setServerSettingsOpen(true)
                 }
               >
-                {serverConnection.mode === "host" ? "Open Advanced settings" : "Change computer"}
+                {desktopMode && serverConnection.mode === "host" ? "Open Advanced settings" : "Change computer"}
               </button>
             )}
             <ProblemDetails detail={serverConnection.detail} />
@@ -1267,7 +1328,7 @@ export default function App() {
             <button className="primary" onClick={() => void refreshAgent()}>
               Try again
             </button>
-            {hasProblem(error) && desktopMode && (
+            {hasProblem(error) && canSwitchComputer && (
               <button className="text-link" onClick={() => setServerSettingsOpen(true)}>
                 Connection settings
               </button>

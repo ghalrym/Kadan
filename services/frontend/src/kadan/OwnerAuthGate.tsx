@@ -7,8 +7,13 @@ import {
   type OwnerAuthStatus,
 } from "./auth";
 import {
+  canManageConnections,
+  consumePendingMobilePairUri,
   getDesktopConnection,
   isDesktopApp,
+  isMobileApp,
+  parseKadanPairUri,
+  redeemMobilePairing,
   type DesktopConnectionStatus,
   type DesktopServerState,
 } from "./desktop";
@@ -17,7 +22,8 @@ import { ServerConnectionContext, type ServerConnectionInfo } from "./serverConn
 
 type GateState =
   | { kind: "loading" }
-  | { kind: "connecting"; detail: string }
+  | { kind: "pair"; detail: string }
+  | { kind: "connecting"; detail: string; activeHost?: string }
   | { kind: "ready"; status: OwnerAuthStatus; connection: DesktopConnectionStatus | null }
   | {
       kind: "offline";
@@ -29,6 +35,9 @@ type GateState =
 
 export default function OwnerAuthGate({ children }: { children: ReactNode }) {
   const desktopMode = isDesktopApp();
+  const mobileMode = typeof isMobileApp === "function" && isMobileApp();
+  const managesConnections =
+    desktopMode || (typeof canManageConnections === "function" && canManageConnections());
   const [state, setState] = useState<GateState>({ kind: "loading" });
   const checkRevision = useRef(0);
   const enteredApp = useRef(false);
@@ -37,8 +46,34 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
 
   const checkAuth = useCallback(async () => {
     const rev = ++checkRevision.current;
-    const connection = desktopMode ? await getDesktopConnection() : null;
+    if (mobileMode && typeof consumePendingMobilePairUri === "function") {
+      const pendingUri = await consumePendingMobilePairUri();
+      if (rev !== checkRevision.current) return;
+      const parsed = pendingUri ? parseKadanPairUri(pendingUri) : null;
+      if (parsed) {
+        try {
+          const paired = await redeemMobilePairing(parsed);
+          if (rev !== checkRevision.current) return;
+          const connection = await getDesktopConnection();
+          enteredApp.current = true;
+          forceSignIn.current = false;
+          setState({ kind: "ready", status: paired, connection });
+          return;
+        } catch (err) {
+          if (rev !== checkRevision.current) return;
+          setState({ kind: "pair", detail: (err as Error).message || "" });
+          return;
+        }
+      }
+    }
+    const connection = managesConnections ? await getDesktopConnection() : null;
     if (rev !== checkRevision.current) return;
+
+    if (mobileMode && (!connection || !connection.active_host.trim())) {
+      enteredApp.current = false;
+      setState({ kind: "pair", detail: "" });
+      return;
+    }
 
     const connectionKey = connection ? `${connection.mode}:${connection.active_host}` : null;
     if (
@@ -61,6 +96,15 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
         serverState: "disconnected",
         detail: connection.detail || "",
         connection,
+      });
+      return;
+    }
+
+    if (mobileMode && connection?.server_state === "disconnected") {
+      setState({
+        kind: "connecting",
+        detail: connection.detail || "",
+        activeHost: connection.active_host,
       });
       return;
     }
@@ -119,9 +163,10 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
       setState({
         kind: "connecting",
         detail,
+        activeHost: connection?.active_host,
       });
     }
-  }, [desktopMode]);
+  }, [desktopMode, mobileMode, managesConnections]);
 
   useEffect(() => {
     void checkAuth();
@@ -131,9 +176,9 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
     if (state.kind !== "connecting") return;
     const timer = setTimeout(() => {
       void checkAuth();
-    }, 1500);
+    }, mobileMode ? 4000 : 1500);
     return () => clearTimeout(timer);
-  }, [state, checkAuth]);
+  }, [state, checkAuth, mobileMode]);
 
   // Desktop offline mode: watch for Kadan to start or reconnect in the background.
   useEffect(() => {
@@ -173,9 +218,11 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
     };
     window.addEventListener(AUTH_REQUIRED_EVENT, onAuthEvent);
     window.addEventListener(AUTH_CHANGED_EVENT, onAuthEvent);
+    window.addEventListener("kadan:pair-uri", onAuthEvent);
     return () => {
       window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthEvent);
       window.removeEventListener(AUTH_CHANGED_EVENT, onAuthEvent);
+      window.removeEventListener("kadan:pair-uri", onAuthEvent);
     };
   }, [checkAuth]);
 
@@ -242,11 +289,28 @@ export default function OwnerAuthGate({ children }: { children: ReactNode }) {
     return null;
   }
 
+  if (state.kind === "pair") {
+    return (
+      <OwnerSignIn
+        mode="pair"
+        detail={state.detail}
+        onAuthenticated={(status) => {
+          enteredApp.current = true;
+          forceSignIn.current = false;
+          setState({ kind: "ready", status, connection: null });
+          void checkAuth();
+        }}
+        onRetry={() => void checkAuth()}
+      />
+    );
+  }
+
   if (state.kind === "connecting") {
     return (
       <OwnerSignIn
         mode="connecting"
         detail={state.detail}
+        activeHost={state.activeHost}
         onAuthenticated={(status) => {
           enteredApp.current = true;
           forceSignIn.current = false;

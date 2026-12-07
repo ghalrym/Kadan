@@ -135,6 +135,7 @@
   --tint-solid-l: 88%;
 }
 .app,
+.owner-auth-screen,
 dialog {
   --accent: hsl(var(--agent-h) 90% 74%);
   --accent-strong: hsl(var(--agent-h) 78% 64%);
@@ -149,6 +150,7 @@ dialog {
   --accent-fill-hover: hsl(var(--agent-h) 62% 58%);
 }
 :root[data-theme="light"] .app,
+:root[data-theme="light"] .owner-auth-screen,
 :root[data-theme="light"] dialog {
   --accent: hsl(var(--agent-h) 62% 52%);
   --accent-strong: hsl(var(--agent-h) 64% 44%);
@@ -739,7 +741,7 @@ dialog .form-actions .button.danger:hover:not(:disabled) {
 /* Shell */
 .app {
   display: flex;
-  height: 100dvh;
+  height: var(--visual-vh, 100dvh);
   overflow: hidden;
   transition: --agent-h 700ms var(--out);
 }
@@ -2599,7 +2601,7 @@ main:focus {
 /* Dialogs: one popup (Dialog.tsx). Title top left, × top right, body, buttons along the bottom right. */
 dialog {
   width: min(var(--dialog-w, 440px), calc(100% - 32px));
-  max-height: calc(100dvh - 32px);
+  max-height: calc(var(--visual-vh, 100dvh) - 32px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   padding: 0;
   border-radius: var(--r-lg);
   border: 1px solid var(--line-strong);
@@ -4038,19 +4040,61 @@ label.space-filter {
   /* The menu button sits in the header bar's left end; titles start after it. */
   .mobile-menu {
     position: absolute;
-    top: 0;
-    left: 6px;
+    top: env(safe-area-inset-top, 0px);
+    left: calc(6px + env(safe-area-inset-left, 0px));
     z-index: 8;
     width: 44px;
     height: var(--head-h);
     border-color: transparent;
     background: none;
   }
+  /* Hide the hamburger when Settings is drilled into a section so its Back arrow stays unobstructed. */
+  main:has(.settings-page.is-phone-section) > .mobile-menu {
+    display: none;
+  }
   .screen-head {
-    padding: 0 8px 0 60px;
+    min-height: calc(var(--head-h) + env(safe-area-inset-top, 0px));
+    height: auto;
+    padding: env(safe-area-inset-top, 0px) calc(8px + env(safe-area-inset-right, 0px)) 0 calc(60px + env(safe-area-inset-left, 0px));
+  }
+  .network-agent-switcher {
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+    padding-left: calc(60px + env(safe-area-inset-left, 0px));
+  }
+  .composer-wrap {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .sidebar {
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+    padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    padding-left: calc(8px + env(safe-area-inset-left, 0px));
   }
   .page-inner {
-    padding: 20px 16px 48px;
+    padding: 20px 16px calc(48px + env(safe-area-inset-bottom, 0px));
+  }
+  /* Prevent iOS Safari / WKWebView auto-zoom on form focus by keeping controls >= 16px on phones. */
+  input:not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select {
+    font-size: max(16px, 1rem);
+  }
+  .composer-bar button.icon,
+  .composer-bar .send,
+  .dialog-close,
+  .chat-row-more,
+  .work-row-more,
+  .reply-menu .action-menu-trigger,
+  .gc-actions .icon,
+  .message-reply-action {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .gc-head-members {
+    display: none;
+  }
+  .gc-hover-time {
+    visibility: visible;
+    opacity: 0.65;
   }
   .plugin-grid {
     grid-template-columns: 1fr;
@@ -6691,16 +6735,35 @@ dialog.pet-editor {
 }
 
 @media (max-width: 760px) {
-  .model-picker-pop {
-    right: -96px;
+  .model-picker-pop,
+  .composer .model-picker-pop {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    top: auto;
+    width: auto;
+    max-width: none;
+    z-index: 40;
   }
   .model-picker-body {
     height: auto;
-    max-height: 70vh;
+    max-height: 62dvh;
     flex-wrap: wrap;
   }
+  .model-picker-rail {
+    width: 100%;
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--line-strong);
+  }
   .model-picker-main {
-    min-height: 240px;
+    min-height: 200px;
+    width: 100%;
+  }
+  .model-picker-star {
+    opacity: 0.7;
   }
   .model-picker-effort {
     width: 100%;
@@ -6917,7 +6980,7 @@ dialog.pet-editor {
   }
   .page-inner.settings-layout {
     overflow: auto;
-    padding: var(--page-pad-top) var(--page-gutter) 40px;
+    padding: var(--page-pad-top) 16px calc(40px + env(safe-area-inset-bottom, 0px));
   }
   .settings-body {
     display: block;
@@ -6948,7 +7011,7 @@ dialog.pet-editor {
     display: inline;
   }
   .settings-page.is-phone-section .screen-head {
-    padding-left: 56px;
+    padding-left: calc(16px + env(safe-area-inset-left, 0px));
   }
   .settings-page.is-phone-section .settings-section-title {
     display: none;
@@ -7728,7 +7791,7 @@ dialog.pet-editor {
 }
 .work-harness-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
   gap: 14px;
 }
 .work-harness-head {
@@ -8413,9 +8476,22 @@ dialog.pet-editor {
   padding: 3px 10px;
   font-size: var(--text-xs);
 }
+.gc-drawer-scrim {
+  display: none;
+}
 @media (max-width: 900px) {
   .group-chat-body.with-drawer {
     position: relative;
+  }
+  .gc-drawer-scrim {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 14;
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    background: var(--overlay);
   }
   .group-chat-drawer {
     position: absolute;
@@ -8494,13 +8570,13 @@ dialog.pet-editor {
 .owner-auth-shell {
   width: 100%;
   height: 100%;
-  min-height: 100vh;
+  min-height: 100dvh;
 }
 .owner-auth-screen {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: calc(24px + env(safe-area-inset-top, 0px)) calc(20px + env(safe-area-inset-right, 0px)) calc(24px + env(safe-area-inset-bottom, 0px)) calc(20px + env(safe-area-inset-left, 0px));
   background: var(--bg);
   color: var(--text);
 }
@@ -9956,7 +10032,7 @@ dialog.pet-editor {
   flex-wrap: wrap;
   gap: 8px;
   padding: 10px 16px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
 .network-agent-switcher-label {
@@ -9975,9 +10051,9 @@ dialog.pet-editor {
   gap: 6px;
   padding: 5px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--line-strong);
   background: transparent;
-  color: var(--ink);
+  color: var(--text);
   font-size: var(--text-sm);
   cursor: pointer;
 }
@@ -10000,7 +10076,7 @@ dialog.pet-editor {
   margin-top: 4px;
 }
 .network-chat-composer {
-  padding: 10px 20px 18px;
+  padding: 10px 20px calc(18px + env(safe-area-inset-bottom, 0px));
 }
 .network-chat-composer-inner {
   max-width: 760px;
@@ -10013,10 +10089,57 @@ dialog.pet-editor {
   flex: 1;
   resize: none;
   border-radius: 14px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--line-strong);
   background: var(--surface);
-  color: var(--ink);
+  color: var(--text);
   padding: 10px 14px;
   font: inherit;
+}
+
+/* Mobile phone QR pairing card */
+.remote-access-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+}
+.remote-access-pair-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.remote-access-pair-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.remote-access-qr-panel {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.remote-access-qr-frame {
+  padding: 8px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid var(--line-strong);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.kadan-qr-svg {
+  display: block;
+}
+.remote-access-qr-copy {
+  flex: 1;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 

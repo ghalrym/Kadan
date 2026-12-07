@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import { ChevronDown, Laptop, Monitor } from "lucide-react";
 import {
   getDesktopServerConfig,
+  isMobileApp,
+  parseKadanPairUri,
+  redeemMobilePairing,
   saveDesktopServerConfig,
   testDesktopServerConnection,
   type DesktopServerConfig,
@@ -26,8 +29,9 @@ interface Props {
 }
 
 export default function ServerSettings({ onConnected, onClose, inline = false }: Props) {
+  const mobileApp = typeof isMobileApp === "function" && isMobileApp();
   const [config, setConfig] = useState<DesktopServerConfig | null>(null);
-  const [mode, setMode] = useState<RunMode>("host");
+  const [mode, setMode] = useState<RunMode>(mobileApp ? "connect" : "host");
   const [host, setHost] = useState("");
   const [label, setLabel] = useState("");
   const [testing, setTesting] = useState(false);
@@ -42,13 +46,13 @@ export default function ServerSettings({ onConnected, onClose, inline = false }:
       try {
         const loaded = await getDesktopServerConfig();
         setConfig(loaded);
-        setMode(loaded.mode ?? "host");
-        setHost(loaded.mode === "connect" ? loaded.active_host : "");
+        setMode(mobileApp ? "connect" : (loaded.mode ?? "host"));
+        setHost(mobileApp || loaded.mode === "connect" ? loaded.active_host : "");
       } catch (err) {
         setError(err);
       }
     })();
-  }, []);
+  }, [mobileApp]);
 
   const saved = config?.saved_servers ?? [];
   const picked = findSaved(saved, host);
@@ -81,13 +85,21 @@ export default function ServerSettings({ onConnected, onClose, inline = false }:
     setError("");
     try {
       let next: DesktopServerConfig;
-      if (mode === "host") {
+      if (!mobileApp && mode === "host") {
         next = await saveDesktopServerConfig({
           mode: "host",
           active_host: config?.active_host ?? "http://127.0.0.1:8000",
           saved_servers: saved,
         });
       } else {
+        const pair = mobileApp ? parseKadanPairUri(host) : null;
+        if (pair) {
+          const result = await redeemMobilePairing(pair);
+          setLabel("");
+          onConnected(result.label || pair.hostName || "Another computer");
+          if (!inline) onClose?.();
+          return;
+        }
         const outcome = await connectToComputer(host, label, saved);
         if (!outcome.ok) {
           setError(outcome.problem.detail ? retryable(outcome.problem, () => void apply()) : outcome.problem);
@@ -119,27 +131,29 @@ export default function ServerSettings({ onConnected, onClose, inline = false }:
   const content = (
     <>
       <form onSubmit={(event) => { event.preventDefault(); void apply(); }}>
-        <fieldset className="run-mode" disabled={saving}>
-          <legend className="sr-only">Where should Kadan run?</legend>
-          <label className={mode === "host" ? "selected" : ""}>
-            <input type="radio" name="run-mode" checked={mode === "host"} onChange={() => { setMode("host"); setError(""); }} />
-            <Laptop size={18} aria-hidden="true" />
-            <span>
-              <strong>This computer</strong>
-              <small>Kadan and its AI models run here. A fast graphics card helps.</small>
-            </span>
-          </label>
-          <label className={mode === "connect" ? "selected" : ""}>
-            <input type="radio" name="run-mode" checked={mode === "connect"} onChange={() => { setMode("connect"); setError(""); }} />
-            <Monitor size={18} aria-hidden="true" />
-            <span>
-              <strong>Another computer</strong>
-              <small>Use Kadan already running on another computer.</small>
-            </span>
-          </label>
-        </fieldset>
+        {!mobileApp && (
+          <fieldset className="run-mode" disabled={saving}>
+            <legend className="sr-only">Where should Kadan run?</legend>
+            <label className={mode === "host" ? "selected" : ""}>
+              <input type="radio" name="run-mode" checked={mode === "host"} onChange={() => { setMode("host"); setError(""); }} />
+              <Laptop size={18} aria-hidden="true" />
+              <span>
+                <strong>This computer</strong>
+                <small>Kadan and its AI models run here. A fast graphics card helps.</small>
+              </span>
+            </label>
+            <label className={mode === "connect" ? "selected" : ""}>
+              <input type="radio" name="run-mode" checked={mode === "connect"} onChange={() => { setMode("connect"); setError(""); }} />
+              <Monitor size={18} aria-hidden="true" />
+              <span>
+                <strong>Another computer</strong>
+                <small>Use Kadan already running on another computer.</small>
+              </span>
+            </label>
+          </fieldset>
+        )}
 
-        {mode === "connect" && (
+        {(mobileApp || mode === "connect") && (
           <>
             {saved.length > 0 && (
               <div className="saved-servers">
@@ -184,17 +198,27 @@ export default function ServerSettings({ onConnected, onClose, inline = false }:
             )}
 
             <label>
-              Address from the other computer
+              {mobileApp ? "Pairing link or computer address" : "Address from the other computer"}
               <input
-                autoFocus={!inline}
+                autoFocus={!inline && !mobileApp}
                 required
+                placeholder={mobileApp ? "Paste link or https://…" : undefined}
                 value={host}
                 disabled={saving}
                 onChange={(event) => pickAddress(event.target.value)}
               />
               <small className="field-hint">
-                On the other computer, open Kadan and go to <strong>Settings → Access from other devices</strong>. Copy the
-                address shown there.
+                {mobileApp ? (
+                  <>
+                    On your computer, open Kadan and go to <strong>Settings → Access from other devices</strong>. Scan
+                    the QR code with your camera, or paste the pairing link or address here.
+                  </>
+                ) : (
+                  <>
+                    On the other computer, open Kadan and go to <strong>Settings → Access from other devices</strong>. Copy
+                    the address shown there.
+                  </>
+                )}
               </small>
             </label>
 
@@ -250,7 +274,12 @@ export default function ServerSettings({ onConnected, onClose, inline = false }:
   }
 
   return (
-    <Dialog title="Where should Kadan run?" onClose={onClose ?? (() => {})} size="medium" className="server-settings">
+    <Dialog
+      title={mobileApp ? "Connect to your computer" : "Where should Kadan run?"}
+      onClose={onClose ?? (() => {})}
+      size="medium"
+      className="server-settings"
+    >
       {content}
     </Dialog>
   );

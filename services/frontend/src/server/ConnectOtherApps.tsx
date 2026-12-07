@@ -9,6 +9,10 @@ function CopyAddress({ value }: { value: string }) {
     <div className="settings-copy">
       <code>{value}</code>
       <button type="button" className="button" aria-label="Copy address for other apps" onClick={() => {
+        if (!navigator.clipboard?.writeText) {
+          setFailed(true);
+          return;
+        }
         navigator.clipboard.writeText(value).then(() => {
           setCopied(true);
           setFailed(false);

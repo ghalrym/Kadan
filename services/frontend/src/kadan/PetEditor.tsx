@@ -502,7 +502,9 @@ export default function PetEditor({ agentKey, agentName, title, inline = false, 
             <p>Drop your pet file or folder here</p>
             <div className="pet-drop-actions">
               <button type="button" disabled={busy} onClick={() => fileInput.current?.click()}><FileArchive size={16} /> Choose file</button>
-              <button type="button" disabled={busy} onClick={() => folderInput.current?.click()}><FolderOpen size={16} /> Choose folder</button>
+              {!(typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches) && (
+                <button type="button" disabled={busy} onClick={() => folderInput.current?.click()}><FolderOpen size={16} /> Choose folder</button>
+              )}
             </div>
             <input ref={fileInput} type="file" multiple hidden disabled={busy}
               accept=".zip,.json,.webp,.png,application/zip,application/json,image/webp,image/png"

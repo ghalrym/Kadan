@@ -54,10 +54,18 @@ export function useGroupChatSummary(enabled: boolean, viewing: boolean) {
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), SUMMARY_POLL_MS);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void poll();
+    }, SUMMARY_POLL_MS);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void poll();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
     };
   }, [enabled, viewing, record]);
 
@@ -133,10 +141,18 @@ export function useChatUnread(agentKey: string, chatId: string | null, shownCoun
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), SUMMARY_POLL_MS);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void poll();
+    }, SUMMARY_POLL_MS);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void poll();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
     };
   }, [agentKey, chatId, viewing]);
 
@@ -207,8 +223,18 @@ export function useDirectChats(enabled: boolean, viewingId: string | null) {
   useEffect(() => {
     if (!enabled) return;
     void refresh();
-    const timer = setInterval(() => void refresh(), SUMMARY_POLL_MS);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refresh();
+    }, SUMMARY_POLL_MS);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
+    };
   }, [enabled, refresh]);
 
   /** The open private chat reports each snapshot it shows, which marks it read. */

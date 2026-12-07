@@ -327,10 +327,19 @@ export default function DirectChat({
   useEffect(() => {
     activeRef.current = true;
     void refresh(false);
-    const timer = setInterval(() => void refresh(true), POLL_MS);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refresh(true);
+    };
+    const timer = setInterval(tick, POLL_MS);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void refresh(true);
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       activeRef.current = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [refresh]);
 

@@ -376,22 +376,50 @@ export default function Chat({
       } catch (e) {
         if (!closed) setPollError(e);
       } finally {
-        if (!closed) timer = setTimeout(poll, active ? ACTIVE_POLL_MS : IDLE_POLL_MS);
+        if (!closed && (typeof document === "undefined" || document.visibilityState !== "hidden")) {
+          timer = setTimeout(poll, active ? ACTIVE_POLL_MS : IDLE_POLL_MS);
+        }
       }
+    }
+    const onVis = () => {
+      if (closed) return;
+      if (document.visibilityState === "hidden") {
+        clearTimeout(timer);
+      } else {
+        clearTimeout(timer);
+        void poll();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
     }
     void poll();
     // Closing the view only stops polling; the agent and image jobs continue on the server.
-    return () => { closed = true; clearTimeout(timer); clearTimeout(followUp); };
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+      clearTimeout(followUp);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
+    };
   }, [agentKey, chain.id]);
   useEffect(() => {
     if (!generating) return;
-    const timer = setInterval(() => void callbacks.current.refreshStatus(), 2000);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void callbacks.current.refreshStatus();
+    }, 2000);
     void callbacks.current.refreshStatus();
     return () => clearInterval(timer);
   }, [generating]);
   useEffect(() => {
-    if (draft) sessionStorage.setItem(draftKey, draft);
-    else sessionStorage.removeItem(draftKey);
+    try {
+      if (draft) sessionStorage.setItem(draftKey, draft);
+      else sessionStorage.removeItem(draftKey);
+    } catch {
+      // Ignore storage error.
+    }
   }, [draft, draftKey]);
   useEffect(() => {
     syncPending(chain.messages);

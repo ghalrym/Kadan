@@ -116,6 +116,13 @@ export function pastedFiles(data: Pick<DataTransfer, "files" | "getData"> | null
   return data.getData("text/plain") ? [] : Array.from(data.files);
 }
 
+/** True on phones/tablets whose primary input is touch (no Shift+Enter hardware key). */
+function isTouchPrimary(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(pointer: coarse)").matches
+    : false;
+}
+
 /** True when the key press should send: Enter without Shift, outside text composition. */
 export function isSendKey(event: Pick<KeyboardEvent, "key" | "shiftKey"> & { nativeEvent?: { isComposing?: boolean } }) {
   return event.key === "Enter" && !event.shiftKey && !event.nativeEvent?.isComposing;
@@ -317,6 +324,7 @@ export default function ChatComposer({
     if (ready) onSubmit();
   }
 
+  const touchPrimary = isTouchPrimary();
   const microphoneProblem = voice ? microphoneUnavailable() : null;
   return (
     <div className={`composer-wrap ${className ?? ""}`}>
@@ -336,7 +344,8 @@ export default function ChatComposer({
           id={id}
           ref={field}
           aria-label={label}
-          autoFocus={autoFocus}
+          autoFocus={touchPrimary ? false : autoFocus}
+          enterKeyHint={touchPrimary ? "enter" : "send"}
           placeholder={placeholder}
           value={value}
           onChange={(event) => onChange(event.target.value, event.target.selectionStart ?? undefined)}
@@ -347,7 +356,7 @@ export default function ChatComposer({
           onKeyDown={(event) => {
             onKeyDown?.(event);
             if (event.defaultPrevented) return;
-            if (isSendKey(event)) {
+            if (!touchPrimary && isSendKey(event)) {
               event.preventDefault();
               submit();
             }
