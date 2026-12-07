@@ -74,7 +74,7 @@ jobs:
 
       - name: Stamp iOS marketing version and build number
         if: steps.creds.outputs.configured == 'true'
-        shell: python3
+        shell: python
         env:
           INPUT_VERSION: ${{ inputs.release_version }}
         run: |
