@@ -16,8 +16,6 @@ interface Props {
   onOpenSettings?: () => void;
   /** Opens the agent's memories in Settings. */
   onSeeMemories?: () => void;
-  /** Opens the agent's morning Dream Journal in Settings. */
-  onSeeDreamJournal?: () => void;
   onEditPet?: () => void;
   note?: string;
 }
@@ -31,7 +29,6 @@ export default function AgentCard({
   onClose,
   onOpenSettings,
   onSeeMemories,
-  onSeeDreamJournal,
   onEditPet,
   note,
 }: Props) {
@@ -103,15 +100,9 @@ export default function AgentCard({
       )}
       {note ? (
         <p className="agent-card-note">{note}</p>
-      ) : (onSeeMemories || onSeeDreamJournal) ? (
-        <p className="agent-card-note agent-card-links">
-          {onSeeMemories && (
-            <button type="button" className="text-link" onClick={() => onSeeMemories()}>See memories</button>
-          )}
-          {onSeeMemories && onSeeDreamJournal && <span aria-hidden="true">·</span>}
-          {onSeeDreamJournal && (
-            <button type="button" className="text-link" onClick={() => onSeeDreamJournal()}>Dream journal</button>
-          )}
+      ) : onSeeMemories ? (
+        <p className="agent-card-note">
+          <button type="button" className="text-link" onClick={() => onSeeMemories()}>See memories</button>
         </p>
       ) : null}
     </div>

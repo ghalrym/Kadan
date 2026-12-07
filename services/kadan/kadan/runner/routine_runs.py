@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4, uuid5
 
 from kadan_tracing import traced, traced_job
@@ -116,7 +116,6 @@ from .tools.web import (
     WebSearchService,
     execute_daytime_web_fetch,
     execute_daytime_web_search,
-    transcript_has_web_content,
 )
 from .tools.workspace import (
     CreateWorkspaceDocumentArguments,
@@ -137,8 +136,6 @@ EXCLUDED_ROUTINE_TOOL_NAMES = frozenset(
         "send_message",
         "read_conversation_history",
         "search_conversation_history",
-        "defer_bedtime_tonight",
-        "adjust_sleep_schedule",
     }
 )
 _UNSET = object()
@@ -686,8 +683,6 @@ class RoutineRuns:
         if self.web_search_service is not None:
             return self.web_search_service
         return WebSearchService(
-            inference=self.inference,
-            services=self.services,
             rate_limiter=self._web_rate_limiter,
         )
 
@@ -938,10 +933,6 @@ class RoutineRuns:
                 if error.status == 409:
                     return
                 raise
-
-        dreaming_runner = getattr(self.services, "dreaming_runner", None)
-        if dreaming_runner is not None and hasattr(dreaming_runner, "preempt"):
-            dreaming_runner.preempt()
 
         work = asyncio.create_task(self.advance(run))
         heartbeat = asyncio.create_task(self.renew_lease(run))
@@ -1326,8 +1317,6 @@ class RoutineRuns:
         messages: list[BaseMessage],
         model_id: str | None,
         tools: list[StructuredTool],
-        *,
-        task_class: Literal["persona_chat", "harness"] | None = None,
     ) -> tuple[RoutineCallEntry | None, str, ArgumentRejection | None]:
         started = monotonic()
         logger.info(
@@ -1359,8 +1348,6 @@ class RoutineRuns:
                     "dry_base": CHAT_DRY_BASE,
                     "dry_allowed_length": CHAT_DRY_ALLOWED_LENGTH,
                 }
-            if task_class is not None:
-                call_kwargs["task_class"] = task_class
             run_call, plain_text = await self.inference.call_step(
                 messages,
                 model_id,
@@ -1454,31 +1441,11 @@ class RoutineRuns:
                     raise ServiceError(
                         "The routine run exceeded its context limit.", 422
                     )
-                is_qwen4 = _is_qwen4_model(getattr(status, "model_id", None))
-                abliterated_available = (
-                    False
-                    if is_qwen4
-                    else bool(getattr(status, "abliterated_available", False))
-                )
-                use_base_for_web = (
-                    False if is_qwen4 else transcript_has_web_content(run.transcript)
-                )
-                infer_model_id = (
-                    None
-                    if (use_base_for_web or abliterated_available)
-                    else status.model_id
-                )
-                infer_task_class: Literal["persona_chat", "harness"] | None = (
-                    "harness"
-                    if use_base_for_web
-                    else ("persona_chat" if abliterated_available else None)
-                )
                 call, plain_text, rejection = await self._infer_once(
                     run,
                     [*base_messages, *retry_messages],
-                    infer_model_id,
+                    status.model_id,
                     tools,
-                    task_class=infer_task_class,
                 )
                 break
             except (ServiceError, ValidationError, OSError) as error:

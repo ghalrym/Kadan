@@ -11,8 +11,6 @@ export type { CheckpointStatus }
 export type LlmModelId =
   | 'inkling-2-mini-iq4-nl'
   | 'inkling-2-mini-q8-0'
-  | 'inkling-2-mini-abliterated-iq4-nl'
-  | 'inkling-2-mini-abliterated-q8-0'
   | 'qwen4-35b-q2-engram-q4'
   | 'qwen4-35b-q2-engram-q8'
   | 'qwen4-35b-q4-engram-q4'
@@ -32,18 +30,14 @@ export function llmFamily(modelId: string | null | undefined): LlmFamily {
   return isQwen4ModelId(modelId) ? 'qwen4-35b' : 'inkling-2-mini'
 }
 
-export function llmVariantParts(modelId: string): { quant: LlmQuant; abliterated: boolean } {
+export function llmVariantParts(modelId: string): { quant: LlmQuant } {
   return {
     quant: modelId.endsWith('-q8-0') ? 'q8' : 'q4',
-    abliterated: modelId.includes('-abliterated-'),
   }
 }
 
-export function llmModelId(quant: LlmQuant, abliterated: boolean): LlmModelId {
-  if (quant === 'q8') {
-    return abliterated ? 'inkling-2-mini-abliterated-q8-0' : 'inkling-2-mini-q8-0'
-  }
-  return abliterated ? 'inkling-2-mini-abliterated-iq4-nl' : 'inkling-2-mini-iq4-nl'
+export function llmModelId(quant: LlmQuant): LlmModelId {
+  return quant === 'q8' ? 'inkling-2-mini-q8-0' : 'inkling-2-mini-iq4-nl'
 }
 
 export function qwen4Parts(modelId: string): { size: Qwen4Size; memoryDetail: Qwen4MemoryDetail } {

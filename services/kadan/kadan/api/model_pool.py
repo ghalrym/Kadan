@@ -50,14 +50,6 @@ def is_qwen4_model_id(model_id: str | None) -> bool:
     return bool(model_id and model_id.startswith("qwen4-"))
 
 
-def _base_inkling_id(model_id: str) -> str:
-    if model_id == "inkling-2-mini-abliterated-q8-0":
-        return "inkling-2-mini-q8-0"
-    if model_id == "inkling-2-mini-abliterated-iq4-nl":
-        return "inkling-2-mini-iq4-nl"
-    return model_id
-
-
 def friendly_model_label(model_id: str, fallback: str | None = None) -> str:
     if model_id.startswith("qwen4-"):
         if "-q2-" in model_id:
@@ -130,27 +122,12 @@ def extract_ready_llm_models(
 
     by_id = {str(row["id"]).strip(): row for row in llm_rows}
 
-    # Prefer the active/selected checkpoint first. For Inkling, map an
-    # abliterated active checkpoint to its same-precision base checkpoint if
-    # that base checkpoint is also complete locally (matching Work coding rules).
-    preferred_id = selected_id
-    if preferred_id and not is_qwen4_model_id(preferred_id):
-        base_id = _base_inkling_id(preferred_id)
-        if base_id in by_id:
-            preferred_id = base_id
-
+    # Prefer the active/selected checkpoint first.
     ordered_ids: list[str] = []
-    if preferred_id and preferred_id in by_id:
-        ordered_ids.append(preferred_id)
+    if selected_id and selected_id in by_id:
+        ordered_ids.append(selected_id)
     for row_id in by_id:
         if row_id in ordered_ids:
-            continue
-        # Don't expose duplicate abliterated Inkling alongside its base checkpoint.
-        if (
-            not is_qwen4_model_id(row_id)
-            and _base_inkling_id(row_id) != row_id
-            and _base_inkling_id(row_id) in by_id
-        ):
             continue
         ordered_ids.append(row_id)
 
@@ -192,11 +169,7 @@ def extract_ready_llm_models(
 
 
 def _model_matches(candidate_id: str, requested_id: str) -> bool:
-    if candidate_id == requested_id:
-        return True
-    if not is_qwen4_model_id(candidate_id) and not is_qwen4_model_id(requested_id):
-        return _base_inkling_id(candidate_id) == _base_inkling_id(requested_id)
-    return False
+    return candidate_id == requested_id
 
 
 @dataclass

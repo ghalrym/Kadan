@@ -120,14 +120,14 @@ Hikari has no hardware tiers. It runs one fixed model per media capability and o
 
 | Capability | Checkpoint |
 | --- | --- |
-| Language, Vision & Decisions | Inkling 2 Mini (`inkling-2-mini-iq4-nl` [default] / `inkling-2-mini-q8-0` / `inkling-2-mini-abliterated-iq4-nl` / `inkling-2-mini-abliterated-q8-0` via `llm-selection.json` or `HIKARI_LLM_QUANT` / `HIKARI_LLM_ABLITERATED`, Apache 2.0) **or** Qwen 4 35B (`qwen4-35b-{q2,q4,q8}-engram-{q4,q8}` via `llm-selection.json` or `HIKARI_LLM_MODEL`, Apache 2.0) |
+| Language, Vision & Decisions | Inkling 2 Mini (`inkling-2-mini-iq4-nl` [default] / `inkling-2-mini-q8-0` via `llm-selection.json` or `HIKARI_LLM_QUANT`, Apache 2.0) **or** Qwen 4 35B (`qwen4-35b-{q2,q4,q8}-engram-{q4,q8}` via `llm-selection.json` or `HIKARI_LLM_MODEL`, Apache 2.0) |
 | Image | FLUX.2 Klein 4B (`flux.2-klein-4b`, Apache 2.0) |
 | Text to speech | Qwen3-TTS 1.7B CustomVoice (`qwen-tts-1.7b-custom`, Apache 2.0) |
 | Speech to text | Qwen3-ASR 1.7B (`qwen3-asr-1.7b`, Apache 2.0) |
 
 - Every local model in Hikari is Apache 2.0 licensed. Do not reintroduce hardware tiers, arbitrary per-machine model choices, `d1-2b-cpu-f32`, `qwen-image-2.1-turbo`, MiniMax H3 video generation (`h3-fl2va-int8-turbo`), LFM3 Audio (`lfm3-audio-2b-bf16`), Whisper (`whisper-medium`), S1-mini (`superwhisper-s1-mini`), or earlier Qwen 2/3 LLM checkpoints.
 - **Never add license-acceptance popups, click-through checkboxes, license review prompts, license links in download dialogs, or `license_acknowledged` API/worker gates for Apache 2.0 models.** Apache 2.0 does not require user acceptance or pre-download license prompts. Preserve `LICENSE` / `NOTICE` files alongside downloaded checkpoints on disk (as `ModelStore` already does), and do not add extra confirmation clicks or legal notices to model downloads unless the project owner explicitly requests one.
-- Inkling 2 Mini (`inkling2_loop`) and Qwen 4 35B (`qwen4exp`) both include native text generation, built-in `mmproj` vision encoding, and single-forward-pass logit-softmax Decisions on Hikari's C++ Strata MoE engine (`kadan-worker --workload=llm` / standalone target `kadan-worker-llm`), with only one language model active at a time. Inkling-only features (`weight_variant="abliterated"`, stacked daytime adapters, and Deep Dreaming adapter training) return `422` and stay hidden in the UI when Qwen 4 35B is active. Enabling a worker does not acquire a model; downloads start explicitly when requested from Settings › AI models.
+- Inkling 2 Mini (`inkling2_loop`) and Qwen 4 35B (`qwen4exp`) both include native text generation, built-in `mmproj` vision encoding, and single-forward-pass logit-softmax Decisions on Hikari's C++ Strata MoE engine (`kadan-worker --workload=llm` / standalone target `kadan-worker-llm`), with only one language model active at a time. Enabling a worker does not acquire a model; downloads start explicitly when requested from Settings › AI models.
 - Preserve FLUX.2 Klein 4B (`flux.2-klein-4b`), Qwen3-TTS (`qwen-tts-1.7b-custom`), Qwen3-ASR 1.7B (`qwen3-asr-1.7b`), their required encoders/tokenizers and the native runtimes.
 - Preserve physical RAM/VRAM admission, cancellation, ownership and confirmed cleanup. Requests that cannot fit fail without silent truncation, quantization or another model.
 

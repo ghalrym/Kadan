@@ -3,8 +3,6 @@
 #include <cmath>
 #include <limits>
 
-#include "kadan/inkling_adapter.hpp"
-#include "kadan/inkling_variant.hpp"
 #include "kadan/preparation.hpp"
 
 namespace kadan::serving {
@@ -98,48 +96,6 @@ InferenceRequest parse_request(const Json& envelope) {
         input.model = optional<std::string>(body, "model_id");
         if (!input.model)
             input.model = optional<std::string>(body, "model");
-        input.weight_variant = optional<std::string>(body, "weight_variant");
-        if (input.weight_variant) {
-            preparation_check(
-                parse_inkling_variant(*input.weight_variant).has_value(),
-                "Weight variant must be 'base' or 'abliterated'.",
-                422
-            );
-        }
-        input.task_class = optional<std::string>(body, "task_class");
-        if (input.task_class) {
-            preparation_check(
-                parse_adapter_task_class(*input.task_class).has_value(),
-                "task_class must be 'persona_chat', 'harness', 'web_search', or "
-                "'judge_eval'.",
-                422
-            );
-        }
-        input.adapter_slot = optional<std::string>(body, "adapter_slot");
-        if (input.adapter_slot) {
-            preparation_check(
-                parse_adapter_slot_mode(*input.adapter_slot).has_value(),
-                "adapter_slot must be 'off', 'active', or 'candidate'.",
-                422
-            );
-        }
-        input.cognitive_adapter_id =
-            optional<std::string>(body, "cognitive_adapter_id");
-        input.cognitive_adapter_path =
-            optional<std::string>(body, "cognitive_adapter_path");
-        input.domain_adapter_id = optional<std::string>(body, "domain_adapter_id");
-        input.domain_adapter_path = optional<std::string>(body, "domain_adapter_path");
-        input.domain_adapter_domain =
-            optional<std::string>(body, "domain_adapter_domain");
-        if (input.domain_adapter_domain) {
-            const auto dom = parse_adapter_domain(*input.domain_adapter_domain);
-            preparation_check(
-                dom.has_value() && *dom != AdapterDomain::cognitive,
-                "domain_adapter_domain must be 'chat' or 'harness'.",
-                422
-            );
-        }
-        input.web_search_mode = body.value("web_search_mode", false);
         input.conversation_id = optional<std::string>(body, "conversation_id");
         input.reuse_prefix = body.value("reuse_prefix", true);
         input.stream = body.value("stream", false);
@@ -389,48 +345,6 @@ InferenceRequest parse_request(const Json& envelope) {
             input.model = *m;
         else if (const auto m2 = optional<std::string>(body, "model"))
             input.model = *m2;
-        input.weight_variant = optional<std::string>(body, "weight_variant");
-        if (input.weight_variant) {
-            preparation_check(
-                parse_inkling_variant(*input.weight_variant).has_value(),
-                "Weight variant must be 'base' or 'abliterated'.",
-                422
-            );
-        }
-        input.task_class = optional<std::string>(body, "task_class");
-        if (input.task_class) {
-            preparation_check(
-                parse_adapter_task_class(*input.task_class).has_value(),
-                "task_class must be 'persona_chat', 'harness', 'web_search', or "
-                "'judge_eval'.",
-                422
-            );
-        }
-        input.adapter_slot = optional<std::string>(body, "adapter_slot");
-        if (input.adapter_slot) {
-            preparation_check(
-                parse_adapter_slot_mode(*input.adapter_slot).has_value(),
-                "adapter_slot must be 'off', 'active', or 'candidate'.",
-                422
-            );
-        }
-        input.cognitive_adapter_id =
-            optional<std::string>(body, "cognitive_adapter_id");
-        input.cognitive_adapter_path =
-            optional<std::string>(body, "cognitive_adapter_path");
-        input.domain_adapter_id = optional<std::string>(body, "domain_adapter_id");
-        input.domain_adapter_path = optional<std::string>(body, "domain_adapter_path");
-        input.domain_adapter_domain =
-            optional<std::string>(body, "domain_adapter_domain");
-        if (input.domain_adapter_domain) {
-            const auto dom = parse_adapter_domain(*input.domain_adapter_domain);
-            preparation_check(
-                dom.has_value() && *dom != AdapterDomain::cognitive,
-                "domain_adapter_domain must be 'chat' or 'harness'.",
-                422
-            );
-        }
-        input.web_search_mode = body.value("web_search_mode", false);
         preparation_check(
             body.contains("state") && body.at("state").is_string(),
             "Decisions require state to be a valid string.",
@@ -576,239 +490,6 @@ InferenceRequest parse_request(const Json& envelope) {
         );
         request.input = std::move(input);
         request.workload = Workload::llm;
-    } else if (feature == "train_adapter") {
-        TrainAdapterRequest input;
-        if (const auto m = optional<std::string>(body, "model_id"))
-            input.model = *m;
-        else if (const auto m2 = optional<std::string>(body, "model"))
-            input.model = *m2;
-        input.weight_variant = optional<std::string>(body, "weight_variant");
-        if (input.weight_variant) {
-            preparation_check(
-                parse_inkling_variant(*input.weight_variant).has_value(),
-                "Weight variant must be 'base' or 'abliterated'.",
-                422
-            );
-        }
-        input.domain = body.value("domain", std::string("cognitive"));
-        const auto dom = parse_adapter_domain(input.domain);
-        preparation_check(
-            dom.has_value(),
-            "Training domain must be 'cognitive', 'chat', or 'harness'.",
-            422
-        );
-        input.adapter_kind = body.value(
-            "adapter_kind",
-            *dom == AdapterDomain::cognitive ? std::string("lora")
-                                             : std::string("bundle")
-        );
-        const auto kind = parse_adapter_kind(input.adapter_kind);
-        preparation_check(
-            kind.has_value(),
-            "adapter_kind must be 'lora', 'residual_ffn', or 'bundle'.",
-            422
-        );
-        if (*dom == AdapterDomain::cognitive) {
-            preparation_check(
-                *kind == AdapterKind::lora,
-                "Cognitive domain uses dense LoRA only (no residual FFN).",
-                422
-            );
-            preparation_check(
-                !input.weight_variant || *input.weight_variant == "base",
-                "Cognitive training requires clean 'base' weights.",
-                422
-            );
-        }
-        if (*dom == AdapterDomain::harness) {
-            preparation_check(
-                !input.weight_variant || *input.weight_variant == "base",
-                "Harness training requires clean 'base' weights.",
-                422
-            );
-        }
-        input.adapter_id = body.value("adapter_id", std::string{});
-        if (const auto r = optional_uint64(
-                body, "lora_rank", kMaxStackedLoraRank, "Invalid lora_rank."
-            ))
-            input.lora_rank = static_cast<std::uint16_t>(*r);
-        if (const auto a = optional_bounded_float(
-                body, "lora_alpha", 0.0f, 1024.0f, false, "Invalid lora_alpha."
-            ))
-            input.lora_alpha = *a;
-        if (const auto h = optional_uint64(
-                body,
-                "residual_ffn_dim",
-                kMaxResidualFfnDim,
-                "Invalid residual_ffn_dim."
-            ))
-            input.residual_ffn_dim = static_cast<std::uint16_t>(*h);
-        if (*kind == AdapterKind::lora)
-            input.residual_ffn_dim = 0;
-        if (const auto s = optional_bounded_float(
-                body, "ffn_scale", 0.0f, 4.0f, false, "Invalid ffn_scale."
-            ))
-            input.ffn_scale = *s;
-        if (const auto lr = optional_bounded_float(
-                body, "learning_rate", 0.0f, 0.1f, false, "Invalid learning_rate."
-            ))
-            input.learning_rate = *lr;
-        if (const auto mlr = optional_bounded_float(
-                body,
-                "min_learning_rate",
-                0.0f,
-                input.learning_rate,
-                true,
-                "Invalid min_learning_rate."
-            ))
-            input.min_learning_rate = *mlr;
-        else
-            input.min_learning_rate =
-                std::min(input.min_learning_rate, input.learning_rate);
-        if (const auto wd = optional_bounded_float(
-                body, "weight_decay", 0.0f, 1.0f, true, "Invalid weight_decay."
-            ))
-            input.weight_decay = *wd;
-        if (const auto gn = optional_bounded_float(
-                body, "max_grad_norm", 0.0f, 100.0f, false, "Invalid max_grad_norm."
-            ))
-            input.max_grad_norm = *gn;
-        if (const auto lgn = optional_bounded_float(
-                body,
-                "loop_grad_clip_norm",
-                0.0f,
-                100.0f,
-                false,
-                "Invalid loop_grad_clip_norm."
-            ))
-            input.loop_grad_clip_norm = *lgn;
-        if (const auto lrs = optional_bounded_float(
-                body,
-                "loop_residual_scale",
-                0.0f,
-                1.0f,
-                false,
-                "Invalid loop_residual_scale."
-            ))
-            input.loop_residual_scale = *lrs;
-        if (const auto kl = optional_bounded_float(
-                body, "kl_beta", 0.0f, 10.0f, true, "Invalid kl_beta."
-            ))
-            input.kl_beta = *kl;
-        if (const auto ga = optional_uint64(
-                body, "grad_accum_steps", 256, "Invalid grad_accum_steps."
-            )) {
-            preparation_check(*ga >= 1u, "grad_accum_steps must be >= 1.", 422);
-            input.grad_accum_steps = static_cast<std::size_t>(*ga);
-        }
-        if (const auto ms =
-                optional_uint64(body, "max_steps", 100000, "Invalid max_steps.")) {
-            preparation_check(*ms >= 1u, "max_steps must be >= 1.", 422);
-            input.max_steps = static_cast<std::size_t>(*ms);
-        }
-        if (const auto mss = optional_uint64(
-                body, "max_steps_this_slice", 100000, "Invalid max_steps_this_slice."
-            )) {
-            preparation_check(*mss >= 1u, "max_steps_this_slice must be >= 1.", 422);
-            input.max_steps_this_slice = static_cast<std::size_t>(*mss);
-        }
-        if (const auto ws =
-                optional_uint64(body, "warmup_steps", 10000, "Invalid warmup_steps."))
-            input.warmup_steps = static_cast<std::size_t>(*ws);
-        if (const auto msl =
-                optional_uint64(body, "max_seq_len", 32768, "Invalid max_seq_len.")) {
-            preparation_check(*msl >= 32u, "max_seq_len must be >= 32.", 422);
-            input.max_seq_len = static_cast<std::size_t>(*msl);
-        }
-        if (const auto seed = optional_uint64(
-                body, "seed", std::numeric_limits<std::uint64_t>::max(), "Invalid seed."
-            ))
-            input.seed = *seed;
-        input.resume = body.value("resume", false);
-        input.staging_checkpoint_path =
-            body.value("staging_checkpoint_path", std::string{});
-        input.staging_adapter_path = body.value("staging_adapter_path", std::string{});
-        input.frozen_cognitive_adapter_path =
-            optional<std::string>(body, "frozen_cognitive_adapter_path");
-
-        preparation_check(
-            body.contains("examples") && body.at("examples").is_array()
-                && !body.at("examples").empty(),
-            "Training requires at least one example.",
-            422
-        );
-        for (const auto& ex_json : body.at("examples")) {
-            preparation_check(
-                ex_json.is_object(), "Training examples must be objects.", 422
-            );
-            TrainAdapterExampleInput ex;
-            if (const auto w = optional_bounded_float(
-                    ex_json,
-                    "advantage_weight",
-                    0.0f,
-                    10.0f,
-                    true,
-                    "advantage_weight must be between 0 and 10."
-                ))
-                ex.advantage_weight = *w;
-            if (ex_json.contains("tokens") && ex_json.at("tokens").is_array()) {
-                for (const auto& tok : ex_json.at("tokens")) {
-                    preparation_check(
-                        tok.is_number_unsigned()
-                            || (tok.is_number_integer()
-                                && tok.get<std::int64_t>() >= 0),
-                        "Token IDs must be non-negative integers.",
-                        422
-                    );
-                    ex.tokens.push_back(tok.get<unsigned>());
-                }
-                preparation_check(
-                    ex_json.contains("assistant_mask")
-                        && ex_json.at("assistant_mask").is_array()
-                        && ex_json.at("assistant_mask").size() == ex.tokens.size(),
-                    "Pre-tokenized examples require matching assistant_mask.",
-                    422
-                );
-                for (const auto& m : ex_json.at("assistant_mask")) {
-                    preparation_check(
-                        m.is_number_integer() || m.is_boolean(),
-                        "assistant_mask values must be 0/1 or boolean.",
-                        422
-                    );
-                    ex.assistant_mask.push_back(
-                        m.is_boolean() ? (m.get<bool>() ? 1u : 0u)
-                                       : (m.get<int>() != 0 ? 1u : 0u)
-                    );
-                }
-            } else if (
-                ex_json.contains("messages") && ex_json.at("messages").is_array()
-            ) {
-                for (const auto& m : ex_json.at("messages")) {
-                    preparation_check(
-                        m.is_object(), "Training messages must be objects.", 422
-                    );
-                    ChatMessage msg;
-                    msg.role = m.at("role").get<std::string>();
-                    if (m.contains("content") && m.at("content").is_string())
-                        msg.text = m.at("content").get<std::string>();
-                    if (m.contains("reasoning_content")
-                        && m.at("reasoning_content").is_string())
-                        msg.reasoning_content =
-                            m.at("reasoning_content").get<std::string>();
-                    ex.messages.push_back(std::move(msg));
-                }
-            } else {
-                throw RequestError(
-                    "Each training example requires either 'messages' or 'tokens'.", 422
-                );
-            }
-            input.examples.push_back(std::move(ex));
-        }
-
-        if (!body.contains("priority") || body.at("priority").is_null())
-            request.priority = Priority::background;
-        request.input = std::move(input);
-        request.workload = Workload::llm;
     } else if (feature == "image") {
         ImageRequest input;
         input.prompt = body.at("prompt");
@@ -928,8 +609,7 @@ InferenceRequest parse_request(const Json& envelope) {
     preparation_check(
         request.operation == Operation::generate
             || request.operation == Operation::download
-            || request.operation == Operation::configure || feature == "llm"
-            || feature == "train_adapter",
+            || request.operation == Operation::configure || feature == "llm",
         "Invalid modality operation",
         422
     );

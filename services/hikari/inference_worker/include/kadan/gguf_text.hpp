@@ -10,7 +10,6 @@
 #include "kadan/checkpoint.hpp"
 #include "kadan/gguf_checkpoint.hpp"
 #include "kadan/inference_cache.hpp"
-#include "kadan/inkling_adapter.hpp"
 #include "kadan/model_worker.hpp"
 #include "kadan/text_prefix.hpp"
 #include "kadan/text_projection_timing.hpp"
@@ -174,35 +173,11 @@ public:
         Plan,
         const ComputePlan&,
         std::shared_ptr<Resources> owner = {},
-        const std::atomic_bool* cancel = nullptr,
-        std::string initial_variant = {}
+        const std::atomic_bool* cancel = nullptr
     );
     ~Engine() override;
     void set_cancel(const std::atomic_bool&);
-    // Hot-swaps differing weights to `target_root` / `target_variant` in place
-    // while keeping shared weights, GPU buffers, CUDA Graph, and variant-tagged
-    // checkpoints intact. Returns false if full reload is required.
-    bool switch_variant(
-        const char* target_root,
-        std::string_view target_variant,
-        const std::atomic_bool& cancel
-    );
     std::string_view architecture() const;
-    std::string_view active_variant() const;
-    std::string_view active_cache_tag() const;
-    double last_weight_swap_ms() const;
-    // Mounts/selects a composed stacked adapter slot (or bypasses when slot is
-    // null / scales are 0) and tags Prefix, CheckpointPool, and GPU boundaries
-    // with `(weight_variant, cognitive_adapter_id, domain_adapter_id)`.
-    bool configure_adapters(
-        unsigned slot_idx,
-        const StackedAdapterSlot* slot,
-        float lora_scale,
-        float ffn_scale,
-        std::string_view cognitive_adapter_id,
-        std::string_view domain_adapter_id,
-        const std::atomic_bool& cancel
-    );
     serving::Info info() const override;
     std::size_t begin_request(
         std::span<const unsigned> prompt,

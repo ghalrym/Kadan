@@ -9,9 +9,6 @@ import type {
 } from './client'
 import { client } from './client.gen'
 import type {
-  CancelAdapterTrainingJobData,
-  CancelAdapterTrainingJobErrors,
-  CancelAdapterTrainingJobResponses,
   CancelDownloadV1ModelsModelIdDownloadDeleteData,
   CancelDownloadV1ModelsModelIdDownloadDeleteErrors,
   CancelDownloadV1ModelsModelIdDownloadDeleteResponses,
@@ -36,11 +33,6 @@ import type {
   GenerateSpeechData,
   GenerateSpeechErrors,
   GenerateSpeechResponses,
-  GetAdapterHardwareSuitabilityData,
-  GetAdapterHardwareSuitabilityResponses,
-  GetAdapterTrainingJobData,
-  GetAdapterTrainingJobErrors,
-  GetAdapterTrainingJobResponses,
   GetDecisionsData,
   GetDecisionsResponses,
   GetMetricsData,
@@ -55,8 +47,6 @@ import type {
   GetSettingsResponses,
   HealthData,
   HealthResponses,
-  ListAdapterTrainingJobsData,
-  ListAdapterTrainingJobsResponses,
   ListImagesData,
   ListImagesResponses,
   ListMessagesData,
@@ -70,9 +60,6 @@ import type {
   ListSpeechModelsData,
   ListSpeechModelsResponses,
   ListSpeechResponses,
-  StartAdapterTrainingJobData,
-  StartAdapterTrainingJobErrors,
-  StartAdapterTrainingJobResponses,
   TranscribeAudioData,
   TranscribeAudioErrors,
   TranscribeAudioResponses,
@@ -139,101 +126,6 @@ export const unloadSelectedModel = <ThrowOnError extends boolean = false>(
     unknown,
     ThrowOnError
   >({ url: '/model-lifecycle/unload', ...options })
-
-/**
- * Get Adapter Hardware Suitability
- *
- * Report Deep Dreaming hardware suitability and recommended adapter sizing.
- */
-export const getAdapterHardwareSuitability = <
-  ThrowOnError extends boolean = false,
->(
-  options?: Options<GetAdapterHardwareSuitabilityData, ThrowOnError>,
-): RequestResult<
-  GetAdapterHardwareSuitabilityResponses,
-  unknown,
-  ThrowOnError
-> =>
-  (options?.client ?? client).get<
-    GetAdapterHardwareSuitabilityResponses,
-    unknown,
-    ThrowOnError
-  >({ url: '/v1/adapters/suitability', ...options })
-
-/**
- * List Adapter Training Jobs
- *
- * List active and recent staged adapter training jobs.
- */
-export const listAdapterTrainingJobs = <ThrowOnError extends boolean = false>(
-  options?: Options<ListAdapterTrainingJobsData, ThrowOnError>,
-): RequestResult<ListAdapterTrainingJobsResponses, unknown, ThrowOnError> =>
-  (options?.client ?? client).get<
-    ListAdapterTrainingJobsResponses,
-    unknown,
-    ThrowOnError
-  >({ url: '/v1/adapters/train', ...options })
-
-/**
- * Start Adapter Training Job
- *
- * Start or resume a single-adapter staged training job via WorkerHub.
- */
-export const startAdapterTrainingJob = <ThrowOnError extends boolean = false>(
-  options: Options<StartAdapterTrainingJobData, ThrowOnError>,
-): RequestResult<
-  StartAdapterTrainingJobResponses,
-  StartAdapterTrainingJobErrors,
-  ThrowOnError
-> =>
-  (options.client ?? client).post<
-    StartAdapterTrainingJobResponses,
-    StartAdapterTrainingJobErrors,
-    ThrowOnError
-  >({
-    url: '/v1/adapters/train',
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...options.headers,
-    },
-  })
-
-/**
- * Get Adapter Training Job
- *
- * Read the latest status of a staged adapter training job.
- */
-export const getAdapterTrainingJob = <ThrowOnError extends boolean = false>(
-  options: Options<GetAdapterTrainingJobData, ThrowOnError>,
-): RequestResult<
-  GetAdapterTrainingJobResponses,
-  GetAdapterTrainingJobErrors,
-  ThrowOnError
-> =>
-  (options.client ?? client).get<
-    GetAdapterTrainingJobResponses,
-    GetAdapterTrainingJobErrors,
-    ThrowOnError
-  >({ url: '/v1/adapters/train/{job_id}', ...options })
-
-/**
- * Cancel Adapter Training Job
- *
- * Preempt and cancel an active staged adapter training job immediately.
- */
-export const cancelAdapterTrainingJob = <ThrowOnError extends boolean = false>(
-  options: Options<CancelAdapterTrainingJobData, ThrowOnError>,
-): RequestResult<
-  CancelAdapterTrainingJobResponses,
-  CancelAdapterTrainingJobErrors,
-  ThrowOnError
-> =>
-  (options.client ?? client).post<
-    CancelAdapterTrainingJobResponses,
-    CancelAdapterTrainingJobErrors,
-    ThrowOnError
-  >({ url: '/v1/adapters/train/{job_id}/cancel', ...options })
 
 /**
  * List Speech

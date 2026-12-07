@@ -12,7 +12,7 @@ Manage your agent's pet directly under **Pet** in [Settings › Your agent](../s
 
 ## How pets behave in chat
 
-In chat, your agent's pet reacts to the tone of its replies, shows when the agent is reading, writing, working, or waiting for approval, and briefly animates during an [automatic check-in](routines.md#automatic-check-in). Sleep and active work take priority over conversational moods. When a reaction finishes, the pet settles back to idle and follows your cursor again. Double-clicking an idle pet triggers a brief playful reaction without leaving the agent card open.
+In chat, your agent's pet reacts to the tone of its replies, shows when the agent is reading, writing, working, or waiting for approval, and briefly animates during an [automatic check-in](routines.md#automatic-check-in). Active work takes priority over conversational moods. When a reaction finishes, the pet settles back to idle and follows your cursor again. Double-clicking an idle pet triggers a brief playful reaction without leaving the agent card open.
 
 ## Drawing a new pet
 

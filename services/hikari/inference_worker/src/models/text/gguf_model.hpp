@@ -326,31 +326,14 @@ public:
     InklingMatrixDesc
     describe_matrix(const std::string& name, std::size_t expert = 0) const;
 
-    // Active checkpoint backing `name` (shared base gguf_ or swapped variant_gguf_).
     const checkpoint::GgufCheckpoint& tensor_checkpoint(std::string_view name) const;
     WeightIdentity
     tensor_identity(const std::string& name, std::size_t expert = 0) const;
-
-    // Opens and validates a candidate companion variant checkpoint (same
-    // architecture, tensor layout, quant types, and immutable small params).
-    // Returns nullptr if incompatible (caller falls back to full reload).
-    std::unique_ptr<checkpoint::GgufCheckpoint> prepare_variant_checkpoint(
-        const char* target_root, const std::atomic_bool& cancel
-    ) const;
-
-    // Commits a validated companion variant checkpoint for the differing tensors.
-    // When `strata_compute` is non-null (Strata tiered fallback), retires old
-    // differing slices from GPU DeviceWeights, Placement, and host RAM while
-    // keeping all shared weights resident.
-    void commit_variant_checkpoint(
-        std::unique_ptr<checkpoint::GgufCheckpoint> target, DenseCompute* strata_compute
-    );
 
 private:
     struct Matrix {
         std::size_t rows, columns, experts;
         std::uint32_t id = 0;
-        bool is_variant = false;
         mutable std::vector<std::shared_ptr<const HostExpertSlab>> host_slots;
         // Fixed-size atomic raw-pointer mirror allocated once at matrix() bind time
         // (never resized), enabling lock-free reads when `hybrid_cache_evicting_` is
@@ -359,7 +342,6 @@ private:
     };
 
     std::unique_ptr<checkpoint::GgufCheckpoint> gguf_;
-    std::unique_ptr<checkpoint::GgufCheckpoint> variant_gguf_;
     std::map<std::string, Matrix, std::less<>> matrices_;
     std::map<std::string, std::size_t, std::less<>> vectors_;
     std::set<std::string, std::less<>> bound_;
@@ -391,7 +373,6 @@ private:
         std::list<std::uint64_t>::iterator lru_it;
         const Matrix* matrix = nullptr;
         std::size_t expert = 0;
-        bool is_variant = false;
     };
 
     mutable std::mutex hybrid_cache_mutex_;
@@ -565,28 +546,7 @@ public:
         return false;
     }
 
-    // Configures the active stacked LoRA + Shared Residual FFN slot (nullptr or
-    // zero scales = adapter-off bypass) and updates the active GPU cache tag.
-    virtual bool set_active_adapters(
-        unsigned /*slot_idx*/,
-        const StackedAdapterSlot* /*slot*/,
-        float /*lora_scale*/,
-        float /*ffn_scale*/,
-        std::uint64_t /*cache_tag_id*/,
-        const std::atomic_bool& /*cancel*/
-    ) {
-        return true;
-    }
-
     virtual bool has_gpu_executor() const {
-        return false;
-    }
-
-    virtual bool switch_variant(
-        std::uint32_t /*target_variant_id*/,
-        const checkpoint::GgufCheckpoint& /*target_gguf*/,
-        const std::atomic_bool& /*cancel*/
-    ) {
         return false;
     }
 

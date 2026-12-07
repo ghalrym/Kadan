@@ -9,7 +9,6 @@ from uuid import uuid4, uuid5
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-
 from tsuchi.config import Settings, StorageError
 from tsuchi.main import create_app
 from tsuchi.models import PET_ANIMATIONS
@@ -256,36 +255,6 @@ def _seed_agent(client: TestClient, key: str, name: str, worker_id: str) -> dict
     )
     assert pulse.status_code == 200
 
-    dream_settings = client.put(
-        f"/api/agents/{key}/dream-settings",
-        json={"enabled": True, "sleep_time": "23:00", "wake_time": "07:00"},
-    )
-    assert dream_settings.status_code == 200
-
-    dream_run = client.post(
-        f"/api/agents/{key}/dream-runs",
-        json={
-            "sleep_window_start": datetime(2026, 12, 1, 4, 0, tzinfo=UTC).isoformat(),
-            "sleep_window_end": datetime(2026, 12, 1, 12, 0, tzinfo=UTC).isoformat(),
-            "status": "skipped",
-            "skip_reason": "computer_offline",
-        },
-    )
-    assert dream_run.status_code == 201
-
-    dream_item = client.post(
-        f"/api/agents/{key}/dream-dataset",
-        json={
-            "domain": "chat",
-            "category": "anchor",
-            "messages_json": '[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]',
-            "weight_variant": "base",
-            "prompt_origin": "anchor",
-            "source_message_ids": [str(uuid4())],
-        },
-    )
-    assert dream_item.status_code == 201
-
     return {
         "asset_ids": [atlas_id, note_asset_id],
         "conversation_id": conversation_id,
@@ -370,10 +339,6 @@ def test_delete_agent_permanently_removes_all_agent_data_and_preserves_globals_a
             ("agent_routines", "agent_key"),
             ("agent_routine_runs", "agent_key"),
             ("agent_heartbeat_state", "agent_key"),
-            ("agent_dream_settings", "agent_key"),
-            ("agent_dream_runs", "agent_key"),
-            ("agent_dream_dataset", "agent_key"),
-            ("agent_dream_dataset_refs", "agent_key"),
             ("image_jobs", "agent_key"),
             ("activity", "agent_key"),
         ]:

@@ -253,9 +253,8 @@ interface Props {
   thisMachineId?: string;
   localAgentEnabled?: boolean;
   onOpenNetworkAgent?: (machineId: string) => void;
-  /** Live busy/sleep state and pet-editor trigger for the docked Pet Stage. */
+  /** Live busy state and pet-editor trigger for the docked Pet Stage. */
   busy?: boolean;
-  sleepPresence?: string | null;
   onEditPet?: () => void;
   /** Desktop collapse action so agent-first users can hide the sidebar. */
   onCollapse?: () => void;
@@ -1024,7 +1023,6 @@ export default function Sidebar(props: Props) {
         status={status}
         busy={props.busy}
         heartbeatPulsing={props.heartbeatPulsing}
-        sleepPresence={props.sleepPresence}
         groupChat={props.groupChat}
         directChats={props.directChats}
         rememberedAgentName={props.rememberedAgentName}

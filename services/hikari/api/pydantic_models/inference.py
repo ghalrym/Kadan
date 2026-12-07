@@ -10,7 +10,6 @@ Feature = Literal[
     "stt",
     "tts",
     "decisions",
-    "train_adapter",
     "models",
     "model_context",
 ]

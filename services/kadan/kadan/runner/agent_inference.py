@@ -38,65 +38,6 @@ MAX_EVENT_CHARACTERS = 300000
 INFERENCE_TIMEOUT = httpx.Timeout(None, connect=3)
 logger = logging.getLogger(__name__)
 
-WeightVariant = Literal["base", "abliterated"]
-TaskClass = Literal["persona_chat", "harness"]
-AdapterSlotMode = Literal["off", "active", "candidate"]
-AdapterDomain = Literal["chat", "harness"]
-TASK_CLASS_WEIGHT_VARIANTS: dict[TaskClass, WeightVariant] = {
-    "persona_chat": "abliterated",
-    "harness": "base",
-}
-
-
-def _apply_adapter_routing_payload(
-    payload: dict[str, Any],
-    *,
-    task_class: TaskClass | None = None,
-    adapter_slot: AdapterSlotMode | None = None,
-    web_search_mode: bool = False,
-    cognitive_adapter_id: str | None = None,
-    cognitive_adapter_path: str | None = None,
-    domain_adapter_id: str | None = None,
-    domain_adapter_path: str | None = None,
-    adapter_domain: AdapterDomain | None = None,
-) -> None:
-    """Attach optional adapter routing fields; web_search_mode forces clean base + adapter_slot='off'."""
-    if web_search_mode:
-        payload["weight_variant"] = "base"
-        payload["web_search_mode"] = True
-        payload["adapter_slot"] = "off"
-        return
-    if task_class is not None:
-        payload["task_class"] = task_class
-    if adapter_slot is not None:
-        payload["adapter_slot"] = adapter_slot
-    if adapter_slot == "off":
-        return
-    if cognitive_adapter_id is not None:
-        payload["cognitive_adapter_id"] = cognitive_adapter_id
-    if cognitive_adapter_path is not None:
-        payload["cognitive_adapter_path"] = cognitive_adapter_path
-    if domain_adapter_id is not None:
-        payload["domain_adapter_id"] = domain_adapter_id
-    if domain_adapter_path is not None:
-        payload["domain_adapter_path"] = domain_adapter_path
-    if adapter_domain is not None:
-        payload["adapter_domain"] = adapter_domain
-
-
-def resolve_task_weight_variant(
-    *,
-    task_class: TaskClass | None = None,
-    weight_variant: WeightVariant | None = None,
-) -> WeightVariant | None:
-    """Resolve an optional task class and explicit weight variant into one Hikari variant."""
-    mapped = TASK_CLASS_WEIGHT_VARIANTS[task_class] if task_class is not None else None
-    if weight_variant is not None and mapped is not None and weight_variant != mapped:
-        raise ValueError(
-            f"task_class={task_class!r} conflicts with weight_variant={weight_variant!r}"
-        )
-    return weight_variant if weight_variant is not None else mapped
-
 
 def unique_fields(pairs: list[tuple[str, object]]) -> dict:
     value = {}
@@ -163,15 +104,6 @@ class HikariChatModel(BaseChatModel):
     client: httpx.AsyncClient = Field(exclude=True)
     hikari_url: str
     model_id: str | None = None
-    weight_variant: WeightVariant | None = None
-    task_class: TaskClass | None = None
-    adapter_slot: AdapterSlotMode | None = None
-    web_search_mode: bool = False
-    cognitive_adapter_id: str | None = None
-    cognitive_adapter_path: str | None = None
-    domain_adapter_id: str | None = None
-    domain_adapter_path: str | None = None
-    adapter_domain: AdapterDomain | None = None
     conversation_key: str | None = None
     reuse_prefix: bool = True
     priority: Literal["interactive", "background"] = "interactive"
@@ -350,19 +282,6 @@ class HikariChatModel(BaseChatModel):
             payload["reuse_prefix"] = False
         if self.model_id is not None:
             payload["model"] = self.model_id
-        if self.weight_variant is not None:
-            payload["weight_variant"] = self.weight_variant
-        _apply_adapter_routing_payload(
-            payload,
-            task_class=self.task_class,
-            adapter_slot=self.adapter_slot,
-            web_search_mode=self.web_search_mode,
-            cognitive_adapter_id=self.cognitive_adapter_id,
-            cognitive_adapter_path=self.cognitive_adapter_path,
-            domain_adapter_id=self.domain_adapter_id,
-            domain_adapter_path=self.domain_adapter_path,
-            adapter_domain=self.adapter_domain,
-        )
         try:
             async with self.client.stream(
                 "POST",
@@ -491,38 +410,13 @@ class AgentInference:
         dry_allowed_length: int | None = None,
         dry_penalty_last_n: int | None = None,
         seed: int | None = None,
-        weight_variant: WeightVariant | None = None,
-        task_class: TaskClass | None = None,
-        adapter_slot: AdapterSlotMode | None = None,
-        web_search_mode: bool = False,
-        cognitive_adapter_id: str | None = None,
-        cognitive_adapter_path: str | None = None,
-        domain_adapter_id: str | None = None,
-        domain_adapter_path: str | None = None,
-        adapter_domain: AdapterDomain | None = None,
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_stream_open: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[RunCall | None, str]:
-        resolved_variant = (
-            "base"
-            if web_search_mode
-            else resolve_task_weight_variant(
-                task_class=task_class, weight_variant=weight_variant
-            )
-        )
         model = HikariChatModel(
             client=self.client,
             hikari_url=self.hikari_url,
             model_id=model_id,
-            weight_variant=resolved_variant,
-            task_class=task_class,
-            adapter_slot=adapter_slot,
-            web_search_mode=web_search_mode,
-            cognitive_adapter_id=cognitive_adapter_id,
-            cognitive_adapter_path=cognitive_adapter_path,
-            domain_adapter_id=domain_adapter_id,
-            domain_adapter_path=domain_adapter_path,
-            adapter_domain=adapter_domain,
             conversation_key=conversation_key,
             priority=priority,
             reasoning_effort=reasoning_effort,
@@ -585,15 +479,6 @@ class AgentInference:
         dry_allowed_length: int | None = None,
         dry_penalty_last_n: int | None = None,
         seed: int | None = None,
-        weight_variant: WeightVariant | None = None,
-        task_class: TaskClass | None = None,
-        adapter_slot: AdapterSlotMode | None = None,
-        web_search_mode: bool = False,
-        cognitive_adapter_id: str | None = None,
-        cognitive_adapter_path: str | None = None,
-        domain_adapter_id: str | None = None,
-        domain_adapter_path: str | None = None,
-        adapter_domain: AdapterDomain | None = None,
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_stream_open: Callable[[], Awaitable[None]] | None = None,
     ) -> RunCall:
@@ -615,15 +500,6 @@ class AgentInference:
             dry_allowed_length=dry_allowed_length,
             dry_penalty_last_n=dry_penalty_last_n,
             seed=seed,
-            weight_variant=weight_variant,
-            task_class=task_class,
-            adapter_slot=adapter_slot,
-            web_search_mode=web_search_mode,
-            cognitive_adapter_id=cognitive_adapter_id,
-            cognitive_adapter_path=cognitive_adapter_path,
-            domain_adapter_id=domain_adapter_id,
-            domain_adapter_path=domain_adapter_path,
-            adapter_domain=adapter_domain,
             on_text_delta=on_text_delta,
             on_stream_open=on_stream_open,
         )
@@ -663,36 +539,11 @@ class AgentInference:
         dry_allowed_length: int | None = None,
         dry_penalty_last_n: int | None = None,
         seed: int | None = None,
-        weight_variant: WeightVariant | None = None,
-        task_class: TaskClass | None = None,
-        adapter_slot: AdapterSlotMode | None = None,
-        web_search_mode: bool = False,
-        cognitive_adapter_id: str | None = None,
-        cognitive_adapter_path: str | None = None,
-        domain_adapter_id: str | None = None,
-        domain_adapter_path: str | None = None,
-        adapter_domain: AdapterDomain | None = None,
     ) -> str:
-        resolved_variant = (
-            "base"
-            if web_search_mode
-            else resolve_task_weight_variant(
-                task_class=task_class, weight_variant=weight_variant
-            )
-        )
         model = HikariChatModel(
             client=self.client,
             hikari_url=self.hikari_url,
             model_id=model_id,
-            weight_variant=resolved_variant,
-            task_class=task_class,
-            adapter_slot=adapter_slot,
-            web_search_mode=web_search_mode,
-            cognitive_adapter_id=cognitive_adapter_id,
-            cognitive_adapter_path=cognitive_adapter_path,
-            domain_adapter_id=domain_adapter_id,
-            domain_adapter_path=domain_adapter_path,
-            adapter_domain=adapter_domain,
             conversation_key=conversation_key,
             reuse_prefix=reuse_prefix,
             priority=priority,
@@ -724,30 +575,11 @@ class AgentInference:
         self,
         state: str,
         questions: Sequence[dict[str, Any]],
-        *,
-        weight_variant: WeightVariant | None = None,
-        task_class: TaskClass | None = None,
-        adapter_slot: AdapterSlotMode | None = None,
-        web_search_mode: bool = False,
-        cognitive_adapter_id: str | None = None,
-        cognitive_adapter_path: str | None = None,
-        domain_adapter_id: str | None = None,
-        domain_adapter_path: str | None = None,
-        adapter_domain: AdapterDomain | None = None,
     ) -> dict[str, float]:
         """Evaluate Noul (yes/no probability) questions via Hikari Decisions."""
         answers = await self.decision_answers(
             state,
             questions,
-            weight_variant=weight_variant,
-            task_class=task_class,
-            adapter_slot=adapter_slot,
-            web_search_mode=web_search_mode,
-            cognitive_adapter_id=cognitive_adapter_id,
-            cognitive_adapter_path=cognitive_adapter_path,
-            domain_adapter_id=domain_adapter_id,
-            domain_adapter_path=domain_adapter_path,
-            adapter_domain=adapter_domain,
         )
         try:
             return {
@@ -765,27 +597,10 @@ class AgentInference:
         self,
         state: str,
         questions: Sequence[dict[str, Any]],
-        *,
-        weight_variant: WeightVariant | None = None,
-        task_class: TaskClass | None = None,
-        adapter_slot: AdapterSlotMode | None = None,
-        web_search_mode: bool = False,
-        cognitive_adapter_id: str | None = None,
-        cognitive_adapter_path: str | None = None,
-        domain_adapter_id: str | None = None,
-        domain_adapter_path: str | None = None,
-        adapter_domain: AdapterDomain | None = None,
     ) -> list[dict[str, Any]]:
         cleaned_state = state.strip()
         if not cleaned_state or not questions:
             return []
-        resolved_variant = (
-            "base"
-            if web_search_mode
-            else resolve_task_weight_variant(
-                task_class=task_class, weight_variant=weight_variant
-            )
-        )
         payload_questions = [dict(q) for q in questions]
         # Hikari /v1/decisions enforces state <= 8000 chars and total JSON <= 16000 chars.
         trimmed_state = cleaned_state[:7500]
@@ -793,19 +608,6 @@ class AgentInference:
             "state": trimmed_state,
             "questions": payload_questions,
         }
-        if resolved_variant is not None:
-            body["weight_variant"] = resolved_variant
-        _apply_adapter_routing_payload(
-            body,
-            task_class=task_class,
-            adapter_slot=adapter_slot,
-            web_search_mode=web_search_mode,
-            cognitive_adapter_id=cognitive_adapter_id,
-            cognitive_adapter_path=cognitive_adapter_path,
-            domain_adapter_id=domain_adapter_id,
-            domain_adapter_path=domain_adapter_path,
-            adapter_domain=adapter_domain,
-        )
         serialized_len = len(json.dumps(body, ensure_ascii=False))
         if serialized_len > 15800:
             overflow = serialized_len - 15800

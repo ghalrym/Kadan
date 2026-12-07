@@ -35,14 +35,13 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import httpx
 from pydantic import ValidationError
 
 from ..api.config import ServiceError
-from ..api.model_pool import _base_inkling_id
 from ..api.owner_auth import LOCAL_AUTH_TOKEN_HEADER
 from ..api.pydantic_models.inference import Checkpoint, HikariModels
 from ..api.pydantic_models.network_agents import (
@@ -52,7 +51,6 @@ from ..api.pydantic_models.network_agents import (
 from ..runner.agent_inference import (
     INFERENCE_TIMEOUT,
     parse_call,
-    resolve_task_weight_variant,
     stream_data,
     unique_fields,
 )
@@ -118,10 +116,6 @@ INKLING_BASE_MODELS: tuple[str, ...] = (
     "inkling-2-mini-iq4-nl",
     "inkling-2-mini-q8-0",
 )
-INKLING_ABLITERATED_MODELS: tuple[str, ...] = (
-    "inkling-2-mini-abliterated-iq4-nl",
-    "inkling-2-mini-abliterated-q8-0",
-)
 INKLING_DEFAULT_MODEL_ID = "inkling-2-mini-iq4-nl"
 
 # Thinking Machines Lab's official Inkling 2 Mini effort & sampling defaults.
@@ -136,7 +130,7 @@ INKLING_TOP_P = 1.0
 INKLING_TOP_K = 0
 INKLING_MIN_P = 0.0
 
-# Tuned Qwen 4 35B coding-harness sampling defaults (no Inkling-only weight_variant/adapters).
+# Tuned Qwen 4 35B coding-harness sampling defaults.
 QWEN4_TEMPERATURE = 0.6
 QWEN4_TOP_P = 0.95
 QWEN4_TOP_K = 20
@@ -300,8 +294,8 @@ def build_workspace_context(
 
 
 def _companion_base_model_id(selected_model_id: str | None) -> str:
-    """Map any Inkling 2 Mini checkpoint ID to its same-precision base checkpoint ID."""
-    if selected_model_id in ("inkling-2-mini-q8-0", "inkling-2-mini-abliterated-q8-0"):
+    """Return the selected Inkling 2 Mini checkpoint ID (or default IQ4)."""
+    if selected_model_id == "inkling-2-mini-q8-0":
         return "inkling-2-mini-q8-0"
     return "inkling-2-mini-iq4-nl"
 
@@ -365,16 +359,6 @@ def _select_local_checkpoint(catalog: HikariModels) -> Checkpoint | None:
 _select_inkling_checkpoint = _select_local_checkpoint
 
 
-def _checkpoint_weight_variant(
-    model_id: str | None,
-) -> Literal["base", "abliterated"] | None:
-    if is_qwen4_model_id(model_id):
-        return None
-    if model_id in INKLING_ABLITERATED_MODELS:
-        return "abliterated"
-    return resolve_task_weight_variant(task_class="harness") or "base"
-
-
 def _model_label(model_id: str) -> str:
     if is_qwen4_model_id(model_id):
         if "-q2-" in model_id:
@@ -382,7 +366,7 @@ def _model_label(model_id: str) -> str:
         if "-q8-" in model_id:
             return "Qwen 4 35B (Higher quality)"
         return "Qwen 4 35B"
-    if model_id in ("inkling-2-mini-q8-0", "inkling-2-mini-abliterated-q8-0"):
+    if model_id == "inkling-2-mini-q8-0":
         return "Inkling 2 Mini (Q8)"
     return "Inkling 2 Mini"
 
@@ -390,11 +374,7 @@ def _model_label(model_id: str) -> str:
 def _friendly_hikari_error(status_code: int, detail: str) -> str:
     """Translate Hikari HTTP/worker failures into plain-language actionable guidance."""
     lower = detail.lower()
-    if (
-        "not downloaded" in lower
-        or ("missing" in lower and "checkpoint" in lower)
-        or ("weight_variant" in lower and "download" in lower)
-    ):
+    if "not downloaded" in lower or ("missing" in lower and "checkpoint" in lower):
         return (
             "The active Kadan AI model is not downloaded yet. "
             "Open Kadan Server, go to AI models, and download Chat & thinking to continue."
@@ -865,11 +845,6 @@ def _match_pool_model(
         for item in candidates:
             if item.id == requested:
                 return item
-        if not is_qwen4_model_id(requested):
-            base = _base_inkling_id(requested)
-            for item in candidates:
-                if _base_inkling_id(item.id) == base:
-                    return item
     return candidates[0]
 
 
@@ -972,9 +947,6 @@ class KadanHarnessSession(HarnessSession):
         self._resolved_context_limit: int | None = context_limit
         self._active_model_id: str | None = active_model_id or config.model
         self._pool_models: list[PooledModelSummary] = list(pool_models or [])
-        self._weight_variant: Literal["base", "abliterated"] | None = (
-            _checkpoint_weight_variant(self._active_model_id)
-        )
         self._toolset = toolset or InklingToolset(config.working_dir)
         self._max_steps = max_steps
         self._session_id = config.harness_session_id or f"kadan:{config.thread_id}"
@@ -1031,7 +1003,6 @@ class KadanHarnessSession(HarnessSession):
             )
             if matched is not None:
                 self._active_model_id = matched.id
-                self._weight_variant = _checkpoint_weight_variant(matched.id)
                 if self._context_limit_override is None:
                     limit = clamp_context_limit(
                         matched.context_limit or matched.architecture_context_limit
@@ -1044,7 +1015,6 @@ class KadanHarnessSession(HarnessSession):
             ckpt = _select_local_checkpoint(catalog)
             if ckpt is not None:
                 self._active_model_id = ckpt.id
-                self._weight_variant = _checkpoint_weight_variant(ckpt.id)
                 if self._context_limit_override is None:
                     limit = clamp_context_limit(
                         ckpt.context_limit or ckpt.architecture_context_limit
@@ -1279,8 +1249,6 @@ class KadanHarnessSession(HarnessSession):
             "top_k": QWEN4_TOP_K if is_qwen4 else INKLING_TOP_K,
             "min_p": QWEN4_MIN_P if is_qwen4 else INKLING_MIN_P,
         }
-        if not is_qwen4 and self._weight_variant is not None:
-            payload["weight_variant"] = self._weight_variant
         response = await self.services.client.post(
             self.services.settings.hikari_url.rstrip("/") + "/v1/chat/completions",
             json=payload,
@@ -1450,17 +1418,9 @@ class KadanHarnessSession(HarnessSession):
         reasoning_content, tool_calls, finish_reason, repetition flag, and full telemetry.
         """
         is_qwen4 = is_qwen4_model_id(self._active_model_id)
-        weight_variant = None if is_qwen4 else self._weight_variant
         raw_effort = _normalize_effort_for_model(
             self._reasoning_effort(), self._active_model_id
         )
-        adapter_routing: dict[str, Any] = {}
-        if not is_qwen4 and self.config.agent_key:
-            from ..runner.deep_dreaming import resolve_active_adapter_routing
-
-            adapter_routing = await resolve_active_adapter_routing(
-                self.services, self.config.agent_key, domain="harness"
-            )
 
         def _build_payload() -> dict[str, Any]:
             eff = (
@@ -1488,11 +1448,6 @@ class KadanHarnessSession(HarnessSession):
             }
             if self._active_model_id:
                 body["model"] = self._active_model_id
-            if weight_variant is not None:
-                body["weight_variant"] = weight_variant
-            if adapter_routing:
-                body["task_class"] = "harness"
-                body.update(adapter_routing)
             if self._state.server_supports_include_reasoning:
                 body["include_reasoning"] = True
             return body
@@ -1686,7 +1641,6 @@ class KadanHarnessSession(HarnessSession):
 
         duration_ms = (time.monotonic() - started) * 1000.0
         telemetry: dict[str, Any] = {
-            "weight_variant": weight_variant,
             "priority": self.config.priority,
             "reasoning_effort": effort,
             "finish_reason": "repetition_abort" if repetition_reason else finish_reason,

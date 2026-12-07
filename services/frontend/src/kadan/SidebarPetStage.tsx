@@ -19,7 +19,6 @@ export interface SidebarPetStageProps {
   status: Status | null;
   busy?: boolean;
   heartbeatPulsing?: boolean;
-  sleepPresence?: string | null;
   groupChat: GroupChatSummary | null;
   directChats: GroupChatDirectChat[];
   rememberedAgentName?: string;
@@ -44,14 +43,12 @@ function companionPresence(
   serverDisconnected: boolean,
   serverState: DesktopServerState | undefined,
   attention: SettingsAttention | null | undefined,
-  sleepPresence?: string | null,
   busy?: boolean,
 ): string {
   if (serverDisconnected) {
     return serverState === "auth_required" ? "Sign in to connect." : "Not connected.";
   }
   if (attention) return attention.message;
-  if (sleepPresence) return sleepPresence;
   const hikari = status?.hikari;
   if (hikari?.state === "model_required") {
     if (hikari.download_state === "downloading") {
@@ -215,7 +212,6 @@ export default function SidebarPetStage(props: SidebarPetStageProps) {
     serverDisconnected,
     props.serverConnection?.state,
     attention,
-    props.sleepPresence,
     props.busy,
   );
 
@@ -314,10 +310,6 @@ export default function SidebarPetStage(props: SidebarPetStageProps) {
               onSeeMemories={() => {
                 setCardOpen(false);
                 props.onOpenSettings("your-agent", "memories");
-              }}
-              onSeeDreamJournal={() => {
-                setCardOpen(false);
-                props.onOpenSettings("your-agent", "dream-journal");
               }}
               onEditPet={() => {
                 setCardOpen(false);

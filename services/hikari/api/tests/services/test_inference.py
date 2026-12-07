@@ -380,8 +380,6 @@ class ImageProgressTests(unittest.IsolatedAsyncioTestCase):
     ):
         from api.pydantic_models.model_store import ModelStoreStatus
         from api.routes.v1.chat.completions import CompletionRequest
-        from api.routes.v1.decisions import DecisionRequest
-        from api.services.inference_errors import InferenceFailure
 
         service = InferenceService()
         service.worker.models = ModelStoreStatus.model_validate(
@@ -449,32 +447,6 @@ class ImageProgressTests(unittest.IsolatedAsyncioTestCase):
                     operation="completion",
                 )
                 self.assertEqual(submitted[-1].input.reasoning_effort, expected)
-
-            # Weight variant and active adapters are rejected with 422 while Qwen 4 is active
-            with self.assertRaises(InferenceFailure) as caught_var:
-                await service.submit(
-                    CompletionRequest(
-                        messages=[{"role": "user", "content": "hi"}],
-                        weight_variant="abliterated",
-                    ),
-                    feature="llm",
-                    operation="completion",
-                )
-            self.assertEqual(caught_var.exception.status_code, 422)
-
-            with self.assertRaises(InferenceFailure) as caught_adp:
-                await service.submit(
-                    DecisionRequest(
-                        state="Check",
-                        questions=[
-                            {"key": "q", "instructions": "Pick", "type": "Noul"}
-                        ],
-                        adapter_slot="active",
-                        cognitive_adapter_id="cog-1",
-                    ),
-                    feature="decisions",
-                )
-            self.assertEqual(caught_adp.exception.status_code, 422)
 
 
 class UnloadTests(unittest.IsolatedAsyncioTestCase):

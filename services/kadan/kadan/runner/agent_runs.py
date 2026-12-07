@@ -100,7 +100,6 @@ from .tools import (
     MEMORY_TOOLS,
     PERSONA_TOOLS,
     ROUTINE_SHARED_TOOLS_BY_NAME,
-    SLEEP_TOOLS_BY_NAME,
     TOOLS_BY_NAME,
     WEB_TOOLS_BY_NAME,
 )
@@ -119,7 +118,6 @@ from .tools.web import (
     WebSearchService,
     execute_daytime_web_fetch,
     execute_daytime_web_search,
-    transcript_has_web_content,
 )
 from .tools.workspace import (
     CreateWorkspaceDocumentArguments,
@@ -855,8 +853,6 @@ class AgentRuns(RunClient):
         if self.web_search_service is not None:
             return self.web_search_service
         return WebSearchService(
-            inference=self.inference,
-            services=self.services,
             rate_limiter=self._web_rate_limiter,
         )
 
@@ -1104,13 +1100,11 @@ class AgentRuns(RunClient):
                 if last_user:
                     messages.append(HumanMessage(content=last_user[:1000]))
                 messages.extend(failure_obs)
-            use_base_for_web = transcript_has_web_content(safe_transcript)
             _, command, rejection = await self._infer_once(
                 run,
                 messages,
-                None if use_base_for_web else status.model_id,
+                status.model_id,
                 send_only,
-                task_class="harness" if use_base_for_web else None,
             )
             if rejection is None and command.tool == "send_message":
                 content = command.arguments.get("content", "")
@@ -1324,14 +1318,6 @@ class AgentRuns(RunClient):
             agent.name, owned_persona.markdown if owned_persona else None
         )
         tz_name = await resolve_agent_timezone(self.services, run.agent_key)
-        sleep_cue: str | None = None
-        sleep_now: datetime | None = None
-        sleep_manager = getattr(self.services, "sleep", None)
-        if sleep_manager is not None and not is_group_chat_run(run):
-            sleep_now = datetime.now(UTC)
-            sleep_cue = await sleep_manager.build_turn_sleep_cue(
-                run.agent_key, run, conversation.messages, now=sleep_now
-            )
         base_system = RunMessage(role="system", content=instructions)
         messages = conversation.messages
         # A later queued request may already be saved when this one starts.
@@ -1663,9 +1649,6 @@ class AgentRuns(RunClient):
             ordered_messages,
             tz_name=tz_name,
             previous_message=previous_message,
-            trigger_message_id=run.trigger_message_id,
-            sleep_cue=sleep_cue,
-            sleep_now=sleep_now,
         )
         included_boundaries: dict[int, RunObservation] = {}
         for idx in sorted(planned_boundaries, reverse=True):
@@ -1683,7 +1666,6 @@ class AgentRuns(RunClient):
                 previous_message=previous_message,
                 tz_name=tz_name,
                 boundaries=included_boundaries,
-                sleep_cue=sleep_cue,
             )
             if candidate is not None and entry_characters(candidate) <= budget:
                 event_time_boundary = candidate
@@ -1867,8 +1849,6 @@ class AgentRuns(RunClient):
         model_id: str | None,
         tools: list[StructuredTool],
         *,
-        task_class: Literal["persona_chat", "harness"] | None = None,
-        web_search_mode: bool = False,
         on_stream_open: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[RunCall, ToolCommand, ArgumentRejection | None]:
         started = monotonic()
@@ -1932,21 +1912,8 @@ class AgentRuns(RunClient):
                     "dry_allowed_length": CHAT_DRY_ALLOWED_LENGTH,
                     "on_text_delta": publish_draft if can_stream_draft else None,
                 }
-            if task_class is not None:
-                call_kwargs["task_class"] = task_class
             if on_stream_open is not None:
                 call_kwargs["on_stream_open"] = on_stream_open
-            if not is_qwen4:
-                from .deep_dreaming import resolve_active_adapter_routing
-
-                adapter_routing = await resolve_active_adapter_routing(
-                    self.services,
-                    run.agent_key,
-                    domain="chat",
-                    web_search_mode=web_search_mode,
-                )
-                if adapter_routing:
-                    call_kwargs.update(adapter_routing)
             call = await self.inference.call(
                 messages,
                 model_id,
@@ -2052,34 +2019,11 @@ class AgentRuns(RunClient):
                         raise ServiceError(
                             "The agent run exceeded its context limit.", 422
                         )
-                    is_qwen4 = _is_qwen4_model(getattr(status, "model_id", None))
-                    abliterated_available = (
-                        False
-                        if is_qwen4
-                        else bool(getattr(status, "abliterated_available", False))
-                    )
-                    use_base_for_web = (
-                        False
-                        if is_qwen4
-                        else transcript_has_web_content(run.transcript)
-                    )
-                    infer_model_id = (
-                        None
-                        if (use_base_for_web or abliterated_available)
-                        else status.model_id
-                    )
-                    infer_task_class: Literal["persona_chat", "harness"] | None = (
-                        "harness"
-                        if use_base_for_web
-                        else ("persona_chat" if abliterated_available else None)
-                    )
                     call, command, rejection = await self._infer_once(
                         run,
                         [*base_messages, *retry_messages],
-                        infer_model_id,
+                        status.model_id,
                         tools,
-                        task_class=infer_task_class,
-                        web_search_mode=use_base_for_web,
                         on_stream_open=(
                             mark_read
                             if run.trigger_message_id is not None and not marked_read
@@ -2452,7 +2396,6 @@ class AgentRuns(RunClient):
             excluded = {
                 "send_message",
                 *ROUTINE_SHARED_TOOLS_BY_NAME,
-                *SLEEP_TOOLS_BY_NAME,
                 *WEB_TOOLS_BY_NAME,
                 *GROUP_CHAT_TOOLS_BY_NAME,
             }

@@ -17,11 +17,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from api.pydantic_models.inference_task import (
-    InferenceTask,
-    resolve_inkling_variant_model,
-    same_inkling_precision_family,
-)
+from api.pydantic_models.inference_task import InferenceTask
 from api.pydantic_models.model_store import ModelStoreStatus
 from api.services.inference_cancellation import await_cleanup
 from api.services.inference_errors import InferenceFailure
@@ -60,7 +56,6 @@ PROTOCOL = 5
 FEATURE_WORKERS = {
     "llm": "llm",
     "decisions": "llm",
-    "train_adapter": "llm",
     "tts": "tts",
     "stt": "speech",
     "image": "image",
@@ -138,18 +133,11 @@ def target_worker(request: InferenceTask) -> str | None:
 def requested_model(
     request: InferenceTask, selected_llm_id: str | None = None
 ) -> str | None:
+    del selected_llm_id
     for field in ("model_id", "model"):
         value = getattr(request.input, field, None)
         if isinstance(value, str):
             return value
-    variant = getattr(request.input, "weight_variant", None)
-    if variant is not None and request.feature in ("llm", "decisions", "train_adapter"):
-        try:
-            return resolve_inkling_variant_model(
-                selected_llm_id or "inkling-2-mini-iq4-nl", variant
-            )
-        except ValueError as exc:
-            raise InferenceFailure(str(exc), 422) from exc
     return None
 
 
@@ -356,15 +344,7 @@ class WorkerHub:
             if worker.models is None:
                 continue
             for model in worker.models.models:
-                is_companion = (
-                    worker.kind == "llm"
-                    and model.kind == "llm"
-                    and model.status == "complete"
-                    and same_inkling_precision_family(
-                        model.id, snapshot.selected_model_id
-                    )
-                )
-                if (model.id not in visible and not is_companion) or model.id in known:
+                if model.id not in visible or model.id in known:
                     continue
                 kind = CHECKPOINT_WORKERS.get(model.kind)
                 if kind == worker.kind:

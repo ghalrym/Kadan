@@ -10,8 +10,6 @@
 
 #include "cpu_matvec.hpp"
 #include "gguf_model.hpp"
-#include "kadan/inkling_adapter.hpp"
-#include "kadan/inkling_variant.hpp"
 
 namespace kadan::text {
 namespace {
@@ -545,13 +543,9 @@ public:
         const GgufWeights& weights,
         DenseCompute& compute,
         std::size_t context,
-        std::uint32_t initial_variant_id = 0
+        std::uint32_t /*initial_variant_id*/ = 0
     )
-        : weights_(weights), compute_(compute), context_(context),
-          active_variant_id_(initial_variant_id),
-          active_cache_tag_id_(
-              hash_adapter_cache_tag(initial_variant_id == 1u ? "abliterated" : "base")
-          ) {
+        : weights_(weights), compute_(compute), context_(context) {
         tok_norm_ = weights_.read("token_embd_norm.weight");
         out_norm_ = weights_.read("output_norm.weight");
         out_res_query_ = weights_.read("output_res_query.weight");
@@ -843,24 +837,20 @@ public:
     }
 
     void save_gpu_boundary(
-        unsigned slot_idx, std::size_t tokens, std::uint64_t cache_tag_id
+        unsigned slot_idx, std::size_t tokens, std::uint64_t /*cache_tag_id*/
     ) override {
-        if (!gpu_ || gpu_needs_upload_ || gpu_valid_tokens_ != tokens || !tokens
-            || cache_tag_id != active_cache_tag_id_)
+        if (!gpu_ || gpu_needs_upload_ || gpu_valid_tokens_ != tokens || !tokens)
             return;
-        gpu_->save_boundary(slot_idx, tokens, cache_tag_id, weights_.cancel());
+        gpu_->save_boundary(slot_idx, tokens, weights_.cancel());
     }
 
     bool try_rewind_gpu_boundary(
-        unsigned slot_idx, std::size_t boundary_tokens, std::uint64_t cache_tag_id
+        unsigned slot_idx, std::size_t boundary_tokens, std::uint64_t /*cache_tag_id*/
     ) override {
         if (!gpu_ || gpu_needs_upload_ || !boundary_tokens
-            || gpu_valid_tokens_ < boundary_tokens
-            || cache_tag_id != active_cache_tag_id_)
+            || gpu_valid_tokens_ < boundary_tokens)
             return false;
-        if (!gpu_->restore_boundary(
-                slot_idx, boundary_tokens, cache_tag_id, weights_.cancel()
-            ))
+        if (!gpu_->restore_boundary(slot_idx, boundary_tokens, weights_.cancel()))
             return false;
         gpu_valid_tokens_ = boundary_tokens;
         host_state_stale_ = true;
@@ -868,138 +858,8 @@ public:
         return true;
     }
 
-    bool set_active_adapters(
-        unsigned slot_idx,
-        const StackedAdapterSlot* slot,
-        float lora_scale,
-        float ffn_scale,
-        std::uint64_t cache_tag_id,
-        const std::atomic_bool& cancel
-    ) override {
-        if (slot && !slot->empty() && slot_idx > 0u) {
-            if (gpu_) {
-                if (!gpu_->mount_adapter_slot(slot_idx, *slot, cancel))
-                    return false;
-                gpu_->select_adapter_slot(
-                    slot_idx, lora_scale, ffn_scale, cache_tag_id
-                );
-            }
-            active_adapter_slot_ = *slot;
-            active_adapter_slot_idx_ = slot_idx;
-            active_lora_scale_ = slot->has_lora() ? lora_scale : 0.0f;
-            active_ffn_scale_ = slot->has_residual_ffn() ? ffn_scale : 0.0f;
-        } else {
-            if (gpu_)
-                gpu_->select_adapter_slot(0u, 0.0f, 0.0f, cache_tag_id);
-            active_adapter_slot_.reset();
-            active_adapter_slot_idx_ = 0u;
-            active_lora_scale_ = 0.0f;
-            active_ffn_scale_ = 0.0f;
-        }
-        active_cache_tag_id_ = cache_tag_id;
-        return true;
-    }
-
     bool has_gpu_executor() const override {
         return bool(gpu_);
-    }
-
-    bool switch_variant(
-        std::uint32_t target_variant_id,
-        const checkpoint::GgufCheckpoint& target_gguf,
-        const std::atomic_bool& cancel
-    ) override {
-        if (gpu_) {
-            std::vector<InklingVariantTensor> tensors;
-            tensors.reserve(
-                (n_phys - kInklingVariantAttnOutputStart)
-                + (n_phys - kInklingVariantFfnDownStart) * n_experts
-            );
-            auto make_desc = [&](const std::string& name,
-                                 std::size_t in,
-                                 std::size_t out,
-                                 std::size_t expert,
-                                 std::size_t experts) -> InklingMatrixDesc {
-                const auto& tensor = target_gguf.tensor(name);
-                const Bytes bytes = tensor.bytes / experts;
-                const std::size_t row_bytes = bytes / out;
-                auto source = [&target_gguf, name, expert, &cancel](
-                                  std::size_t first, std::span<std::byte> to
-                              ) {
-                    target_gguf.read_packed_rows(name, expert, first, to, cancel);
-                };
-                return InklingMatrixDesc{
-                    target_gguf.identity(name, expert),
-                    tensor.type == 0 ? std::nullopt : gguf::encoding(tensor.type),
-                    in,
-                    out,
-                    row_bytes,
-                    std::move(source)
-                };
-            };
-            for (std::size_t i = kInklingVariantAttnOutputStart; i < n_phys; ++i) {
-                tensors.push_back(
-                    InklingVariantTensor{
-                        i,
-                        InklingVariantTensor::Role::attn_output,
-                        0,
-                        make_desc(layers_[i].wo, n_embd_q, n_embd, 0, 1)
-                    }
-                );
-            }
-            for (std::size_t i = kInklingVariantFfnDownStart; i < n_phys; ++i) {
-                for (std::size_t e = 0; e < n_experts; ++e) {
-                    tensors.push_back(
-                        InklingVariantTensor{
-                            i,
-                            InklingVariantTensor::Role::ffn_down_expert,
-                            e,
-                            make_desc(
-                                layers_[i].wffn_down, n_ff_exp, n_embd, e, n_experts
-                            )
-                        }
-                    );
-                }
-            }
-            if (!gpu_->swap_variant(target_variant_id, tensors, cancel))
-                return false;
-            for (auto& slot : slots_) {
-                std::fill(
-                    slot.attention.keys.begin(),
-                    slot.attention.keys.end(),
-                    std::uint16_t(0)
-                );
-                std::fill(
-                    slot.attention.values.begin(),
-                    slot.attention.values.end(),
-                    std::uint16_t(0)
-                );
-                std::fill(slot.conv.begin(), slot.conv.end(), 0.0f);
-            }
-            gpu_valid_tokens_ = 0;
-            host_state_stale_ = false;
-            gpu_needs_upload_ = false;
-            active_variant_id_ = target_variant_id;
-            active_cache_tag_id_ = hash_adapter_cache_tag(
-                target_variant_id == 1u ? "abliterated" : "base"
-            );
-            active_adapter_slot_.reset();
-            active_adapter_slot_idx_ = 0u;
-            active_lora_scale_ = 0.0f;
-            active_ffn_scale_ = 0.0f;
-            gpu_->select_adapter_slot(0u, 0.0f, 0.0f, active_cache_tag_id_);
-            return true;
-        }
-        reset();
-        active_variant_id_ = target_variant_id;
-        active_cache_tag_id_ =
-            hash_adapter_cache_tag(target_variant_id == 1u ? "abliterated" : "base");
-        active_adapter_slot_.reset();
-        active_adapter_slot_idx_ = 0u;
-        active_lora_scale_ = 0.0f;
-        active_ffn_scale_ = 0.0f;
-        refresh_host_moe_handles();
-        return true;
     }
 
     std::optional<unsigned> forward_argmax(
@@ -1516,22 +1376,6 @@ private:
             down_jobs.push_back({loop.ctrl_down[ctrl_base + k], cat, 0});
         }
         auto gates = weights_.project(compute_, down_jobs);
-        if (active_adapter_slot_ && active_lora_scale_ != 0.0f) {
-            for (std::size_t k = 0; k < count; ++k) {
-                const LoraTargetKey key{
-                    static_cast<std::uint8_t>(phys_layer),
-                    static_cast<std::uint8_t>(ctrl_base + k),
-                    LoraTargetKind::loop_ctrl_down
-                };
-                apply_lora_fp16_f32(
-                    active_adapter_slot_->lora[lora_target_index(key)],
-                    concats[k],
-                    gates[k],
-                    rows,
-                    active_lora_scale_
-                );
-            }
-        }
 
         std::vector<GgufWeights::Projection> up_jobs;
         up_jobs.reserve(count * 2);
@@ -1540,34 +1384,6 @@ private:
             up_jobs.push_back({loop.ctrl_forget[ctrl_base + k], gates[k], 0});
         }
         auto up = weights_.project(compute_, up_jobs);
-        if (active_adapter_slot_ && active_lora_scale_ != 0.0f) {
-            for (std::size_t k = 0; k < count; ++k) {
-                const LoraTargetKey gain_key{
-                    static_cast<std::uint8_t>(phys_layer),
-                    static_cast<std::uint8_t>(ctrl_base + k),
-                    LoraTargetKind::loop_ctrl_gain
-                };
-                const LoraTargetKey forget_key{
-                    static_cast<std::uint8_t>(phys_layer),
-                    static_cast<std::uint8_t>(ctrl_base + k),
-                    LoraTargetKind::loop_ctrl_forget
-                };
-                apply_lora_fp16_f32(
-                    active_adapter_slot_->lora[lora_target_index(gain_key)],
-                    gates[k],
-                    up[2 * k],
-                    rows,
-                    active_lora_scale_
-                );
-                apply_lora_fp16_f32(
-                    active_adapter_slot_->lora[lora_target_index(forget_key)],
-                    gates[k],
-                    up[2 * k + 1],
-                    rows,
-                    active_lora_scale_
-                );
-            }
-        }
 
         for (std::size_t k = 0; k < count; ++k) {
             const auto& g = up[2 * k];
@@ -1691,24 +1507,6 @@ private:
         Vec r_cur = std::move(attn_proj[3]);
         Vec sinks = std::move(attn_proj[4]);
         Vec gate = std::move(attn_proj[5]);
-        if (active_adapter_slot_ && active_lora_scale_ != 0.0f) {
-            const auto apply_attn_lora = [&](LoraTargetKind kind,
-                                             std::span<const float> inp,
-                                             std::span<float> dst) {
-                const LoraTargetKey key{static_cast<std::uint8_t>(ip), 0u, kind};
-                apply_lora_fp16_f32(
-                    active_adapter_slot_->lora[lora_target_index(key)],
-                    inp,
-                    dst,
-                    rows,
-                    active_lora_scale_
-                );
-            };
-            apply_attn_lora(LoraTargetKind::attn_q, in_q, q);
-            apply_attn_lora(LoraTargetKind::attn_k, in_k, k_raw);
-            apply_attn_lora(LoraTargetKind::attn_v, in_v, v_raw);
-            apply_attn_lora(LoraTargetKind::attn_gate, in_q, gate);
-        }
 
         const auto conv_started = std::chrono::steady_clock::now();
         Vec k = convolve(
@@ -1988,18 +1786,6 @@ private:
                     gate_row(r);
         }
         Vec wo_out = weights_.project(compute_, l.wo, attn_out);
-        if (active_adapter_slot_ && active_lora_scale_ != 0.0f) {
-            const LoraTargetKey wo_key{
-                static_cast<std::uint8_t>(ip), 0u, LoraTargetKind::attn_o
-            };
-            apply_lora_fp16_f32(
-                active_adapter_slot_->lora[lora_target_index(wo_key)],
-                attn_out,
-                wo_out,
-                rows,
-                active_lora_scale_
-            );
-        }
         Vec attn_final = convolve(
             weights_,
             wo_out,
@@ -2228,17 +2014,6 @@ private:
             else
                 for (std::size_t r = 0; r < rows; ++r)
                     scatter_row(r);
-        }
-        // Optional GPU/host Shared Residual FFN ("129th Expert") in parallel with MoE.
-        if (active_adapter_slot_ && active_ffn_scale_ != 0.0f
-            && active_adapter_slot_->has_residual_ffn()) {
-            apply_residual_ffn_fp16_f32(
-                active_adapter_slot_->residual_ffn[ip],
-                ffn_h,
-                moe_out,
-                rows,
-                active_ffn_scale_
-            );
         }
 
         // ffn_post_conv + residual add
@@ -2824,8 +2599,6 @@ private:
         }
         desc.total_matrix_bytes = total_bytes;
         desc.non_expert_bytes = non_expert_bytes;
-        desc.initial_variant_id = active_variant_id_;
-        desc.initial_cache_tag_id = active_cache_tag_id_;
         desc.host_moe_decode = [this](
                                    std::size_t phys_layer,
                                    std::span<const unsigned> experts,
@@ -2902,33 +2675,12 @@ private:
         } else {
             weights_.set_hybrid_pin_compute(nullptr, 0);
         }
-        if (gpu && active_adapter_slot_ && !active_adapter_slot_->empty()
-            && active_adapter_slot_idx_ > 0u) {
-            if (!gpu->mount_adapter_slot(
-                    active_adapter_slot_idx_, *active_adapter_slot_, weights_.cancel()
-                )) {
-                gpu->release_weights();
-                return {};
-            }
-            gpu->select_adapter_slot(
-                active_adapter_slot_idx_,
-                active_lora_scale_,
-                active_ffn_scale_,
-                active_cache_tag_id_
-            );
-        }
         return gpu;
     }
 
     const GgufWeights& weights_;
     DenseCompute& compute_;
     std::size_t context_ = 0;
-    std::uint32_t active_variant_id_ = 0;
-    std::uint64_t active_cache_tag_id_ = 0;
-    std::optional<StackedAdapterSlot> active_adapter_slot_;
-    unsigned active_adapter_slot_idx_ = 0;
-    float active_lora_scale_ = 0.0f;
-    float active_ffn_scale_ = 0.0f;
 
     Vec tok_norm_, out_norm_, out_res_query_;
     std::vector<PhysLayer> layers_;

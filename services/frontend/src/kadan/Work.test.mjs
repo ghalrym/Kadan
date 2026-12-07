@@ -213,8 +213,8 @@ test("WorkThreadView opens directly to chat with project and model pickers when 
       installed: true,
       supports_steer: true,
       supports_images: true,
-      default_model: "inkling-2-mini-abliterated-iq4-nl",
-      models: [{ id: "inkling-2-mini-abliterated-iq4-nl", label: "Inkling 2 Mini" }],
+      default_model: "inkling-2-mini-iq4-nl",
+      models: [{ id: "inkling-2-mini-iq4-nl", label: "Inkling 2 Mini" }],
       auth: { status: "ready", login_method: "local", message: "Ready on Kadan Server." },
     },
   ];
@@ -223,7 +223,7 @@ test("WorkThreadView opens directly to chat with project and model pickers when 
     harnesses,
     projects,
     "proj-1",
-    "inkling::inkling-2-mini-abliterated-iq4-nl",
+    "inkling::inkling-2-mini-iq4-nl",
     false,
     false,
     "",
@@ -290,7 +290,7 @@ test("WorkThreadView opens directly to chat with project and model pickers when 
   assert.equal(projectPicker.props.value, "proj-1");
   const modelPicker = nodes.find(n => typeof n.type === "function" && n.type.name === "ModelPicker");
   assert.equal(modelPicker.props.harnessId, "inkling");
-  assert.equal(modelPicker.props.modelId, "inkling-2-mini-abliterated-iq4-nl");
+  assert.equal(modelPicker.props.modelId, "inkling-2-mini-iq4-nl");
   const composer = nodes.find(n => n.type === "ChatComposer");
   assert.equal(composer.props.canSend, true);
   composer.props.onSubmit();
@@ -2025,11 +2025,11 @@ test("a Work message that fails to send moves to the didn't-send banner and free
   const projects = [{ id: "proj-1", title: "Aidoru", root_path: "/repo", version: 1 }];
   const harnesses = [{
     id: "inkling", display_name: "Inkling", installed: true, supports_steer: true, supports_images: true,
-    default_model: "inkling-2-mini-abliterated-iq4-nl",
-    models: [{ id: "inkling-2-mini-abliterated-iq4-nl", label: "Inkling 2 Mini" }],
+    default_model: "inkling-2-mini-iq4-nl",
+    models: [{ id: "inkling-2-mini-iq4-nl", label: "Inkling 2 Mini" }],
     auth: { status: "ready", login_method: "local", message: "" },
   }];
-  const states = [null, harnesses, projects, "proj-1", "inkling::inkling-2-mini-abliterated-iq4-nl", false, false, "", "Fix the login redirect", false, "", false, [], false];
+  const states = [null, harnesses, projects, "proj-1", "inkling::inkling-2-mini-iq4-nl", false, false, "", "Fix the login redirect", false, "", false, [], false];
   const updates = [];
   let idx = 0;
   const WorkThreadView = loadTs("./WorkThreadView.tsx", {

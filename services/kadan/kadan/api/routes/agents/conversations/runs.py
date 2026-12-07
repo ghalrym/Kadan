@@ -12,14 +12,12 @@ from ....pydantic_models.conversation_work import (
     ImageJobSummary,
     PluginJobSummary,
 )
-from ....pydantic_models.dreaming import DreamStage, SleepPhase
 from ....pydantic_models.pet_expression import PetExpressionState
 from ....pydantic_models.resources import AgentKey, Resource, ResourceKind
 from ....pydantic_models.routines import (
     ROUTINE_RUN_ORIGIN_CONVERSATION_ID,
     AgentHeartbeatState,
 )
-from ....sleep_schedule import evaluate_sleep_state, format_local_clock
 from .notes import NoteInput
 
 router = APIRouter()
@@ -44,10 +42,6 @@ class ConversationRuns(BaseModel):
     last_heartbeat_at: datetime | None = None
     pet_expression: PetExpressionState | None = None
     unread_failed_routine_runs: int = Field(default=0, ge=0)
-    sleep_phase: SleepPhase = "awake"
-    wake_at: datetime | None = None
-    wake_at_local: str | None = None
-    dreaming_stage: DreamStage | None = None
 
 
 @router.post("/api/agents/{key}/conversations/{conversation_id}/runs", status_code=202)
@@ -97,39 +91,6 @@ async def conversation_runs(
             return 0
         return max(0, int(page.unread_failed_count))
 
-    async def read_sleep_snapshot() -> tuple[
-        SleepPhase, datetime | None, str | None, DreamStage | None
-    ]:
-        dreaming = getattr(services, "dreaming", None)
-        if dreaming is None or not hasattr(dreaming, "get_settings"):
-            return ("awake", None, None, None)
-        try:
-            settings = await dreaming.get_settings(key)
-        except (ServiceError, ValidationError):
-            return ("awake", None, None, None)
-        sleep_state = evaluate_sleep_state(settings)
-        wake_at = (
-            sleep_state.sleep_window_end
-            if sleep_state.phase == "sleeping"
-            else sleep_state.next_wake_at
-            if sleep_state.phase == "drowsy"
-            else None
-        )
-        wake_at_local = (
-            format_local_clock(wake_at, sleep_state.timezone)
-            if wake_at is not None
-            else None
-        )
-        stage: DreamStage | None = None
-        if sleep_state.phase == "sleeping" and hasattr(dreaming, "list_runs"):
-            try:
-                page = await dreaming.list_runs(key, status="running", limit=1)
-                if page.items:
-                    stage = page.items[0].current_stage
-            except (ServiceError, ValidationError):
-                stage = None
-        return (sleep_state.phase, wake_at, wake_at_local, stage)
-
     async def read_plugin_jobs() -> list:
         try:
             raw = await services.json_request(
@@ -151,7 +112,6 @@ async def conversation_runs(
         agent_name,
         heartbeat,
         unread_failed_routine_runs,
-        sleep_snapshot,
     ) = await asyncio.gather(
         services.json_request(
             "Tsuchi", "GET", f"/api/agents/{key}/resources/{conversation_id}/runs"
@@ -164,7 +124,6 @@ async def conversation_runs(
         read_agent_name(),
         read_heartbeat(),
         read_unread_failed_routine_runs(),
-        read_sleep_snapshot(),
     )
     if not isinstance(runs, list) or not isinstance(images, list):
         raise ServiceError(
@@ -202,10 +161,6 @@ async def conversation_runs(
         last_heartbeat_at=heartbeat.last_heartbeat_at,
         pet_expression=expression,
         unread_failed_routine_runs=unread_failed_routine_runs,
-        sleep_phase=sleep_snapshot[0],
-        wake_at=sleep_snapshot[1],
-        wake_at_local=sleep_snapshot[2],
-        dreaming_stage=sleep_snapshot[3],
     )
 
 

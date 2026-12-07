@@ -64,7 +64,6 @@ function open(overrides = {}) {
       async saveProfileRetrying(profile, change) { saves.push([profile.version, change]); return { ...profile, ...change }; },
     },
     "../DeleteAgent": { default: "DeleteAgent" },
-    "../DreamJournalView": { default: "DreamJournalView" },
     "../PersonaEditor": { default: "PersonaEditor" },
     "../PetAvatar": { default: "PetAvatar", UserAvatar: "UserAvatar" },
     "../PetEditor": { default: "PetEditor" },
@@ -77,10 +76,6 @@ function open(overrides = {}) {
       useServerConnection: () => overrides.serverConnection ?? { state: "connected", retry() {}, openSignIn() {} },
     },
     "../ui": { Button: "Button", Loading: "Loading", Notice: "Notice" },
-    "../../hikari/api/settings": {
-      isQwen4ModelId: id => typeof id === "string" && id.startsWith("qwen4-35b-"),
-    },
-    "./SleepDreamingCard": { default: "SleepDreamingCard" },
   };
   const exports = {};
   runInNewContext(source, { exports, require: name => { assert.ok(name in modules, name); return modules[name]; } });
@@ -105,11 +100,10 @@ function open(overrides = {}) {
   };
 }
 
-test("Your agent shows the name, pet, personality, sleep schedule, saved things and Delete", () => {
+test("Your agent shows the name, pet, personality, saved things and Delete", () => {
   const view = open();
   assert.equal(view.find(node => node.type === "RenameAgent").props.agent.name, "Mi");
   assert.equal(view.find(node => node.type === "PersonaEditor").props.agentName, "Mi");
-  assert.equal(view.find(node => node.type === "SleepDreamingCard").props.agentName, "Mi");
   const rows = view.elements().filter(node => node.type === "strong").map(view.text);
   assert.deepEqual(rows, ["Memories", "Chat history", "Trash", "Backup", "Delete Mi"]);
   assert.equal(view.find(node => node.type === "AgentBackup").props.agent.key, "mi");
@@ -125,8 +119,8 @@ test("Your agent embeds the pet selector inline right after Personality without 
 
   const ordered = view.elements()
     .map(node => node.type)
-    .filter(type => type === "PersonaEditor" || type === "PetEditor" || type === "SleepDreamingCard");
-  assert.deepEqual(ordered, ["PersonaEditor", "PetEditor", "SleepDreamingCard"]);
+    .filter(type => type === "PersonaEditor" || type === "PetEditor");
+  assert.deepEqual(ordered, ["PersonaEditor", "PetEditor"]);
 
   const petEditor = view.find(node => node.type === "PetEditor");
   assert.equal(petEditor.props.inline, true);
@@ -138,17 +132,14 @@ test("Your agent embeds the pet selector inline right after Personality without 
   assert.deepEqual(view.log, [["select pet", "pet-2"], "refresh pet"]);
 });
 
-test("Memories, Dream journal, Chat history and Trash open in the section with a way back", () => {
+test("Memories, Chat history and Trash open in the section with a way back", () => {
   const view = open();
   for (const [label, type] of [
     ["Memories", "AgentMemories"],
-    ["Dream journal", "DreamJournalView"],
     ["Chat history", "AgentHistory"],
     ["Trash", "AgentTrash"],
   ]) {
-    // Dream journal opens from Sleep & Dreaming; the others are rows under Memories and data.
-    if (label === "Dream journal") view.find(node => node.type === "SleepDreamingCard").props.onOpenJournal();
-    else view.button(label).props.onClick();
+    view.button(label).props.onClick();
     view.render();
     const target = view.find(node => node.type === type);
     assert.equal(target.props.agent?.key ?? target.props.agentKey, "mi");
@@ -187,16 +178,4 @@ test("Your agent shows a calm Not connected notice instead of spinning when disc
   assert.ok(notice);
   assert.match(view.text(notice), /isn't connected/);
   assert.equal(view.find(node => node.type === "Loading"), undefined);
-});
-
-test("SleepDreamingCard enables Deep Dreaming for Inkling and hides it for Qwen 4", () => {
-  const inklingView = open({
-    status: { tsuchi: { state: "ready" }, hikari: { state: "ready", model_id: "inkling-2-mini-iq4-nl" } },
-  });
-  assert.equal(inklingView.find(node => node.type === "SleepDreamingCard").props.supportsDeepDreaming, true);
-
-  const qwen4View = open({
-    status: { tsuchi: { state: "ready" }, hikari: { state: "ready", model_id: "qwen4-35b-q4-engram-q8" } },
-  });
-  assert.equal(qwen4View.find(node => node.type === "SleepDreamingCard").props.supportsDeepDreaming, false);
 });

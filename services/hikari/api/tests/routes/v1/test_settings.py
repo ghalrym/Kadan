@@ -95,8 +95,6 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         for model_id in (
             "inkling-2-mini-iq4-nl",
             "inkling-2-mini-q8-0",
-            "inkling-2-mini-abliterated-iq4-nl",
-            "inkling-2-mini-abliterated-q8-0",
             "qwen4-35b-q2-engram-q4",
             "qwen4-35b-q2-engram-q8",
             "qwen4-35b-q4-engram-q4",
