@@ -784,3 +784,22 @@ async def test_subscription_worker_main_async_reads_env_settings(monkeypatch):
         "tsuchi_url": "http://127.0.0.1:8000/tsuchi",
         "local_auth_token": "test-local-token",
     }
+
+
+@pytest.mark.anyio
+async def test_main_async_initializes_settings_and_defaults_worker_token(monkeypatch):
+    seen: dict[str, Any] = {}
+
+    async def fake_run_forever(self: SubscriptionWorkerClient) -> None:
+        seen["hikari_url"] = self.hikari_url
+        seen["worker_token"] = self.worker_token
+
+    monkeypatch.delenv("HIKARI_WORKER_TOKEN", raising=False)
+    monkeypatch.setenv("HIKARI_API_URL", "http://127.0.0.1:8123/hikari")
+    monkeypatch.setattr(SubscriptionWorkerClient, "run_forever", fake_run_forever)
+
+    await _main_async()
+    assert seen == {
+        "hikari_url": "http://127.0.0.1:8123/hikari",
+        "worker_token": "insecure-api-key",
+    }

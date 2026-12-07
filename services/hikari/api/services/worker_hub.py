@@ -367,8 +367,6 @@ class WorkerHub:
             None,
         )
         if sub_worker is None:
-            if self.chat_backend.mode != "subscription":
-                return None
             cfg = self.chat_backend.subscription
             return SubscriptionWorkerStatus(
                 connected=False,

@@ -148,7 +148,8 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
   const chatBackend: ChatBackendConfig = models.chatBackend ?? DEFAULT_CHAT_BACKEND;
   const subscriptionStatus = models.subscriptionStatus ?? null;
   const chatMode: ChatBackendMode = chatBackend.mode === "subscription" ? "subscription" : "local";
-  const subscriptionAvailable = Boolean(subscriptionStatus?.connected || chatMode === "subscription");
+  const subscriptionAvailable = subscriptionStatus !== null || chatMode === "subscription";
+  const subscriptionConnected = Boolean(subscriptionStatus?.connected);
   const isSubscription = chatMode === "subscription";
 
   if (selectedRemoteOffline && activeNetAgent) {
@@ -476,101 +477,117 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
 
               {isSubscription && (
                 <div className="models-subscription-panel">
-                  <div className="settings-row models-option">
-                    <div className="settings-setting-text">
-                      <strong>Subscription provider</strong>
-                      <span className="field-hint">
-                        Uses the same sign-in as Coding tools.
-                      </span>
-                    </div>
-                    <div className="settings-row-actions">
-                      <StatusPill tone={subscriptionPill(activeTool).tone}>
-                        {subscriptionPill(activeTool).label}
-                      </StatusPill>
-                    </div>
-                  </div>
-
-                  <div className="models-provider-picker">
-                    <Choice<SubscriptionProvider>
-                      label="Subscription provider"
-                      value={selectedProvider}
-                      disabled={blocked}
-                      options={SUBSCRIPTION_PROVIDER_ORDER.map(({ id, label }) => {
-                        const info = subscriptionTools.find((item) => item.harness_id === id);
-                        return { value: id, label: info?.display_name ?? label };
-                      })}
-                      onChange={selectSubscriptionProvider}
-                    />
-                  </div>
-
-                  {activeTool && activeTool.ready ? (
-                    <>
-                      {activeModels.length > 0 && (
-                        <div className="settings-row models-option">
-                          <div className="settings-setting-text">
-                            <label htmlFor="subscription-model-select">
-                              <strong>AI model</strong>
-                            </label>
-                            <span className="field-hint">
-                              {activeTool.account_label
-                                ? `Signed in as ${activeTool.account_label}.`
-                                : `Connected to ${activeTool.display_name}.`}
-                            </span>
-                          </div>
-                          <select
-                            id="subscription-model-select"
-                            className="models-select"
-                            value={selectedSubModel}
-                            disabled={blocked}
-                            onChange={(event) => selectSubscriptionModel(event.target.value)}
-                          >
-                            {activeModels.map((item) => (
-                              <option key={item.id} value={item.id}>
-                                {item.label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-
-                      {availableEfforts.length > 0 && (
-                        <div className="settings-row models-option">
-                          <div className="settings-setting-text">
-                            <strong>Thinking level</strong>
-                            <span className="field-hint">
-                              Higher levels spend more time reasoning before replying.
-                            </span>
-                          </div>
-                          <Choice<string>
-                            label="Thinking level"
-                            value={selectedEffort || availableEfforts[0]}
-                            disabled={blocked}
-                            options={availableEfforts.map((level) => ({
-                              value: level,
-                              label: effortLabel(level),
-                            }))}
-                            onChange={selectSubscriptionEffort}
-                          />
-                        </div>
-                      )}
-
-                      {activeTool.supports_images === false && (
-                        <p className="field-hint settings-row-note">
-                          Picture attachments in chat aren't supported with {activeTool.display_name} yet.
-                        </p>
-                      )}
-                    </>
-                  ) : (
+                  {!subscriptionConnected ? (
                     <div className="settings-row models-note">
-                      <p className="field-hint settings-row-note">
-                        {activeTool && !activeTool.installed
-                          ? `${activeTool.display_name} is not installed on this computer. Install it and sign in under Coding tools, or switch back to Local AI.`
-                          : `Sign in to ${activeTool?.display_name ?? "your coding tool"} in Coding tools to start chatting.`}
-                      </p>
-                      <Button variant="primary" onClick={() => onOpenSection("coding-tools")}>
-                        Open Coding tools
+                      <div className="settings-setting-text">
+                        <StatusPill tone="problem">Not connected</StatusPill>
+                        <p className="field-hint settings-row-note">
+                          The subscription service isn't running on this computer yet. Wait a moment or restart Kadan under Advanced.
+                        </p>
+                      </div>
+                      <Button onClick={() => onOpenSection("advanced")}>
+                        Open Advanced
                       </Button>
                     </div>
+                  ) : (
+                    <>
+                      <div className="settings-row models-option">
+                        <div className="settings-setting-text">
+                          <strong>Subscription provider</strong>
+                          <span className="field-hint">
+                            Uses the same sign-in as Coding tools.
+                          </span>
+                        </div>
+                        <div className="settings-row-actions">
+                          <StatusPill tone={subscriptionPill(activeTool).tone}>
+                            {subscriptionPill(activeTool).label}
+                          </StatusPill>
+                        </div>
+                      </div>
+
+                      <div className="models-provider-picker">
+                        <Choice<SubscriptionProvider>
+                          label="Subscription provider"
+                          value={selectedProvider}
+                          disabled={blocked}
+                          options={SUBSCRIPTION_PROVIDER_ORDER.map(({ id, label }) => {
+                            const info = subscriptionTools.find((item) => item.harness_id === id);
+                            return { value: id, label: info?.display_name ?? label };
+                          })}
+                          onChange={selectSubscriptionProvider}
+                        />
+                      </div>
+
+                      {activeTool && activeTool.ready ? (
+                        <>
+                          {activeModels.length > 0 && (
+                            <div className="settings-row models-option">
+                              <div className="settings-setting-text">
+                                <label htmlFor="subscription-model-select">
+                                  <strong>AI model</strong>
+                                </label>
+                                <span className="field-hint">
+                                  {activeTool.account_label
+                                    ? `Signed in as ${activeTool.account_label}.`
+                                    : `Connected to ${activeTool.display_name}.`}
+                                </span>
+                              </div>
+                              <select
+                                id="subscription-model-select"
+                                className="models-select"
+                                value={selectedSubModel}
+                                disabled={blocked}
+                                onChange={(event) => selectSubscriptionModel(event.target.value)}
+                              >
+                                {activeModels.map((item) => (
+                                  <option key={item.id} value={item.id}>
+                                    {item.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                          {availableEfforts.length > 0 && (
+                            <div className="settings-row models-option">
+                              <div className="settings-setting-text">
+                                <strong>Thinking level</strong>
+                                <span className="field-hint">
+                                  Higher levels spend more time reasoning before replying.
+                                </span>
+                              </div>
+                              <Choice<string>
+                                label="Thinking level"
+                                value={selectedEffort || availableEfforts[0]}
+                                disabled={blocked}
+                                options={availableEfforts.map((level) => ({
+                                  value: level,
+                                  label: effortLabel(level),
+                                }))}
+                                onChange={selectSubscriptionEffort}
+                              />
+                            </div>
+                          )}
+
+                          {activeTool.supports_images === false && (
+                            <p className="field-hint settings-row-note">
+                              Picture attachments in chat aren't supported with {activeTool.display_name} yet.
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <div className="settings-row models-note">
+                          <p className="field-hint settings-row-note">
+                            {activeTool && !activeTool.installed
+                              ? `${activeTool.display_name} is not installed on this computer. Install it and sign in under Coding tools, or switch back to Local AI.`
+                              : `Sign in to ${activeTool?.display_name ?? "your coding tool"} in Coding tools to start chatting.`}
+                          </p>
+                          <Button variant="primary" onClick={() => onOpenSection("coding-tools")}>
+                            Open Coding tools
+                          </Button>
+                        </div>
+                      )}
+                    </>
                   )}
 
                   <p className="field-hint settings-row-note">

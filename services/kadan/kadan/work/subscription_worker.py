@@ -1328,9 +1328,13 @@ class SubscriptionWorkerClient:
 
     async def _probe_loop(self, ws: Any, last_payload: dict[str, Any]) -> None:
         prev = json.dumps(last_payload, sort_keys=True)
+        first = True
         while True:
-            await asyncio.sleep(HARNESS_PROBE_INTERVAL_SECONDS)
-            await self.engine.reap_idle_sessions()
+            if first:
+                first = False
+            else:
+                await asyncio.sleep(HARNESS_PROBE_INTERVAL_SECONDS)
+                await self.engine.reap_idle_sessions()
             snapshot = await self.engine.probe_harnesses()
             encoded = json.dumps(snapshot, sort_keys=True)
             if encoded != prev:
@@ -1355,7 +1359,12 @@ class SubscriptionWorkerClient:
             ping_interval=20,
             ping_timeout=20,
         ) as ws:
-            snapshot = await self.engine.probe_harnesses()
+            initial_snapshot: dict[str, Any] = {
+                "connected": True,
+                "ready": False,
+                "context_limit": DEFAULT_CONTEXT_LIMIT,
+                "harnesses": [],
+            }
             await self._send(
                 ws,
                 {
@@ -1364,16 +1373,12 @@ class SubscriptionWorkerClient:
                     "worker": "subscription_llm",
                     "instance": self.instance_id,
                     "machine": _machine_info(),
-                    "subscription": snapshot,
+                    "subscription": initial_snapshot,
                 },
             )
             await self._send(ws, {"state": "ready"})
-            logger.info(
-                "Subscription worker connected to %s (%d harnesses discovered)",
-                ws_url,
-                len(snapshot.get("harnesses") or []),
-            )
-            probe_task = asyncio.create_task(self._probe_loop(ws, snapshot))
+            logger.info("Subscription worker connected to %s", ws_url)
+            probe_task = asyncio.create_task(self._probe_loop(ws, initial_snapshot))
             try:
                 async for raw in ws:
                     if not isinstance(raw, str):
@@ -1455,8 +1460,10 @@ async def _main_async() -> None:
     )
     settings = Settings()
     hikari_url = os.environ.get("HIKARI_API_URL", "").strip() or settings.hikari_url
-    worker_token = os.environ.get("HIKARI_WORKER_TOKEN", "").strip()
-    async with httpx.AsyncClient() as http_client:
+    worker_token = (
+        os.environ.get("HIKARI_WORKER_TOKEN", "").strip() or "insecure-api-key"
+    )
+    async with httpx.AsyncClient(trust_env=False) as http_client:
         services = LocalServices(http_client, settings)
         engine = SubscriptionWorkerEngine(services)
         client = SubscriptionWorkerClient(

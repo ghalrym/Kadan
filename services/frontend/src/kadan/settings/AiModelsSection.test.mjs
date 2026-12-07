@@ -345,3 +345,22 @@ test("Subscription mode points to Coding tools when the selected provider needs 
   btn.props.onClick();
   assert.deepEqual(opened, ["coding-tools"]);
 });
+
+test("Chat & thinking source toggle stays visible even when subscription worker is not connected yet", () => {
+  const { render, all } = section(
+    models({
+      subscriptionStatus: {
+        connected: false,
+        ready: false,
+        harnesses: [],
+        message: "Subscription worker isn't connected right now.",
+      },
+    }),
+  );
+  const view = all(render());
+  const sourceChoice = view.find(
+    (node) => node.type === "Choice" && node.props.label === "Chat & thinking source",
+  );
+  assert.ok(sourceChoice);
+  assert.equal(sourceChoice.props.value, "local");
+});

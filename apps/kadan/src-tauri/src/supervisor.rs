@@ -745,6 +745,7 @@ impl ServerSupervisor {
                     .env("KADAN_TSUCHI_URL", format!("{local_base}/tsuchi"))
                     .env("KADAN_HIKARI_URL", format!("{local_base}/hikari"))
                     .env("KADAN_LOCAL_AUTH_TOKEN", &self.local_auth_token)
+                    .env("KADAN_SUBSCRIPTION_WORKER_SUPERVISED", "1")
                     .env("KADAN_SERVER_PORT", cfg.server_port.to_string())
                     .env("KADAN_APP_VERSION", env!("CARGO_PKG_VERSION"))
                     .args([
@@ -790,6 +791,7 @@ impl ServerSupervisor {
                     .env("KADAN_HIKARI_URL", format!("{local_base}/hikari"))
                     .env("KADAN_LOCAL_API_URL", &local_base)
                     .env("KADAN_LOCAL_AUTH_TOKEN", &self.local_auth_token)
+                    .env("KADAN_SUBSCRIPTION_WORKER_SUPERVISED", "1")
                     .env("KADAN_SERVER_PORT", cfg.server_port.to_string())
                     .env("KADAN_APP_VERSION", env!("CARGO_PKG_VERSION"))
                     .env("KADAN_RUNNER_ID", "runner-1")

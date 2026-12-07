@@ -1,8 +1,9 @@
 """Mount separate FastAPI services under prefixes and run their lifespans."""
 
+import asyncio
 import os
 from collections.abc import Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -74,6 +75,36 @@ class _KadanWellKnownMiddleware:
         await self.app(scope, receive, send)
 
 
+async def _run_fallback_subscription_worker() -> None:
+    """Connect the zero-VRAM subscription worker when not externally supervised."""
+    await asyncio.sleep(2.0)
+    try:
+        from api.services.inference import inference as hikari_inference
+    except ImportError:
+        return
+    if any(
+        w.kind == "subscription_llm" for w in hikari_inference.worker.workers.values()
+    ):
+        return
+    try:
+        from kadan.work.subscription_worker import _main_async
+    except ImportError:
+        return
+    await _main_async()
+
+
+def _should_start_fallback_subscription_worker(apps: Mapping[str, FastAPI]) -> bool:
+    if "hikari" not in apps or "kadan" not in apps:
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    if os.environ.get("KADAN_SUBSCRIPTION_WORKER_SUPERVISED") == "1":
+        return False
+    if os.environ.get("KADAN_DISABLE_SUBSCRIPTION_WORKER") == "1":
+        return False
+    return bool(os.environ.get("KADAN_HIKARI_URL", "").strip())
+
+
 def lifespan_for(apps: Mapping[str, FastAPI]):
     """Run mounted apps' lifespans, which Starlette does not do for mounts.
 
@@ -84,11 +115,22 @@ def lifespan_for(apps: Mapping[str, FastAPI]):
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         provider = configure("kadan-services")
+        sub_worker_task: asyncio.Task[None] | None = None
         try:
             async with AsyncExitStack() as stack:
                 for app in apps.values():
                     await stack.enter_async_context(app.router.lifespan_context(app))
-                yield
+                if _should_start_fallback_subscription_worker(apps):
+                    sub_worker_task = asyncio.create_task(
+                        _run_fallback_subscription_worker()
+                    )
+                try:
+                    yield
+                finally:
+                    if sub_worker_task is not None:
+                        sub_worker_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await sub_worker_task
         finally:
             await shutdown(provider)
 
