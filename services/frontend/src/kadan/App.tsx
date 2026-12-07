@@ -468,14 +468,39 @@ export default function App() {
   useEffect(() => {
     if (typeof window === "undefined" || !window.visualViewport) return;
     const vv = window.visualViewport;
+    let rafId = 0;
     const syncViewport = () => {
-      document.documentElement.style.setProperty("--visual-vh", `${Math.round(vv.height)}px`);
+      const root = typeof document !== "undefined" ? document.documentElement : null;
+      if (root?.style) {
+        root.style.setProperty("--visual-vh", `${Math.round(vv.height)}px`);
+        root.style.setProperty("--visual-top", `${Math.max(0, Math.round(vv.offsetTop))}px`);
+      }
+      const keyboardOpen = window.innerHeight - vv.height > 120;
+      root?.classList?.toggle?.("is-keyboard-open", keyboardOpen);
+      if (typeof window.scrollTo === "function" && (window.scrollY !== 0 || window.scrollX !== 0)) {
+        window.scrollTo(0, 0);
+      }
+    };
+    const scheduleSync = () => {
+      syncViewport();
+      if (typeof requestAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(syncViewport);
+      }
     };
     syncViewport();
-    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener?.("resize", scheduleSync);
+    vv.addEventListener?.("scroll", scheduleSync);
+    window.addEventListener?.("scroll", scheduleSync, { passive: true });
     return () => {
-      vv.removeEventListener("resize", syncViewport);
-      document.documentElement.style.removeProperty("--visual-vh");
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      vv.removeEventListener?.("resize", scheduleSync);
+      vv.removeEventListener?.("scroll", scheduleSync);
+      window.removeEventListener?.("scroll", scheduleSync);
+      const root = typeof document !== "undefined" ? document.documentElement : null;
+      root?.classList?.remove?.("is-keyboard-open");
+      root?.style?.removeProperty?.("--visual-vh");
+      root?.style?.removeProperty?.("--visual-top");
     };
   }, []);
 

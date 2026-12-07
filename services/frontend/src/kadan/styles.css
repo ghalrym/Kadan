@@ -739,7 +739,18 @@ dialog .form-actions .button.danger:hover:not(:disabled) {
 }
 
 /* Shell */
+html:has(.owner-auth-shell),
+body:has(.owner-auth-shell),
+#root:has(.owner-auth-shell) {
+  height: var(--visual-vh, 100dvh);
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 .app {
+  position: fixed;
+  top: var(--visual-top, 0px);
+  left: 0;
+  right: 0;
   display: flex;
   height: var(--visual-vh, 100dvh);
   overflow: hidden;
@@ -1532,6 +1543,8 @@ main:has(> .rail-expand-left) :is(.screen-head, .space-head, .network-agent-swit
 main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   position: relative;
@@ -4064,6 +4077,28 @@ label.space-filter {
   .composer-wrap {
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
+  :root.is-keyboard-open .composer-wrap {
+    padding-bottom: 0;
+    margin-bottom: 6px;
+  }
+  :root.is-keyboard-open .network-chat-composer {
+    padding-bottom: 8px;
+  }
+  :root.is-keyboard-open .chat-perch-bar {
+    display: none;
+  }
+  :root.is-keyboard-open .work-new-stage {
+    justify-content: flex-end;
+    padding-bottom: 0;
+    overflow-y: auto;
+  }
+  :root.is-keyboard-open .work-new-title {
+    margin-bottom: 12px;
+    font-size: var(--type-section);
+  }
+  :root.is-keyboard-open .work-new-sub {
+    display: none;
+  }
   .sidebar {
     padding-top: calc(10px + env(safe-area-inset-top, 0px));
     padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
@@ -5385,6 +5420,9 @@ dialog.pet-editor {
 .model-picker-trigger-effort {
   color: var(--muted);
   font-weight: 400;
+}
+.model-picker-scrim {
+  display: none;
 }
 .model-picker-pop {
   position: absolute;
@@ -6735,40 +6773,156 @@ dialog.pet-editor {
 }
 
 @media (max-width: 760px) {
-  .model-picker-pop,
-  .composer .model-picker-pop {
+  .send-actions {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .model-picker-trigger-name {
+    max-width: 128px;
+  }
+  /* backdrop-filter on .composer creates a fixed-position containing block in WebKit, trapping sheets inside the composer pill. */
+  .composer:has(.model-picker-pop) {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .model-picker-scrim {
+    display: block;
     position: fixed;
-    left: 12px;
-    right: 12px;
-    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    inset: 0;
+    z-index: 39;
+    background: var(--overlay);
+  }
+  .model-picker-pop,
+  .composer .model-picker-pop,
+  .model-picker-pop.is-up,
+  .model-picker-pop.is-down {
+    position: fixed;
+    left: max(8px, env(safe-area-inset-left, 0px));
+    right: max(8px, env(safe-area-inset-right, 0px));
     top: auto;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
     width: auto;
     max-width: none;
+    max-height: calc(var(--visual-vh, 100dvh) - env(safe-area-inset-top, 0px) - 24px);
     z-index: 40;
+    transform-origin: bottom center;
+  }
+  :root.is-keyboard-open .model-picker-pop,
+  :root.is-keyboard-open .composer .model-picker-pop,
+  :root.is-keyboard-open .model-picker-pop.is-up,
+  :root.is-keyboard-open .model-picker-pop.is-down {
+    bottom: 8px;
+    max-height: calc(var(--visual-vh, 100dvh) - 16px);
   }
   .model-picker-body {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    flex: 1 1 auto;
     height: auto;
-    max-height: 62dvh;
-    flex-wrap: wrap;
+    min-height: 0;
+    max-height: none;
+    overflow: hidden;
   }
   .model-picker-rail {
     width: 100%;
     flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
     overflow-x: auto;
+    overflow-y: hidden;
+    flex-shrink: 0;
     border-right: 0;
     border-bottom: 1px solid var(--line-strong);
+    -webkit-overflow-scrolling: touch;
+  }
+  .model-picker-rail > div {
+    flex-shrink: 0;
+  }
+  .model-picker-rail-btn {
+    width: auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 6px 10px;
+    white-space: nowrap;
+  }
+  .model-picker-rail-name {
+    display: inline;
+    -webkit-line-clamp: unset;
+    font-size: var(--text-xs);
+    white-space: nowrap;
+  }
+  .model-picker-rail-dot {
+    position: static;
+    margin-left: 2px;
+  }
+  .model-picker-rail-divider,
+  .model-picker-indicator {
+    display: none;
   }
   .model-picker-main {
-    min-height: 200px;
+    flex: 1 1 auto;
+    min-height: 110px;
     width: 100%;
+    overflow: hidden;
+  }
+  .model-picker-search {
+    height: 38px;
+    margin: 6px 10px 4px;
+  }
+  .model-picker-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: 36dvh;
+    -webkit-overflow-scrolling: touch;
   }
   .model-picker-star {
     opacity: 0.7;
   }
   .model-picker-effort {
     width: 100%;
+    flex-shrink: 0;
     border-left: 0;
     border-top: 1px solid var(--line-strong);
+    padding-bottom: 6px;
+  }
+  .model-picker-effort-head {
+    min-height: 0;
+    margin: 8px 12px 6px;
+    padding-bottom: 0;
+    border-bottom: 0;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+  .model-picker-effort-list {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+    padding: 0 10px 4px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .model-picker-effort-item {
+    flex-shrink: 0;
+    width: auto;
+    min-height: 34px;
+    padding: 4px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: var(--surface);
+    font-size: var(--text-sm);
+    white-space: nowrap;
+  }
+  .model-picker-effort-item[aria-pressed="true"] {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--text);
+  }
+  .model-picker-foot {
+    min-height: 40px;
+    padding: 6px 12px;
   }
   .model-picker-kbd {
     display: none;
@@ -8569,11 +8723,15 @@ dialog.pet-editor {
 /* Owner authentication & remote access */
 .owner-auth-shell {
   width: 100%;
-  height: 100%;
-  min-height: 100dvh;
+  height: var(--visual-vh, 100dvh);
+  min-height: 0;
+  overflow: hidden;
 }
 .owner-auth-screen {
-  min-height: 100dvh;
+  height: var(--visual-vh, 100dvh);
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   display: grid;
   place-items: center;
   padding: calc(24px + env(safe-area-inset-top, 0px)) calc(20px + env(safe-area-inset-right, 0px)) calc(24px + env(safe-area-inset-bottom, 0px)) calc(20px + env(safe-area-inset-left, 0px));

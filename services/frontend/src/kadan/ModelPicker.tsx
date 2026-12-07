@@ -226,6 +226,11 @@ export default function ModelPicker({
     setOpen(true);
   }
 
+  const touchPrimary =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches;
+
   function selectRail(id: string) {
     setRail(id);
     setQuery("");
@@ -234,7 +239,7 @@ export default function ModelPicker({
         ? allItems.filter((i) => favorites.has(i.key))
         : allItems.filter((i) => i.harness.id === id);
     setHighlight(Math.max(0, nextItems.findIndex((i) => i.key === currentKey)));
-    searchRef.current?.focus();
+    if (!touchPrimary) searchRef.current?.focus();
   }
 
   function choose(item: Item, effort?: string) {
@@ -318,12 +323,14 @@ export default function ModelPicker({
       </button>
 
       {open && (
-        <div
-          className={`model-picker-pop is-${placement}`}
-          role="dialog"
-          aria-label="Choose an AI model"
-          data-model-picker-content="true"
-        >
+        <>
+          <div className="model-picker-scrim" aria-hidden="true" onClick={close} />
+          <div
+            className={`model-picker-pop is-${placement}`}
+            role="dialog"
+            aria-label="Choose an AI model"
+            data-model-picker-content="true"
+          >
           <div className="model-picker-body">
             <div className="model-picker-rail" ref={railRef} role="toolbar" aria-orientation="vertical" aria-label="Coding tools">
               {indicatorTop !== null && (
@@ -370,7 +377,7 @@ export default function ModelPicker({
                 <Search size={15} aria-hidden="true" />
                 <input
                   ref={searchRef}
-                  autoFocus
+                  autoFocus={!touchPrimary}
                   type="text"
                   placeholder="Search AI models…"
                   aria-label="Search AI models"
@@ -506,7 +513,8 @@ export default function ModelPicker({
               </button>
             </div>
           )}
-        </div>
+          </div>
+        </>
       )}
     </div>
   );

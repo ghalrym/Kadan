@@ -262,6 +262,10 @@ fn run_mobile() {
                                     scroll_view,
                                     setContentInsetAdjustmentBehavior: 2_isize
                                 ];
+                                // Keep the outer WKWebView scroll view locked so opening the iOS
+                                // keyboard never scrolls the whole app shell out of view; all
+                                // inner feeds/lists scroll inside their own CSS containers.
+                                let _: () = objc2::msg_send![scroll_view, setScrollEnabled: false];
                             }
                         }
                     }
