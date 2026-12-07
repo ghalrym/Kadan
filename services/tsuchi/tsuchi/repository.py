@@ -7921,11 +7921,19 @@ class Repository:
             session = self._active_owner_session(db, token_hash, now)
             if session is None or now - session.last_used_at < touch_interval:
                 return session
-            new_expires = (
-                now + timedelta(seconds=extend_ttl_seconds)
-                if extend_ttl_seconds is not None and session.kind == "browser"
-                else session.expires_at
-            )
+            if extend_ttl_seconds is not None and session.kind in {
+                "browser",
+                "mobile_device",
+            }:
+                candidate = now + timedelta(seconds=extend_ttl_seconds)
+                new_expires = (
+                    max(session.expires_at, candidate)
+                    if session.kind == "mobile_device"
+                    and session.expires_at is not None
+                    else candidate
+                )
+            else:
+                new_expires = session.expires_at
             db.execute(
                 "UPDATE owner_sessions SET last_used_at = ?, expires_at = ? WHERE id = ?",
                 (

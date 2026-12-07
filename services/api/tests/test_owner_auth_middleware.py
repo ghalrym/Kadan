@@ -635,3 +635,7 @@ def test_path_normalization_blocks_double_slash_and_traversal_bypasses():
             client.post("/kadan/api/mcp/events/not-a-uuid", headers=remote).status_code
             == 401
         )
+        # Mobile login and QR pairing redeem stay reachable on Tailnet/LAN, blocked on Funnel.
+        for path in ("/kadan/api/auth/mobile-login", "/kadan/api/auth/pair/redeem"):
+            assert client.post(path, headers=funnel).status_code == 404
+            assert client.post(path, headers=remote).status_code != 401

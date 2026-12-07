@@ -61,20 +61,24 @@ class OwnerAuthClient:
         label: str,
         client_ip: str | None,
         expires_at: datetime | None,
-        kind: Literal["browser", "work_device"] = "browser",
+        kind: Literal["browser", "work_device", "mobile_device"] = "browser",
         machine_id: UUID | None = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "token_hash": token_hash,
+            "label": label,
+            "client_ip": client_ip,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+        }
+        if kind != "browser":
+            payload["kind"] = kind
+        if machine_id is not None:
+            payload["machine_id"] = str(machine_id)
         return await self.services.json_request(
             "Tsuchi",
             "POST",
             "/api/owner-auth/sessions",
-            json={
-                "token_hash": token_hash,
-                "label": label,
-                "client_ip": client_ip,
-                "expires_at": expires_at.isoformat() if expires_at else None,
-                **({"kind": kind, "machine_id": str(machine_id)} if machine_id else {}),
-            },
+            json=payload,
         )
 
     async def resolve_session(

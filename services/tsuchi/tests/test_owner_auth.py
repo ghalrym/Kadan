@@ -302,3 +302,50 @@ def test_password_change_and_removal_revoke_work_device_tokens(tmp_path):
     assert repository.resolve_owner_session(_hash_token("final device")) is None
     assert repository.resolve_owner_session(_hash_token("last browser")) is None
     assert repository.get_work_machine(machine.id).status == "offline"
+
+
+def test_mobile_device_sessions_and_legacy_schema_upgrade(tmp_path):
+    repository = Repository(tmp_path)
+    repository.initialize()
+
+    # Simulate an existing DB created before 'mobile_device' existed in the CHECK constraint.
+    with repository.connect(write=True) as db:
+        db.execute("DROP TABLE owner_sessions")
+        db.execute(
+            """CREATE TABLE owner_sessions (
+                id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL,
+                client_ip TEXT,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT NOT NULL,
+                expires_at TEXT,
+                revoked_at TEXT,
+                kind TEXT NOT NULL DEFAULT 'browser' CHECK(kind IN ('browser', 'work_device')),
+                machine_id TEXT REFERENCES work_machines(id) ON DELETE SET NULL,
+                CHECK(kind != 'browser' OR expires_at IS NOT NULL)
+            )"""
+        )
+
+    upgraded = Repository(tmp_path)
+    upgraded.initialize()
+
+    expires = datetime.now(UTC) + timedelta(days=90)
+    mobile = upgraded.create_owner_session(
+        OwnerSessionInput(
+            kind="mobile_device",
+            label="Kadan on iPhone",
+            token_hash=_hash_token("mobile_phone_1"),
+            expires_at=expires,
+        )
+    )
+    assert mobile.kind == "mobile_device"
+    assert mobile.label == "Kadan on iPhone"
+    assert upgraded.list_owner_sessions(kind="mobile_device") == [mobile]
+
+    # Password change with revoke_other_sessions revokes mobile sessions unless kept.
+    upgraded.set_owner_password(OwnerPasswordUpdate(password="first-mobile-pass"))
+    upgraded.set_owner_password(
+        OwnerPasswordUpdate(password="second-mobile-pass", revoke_other_sessions=True)
+    )
+    assert upgraded.resolve_owner_session(_hash_token("mobile_phone_1")) is None

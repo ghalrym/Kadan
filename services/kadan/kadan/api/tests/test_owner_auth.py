@@ -535,3 +535,104 @@ def test_work_device_token_endpoint_stores_a_durable_hashed_session():
         assert stored["machine_id"] == machine_id
     finally:
         client.__exit__(None, None, None)
+
+
+def test_mobile_login_and_single_use_qr_pairing_flow():
+    tsuchi = _InMemoryOwnerTsuchi()
+    tsuchi.password = "mobile-owner-password"
+    remote = {
+        "Host": "kadan.tail.ts.net",
+        "X-Forwarded-For": "198.51.100.42",
+        "X-Kadan-Mobile-Platform": "ios",
+    }
+    funnel = {**remote, "Tailscale-Funnel-Request": "?1"}
+    client = _make_client(tsuchi)
+    try:
+        # Mobile password login returns a revocable mobile_device Bearer token.
+        bad = client.post(
+            "/api/auth/mobile-login",
+            headers=remote,
+            json={"password": "wrong-password"},
+        )
+        assert bad.status_code == 401
+
+        assert (
+            client.post(
+                "/api/auth/mobile-login",
+                headers=funnel,
+                json={"password": tsuchi.password},
+            ).status_code
+            == 404
+        )
+
+        logged_in = client.post(
+            "/api/auth/mobile-login",
+            headers=remote,
+            json={"password": tsuchi.password},
+        )
+        assert logged_in.status_code == 200
+        mobile_body = logged_in.json()
+        assert mobile_body["token"].startswith("kdn_own_")
+        stored = tsuchi.sessions[
+            hashlib.sha256(mobile_body["token"].encode()).hexdigest()
+        ]
+        assert stored["kind"] == "mobile_device"
+        assert stored["label"] == "Kadan on iPhone"
+
+        # Local desktop issues a short-lived single-use QR pairing code.
+        issued = client.post("/api/auth/pair")
+        assert issued.status_code == 201
+        pair_body = issued.json()
+        assert len(pair_body["code"]) >= 20
+        assert pair_body["host_name"]
+
+        # Public Funnel cannot issue or redeem pairing codes.
+        assert client.post("/api/auth/pair", headers=funnel).status_code == 404
+        assert (
+            client.post(
+                "/api/auth/pair/redeem",
+                headers=funnel,
+                json={"code": pair_body["code"]},
+            ).status_code
+            == 404
+        )
+
+        # Phone redeems the code once and receives a mobile Bearer token.
+        redeemed = client.post(
+            "/api/auth/pair/redeem",
+            headers={**remote, "X-Kadan-Mobile-Platform": "android"},
+            json={"code": pair_body["code"]},
+        )
+        assert redeemed.status_code == 200
+        redeemed_body = redeemed.json()
+        assert redeemed_body["token"].startswith("kdn_own_")
+        paired = tsuchi.sessions[
+            hashlib.sha256(redeemed_body["token"].encode()).hexdigest()
+        ]
+        assert paired["kind"] == "mobile_device"
+        assert paired["label"] == "Kadan on Android"
+
+        # Single-use: redeeming the same code a second time fails.
+        replay = client.post(
+            "/api/auth/pair/redeem",
+            headers=remote,
+            json={"code": pair_body["code"]},
+        )
+        assert replay.status_code == 401
+        assert replay.json()["code"] == "invalid_pairing_code"
+
+        # Changing the password invalidates any pending pairing codes.
+        second = client.post("/api/auth/pair").json()
+        changed = client.post(
+            "/api/auth/password",
+            json={"new_password": "new-mobile-password", "revoke_other_sessions": True},
+        )
+        assert changed.status_code == 200
+        after_change = client.post(
+            "/api/auth/pair/redeem",
+            headers=remote,
+            json={"code": second["code"]},
+        )
+        assert after_change.status_code == 401
+    finally:
+        client.__exit__(None, None, None)

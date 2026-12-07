@@ -13,6 +13,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from http.cookies import CookieError, SimpleCookie
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,7 +28,10 @@ OWNER_TOKEN_PREFIX = "kdn_own_"
 LOCAL_AUTH_TOKEN_HEADER = "x-kadan-local-token"
 LOCAL_AUTH_TOKEN_ENV = "KADAN_LOCAL_AUTH_TOKEN"
 PUBLIC_FUNNEL_HEADER = "tailscale-funnel-request"
+MOBILE_PLATFORM_HEADER = "x-kadan-mobile-platform"
 SESSION_TTL_SECONDS = 30 * 86400
+MOBILE_SESSION_TTL_SECONDS = 90 * 86400
+PAIRING_CODE_TTL_SECONDS = 5 * 60
 MAX_NEXT_PATH_LENGTH = 4096
 
 LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -265,9 +269,18 @@ def client_ip_from_request(request: Request) -> str | None:
 def describe_client_label(request: Request, explicit_label: str | None = None) -> str:
     if explicit_label and explicit_label.strip():
         return explicit_label.strip()[:200]
+    mobile_platform = (
+        (request.headers.get(MOBILE_PLATFORM_HEADER) or "").strip().lower()
+    )
+    ua = (request.headers.get("user-agent") or "").lower()
+    if mobile_platform == "ios":
+        return "Kadan on iPad" if "ipad" in ua else "Kadan on iPhone"
+    if mobile_platform == "android":
+        return "Kadan on Android"
+    if mobile_platform:
+        return "Kadan Mobile"
     if request.headers.get("x-kadan-desktop-version"):
         return "Kadan Desktop"
-    ua = (request.headers.get("user-agent") or "").lower()
     if not ua:
         return "Remote browser"
 
@@ -539,6 +552,60 @@ class OwnerLoginRateLimiter:
     def record_success(self, key: str) -> None:
         with self._lock:
             self._per_client.pop(key, None)
+
+
+class MobilePairingStore:
+    """Thread-safe, short-lived, single-use pairing code store for mobile devices."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = PAIRING_CODE_TTL_SECONDS,
+        max_codes: int = 16,
+    ):
+        self.ttl_seconds = ttl_seconds
+        self.max_codes = max_codes
+        self._lock = threading.Lock()
+        self._codes: dict[str, float] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [digest for digest, exp in self._codes.items() if exp <= now]
+        for digest in expired:
+            self._codes.pop(digest, None)
+
+    def issue(self) -> tuple[str, datetime]:
+        code = secrets.token_urlsafe(24)
+        digest = hash_owner_session_token(code)
+        now_mono = time.monotonic()
+        expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl_seconds)
+        with self._lock:
+            self._prune(now_mono)
+            while len(self._codes) >= self.max_codes:
+                oldest = next(iter(self._codes))
+                self._codes.pop(oldest, None)
+            self._codes[digest] = now_mono + self.ttl_seconds
+        return code, expires_at
+
+    def redeem(self, code: str) -> bool:
+        cleaned = code.strip()
+        if not cleaned:
+            return False
+        candidate = hash_owner_session_token(cleaned)
+        now_mono = time.monotonic()
+        with self._lock:
+            self._prune(now_mono)
+            matched: str | None = None
+            for stored in self._codes:
+                if hmac.compare_digest(stored, candidate):
+                    matched = stored
+            if matched is None:
+                return False
+            self._codes.pop(matched, None)
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._codes.clear()
 
 
 class PublicEndpointRateLimiter:

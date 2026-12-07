@@ -3618,7 +3618,7 @@ class OwnerPasswordVerifyResult(Model):
     configured: bool
 
 
-OwnerSessionKind = Literal["browser", "work_device"]
+OwnerSessionKind = Literal["browser", "work_device", "mobile_device"]
 
 
 class OwnerSession(Model):
@@ -3645,8 +3645,12 @@ class OwnerSessionInput(Model):
 
     @model_validator(mode="after")
     def valid_session(self) -> Self:
-        if self.kind == "browser" and self.expires_at is None:
-            raise ValueError("Browser sessions require an expiry")
+        if self.kind in {"browser", "mobile_device"} and self.expires_at is None:
+            raise ValueError(
+                "Browser sessions require an expiry"
+                if self.kind == "browser"
+                else "Mobile device sessions require an expiry"
+            )
         if self.kind == "work_device" and self.machine_id is None:
             raise ValueError("Work device sessions require a computer")
         return self

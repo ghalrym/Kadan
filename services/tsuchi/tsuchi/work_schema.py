@@ -61,9 +61,9 @@ OWNER_SESSIONS = """
     last_used_at TEXT NOT NULL,
     expires_at TEXT,
     revoked_at TEXT,
-    kind TEXT NOT NULL DEFAULT 'browser' CHECK(kind IN ('browser', 'work_device')),
+    kind TEXT NOT NULL DEFAULT 'browser' CHECK(kind IN ('browser', 'work_device', 'mobile_device')),
     machine_id TEXT REFERENCES work_machines(id) ON DELETE SET NULL,
-    CHECK(kind != 'browser' OR expires_at IS NOT NULL)
+    CHECK(kind NOT IN ('browser', 'mobile_device') OR expires_at IS NOT NULL)
 """
 
 
@@ -187,12 +187,17 @@ def upgrade_work_storage(db: sqlite3.Connection) -> None:
         db.execute(f"CREATE INDEX IF NOT EXISTS {index}")
 
     sessions = {row[1]: row for row in db.execute("PRAGMA table_info(owner_sessions)")}
+    session_sql_row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'owner_sessions'"
+    ).fetchone()
+    session_sql = str(session_sql_row[0] or "") if session_sql_row else ""
     if not sessions:
         db.execute(f"CREATE TABLE owner_sessions ({OWNER_SESSIONS})")
     elif (
         "kind" not in sessions
         or "machine_id" not in sessions
         or sessions["expires_at"][3]
+        or "'mobile_device'" not in session_sql
     ):
         fields = "id, token_hash, label, client_ip, created_at, last_used_at, expires_at, revoked_at"
         kind = "kind" if "kind" in sessions else "'browser'"

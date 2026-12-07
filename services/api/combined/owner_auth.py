@@ -53,6 +53,8 @@ _EXEMPT_EXACT_PATHS = frozenset(
         "/hikari/health",
         "/kadan/api/auth/status",
         "/kadan/api/auth/login",
+        "/kadan/api/auth/mobile-login",
+        "/kadan/api/auth/pair/redeem",
         "/kadan/api/auth/login-form",
         "/kadan/api/auth/logout",
         "/kadan/api/group-chat/oauth/register",

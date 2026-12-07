@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs
 from uuid import UUID
@@ -14,7 +15,9 @@ from ..config import ServiceError
 from ..group_chat_oauth import render_oauth_error_html, request_mount_prefix
 from ..owner_auth import (
     HTML_SECURITY_HEADERS,
+    MOBILE_SESSION_TTL_SECONDS,
     SESSION_TTL_SECONDS,
+    MobilePairingStore,
     OwnerLoginRateLimiter,
     clear_owner_session_cookie,
     client_ip_from_request,
@@ -87,6 +90,26 @@ class WorkDeviceTokenResponse(BaseModel):
     machine_id: UUID
 
 
+class MobileAuthTokenResponse(BaseModel):
+    token: str
+    session_id: UUID
+    configured: bool = True
+    authenticated: bool = True
+    password_updated_at: str | None = None
+
+
+class MobilePairingCodeResponse(BaseModel):
+    code: str
+    expires_at: str
+    host_name: str
+    tailscale_url: str | None = None
+
+
+class MobilePairingRedeemRequest(BaseModel):
+    code: str = Field(min_length=8, max_length=256)
+    label: str | None = Field(default=None, max_length=200)
+
+
 @router.post(
     "/work-device-token", response_model=WorkDeviceTokenResponse, status_code=201
 )
@@ -143,6 +166,48 @@ def _rate_limiter(request: Request) -> OwnerLoginRateLimiter:
         limiter = OwnerLoginRateLimiter()
         request.app.state.owner_login_rate_limiter = limiter
     return limiter
+
+
+def _pairing_store(request: Request) -> MobilePairingStore:
+    store = getattr(request.app.state, "mobile_pairing_store", None)
+    if store is None:
+        store = MobilePairingStore()
+        request.app.state.mobile_pairing_store = store
+    return store
+
+
+async def _host_display_name(request: Request) -> str:
+    services = getattr(request.app.state, "services", None)
+    work = getattr(services, "work", None)
+    if work is not None:
+        try:
+            machines = await work.list_machines()
+            for machine in machines:
+                if isinstance(machine, dict) and machine.get("role") == "host":
+                    name = str(machine.get("display_name") or "").strip()
+                    if name:
+                        return name
+        except (ServiceError, AttributeError, TypeError):
+            pass
+    return socket.gethostname().strip() or "Kadan computer"
+
+
+async def _saved_tailscale_url(request: Request) -> str | None:
+    services = getattr(request.app.state, "services", None)
+    remote_access = getattr(services, "remote_access", None)
+    if remote_access is None:
+        return None
+    try:
+        saved = await remote_access.get_settings()
+    except (ServiceError, AttributeError, TypeError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    if saved.get("tailscale_serve_enabled") or saved.get("tailscale_funnel_enabled"):
+        url = str(saved.get("tailnet_url") or "").strip()
+        if url:
+            return url
+    return None
 
 
 def _rate_limit_key(request: Request) -> str:
@@ -254,6 +319,161 @@ async def login_owner(request: Request, body: OwnerLoginRequest) -> JSONResponse
     )
     set_owner_session_cookie(response, raw_token, secure=is_https_request(request))
     return response
+
+
+@router.post("/mobile-login")
+async def login_mobile_owner(request: Request, body: OwnerLoginRequest) -> JSONResponse:
+    """Authenticate a native mobile app and issue a revocable Bearer session token."""
+    if is_public_funnel_request(request):
+        raise ServiceError("This request is unavailable here.", 404, "not_found")
+    limiter = _rate_limiter(request)
+    rl_key = _rate_limit_key(request)
+    retry_after = limiter.check(rl_key)
+    if retry_after is not None:
+        return JSONResponse(
+            {
+                "detail": "Too many wrong password attempts. Wait a few minutes and try again.",
+                "code": "rate_limited",
+            },
+            status_code=429,
+            headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+        )
+
+    services = request.app.state.services
+    result = await services.owner_auth.verify_password(body.password)
+    if not result.get("configured"):
+        return JSONResponse(
+            {
+                "detail": "Remote sign-in isn't set up yet. Open Kadan on the computer running it and create an owner password in Settings.",
+                "code": "auth_not_configured",
+            },
+            status_code=403,
+            headers={"Cache-Control": "no-store"},
+        )
+    if not result.get("valid"):
+        limiter.record_failure(rl_key)
+        return JSONResponse(
+            {
+                "detail": "Incorrect password. Try again.",
+                "code": "invalid_credentials",
+            },
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    limiter.record_success(rl_key)
+    raw_token = generate_owner_session_token()
+    expires_at = datetime.now(UTC) + timedelta(seconds=MOBILE_SESSION_TTL_SECONDS)
+    session = await services.owner_auth.create_session(
+        token_hash=hash_owner_session_token(raw_token),
+        label=describe_client_label(request, body.label),
+        client_ip=client_ip_from_request(request),
+        expires_at=expires_at,
+        kind="mobile_device",
+    )
+    status_record = await services.owner_auth.status()
+    payload = MobileAuthTokenResponse(
+        token=raw_token,
+        session_id=UUID(str(session["id"])),
+        password_updated_at=status_record.get("password_updated_at"),
+    )
+    return JSONResponse(
+        payload.model_dump(mode="json"),
+        status_code=200,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/pair", response_model=MobilePairingCodeResponse, status_code=201)
+async def create_mobile_pairing_code(
+    request: Request, response: Response
+) -> MobilePairingCodeResponse:
+    """Issue a short-lived, single-use pairing code for connecting a phone via QR."""
+    if is_public_funnel_request(request):
+        raise ServiceError("This request is unavailable here.", 404, "not_found")
+    auth = await require_owner_auth(request)
+    if auth.is_local and auth.auth_method != "local_token":
+        validate_csrf_for_cookie_request(request)
+    status_record = await request.app.state.services.owner_auth.status()
+    if not status_record.get("configured"):
+        raise ServiceError(
+            "Create a Kadan password before connecting a phone.",
+            409,
+            "auth_not_configured",
+        )
+    code, expires_at = _pairing_store(request).issue()
+    host_name = await _host_display_name(request)
+    tailscale_url = await _saved_tailscale_url(request)
+    response.headers["Cache-Control"] = "no-store"
+    return MobilePairingCodeResponse(
+        code=code,
+        expires_at=expires_at.isoformat(),
+        host_name=host_name,
+        tailscale_url=tailscale_url,
+    )
+
+
+@router.post("/pair/redeem")
+async def redeem_mobile_pairing_code(
+    request: Request, body: MobilePairingRedeemRequest
+) -> JSONResponse:
+    """Exchange a single-use QR pairing code for a mobile Bearer session token."""
+    if is_public_funnel_request(request):
+        raise ServiceError("This request is unavailable here.", 404, "not_found")
+    limiter = _rate_limiter(request)
+    rl_key = _rate_limit_key(request)
+    retry_after = limiter.check(rl_key)
+    if retry_after is not None:
+        return JSONResponse(
+            {
+                "detail": "Too many failed attempts. Wait a few minutes and try again.",
+                "code": "rate_limited",
+            },
+            status_code=429,
+            headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+        )
+    services = request.app.state.services
+    status_record = await services.owner_auth.status()
+    if not status_record.get("configured"):
+        return JSONResponse(
+            {
+                "detail": "Remote sign-in isn't set up yet. Open Kadan on the computer running it and create an owner password in Settings.",
+                "code": "auth_not_configured",
+            },
+            status_code=403,
+            headers={"Cache-Control": "no-store"},
+        )
+    if not _pairing_store(request).redeem(body.code):
+        limiter.record_failure(rl_key)
+        return JSONResponse(
+            {
+                "detail": "That pairing code expired or was already used. Show a new code on your computer and try again.",
+                "code": "invalid_pairing_code",
+            },
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    limiter.record_success(rl_key)
+    raw_token = generate_owner_session_token()
+    expires_at = datetime.now(UTC) + timedelta(seconds=MOBILE_SESSION_TTL_SECONDS)
+    session = await services.owner_auth.create_session(
+        token_hash=hash_owner_session_token(raw_token),
+        label=describe_client_label(request, body.label),
+        client_ip=client_ip_from_request(request),
+        expires_at=expires_at,
+        kind="mobile_device",
+    )
+    payload = MobileAuthTokenResponse(
+        token=raw_token,
+        session_id=UUID(str(session["id"])),
+        password_updated_at=status_record.get("password_updated_at"),
+    )
+    return JSONResponse(
+        payload.model_dump(mode="json"),
+        status_code=200,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/login-form")
@@ -402,6 +622,8 @@ async def change_owner_password(
 
     if not auth.is_local:
         limiter.record_success(rl_key)
+    if body.revoke_other_sessions:
+        _pairing_store(request).clear()
     return OwnerAuthStatusResponse(
         configured=True,
         authenticated=True,
@@ -424,6 +646,7 @@ async def delete_owner_password(request: Request) -> JSONResponse:
     if auth.auth_method != "local_token":
         validate_csrf_for_cookie_request(request)
     result = await request.app.state.services.owner_auth.delete_password()
+    _pairing_store(request).clear()
     response = JSONResponse(
         {"configured": False, "revoked": int(result.get("revoked", 0))},
         headers={"Cache-Control": "no-store"},

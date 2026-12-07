@@ -26,7 +26,7 @@ The Combined API (`services/api/combined/owner_auth.py`) wraps all mounted servi
    - When configured without a valid session, remote requests receive HTTP `401` (`code: "auth_required"`) or WebSocket close `4401`.
 4. **Exempt machine/discovery/public paths (non-Funnel remote traffic):**
    - Health probes: `/kadan/api/health`, `/tsuchi/api/health`, `/hikari/health`.
-   - Owner auth entrypoints: `/kadan/api/auth/status`, `/kadan/api/auth/login`, `/kadan/api/auth/login-form`, `/kadan/api/auth/logout`.
+   - Owner auth entrypoints: `/kadan/api/auth/status`, `/kadan/api/auth/login`, `/kadan/api/auth/mobile-login`, `/kadan/api/auth/pair/redeem`, `/kadan/api/auth/login-form`, `/kadan/api/auth/logout`.
    - External MCP & OAuth endpoints (authenticated by their own OAuth/Bearer tokens or Standard Webhooks HMAC signatures): `/.well-known/oauth-*`, `/.well-known/openid-configuration`, `/kadan/.well-known/*`, `/kadan/api/group-chat/oauth/register`, `/kadan/api/group-chat/oauth/token`, exact `/kadan/mcp/group-chat`, and `/kadan/api/mcp/events/{subscription_id}`.
    - Hikari worker WebSocket: `/hikari/v1/workers` (authenticated by `HIKARI_WORKER_TOKEN` inside Hikari).
    - Static frontend shell (`/`, `/server`, `/assets/*`) so the sign-in screen can render; all user data lives behind protected API routes.
@@ -40,7 +40,14 @@ The Combined API (`services/api/combined/owner_auth.py`) wraps all mounted servi
 Owner credentials and sessions live in Tsuchi SQLite (`services/tsuchi/tsuchi/repository.py`):
 
 - **`owner_auth` table (singleton `id = 1`):** stores `password_hash` formatted as `scrypt$16384$8$1$<salt_b64>$<dk_b64>` via stdlib `hashlib.scrypt` (`services/tsuchi/tsuchi/owner_passwords.py`), verified with `hmac.compare_digest`. Password hashes are never returned by any API endpoint.
-- **`owner_sessions` table:** stores the SHA-256 digest of the opaque `kdn_own_...` token, client metadata, `revoked_at`, `kind` (`browser` or `work_device`), and `machine_id` (a reference to `work_machines` for Work devices). `expires_at` is required for browser sessions (sliding 30-day TTL) and null for persistent Work device sessions. Tsuchi stores only the hash and omits it from public responses.
+- **`owner_sessions` table:** stores the SHA-256 digest of the opaque `kdn_own_...` token, client metadata, `revoked_at`, `kind` (`browser`, `work_device`, or `mobile_device`), and `machine_id` (a reference to `work_machines` for Work devices). `expires_at` is required for browser sessions (sliding 30-day TTL) and mobile device sessions (sliding 90-day TTL), and null for persistent Work device sessions. Tsuchi stores only the hash and omits it from public responses.
+
+## Mobile device sessions and QR pairing
+
+Native mobile apps (`apps/kadan/` built for iOS/Android) do not rely on cross-origin browser cookies or register as Work computers:
+
+- **Password login (`POST /kadan/api/auth/mobile-login`):** Rate-limited with `OwnerLoginRateLimiter` and blocked (`404`) on public Tailscale Funnel. Verifies the owner password, creates a `kind="mobile_device"` session (90-day sliding TTL, labeled from `X-Kadan-Mobile-Platform`, e.g., `Kadan on iPhone` or `Kadan on Android`), and returns `{ token, session_id, ... }` with `Cache-Control: no-store`.
+- **Single-use QR pairing (`POST /kadan/api/auth/pair` and `POST /kadan/api/auth/pair/redeem`):** An authenticated owner session on a computer with a configured password can request a short-lived (5-minute), single-use 192-bit pairing code stored only as its SHA-256 hash in `MobilePairingStore` (`services/kadan/kadan/api/owner_auth.py`). Both endpoints are blocked (`404`) on public Tailscale Funnel. `POST /kadan/api/auth/pair/redeem` is rate-limited, consumes the code atomically, and issues a `mobile_device` Bearer token. Changing the owner password (with `revoke_other_sessions=True`) or deleting the password clears all pending pairing codes and revokes all active mobile sessions immediately.
 
 ## Work device sessions
 
