@@ -12,6 +12,8 @@ export interface SettingsSectionProps {
   onBackToGroupChat?: () => void;
   /** Opens "Where should Kadan run?" (desktop app only). */
   onOpenServerSettings?: () => void;
+  /** Called after switching between "This computer" and "Another computer" inline (desktop app only). */
+  onServerConnected?: (nextHost: string) => void;
   /** Shows another Settings section. */
   onOpenSection: (id: SettingsSectionId) => void;
   /** Tells the app that tasks or folders changed. */

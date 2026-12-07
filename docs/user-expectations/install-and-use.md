@@ -1,6 +1,6 @@
 # Install and use
 
-Kadan is a single desktop application. To choose where Kadan runs, open **Settings → Computers & folders → Where Kadan runs → Change**. The **Where should Kadan run?** dialog offers two choices:
+Kadan is a single desktop application. To choose where Kadan runs, open **Settings → Computers & folders → Where Kadan runs** (the same controls also open in the **Where should Kadan run?** dialog from **Advanced** or when signing in). Two choices are available:
 
 - **This computer *(default)*:** Kadan and its AI models run directly on this machine. Closing the window keeps Kadan running in the system tray so your agent and other devices can still reach it; choose **Quit Kadan** from the tray to stop it.
 - **Another computer:** Kadan connects to an existing Kadan installation on another computer (such as a home desktop with a strong graphics card). Paste the address from that computer's **Settings → Access from other devices** into **Address from the other computer** and choose **Connect**. Kadan checks that the other computer responds before switching; if it can't be reached, it reports the problem with **Try again** and keeps your current setup. Connected computers are saved by name under **Saved computers** so you can switch back later. Sign in to make this computer and its folders available for [Work](kadan/work.md). When that other computer is turned off or unreachable, Kadan Desktop still opens straight to **Tasks** so external coding tools on this computer keep working and sync automatically once the other computer returns.

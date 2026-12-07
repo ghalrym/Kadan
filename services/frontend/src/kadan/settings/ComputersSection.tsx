@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { Server } from "lucide-react";
 import ComputersSettings from "../ComputersSettings";
 import FolderPickerDialog from "../FolderPickerDialog";
 import ProblemMessage from "../ProblemMessage";
+import ServerSettings from "../ServerSettings";
 import { retryable } from "../problem";
 import {
   getDesktopLocalAgent,
@@ -32,6 +32,7 @@ export default function ComputersSection({
   desktopHost,
   status,
   onOpenServerSettings,
+  onServerConnected,
   onChanged,
 }: SettingsSectionProps) {
   const [projects, setProjects] = useState<WorkProject[]>([]);
@@ -216,21 +217,23 @@ export default function ComputersSection({
     <>
       <ProblemMessage error={error} onDismiss={loaded ? () => setError("") : undefined} />
 
-      {desktopMode && onOpenServerSettings && (
+      {desktopMode && (
         <section className="page-card settings-card" aria-labelledby="where-kadan-runs-title">
-          <header className="settings-section-head">
+          <header className="settings-section-head where-kadan-runs-head">
             <h2 id="where-kadan-runs-title">Where Kadan runs</h2>
-          </header>
-          <div className="settings-row">
-            <div className="settings-row-main">
+            <span className="where-kadan-runs-status">
               <span className={`dot ${serverDot}`} aria-hidden="true" />
-              <strong>{!desktopHost || desktopHost === "This computer" ? "This computer" : "Another computer"}</strong>
-            </div>
-            <button className="button" onClick={onOpenServerSettings}>
-              <Server size={14} />
-              Change
-            </button>
-          </div>
+              <span>{!desktopHost || desktopHost === "This computer" ? "This computer" : desktopHost}</span>
+            </span>
+          </header>
+          <ServerSettings
+            inline
+            onConnected={(nextHost) => {
+              onServerConnected?.(nextHost);
+              void refresh();
+              onChanged();
+            }}
+          />
         </section>
       )}
 

@@ -1193,6 +1193,14 @@ export default function App() {
             onClose={() => show(lastNonSettingsPage.current)}
             onBackToGroupChat={page.returnToGroupChat ? () => show({ name: "group-chat", openDrawer: true }) : undefined}
             onOpenServerSettings={desktopMode ? () => setServerSettingsOpen(true) : undefined}
+            onServerConnected={desktopMode ? (nextHost) => {
+              setDesktopHost(nextHost);
+              setAgent(null);
+              setChain(null);
+              setError("");
+              void refreshAgent();
+              void refreshStatus();
+            } : undefined}
             onChanged={() => {
               void refreshWorkThreads();
               void refreshNetworkAgents();
