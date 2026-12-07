@@ -1744,7 +1744,7 @@ test("ComputersSettings shows the empty state with Add folder when there are no 
   assert.deepEqual(added, [true]);
 });
 
-function renderComputersSection(slots) {
+function renderComputersSection(slots, props = {}) {
   const jsx = (type, props) => ({ type, props });
   let cursor = 0;
   const { default: ComputersSection } = loadTs("./settings/ComputersSection.tsx", {
@@ -1761,12 +1761,13 @@ function renderComputersSection(slots) {
     "../ComputersSettings": { default: "ComputersSettings" },
     "../FolderPickerDialog": { default: "FolderPickerDialog" },
     "../ProblemMessage": { default: "ProblemMessage" },
+    "../ServerSettings": { default: "ServerSettings" },
     "../problem": { retryable: (cause, retry) => ({ cause, retry }) },
     "../desktop": {},
     "../networkAgents": { listNetworkAgents: async () => [] },
     "../work": {},
   });
-  return ComputersSection({ desktopMode: false, desktopHost: "", status: null, onChanged() {} });
+  return ComputersSection({ desktopMode: false, desktopHost: "", status: null, onChanged() {}, ...props });
 }
 // ComputersSection state slots: 2 error, 7 loaded.
 const COMPUTERS_ERROR = 2, COMPUTERS_LOADED = 7;
@@ -1787,6 +1788,83 @@ test("Computers & folders keeps the list on screen when a later load fails", () 
   const shown = elements(tree);
   assert.equal(typeof shown.find(n => n.type === "ProblemMessage").props.onDismiss, "function");
   assert.ok(shown.some(n => n.type === "ComputersSettings"));
+});
+
+test("Computers & folders embeds ServerSettings inline under Where Kadan runs on desktop", () => {
+  const connected = [];
+  let changed = 0;
+  const tree = renderComputersSection(
+    { [COMPUTERS_LOADED]: true },
+    {
+      desktopMode: true,
+      desktopHost: "Home desktop",
+      onServerConnected: (nextHost) => connected.push(nextHost),
+      onChanged: () => { changed += 1; },
+    },
+  );
+  const shown = elements(tree);
+  const inlineServer = shown.find(n => n.type === "ServerSettings");
+  assert.ok(inlineServer, "expected inline ServerSettings inside ComputersSection");
+  assert.equal(inlineServer.props.inline, true);
+  inlineServer.props.onConnected("This computer");
+  assert.deepEqual(connected, ["This computer"]);
+  assert.equal(changed, 1);
+});
+
+test("ServerSettings renders inline without Dialog/Cancel and renders inside Dialog in modal mode", () => {
+  const jsx = (type, props) => ({ type, props });
+  function renderServerSettings(props, slots = {}) {
+    let cursor = 0;
+    const { default: ServerSettings } = loadTs("./ServerSettings.tsx", {
+      react: {
+        useEffect: () => {},
+        useState: initial => {
+          const index = cursor++;
+          return [index in slots ? slots[index] : initial, () => {}];
+        },
+      },
+      "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+      "lucide-react": new Proxy({}, { get: (_, name) => String(name) }),
+      "./desktop": {
+        getDesktopServerConfig: async () => ({ mode: "host", active_host: "http://127.0.0.1:8000", saved_servers: [] }),
+        saveDesktopServerConfig: async (cfg) => cfg,
+        testDesktopServerConnection: async () => ({ ok: true }),
+      },
+      "./ConfirmDialog": { default: "ConfirmDialog" },
+      "./Dialog": { default: "Dialog" },
+      "./ProblemMessage": { default: "ProblemMessage" },
+      "./problem": { retryable: (cause, retry) => ({ cause, retry }) },
+      "./runLocation": {
+        CANT_REACH: "Can't reach",
+        checkSummary: () => "Connected",
+        connectToComputer: async () => ({ ok: true, config: { mode: "connect", active_host: "http://192.168.0.19:8000", saved_servers: [] } }),
+        findSaved: () => undefined,
+        normalizeAddress: (v) => v,
+        runLocationLabel: (cfg) => cfg.mode === "connect" ? cfg.active_host : "This computer",
+      },
+      "./ui": { Button: "Button", Notice: "Notice" },
+    });
+    return ServerSettings(props);
+  }
+
+  // Slot 1 is mode ("host" | "connect"), slot 2 is host.
+  const inlineTree = renderServerSettings({ inline: true, onConnected() {} }, { 1: "connect", 2: "192.168.0.19:8000" });
+  const inlineNodes = elements(inlineTree);
+  assert.equal(inlineTree.type, "div");
+  assert.equal(inlineTree.props.className, "server-settings-inline");
+  assert.equal(inlineNodes.some(n => n.type === "Dialog"), false);
+  const inlineButtons = inlineNodes.filter(n => n.type === "Button").map(textOf);
+  assert.equal(inlineButtons.includes("Cancel"), false);
+  assert.ok(inlineButtons.includes("Connect"));
+  const inlineHostInput = inlineNodes.find(n => n.type === "input" && n.props.value === "192.168.0.19:8000");
+  assert.equal(inlineHostInput.props.autoFocus, false);
+
+  const modalTree = renderServerSettings({ onConnected() {}, onClose() {} }, { 1: "connect", 2: "192.168.0.19:8000" });
+  const modalNodes = elements(modalTree);
+  assert.equal(modalTree.type, "Dialog");
+  const modalButtons = modalNodes.filter(n => n.type === "Button").map(textOf);
+  assert.ok(modalButtons.includes("Cancel"));
+  assert.ok(modalButtons.includes("Connect"));
 });
 
 test("ComputerCard shows name and one status, coding tools summary, folder names, and the background choice", () => {

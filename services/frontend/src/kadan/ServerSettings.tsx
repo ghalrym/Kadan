@@ -20,10 +20,12 @@ export { runLocationLabel };
 
 interface Props {
   onConnected: (label: string) => void;
-  onClose: () => void;
+  onClose?: () => void;
+  /** Render inline inside a Settings card instead of inside a modal Dialog. */
+  inline?: boolean;
 }
 
-export default function ServerSettings({ onConnected, onClose }: Props) {
+export default function ServerSettings({ onConnected, onClose, inline = false }: Props) {
   const [config, setConfig] = useState<DesktopServerConfig | null>(null);
   const [mode, setMode] = useState<RunMode>("host");
   const [host, setHost] = useState("");
@@ -96,7 +98,7 @@ export default function ServerSettings({ onConnected, onClose }: Props) {
       setConfig(next);
       setLabel("");
       onConnected(runLocationLabel(next));
-      onClose();
+      if (!inline) onClose?.();
     } catch (err) {
       setError(err);
     } finally {
@@ -114,8 +116,8 @@ export default function ServerSettings({ onConnected, onClose }: Props) {
     setConfig(next);
   }
 
-  return (
-    <Dialog title="Where should Kadan run?" onClose={onClose} size="medium" className="server-settings">
+  const content = (
+    <>
       <form onSubmit={(event) => { event.preventDefault(); void apply(); }}>
         <fieldset className="run-mode" disabled={saving}>
           <legend className="sr-only">Where should Kadan run?</legend>
@@ -184,7 +186,7 @@ export default function ServerSettings({ onConnected, onClose }: Props) {
             <label>
               Address from the other computer
               <input
-                autoFocus
+                autoFocus={!inline}
                 required
                 value={host}
                 disabled={saving}
@@ -225,7 +227,7 @@ export default function ServerSettings({ onConnected, onClose }: Props) {
         )}
 
         <div className="form-actions">
-          <Button disabled={saving} onClick={onClose}>Cancel</Button>
+          {!inline && onClose && <Button disabled={saving} onClick={onClose}>Cancel</Button>}
           <Button variant="primary" type="submit" busy={saving} disabled={mode === "connect" && !host.trim()}>
             {mode === "host" ? "Run Kadan here" : "Connect"}
           </Button>
@@ -240,6 +242,16 @@ export default function ServerSettings({ onConnected, onClose }: Props) {
           onClose={() => setConfirmRemove(null)}
         />
       )}
+    </>
+  );
+
+  if (inline) {
+    return <div className="server-settings-inline">{content}</div>;
+  }
+
+  return (
+    <Dialog title="Where should Kadan run?" onClose={onClose ?? (() => {})} size="medium" className="server-settings">
+      {content}
     </Dialog>
   );
 }

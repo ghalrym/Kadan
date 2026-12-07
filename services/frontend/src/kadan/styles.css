@@ -2651,7 +2651,8 @@ dialog::backdrop {
 }
 .dialog-body {
   min-height: 0;
-  flex: 1;
+  /* Use flex-basis: auto (not flex: 1 / 0%) so WebKitGTK keeps natural content height inside auto-height <dialog>s. */
+  flex: 1 1 auto;
   overflow-y: auto;
 }
 .dialog-body > form,
@@ -4635,6 +4636,36 @@ dialog.pet-editor {
   font-size: var(--text-xs);
   color: var(--muted);
   font-family: var(--mono);
+}
+.server-settings-inline > form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.server-settings-inline > form > label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.server-settings-inline .form-actions {
+  margin-top: 2px;
+}
+.where-kadan-runs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.where-kadan-runs-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--muted);
 }
 .server-settings-details {
   color: var(--muted);
