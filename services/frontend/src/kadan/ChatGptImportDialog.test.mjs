@@ -15,10 +15,11 @@ function makeFakeZip(name = "ChatGPT Data Export.zip", size = 10_485_760, valid 
   return {
     name,
     size,
-    slice() {
+    slice(start = 0, end = 4) {
       return {
         async arrayBuffer() {
-          return header.buffer;
+          if (start === 0 && end <= 4) return header.buffer;
+          return new Uint8Array(0).buffer;
         },
       };
     },
@@ -70,20 +71,21 @@ function open(props = {}) {
   };
 }
 
-test("ChatGptImportDialog opens with a .zip file input and Start import disabled until a zip is chosen", () => {
+test("ChatGptImportDialog opens with a .zip file input and hides checkboxes until a zip is chosen", () => {
   const view = open();
   const dialog = view.find(node => node.type === "Dialog");
   assert.equal(dialog.props.title, "Import from ChatGPT");
   const input = view.find(node => node.type === "input" && node.props.type === "file");
   assert.ok(input);
   assert.match(input.props.accept, /\.zip/);
+  assert.equal(view.elements().filter(node => node.type === "input" && node.props.type === "checkbox").length, 0);
   const submit = view.find(node => node.type === "Button" && node.props.type === "submit");
   assert.equal(submit.props.disabled, true);
 });
 
-test("ChatGptImportDialog validates a selected .zip file and enables Start import", async () => {
+test("ChatGptImportDialog shows the 5 checkboxes after choosing a .zip and passes selected categories on submit", async () => {
   const started = [];
-  const view = open({ onStartImport: sel => started.push(sel) });
+  const view = open({ onStartImport: req => started.push(req) });
   const input = view.find(node => node.type === "input" && node.props.type === "file");
   const zip = makeFakeZip("ChatGPT Data Export.zip", 10_485_760, true);
   input.props.onChange({ target: { files: [zip], value: "C:\\fakepath\\ChatGPT Data Export.zip" } });
@@ -91,14 +93,48 @@ test("ChatGptImportDialog validates a selected .zip file and enables Start impor
   view.render();
 
   assert.equal(view.find(node => node.type === "ProblemMessage").props.error, "");
-  assert.ok(view.elements().some(node => node.type === "strong" && view.text(node) === "ChatGPT Data Export.zip"));
+  const checkboxes = view.elements().filter(node => node.type === "input" && node.props.type === "checkbox");
+  assert.equal(checkboxes.length, 5);
+  assert.deepEqual(
+    view.elements().filter(node => node.type === "strong").map(view.text),
+    [
+      "ChatGPT Data Export.zip",
+      "Dot Chat",
+      "Regular Chat",
+      "Spaces / Pages",
+      "Images & library files",
+      "Sites",
+    ],
+  );
+  // Uncheck Sites (index 4) before submitting.
+  checkboxes[4].props.onChange();
+  view.render();
+
   const submit = view.find(node => node.type === "Button" && node.props.type === "submit");
   assert.equal(submit.props.disabled, false);
 
   const form = view.find(node => node.type === "form");
   form.props.onSubmit({ preventDefault() {} });
   assert.equal(started.length, 1);
-  assert.equal(started[0].name, "ChatGPT Data Export.zip");
+  assert.equal(started[0].selection.name, "ChatGPT Data Export.zip");
+  assert.deepEqual(started[0].categories, ["dot_chat", "regular_chat", "spaces_pages", "images_library"]);
+});
+
+test("ChatGptImportDialog disables Start import when all 5 checkboxes are unchecked", async () => {
+  const view = open();
+  const input = view.find(node => node.type === "input" && node.props.type === "file");
+  input.props.onChange({ target: { files: [makeFakeZip()], value: "" } });
+  await new Promise(resolve => setImmediate(resolve));
+  view.render();
+
+  for (let i = 0; i < 5; i += 1) {
+    const checkboxes = view.elements().filter(node => node.type === "input" && node.props.type === "checkbox");
+    checkboxes[i].props.onChange();
+    view.render();
+  }
+  const submit = view.find(node => node.type === "Button" && node.props.type === "submit");
+  assert.equal(submit.props.disabled, true);
+  assert.equal(view.find(node => node.type === "Notice").props.tone, "warning");
 });
 
 test("ChatGptImportDialog shows a plain problem when a non-zip file is dropped", async () => {
