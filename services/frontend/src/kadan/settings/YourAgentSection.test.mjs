@@ -63,6 +63,7 @@ function open(overrides = {}) {
       AgentSettingsContext: {},
       async saveProfileRetrying(profile, change) { saves.push([profile.version, change]); return { ...profile, ...change }; },
     },
+    "../ChatGptImportDialog": { default: "ChatGptImportDialog" },
     "../DeleteAgent": { default: "DeleteAgent" },
     "../PersonaEditor": { default: "PersonaEditor" },
     "../PetAvatar": { default: "PetAvatar", UserAvatar: "UserAvatar" },
@@ -105,8 +106,9 @@ test("Your agent shows the name, pet, personality, saved things and Delete", () 
   assert.equal(view.find(node => node.type === "RenameAgent").props.agent.name, "Mi");
   assert.equal(view.find(node => node.type === "PersonaEditor").props.agentName, "Mi");
   const rows = view.elements().filter(node => node.type === "strong").map(view.text);
-  assert.deepEqual(rows, ["Memories", "Chat history", "Trash", "Backup", "Delete Mi"]);
+  assert.deepEqual(rows, ["Memories", "Chat history", "Trash", "Backup", "Import from ChatGPT", "Delete Mi"]);
   assert.equal(view.find(node => node.type === "AgentBackup").props.agent.key, "mi");
+  assert.equal(view.find(node => node.type === "ChatGptImportDialog"), undefined);
   assert.deepEqual(view.elements().filter(node => node.type === "h2").map(view.text), ["Memories and data"]);
   assert.equal(view.find(node => node.type === "DeleteAgent"), undefined);
 });
@@ -154,6 +156,18 @@ test("See memories on the agent card opens memories straight away", () => {
   const view = open({ view: "memories" });
   assert.ok(view.find(node => node.type === "AgentMemories"));
   assert.deepEqual(view.log, ["view shown"]);
+});
+
+test("Import from ChatGPT opens the zip import dialog and closes cleanly", () => {
+  const view = open();
+  view.button("Import from ChatGPT").props.onClick();
+  view.render();
+  const dialog = view.find(node => node.type === "ChatGptImportDialog");
+  assert.ok(dialog);
+  assert.equal(dialog.props.agentName, "Mi");
+  dialog.props.onClose();
+  view.render();
+  assert.equal(view.find(node => node.type === "ChatGptImportDialog"), undefined);
 });
 
 test("Delete asks for the agent's name in its own dialog and tells the app when it's done", () => {

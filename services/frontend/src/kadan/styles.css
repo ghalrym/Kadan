@@ -4355,6 +4355,87 @@ dialog.pet-editor {
   font: var(--text-xs) var(--mono);
   overflow-wrap: anywhere;
 }
+.chatgpt-import-form {
+  display: grid;
+  gap: 14px;
+}
+.chatgpt-import-form > .field-hint,
+.chatgpt-import-form .problem,
+.chatgpt-import-form .notice {
+  margin: 0;
+}
+.chatgpt-import-drop {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 28px 18px;
+  border: 2px dashed var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--text);
+  text-align: center;
+  transition: border-color 160ms, background 160ms;
+}
+.chatgpt-import-drop[hidden] { display: none; }
+.chatgpt-import-drop.dragging {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.chatgpt-import-drop-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-md, 12px);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-line, var(--accent));
+}
+.chatgpt-import-drop-title {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text);
+}
+.chatgpt-import-drop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.chatgpt-import-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 12px 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+.chatgpt-import-file-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.chatgpt-import-file-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.chatgpt-import-file-meta strong {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+.chatgpt-import-file-meta .field-hint {
+  margin: 0;
+}
 .pet-stage { display: grid; gap: 12px; justify-items: center; }
 .pet-stage-dial {
   position: relative;
