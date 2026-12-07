@@ -2627,6 +2627,31 @@ class KadanHarnessAdapter(HarnessAdapter):
                 supports_images=True,
             )
 
+        if (
+            isinstance(catalog.chat_backend, dict)
+            and catalog.chat_backend.get("mode") == "subscription"
+        ):
+            fallback_models = _offline_fallback_models(services)
+            return HarnessAvailability(
+                harness_id=self.harness_id,
+                display_name=self.display_name,
+                description=self.description,
+                installed=False,
+                binary_path=None,
+                auth=HarnessAuthStatus(
+                    status="not_connected",
+                    login_method="local",
+                    message="Kadan Server Chat is currently using a subscription. Select that coding tool directly in Work.",
+                ),
+                models=fallback_models,
+                default_model=fallback_models[0].id,
+                supports_steer=True,
+                supports_resume=True,
+                supports_approvals=True,
+                supports_questions=True,
+                supports_images=True,
+            )
+
         ckpt = _select_local_checkpoint(catalog)
         model_id = (
             ckpt.id

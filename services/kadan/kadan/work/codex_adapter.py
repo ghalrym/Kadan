@@ -157,17 +157,18 @@ class CodexHarnessSession(HarnessSession):
             env.pop("OPENAI_API_KEY", None)
 
         cmd = [self.binary, "app-server", "--listen", "stdio://"]
+        server_name = self.config.mcp_server_name or "kadan_work"
         if self.config.mcp_url and self.config.mcp_token:
             spec = build_stdio_mcp_spec(self.config.mcp_url, self.config.mcp_token)
             env.update(spec["env"])
             cmd.extend(
                 [
                     "-c",
-                    f"mcp_servers.kadan_work.command={json.dumps(spec['command'])}",
+                    f"mcp_servers.{server_name}.command={json.dumps(spec['command'])}",
                     "-c",
-                    f"mcp_servers.kadan_work.args={json.dumps(spec['args'])}",
+                    f"mcp_servers.{server_name}.args={json.dumps(spec['args'])}",
                     "-c",
-                    f"mcp_servers.kadan_work.env_vars={json.dumps(list(spec['env'].keys()))}",
+                    f"mcp_servers.{server_name}.env_vars={json.dumps(list(spec['env'].keys()))}",
                 ]
             )
         if self._process_factory is not None:
@@ -198,16 +199,27 @@ class CodexHarnessSession(HarnessSession):
 
         thread_params: dict[str, Any] = {
             "cwd": self.config.working_dir,
-            "approvalPolicy": _approval_policy(self.config.permission_mode),
+            "approvalPolicy": (
+                "untrusted"
+                if self.config.disable_builtin_tools
+                else _approval_policy(self.config.permission_mode)
+            ),
         }
-        if self.config.permission_mode == "full_auto":
+        if self.config.disable_builtin_tools:
+            thread_params["sandbox"] = "read-only"
+        elif self.config.permission_mode == "full_auto":
             thread_params["sandbox"] = "danger-full-access"
+        instructions_parts: list[str] = []
+        if self.config.system_prompt:
+            instructions_parts.append(self.config.system_prompt)
         if (
             self.config.prefer_kadan_subagents
             and self.config.mcp_url
             and self.config.mcp_token
         ):
-            thread_params["developerInstructions"] = PREFER_KADAN_SUBAGENTS_PROMPT
+            instructions_parts.append(PREFER_KADAN_SUBAGENTS_PROMPT)
+        if instructions_parts:
+            thread_params["developerInstructions"] = "\n\n".join(instructions_parts)
         if self.config.model:
             thread_params["model"] = self.config.model
         effort = self.config.model_options.get("effort")
@@ -279,6 +291,24 @@ class CodexHarnessSession(HarnessSession):
             # Server-initiated JSON-RPC requests (approvals / user input questions).
             if "id" in frame and isinstance(method, str):
                 server_req_id = frame["id"]
+                if self.config.disable_builtin_tools:
+                    if "requestUserInput" in method or "request_user_input" in method:
+                        await rpc.respond(server_req_id, result={"answers": {}})
+                    else:
+                        server_name = self.config.mcp_server_name or "kadan_work"
+                        is_mcp = (
+                            "mcp" in method.lower()
+                            or params.get("server") == server_name
+                            or params.get("mcpServer") == server_name
+                            or str(params.get("tool") or "").startswith(
+                                f"mcp__{server_name}__"
+                            )
+                        )
+                        await rpc.respond(
+                            server_req_id,
+                            result={"decision": "accept" if is_mcp else "decline"},
+                        )
+                    continue
                 req_key = f"codex-{server_req_id}"
                 self._pending_server_requests[req_key] = (server_req_id, method)
                 if "requestUserInput" in method or "request_user_input" in method:

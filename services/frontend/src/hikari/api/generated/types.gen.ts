@@ -77,6 +77,17 @@ export type CancellationResponse = {
 }
 
 /**
+ * ChatBackendConfig
+ */
+export type ChatBackendConfig = {
+  /**
+   * Mode
+   */
+  mode?: 'local' | 'subscription'
+  subscription?: SubscriptionConfig | null
+}
+
+/**
  * ChatCallFunction
  */
 export type ChatCallFunctionInput = {
@@ -337,7 +348,7 @@ export type CheckpointStatus = {
   /**
    * Kind
    */
-  kind: 'llm' | 'speech' | 'transcription' | 'image'
+  kind: 'llm' | 'decision' | 'speech' | 'transcription' | 'image'
   /**
    * License
    */
@@ -546,16 +557,7 @@ export type CompletionRequest = {
   /**
    * Model
    */
-  model?:
-    | 'inkling-2-mini-iq4-nl'
-    | 'inkling-2-mini-q8-0'
-    | 'qwen4-35b-q2-engram-q4'
-    | 'qwen4-35b-q2-engram-q8'
-    | 'qwen4-35b-q4-engram-q4'
-    | 'qwen4-35b-q4-engram-q8'
-    | 'qwen4-35b-q8-engram-q4'
-    | 'qwen4-35b-q8-engram-q8'
-    | null
+  model?: string | null
   /**
    * Presence Penalty
    *
@@ -1000,6 +1002,7 @@ export type ModelAssignments = {
     | 'qwen4-35b-q4-engram-q8'
     | 'qwen4-35b-q8-engram-q4'
     | 'qwen4-35b-q8-engram-q8'
+    | 'qwen3.5-2b-q4-k-m'
   /**
    * Image
    */
@@ -1071,6 +1074,7 @@ export type ModelLifecycleStatus = {
  * ModelsResponse
  */
 export type ModelsResponse = {
+  chat_backend?: ChatBackendConfig
   /**
    * Max Concurrent Llm Slots
    */
@@ -1087,6 +1091,7 @@ export type ModelsResponse = {
    * Selected Model Id
    */
   selected_model_id: string | null
+  subscription_status?: SubscriptionWorkerStatus | null
 }
 
 /**
@@ -1433,6 +1438,7 @@ export type ScoreQuestion = {
  * SettingsRequest
  */
 export type SettingsRequest = {
+  chat_backend?: ChatBackendConfig | null
   /**
    * Llm Model
    */
@@ -1452,11 +1458,13 @@ export type SettingsRequest = {
  * SettingsResponse
  */
 export type SettingsResponse = {
+  chat_backend?: ChatBackendConfig
   defaults: ModelAssignments
   /**
    * Models
    */
   models: Array<CheckpointStatus>
+  subscription_status?: SubscriptionWorkerStatus | null
 }
 
 /**
@@ -1541,6 +1549,136 @@ export type SpeechUnavailable = {
    * Detail
    */
   detail: string
+}
+
+/**
+ * SubscriptionConfig
+ */
+export type SubscriptionConfig = {
+  /**
+   * Effort
+   */
+  effort?: string | null
+  /**
+   * Model
+   */
+  model?: string | null
+  /**
+   * Provider
+   */
+  provider: 'claude' | 'codex' | 'antigravity' | 'grok'
+}
+
+/**
+ * SubscriptionHarnessInfo
+ */
+export type SubscriptionHarnessInfo = {
+  /**
+   * Account Label
+   */
+  account_label?: string | null
+  /**
+   * Auth Status
+   */
+  auth_status?: string
+  /**
+   * Default Model
+   */
+  default_model?: string | null
+  /**
+   * Display Name
+   */
+  display_name: string
+  /**
+   * Harness Id
+   */
+  harness_id: 'claude' | 'codex' | 'antigravity' | 'grok'
+  /**
+   * Installed
+   */
+  installed?: boolean
+  /**
+   * Message
+   */
+  message?: string
+  /**
+   * Models
+   */
+  models?: Array<SubscriptionModelInfo>
+  /**
+   * Ready
+   */
+  ready?: boolean
+  /**
+   * Supports Images
+   */
+  supports_images?: boolean
+}
+
+/**
+ * SubscriptionModelInfo
+ */
+export type SubscriptionModelInfo = {
+  /**
+   * Description
+   */
+  description?: string
+  /**
+   * Id
+   */
+  id: string
+  /**
+   * Label
+   */
+  label: string
+  /**
+   * Options
+   */
+  options?: {
+    [key: string]: Array<string>
+  }
+}
+
+/**
+ * SubscriptionWorkerStatus
+ */
+export type SubscriptionWorkerStatus = {
+  /**
+   * Connected
+   */
+  connected?: boolean
+  /**
+   * Context Limit
+   */
+  context_limit?: number | null
+  /**
+   * Effort
+   */
+  effort?: string | null
+  /**
+   * Harnesses
+   */
+  harnesses?: Array<SubscriptionHarnessInfo>
+  /**
+   * Message
+   */
+  message?: string
+  /**
+   * Model
+   */
+  model?: string | null
+  /**
+   * Provider
+   */
+  provider?: 'claude' | 'codex' | 'antigravity' | 'grok' | null
+  /**
+   * Ready
+   */
+  ready?: boolean
+  /**
+   * Supports Images
+   */
+  supports_images?: boolean
 }
 
 /**

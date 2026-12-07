@@ -347,13 +347,14 @@ class AcpHarnessSession(HarnessSession):
     async def _initialize_protocol(self, rpc: JsonRpcStdioClient) -> dict[str, Any]:
         """Negotiate ACP v2 first; automatically fall back to ACP v1 if rejected."""
         client_info = {"name": "kadan", "title": "Kadan Work", "version": "1.0"}
+        allow_fs = not self.config.disable_builtin_tools
         v2_params = {
             "protocolVersion": ACP_V2_VERSION,
             "clientInfo": client_info,
             "clientCapabilities": {
-                "fs": {"readTextFile": True, "writeTextFile": True},
+                "fs": {"readTextFile": allow_fs, "writeTextFile": allow_fs},
                 "terminal": False,
-                "userInput": True,
+                "userInput": allow_fs,
             },
         }
         try:
@@ -372,7 +373,7 @@ class AcpHarnessSession(HarnessSession):
                 "protocolVersion": ACP_V1_VERSION,
                 "clientInfo": client_info,
                 "clientCapabilities": {
-                    "fs": {"readTextFile": True, "writeTextFile": True},
+                    "fs": {"readTextFile": allow_fs, "writeTextFile": allow_fs},
                 },
             }
             init_res = await rpc.request("initialize", v1_params, timeout=30.0)
@@ -403,11 +404,12 @@ class AcpHarnessSession(HarnessSession):
         await self._initialize_protocol(rpc)
 
         mcp_servers: list[dict[str, Any]] = []
+        server_name = self.config.mcp_server_name or "kadan_work"
         if self.config.mcp_url and self.config.mcp_token:
             spec = build_stdio_mcp_spec(self.config.mcp_url, self.config.mcp_token)
             mcp_servers.append(
                 {
-                    "name": "kadan_work",
+                    "name": server_name,
                     "command": spec["command"],
                     "args": spec["args"],
                     "env": [{"name": k, "value": v} for k, v in spec["env"].items()],
@@ -590,6 +592,10 @@ class AcpHarnessSession(HarnessSession):
         yield NormalizedEvent(kind="session_started", session_id=self._session_id)
 
         effective_prompt = prompt
+        prefix_parts: list[str] = []
+        if self.config.system_prompt and not getattr(self, "_system_prompt_sent", False):
+            self._system_prompt_sent = True
+            prefix_parts.append(self.config.system_prompt)
         if (
             self.config.prefer_kadan_subagents
             and self.config.mcp_url
@@ -597,7 +603,9 @@ class AcpHarnessSession(HarnessSession):
             and not getattr(self, "_prefer_prompt_sent", False)
         ):
             self._prefer_prompt_sent = True
-            effective_prompt = f"{PREFER_KADAN_SUBAGENTS_PROMPT}\n\n{prompt}"
+            prefix_parts.append(PREFER_KADAN_SUBAGENTS_PROMPT)
+        if prefix_parts:
+            effective_prompt = "\n\n".join([*prefix_parts, prompt])
         prompt_task = asyncio.create_task(
             rpc.request(
                 "session/prompt",
@@ -640,7 +648,62 @@ class AcpHarnessSession(HarnessSession):
                     if "id" in frame and isinstance(method, str):
                         req_id = frame["id"]
                         if method in {"fs/read_text_file", "fs/write_text_file"}:
+                            if self.config.disable_builtin_tools:
+                                await rpc.respond(
+                                    req_id,
+                                    error={
+                                        "code": -32000,
+                                        "message": "Direct filesystem access is disabled in Kadan chat mode. Use the Kadan tools instead.",
+                                    },
+                                )
+                                continue
                             await self._handle_fs_request(rpc, req_id, method, params)
+                            continue
+                        if self.config.disable_builtin_tools:
+                            options = (
+                                params.get("options")
+                                if isinstance(params.get("options"), list)
+                                else []
+                            )
+                            tool_call = (
+                                params.get("toolCall")
+                                if isinstance(params.get("toolCall"), dict)
+                                else {}
+                            )
+                            server_name = self.config.mcp_server_name or "kadan_work"
+                            raw_label = " ".join(
+                                str(v)
+                                for v in (
+                                    tool_call.get("title"),
+                                    tool_call.get("name"),
+                                    params.get("toolName"),
+                                )
+                                if v
+                            ).lower()
+                            is_mcp = (
+                                server_name.lower() in raw_label
+                                or raw_label.startswith("mcp")
+                            )
+                            want_prefix = "allow" if is_mcp else "reject"
+                            chosen_id = "allow_once" if is_mcp else "reject_once"
+                            for opt in options:
+                                if isinstance(opt, dict) and str(
+                                    opt.get("kind") or ""
+                                ).startswith(want_prefix):
+                                    chosen_id = (
+                                        str(opt.get("optionId") or opt.get("id") or "")
+                                        or chosen_id
+                                    )
+                                    break
+                            await rpc.respond(
+                                req_id,
+                                result={
+                                    "outcome": {
+                                        "outcome": "selected",
+                                        "optionId": chosen_id,
+                                    }
+                                },
+                            )
                             continue
                         req_key = f"acp-{req_id}"
                         options = (

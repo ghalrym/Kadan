@@ -692,6 +692,25 @@ std::unique_ptr<Model> qwen4exp_model(
     std::uint32_t initial_variant_id = 0
 );
 
+// Exact metadata contract for Qwen3.5-2B CPU decisions (`qwen35`), shared by
+// acquisition and loading.
+void validate_qwen35(const checkpoint::GgufMetadata&);
+void validate_qwen35(const checkpoint::GgufCheckpoint&);
+
+// Binds every tensor of Qwen3.5-2B (24 dense hybrid DeltaNet + Full Attention layers,
+// tied `token_embd.weight`); model is constructed only after finish().
+void bind_qwen35(GgufWeights&);
+
+// Host bytes of 18 DeltaNet recurrent/conv states and 6 Full Attention KV caches.
+std::size_t qwen35_state_bytes(std::size_t context);
+
+std::unique_ptr<Model> qwen35_model(
+    const GgufWeights&,
+    DenseCompute* compute,
+    std::size_t context,
+    std::uint32_t initial_variant_id = 0
+);
+
 // Pure testable qwen4exp math helpers (Engram n-gram hashing, QSA block
 // scoring/selection, mHC 4-stream combine, and MoE top-k softmax routing).
 struct Qwen4PleHashSpec {

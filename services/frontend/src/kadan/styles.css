@@ -7567,6 +7567,41 @@ dialog.pet-editor {
 .models-option {
   flex-wrap: wrap;
 }
+.models-backend-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.models-subscription-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong, var(--line));
+  background: var(--raised);
+}
+.models-provider-picker {
+  display: flex;
+  flex-wrap: wrap;
+}
+.models-select {
+  min-width: 210px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong, var(--line));
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+}
+.models-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 /* Settings: Advanced */
 .advanced-status {
   flex-wrap: wrap;

@@ -73,10 +73,13 @@ public:
         std::shared_ptr<Resources> resources,
         Progress progress,
         std::function<void(const std::string&)> content,
-        std::function<void(const std::string&)> reasoning = {}
+        std::function<void(const std::string&)> reasoning = {},
+        Workload workload = Workload::llm,
+        bool cpu_only = false
     )
         : resources_(std::move(resources)), progress_(std::move(progress)),
-          content_(std::move(content)), reasoning_(std::move(reasoning)) {
+          content_(std::move(content)), reasoning_(std::move(reasoning)),
+          workload_(workload), cpu_only_(cpu_only) {
     }
 
     void set_preempt_hooks(PreemptHooks hooks) override {
@@ -91,40 +94,50 @@ public:
         const auto root = request.configuration.checkpoint.string();
         capacity_ = request.configuration.context_limit;
         require(capacity_ > 0 && capacity_ <= 1048576, "chat_context_limit");
-#ifdef KADAN_UNIFIED_MEMORY
-        constexpr Bytes kMinChatHostBudget = 512ULL * 1024 * 1024;
-#else
-        constexpr Bytes kMinChatHostBudget = 2ULL * 1024 * 1024 * 1024;
-#endif
-        if (available[0] < kMinChatHostBudget)
-            throw AdmissionWait("chat_host_headroom");
-        const auto plan = media_plan(available);
+        ComputePlan plan{available, {}};
         auto layout = text::plan(root.c_str(), capacity_, &cancel);
-        if (layout.host + text::kChatMinHostHeadroomBytes > available[0])
-            throw AdmissionWait("text_host_headroom");
-        Bytes available_gpu = 0;
-        for (int device : plan.devices) {
-            const std::size_t index = std::size_t(device) + 1;
-            if (index < available.size()) {
-                const Bytes dev_bytes = available[index];
-                available_gpu =
-                    dev_bytes > std::numeric_limits<Bytes>::max() - available_gpu
-                        ? std::numeric_limits<Bytes>::max()
-                        : available_gpu + dev_bytes;
+        if (cpu_only_) {
+            constexpr Bytes kCpuDecisionHeadroom = 256ULL * 1024 * 1024;
+            const Bytes needed = layout.host + layout.packed + kCpuDecisionHeadroom;
+            if (available[0] < needed)
+                throw AdmissionWait("decision_host_headroom");
+            layout.cache = layout.packed;
+        } else {
+#ifdef KADAN_UNIFIED_MEMORY
+            constexpr Bytes kMinChatHostBudget = 512ULL * 1024 * 1024;
+#else
+            constexpr Bytes kMinChatHostBudget = 2ULL * 1024 * 1024 * 1024;
+#endif
+            if (available[0] < kMinChatHostBudget)
+                throw AdmissionWait("chat_host_headroom");
+            plan = media_plan(available);
+            if (layout.host + text::kChatMinHostHeadroomBytes > available[0])
+                throw AdmissionWait("text_host_headroom");
+            Bytes available_gpu = 0;
+            for (int device : plan.devices) {
+                const std::size_t index = std::size_t(device) + 1;
+                if (index < available.size()) {
+                    const Bytes dev_bytes = available[index];
+                    available_gpu =
+                        dev_bytes > std::numeric_limits<Bytes>::max() - available_gpu
+                            ? std::numeric_limits<Bytes>::max()
+                            : available_gpu + dev_bytes;
+                }
             }
+            text::plan_chat_host_memory(layout, available[0], available_gpu);
         }
-        text::plan_chat_host_memory(layout, available[0], available_gpu);
         model_ = std::make_unique<text::Engine>(
             root.c_str(), layout, plan, resources_, &cancel
         );
         model_id_ = request.model;
         checkpoint_ = request.configuration.checkpoint;
-        tokenizer_ = std::make_unique<text::Tokenizer>(resources_, Workload::llm);
+        tokenizer_ = std::make_unique<text::Tokenizer>(resources_, workload_);
         tokenizer_identity_ =
             checkpoint::GgufMetadata::file_identity(root + "/tokenizer.json");
         tokenizer_->load(root + "/tokenizer.json", cancel);
 
         is_qwen4_ = model_->architecture() == "qwen4exp";
+        is_qwen35_ = model_->architecture() == "qwen35";
         id_message_model_.reset();
         id_content_thinking_.reset();
         id_content_text_.reset();
@@ -202,6 +215,7 @@ public:
             );
             return;
         }
+        preparation_check(!cpu_only_, "This worker handles decisions only.", 422);
         prepared_decisions_.clear();
         const auto& input = std::get<ChatRequest>(request.input);
         const auto byte_limit = capacity_ * 1024ULL;
@@ -1219,23 +1233,31 @@ private:
         if (available[0] < scratch + 32 * 1024 * 1024)
             throw AdmissionWait("decision_request_headroom");
         request_memory_ =
-            std::make_unique<HostAllocation>(resources_, Workload::llm, scratch);
-        prepared_decisions_ = is_qwen4_ ? text::prepare_qwen4_decisions(
-                                              input.state,
-                                              input.questions,
-                                              *tokenizer_,
-                                              capacity_,
-                                              kDecisionTokenLimit,
-                                              cancel
-                                          )
-                                        : text::prepare_inkling_decisions(
-                                              input.state,
-                                              input.questions,
-                                              *tokenizer_,
-                                              capacity_,
-                                              kDecisionTokenLimit,
-                                              cancel
-                                          );
+            std::make_unique<HostAllocation>(resources_, workload_, scratch);
+        prepared_decisions_ = is_qwen35_ ? text::prepare_qwen35_decisions(
+                                               input.state,
+                                               input.questions,
+                                               *tokenizer_,
+                                               capacity_,
+                                               kDecisionTokenLimit,
+                                               cancel
+                                           )
+                              : is_qwen4_ ? text::prepare_qwen4_decisions(
+                                                input.state,
+                                                input.questions,
+                                                *tokenizer_,
+                                                capacity_,
+                                                kDecisionTokenLimit,
+                                                cancel
+                                            )
+                                          : text::prepare_inkling_decisions(
+                                                input.state,
+                                                input.questions,
+                                                *tokenizer_,
+                                                capacity_,
+                                                kDecisionTokenLimit,
+                                                cancel
+                                            );
     }
 
     Json
@@ -1416,7 +1438,10 @@ private:
     text::SamplingConfig sampling_;
     std::vector<unsigned> dry_breakers_;
 
+    Workload workload_ = Workload::llm;
+    bool cpu_only_ = false;
     bool is_qwen4_ = false;
+    bool is_qwen35_ = false;
     bool qwen4_starts_in_thinking_ = true;
     std::optional<std::uint32_t> id_message_model_;
     std::optional<std::uint32_t> id_content_thinking_;
@@ -1443,6 +1468,18 @@ std::unique_ptr<InferenceEngine> chat_engine(
         std::move(progress),
         std::move(content),
         std::move(reasoning)
+    );
+}
+
+std::unique_ptr<InferenceEngine>
+decision_engine(std::shared_ptr<Resources> resources, Progress progress) {
+    return std::make_unique<ChatEngine>(
+        std::move(resources),
+        std::move(progress),
+        std::function<void(const std::string&)>{[](const std::string&) {}},
+        std::function<void(const std::string&)>{},
+        Workload::decision,
+        true
     );
 }
 }  // namespace kadan::serving

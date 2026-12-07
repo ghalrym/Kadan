@@ -1,7 +1,11 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from api.pydantic_models.model_store import CheckpointStatus
+from api.pydantic_models.model_store import (
+    ChatBackendConfig,
+    CheckpointStatus,
+    SubscriptionWorkerStatus,
+)
 from api.services.inference import inference
 from api.services.inference_errors import InferenceFailure
 
@@ -13,6 +17,8 @@ class ModelsResponse(BaseModel):
     selected_model_id: str | None
     recommended_parallel_slots: int | None = None
     max_concurrent_llm_slots: int | None = None
+    chat_backend: ChatBackendConfig = ChatBackendConfig()
+    subscription_status: SubscriptionWorkerStatus | None = None
 
 
 @router.get("", response_model=ModelsResponse)
@@ -25,6 +31,8 @@ def list_models() -> ModelsResponse:
             selected_model_id=snapshot.selected_model_id,
             recommended_parallel_slots=snapshot.recommended_parallel_slots,
             max_concurrent_llm_slots=snapshot.max_concurrent_llm_slots,
+            chat_backend=snapshot.chat_backend,
+            subscription_status=snapshot.subscription_status,
         )
     except InferenceFailure as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc

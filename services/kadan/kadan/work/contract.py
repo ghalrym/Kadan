@@ -176,6 +176,9 @@ class SessionConfig:
     orchestrator_caller: Any = None
     mcp_url: str | None = None
     mcp_token: str | None = None
+    mcp_server_name: str = "kadan_work"
+    system_prompt: str | None = None
+    disable_builtin_tools: bool = False
     prefer_kadan_subagents: bool = False
     subagent_depth: int = 0
     max_subagent_depth: int = 2

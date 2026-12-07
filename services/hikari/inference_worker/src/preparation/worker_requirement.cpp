@@ -17,6 +17,8 @@ std::string default_model(Workload workload, const ModelStore& store) {
     switch (workload) {
     case Workload::llm:
         return store.selected_llm_id();
+    case Workload::decision:
+        return "qwen3.5-2b-q4-k-m";
     case Workload::speech:
         return "qwen3-asr-1.7b";
     case Workload::image:
@@ -112,6 +114,13 @@ Json worker_requirement(
             weights + device_headroom,
             device_headroom
         );
+    case Workload::decision: {
+        // Pure-CPU Qwen3.5-2B single-pass decisions: zero GPU VRAM required.
+        constexpr Bytes decision_host_headroom = 512ULL * 1024 * 1024;
+        const Bytes host_min = weights + decision_host_headroom;
+        const Bytes host_pref = weights + gib;
+        return footprint(model, host_min, host_pref, 0, 0, 0);
+    }
     case Workload::llm:
         break;
     }

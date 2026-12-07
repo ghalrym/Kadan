@@ -38,6 +38,8 @@ const char* worker_name(Workload workload) {
     switch (workload) {
     case Workload::llm:
         return "llm";
+    case Workload::decision:
+        return "decision";
     case Workload::tts:
         return "tts";
     case Workload::speech:
@@ -205,6 +207,16 @@ void WorkerHost::handle(const std::string& line) {
         };
         if (command == "submit") {
             auto request = parse_request(command_message);
+            if (std::holds_alternative<DecisionRequest>(request.input)
+                && std::any_of(
+                    workers_.begin(),
+                    workers_.end(),
+                    [](const auto& item) {
+                        return item->spec.workload == Workload::decision;
+                    }
+                )) {
+                request.workload = Workload::decision;
+            }
             const auto parent = command_message.value("traceparent", std::string{});
             const bool sampled =
                 parent.size() == 55 && parent.substr(0, 3) == "00-"

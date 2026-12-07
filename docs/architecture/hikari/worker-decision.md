@@ -1,13 +1,21 @@
 # Decisions worker
 
-Hikari routes Decisions (`POST /v1/decisions`) directly to the native `llm`
-worker (`ChatEngine` / `kadan::text::Engine`) running the active resident
-language checkpoint (`inkling-2-mini-*` or `qwen4-35b-*`). The public request
-has no model selector or feature flag; `DecisionTask` targets
-`FEATURE_WORKERS["decisions"] = "llm"` without requiring a separate checkpoint
-download or separate worker process. The earlier `d1-2b-cpu-f32` checkpoint and
-`lfm3_decision` worker are retired. See
-[Decisions](../../user-expectations/hikari/decisions.md).
+Hikari routes Decisions (`POST /v1/decisions`) dynamically based on the active
+chat backend (`chat-backend.json`):
+
+- **Local AI mode (with a complete GPU language model):** routes `DecisionTask`
+  to the native `llm` worker (`ChatEngine` / `kadan::text::Engine`) running the
+  active resident language checkpoint (`inkling-2-mini-*` or `qwen4-35b-*`) so
+  GPU users require no extra download.
+- **Subscription mode (or computers with no complete GPU `llm` checkpoint):**
+  routes `DecisionTask` to the dedicated pure-CPU native `decision` worker
+  (`kadan-worker --workload=decision`, `uses_gpu: false`) running
+  `qwen3.5-2b-q4-k-m` (`unsloth/Qwen3.5-2B-GGUF`, Apache 2.0, ~1.28 GB,
+  text-only 24-layer hybrid Gated DeltaNet + Gated Full Attention).
+
+The public `/v1/decisions` request has no model selector or feature flag. The
+earlier `d1-2b-cpu-f32` checkpoint and `lfm3_decision` worker remain retired.
+See [Decisions](../../user-expectations/hikari/decisions.md).
 
 ## Single-forward-pass logit softmax
 
@@ -16,12 +24,17 @@ Decisions execute with zero autoregressive token generation:
 1. Each question in a `DecisionRequest` (1 to 8 questions sharing `state`) is
    rendered with the active model's native chat template with thinking disabled
    (Inkling 2 Mini effort `0` ending at `<|message_model|><|content_text|>`, or
-   Qwen 4 35B `<|im_start|>assistant\n<think>\n\n</think>\n\n`). User-supplied
-   `state`, instructions, options and rubric levels are passed as literal
-   tokenizer ranges so control tokens cannot be injected.
-2. `kadan::text::Engine::prefill_logits` runs the bounded prefill pass and
-   returns the final token's full vocabulary logit vector without altering
-   normal decode behavior or Strata MoE placement rules.
+   Qwen 4 35B / Qwen 3.5 2B `<|im_start|>assistant\n<think>\n\n</think>\n\n`).
+   User-supplied `state`, instructions, options and rubric levels are passed as
+   literal tokenizer ranges so control tokens cannot be injected.
+2. On the `llm` worker, `kadan::text::Engine::prefill_logits` runs the bounded
+   prefill pass and returns the final token's full vocabulary logit vector
+   without altering normal decode behavior or Strata MoE placement rules. On the
+   CPU `decision` worker (`Qwen35Model`), `evaluate_decisions` runs pure-CPU
+   multi-threaded `CpuMatvec` prefill over the shared prefix once, restores that
+   recurrent + KV snapshot per question, and projects only the sparse candidate
+   readout rows from the tied `token_embd.weight` table (avoiding a full
+   248,320-row CPU vocabulary projection per question).
 3. For requests with multiple questions sharing `state`, `ChatEngine` computes
    the exact shared leading token prefix across questions and checkpoints it via
    `checkpoint_at(shared_prefix)` on the first question, reusing the prefilled

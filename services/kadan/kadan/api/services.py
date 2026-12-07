@@ -424,6 +424,50 @@ class LocalServices:
             catalog = HikariModels.model_validate(
                 await self.json_request("Hikari", "GET", "/v1/models")
             )
+            backend = catalog.chat_backend if isinstance(catalog.chat_backend, dict) else {}
+            if backend.get("mode") == "subscription":
+                sub_status = (
+                    catalog.subscription_status
+                    if isinstance(catalog.subscription_status, dict)
+                    else {}
+                )
+                sub_cfg = (
+                    backend.get("subscription")
+                    if isinstance(backend.get("subscription"), dict)
+                    else {}
+                )
+                provider = sub_status.get("provider") or sub_cfg.get("provider")
+                model_name = sub_status.get("model") or sub_cfg.get("model")
+                model_id = (
+                    f"subscription:{provider}:{model_name}"
+                    if provider and model_name
+                    else (f"subscription:{provider}" if provider else "subscription")
+                )
+                context_limit = sub_status.get("context_limit") or 128000
+                if sub_status.get("ready"):
+                    return InferenceState(
+                        state="ready",
+                        model_id=model_id,
+                        context_limit=int(context_limit),
+                        message=str(
+                            sub_status.get("message")
+                            or "Chat is connected to your subscription."
+                        ),
+                    )
+                connected = bool(sub_status.get("connected"))
+                return InferenceState(
+                    state="model_required" if connected else "unavailable",
+                    model_id=model_id,
+                    context_limit=int(context_limit),
+                    message=str(
+                        sub_status.get("message")
+                        or (
+                            "Finish connecting your subscription in Settings › AI models before chatting."
+                            if connected
+                            else "Subscription worker is not connected right now. Check AI models in Settings."
+                        )
+                    ),
+                )
             model = next(
                 (
                     item
@@ -467,6 +511,69 @@ class LocalServices:
                 str(error)
                 if isinstance(error, ServiceError)
                 else "Hikari returned invalid model status."
+            )
+            return InferenceState(state="unavailable", message=message)
+
+    async def decisions_status(self) -> InferenceState:
+        """Check whether Hikari `/v1/decisions` has a ready local model (GPU LLM or CPU Qwen 3.5 2B)."""
+        try:
+            catalog = HikariModels.model_validate(
+                await self.json_request("Hikari", "GET", "/v1/models")
+            )
+            backend = catalog.chat_backend if isinstance(catalog.chat_backend, dict) else {}
+            in_subscription = backend.get("mode") == "subscription"
+            if not in_subscription:
+                llm = next(
+                    (
+                        item
+                        for item in catalog.models
+                        if catalog.selected_model_id
+                        and item.id == catalog.selected_model_id
+                    ),
+                    None,
+                ) or next(
+                    (item for item in catalog.models if item.kind == "llm"),
+                    None,
+                )
+                if llm is not None and llm.status == "complete" and llm.inference_available:
+                    return InferenceState(
+                        state="ready",
+                        model_id=llm.id,
+                        download_state="complete",
+                        message="Decisions run on the resident local language model.",
+                    )
+            decision = next(
+                (
+                    item
+                    for item in catalog.models
+                    if item.kind == "decision" or item.id == "qwen3.5-2b-q4-k-m"
+                ),
+                None,
+            )
+            if decision is None or not decision.inference_available:
+                return InferenceState(
+                    state="unavailable",
+                    model_id=decision.id if decision is not None else None,
+                    message="Background decisions are not available right now.",
+                )
+            if decision.status == "complete":
+                return InferenceState(
+                    state="ready",
+                    model_id=decision.id,
+                    download_state="complete",
+                    message="Decisions (Qwen 3.5 2B) is ready on CPU.",
+                )
+            return InferenceState(
+                state="model_required",
+                model_id=decision.id,
+                download_state=decision.status,
+                message="Download Decisions (Qwen 3.5 2B) in Settings › AI models to enable quiet checks and pet moods.",
+            )
+        except (ServiceError, ValidationError) as error:
+            message = (
+                str(error)
+                if isinstance(error, ServiceError)
+                else "Hikari returned invalid decision model status."
             )
             return InferenceState(state="unavailable", message=message)
 
@@ -587,11 +694,15 @@ class LocalServices:
             self.storage_status(), self.inference_status()
         )
         if inference.state == "ready" and inference.model_id is not None:
-            model_state, inference_stage = await self.model_lifecycle(
-                inference.model_id
-            )
-            inference.model_state = model_state
-            inference.inference_stage = inference_stage
+            if inference.model_id.startswith("subscription:"):
+                inference.model_state = "ready"
+                inference.inference_stage = None
+            else:
+                model_state, inference_stage = await self.model_lifecycle(
+                    inference.model_id
+                )
+                inference.model_state = model_state
+                inference.inference_stage = inference_stage
         return Status(tsuchi=storage, hikari=inference)
 
     async def update_memory(

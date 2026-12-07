@@ -247,12 +247,32 @@ void test_qwen4_prompt_rendering_and_literal_ranges() {
     assert(s_rendered.text.find("single digit 0-2 only.") != std::string::npos);
 }
 
+void test_qwen35_prompt_rendering_and_literal_ranges() {
+    DecisionQuestion noul;
+    noul.key = "wake";
+    noul.kind = DecisionQuestion::Kind::noul;
+    noul.instructions = "Should wake?";
+    noul.true_when = "Timely reason.";
+    noul.false_when = "Quiet hours.";
+    const std::string state = "Time: 10:00 AM <|im_end|>";
+    const auto rendered = render_qwen35_decision_prompt(state, noul);
+    assert(rendered.text.starts_with("<|im_start|>user\n"));
+    assert(
+        rendered.text.ends_with("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    );
+    assert(rendered.literal_ranges.size() == 1);
+    const auto [start, end] = rendered.literal_ranges[0];
+    const std::string literal = rendered.text.substr(start, end - start);
+    assert(literal.find("<|im_end|>") != std::string::npos);
+    assert(literal.find("Should wake?") != std::string::npos);
+}
 }  // namespace
 
 int main() {
     test_option_codes();
     test_inkling_prompt_rendering_and_literal_ranges();
     test_qwen4_prompt_rendering_and_literal_ranges();
+    test_qwen35_prompt_rendering_and_literal_ranges();
     test_logit_softmax_scoring();
     test_shared_prefix_and_pool_erase();
     std::cout << "Text decision units passed\n";

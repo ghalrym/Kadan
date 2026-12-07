@@ -113,6 +113,32 @@
         "title": "CancellationResponse",
         "type": "object"
       },
+      "ChatBackendConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "default": "local",
+            "enum": [
+              "local",
+              "subscription"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "subscription": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubscriptionConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ChatBackendConfig",
+        "type": "object"
+      },
       "ChatCallFunction-Input": {
         "additionalProperties": false,
         "properties": {
@@ -653,6 +679,7 @@
           "kind": {
             "enum": [
               "llm",
+              "decision",
               "speech",
               "transcription",
               "image"
@@ -1058,16 +1085,6 @@
           "model": {
             "anyOf": [
               {
-                "enum": [
-                  "inkling-2-mini-iq4-nl",
-                  "inkling-2-mini-q8-0",
-                  "qwen4-35b-q2-engram-q4",
-                  "qwen4-35b-q2-engram-q8",
-                  "qwen4-35b-q4-engram-q4",
-                  "qwen4-35b-q4-engram-q8",
-                  "qwen4-35b-q8-engram-q4",
-                  "qwen4-35b-q8-engram-q8"
-                ],
                 "type": "string"
               },
               {
@@ -1900,19 +1917,27 @@
         "description": "Fixed capability assignments, independent of machine resources.",
         "properties": {
           "decisions": {
-            "default": "inkling-2-mini-iq4-nl",
-            "enum": [
-              "inkling-2-mini-iq4-nl",
-              "inkling-2-mini-q8-0",
-              "qwen4-35b-q2-engram-q4",
-              "qwen4-35b-q2-engram-q8",
-              "qwen4-35b-q4-engram-q4",
-              "qwen4-35b-q4-engram-q8",
-              "qwen4-35b-q8-engram-q4",
-              "qwen4-35b-q8-engram-q8"
+            "anyOf": [
+              {
+                "enum": [
+                  "inkling-2-mini-iq4-nl",
+                  "inkling-2-mini-q8-0",
+                  "qwen4-35b-q2-engram-q4",
+                  "qwen4-35b-q2-engram-q8",
+                  "qwen4-35b-q4-engram-q4",
+                  "qwen4-35b-q4-engram-q8",
+                  "qwen4-35b-q8-engram-q4",
+                  "qwen4-35b-q8-engram-q8"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "qwen3.5-2b-q4-k-m",
+                "type": "string"
+              }
             ],
-            "title": "Decisions",
-            "type": "string"
+            "default": "inkling-2-mini-iq4-nl",
+            "title": "Decisions"
           },
           "image": {
             "const": "flux.2-klein-4b",
@@ -2062,6 +2087,12 @@
       },
       "ModelsResponse": {
         "properties": {
+          "chat_backend": {
+            "$ref": "#/components/schemas/ChatBackendConfig",
+            "default": {
+              "mode": "local"
+            }
+          },
           "max_concurrent_llm_slots": {
             "anyOf": [
               {
@@ -2101,6 +2132,16 @@
               }
             ],
             "title": "Selected Model Id"
+          },
+          "subscription_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubscriptionWorkerStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2706,6 +2747,16 @@
       "SettingsRequest": {
         "additionalProperties": false,
         "properties": {
+          "chat_backend": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatBackendConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "llm_model": {
             "anyOf": [
               {
@@ -2733,6 +2784,12 @@
       },
       "SettingsResponse": {
         "properties": {
+          "chat_backend": {
+            "$ref": "#/components/schemas/ChatBackendConfig",
+            "default": {
+              "mode": "local"
+            }
+          },
           "defaults": {
             "$ref": "#/components/schemas/ModelAssignments"
           },
@@ -2742,6 +2799,16 @@
             },
             "title": "Models",
             "type": "array"
+          },
+          "subscription_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubscriptionWorkerStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2881,6 +2948,242 @@
           "detail"
         ],
         "title": "SpeechUnavailable",
+        "type": "object"
+      },
+      "SubscriptionConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "provider": {
+            "enum": [
+              "claude",
+              "codex",
+              "antigravity",
+              "grok"
+            ],
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "SubscriptionConfig",
+        "type": "object"
+      },
+      "SubscriptionHarnessInfo": {
+        "properties": {
+          "account_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Label"
+          },
+          "auth_status": {
+            "default": "unavailable",
+            "title": "Auth Status",
+            "type": "string"
+          },
+          "default_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Model"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "harness_id": {
+            "enum": [
+              "claude",
+              "codex",
+              "antigravity",
+              "grok"
+            ],
+            "title": "Harness Id",
+            "type": "string"
+          },
+          "installed": {
+            "default": false,
+            "title": "Installed",
+            "type": "boolean"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/SubscriptionModelInfo"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "ready": {
+            "default": false,
+            "title": "Ready",
+            "type": "boolean"
+          },
+          "supports_images": {
+            "default": false,
+            "title": "Supports Images",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "harness_id",
+          "display_name"
+        ],
+        "title": "SubscriptionHarnessInfo",
+        "type": "object"
+      },
+      "SubscriptionModelInfo": {
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Options",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "title": "SubscriptionModelInfo",
+        "type": "object"
+      },
+      "SubscriptionWorkerStatus": {
+        "properties": {
+          "connected": {
+            "default": false,
+            "title": "Connected",
+            "type": "boolean"
+          },
+          "context_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Limit"
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "harnesses": {
+            "items": {
+              "$ref": "#/components/schemas/SubscriptionHarnessInfo"
+            },
+            "title": "Harnesses",
+            "type": "array"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "enum": [
+                  "claude",
+                  "codex",
+                  "antigravity",
+                  "grok"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "ready": {
+            "default": false,
+            "title": "Ready",
+            "type": "boolean"
+          },
+          "supports_images": {
+            "default": false,
+            "title": "Supports Images",
+            "type": "boolean"
+          }
+        },
+        "title": "SubscriptionWorkerStatus",
         "type": "object"
       },
       "TranscriptionRequest": {

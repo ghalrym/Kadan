@@ -43,6 +43,8 @@ public:
         bool uses_gpu, std::optional<int> selected_gpu = std::nullopt
     )
         : selected_gpu_(selected_gpu) {
+        if (!uses_gpu)
+            return;
         const auto devices = kadan::metal::probe_devices();
         if (devices.empty()) {
             require(!uses_gpu, "metal_unavailable");
@@ -135,6 +137,8 @@ private:
         bool uses_gpu, std::optional<int> selected_gpu = std::nullopt
     )
         : selected_gpu_(selected_gpu) {
+        if (!uses_gpu)
+            return;
         library_ = platform::DynamicLibrary(platform::nvml_library_name());
         if (!library_) {
             require(!uses_gpu, "nvml_unavailable");

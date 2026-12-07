@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from api.pydantic_models.chat import ChatMessage, ChatTool
 from api.pydantic_models.inference_task import (
-    LlmModel,
+    INKLING_LLM_MODELS,
+    QWEN4_LLM_MODELS,
     ReasoningEffort,
     normalize_reasoning_effort,
 )
@@ -26,7 +27,7 @@ class CompletionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     messages: list[ChatMessage] = Field(min_length=1)
     tools: list[ChatTool] | None = Field(default=None, max_length=256)
-    model: LlmModel | None = None
+    model: str | None = None
     stream: bool = False
     include_reasoning: bool = Field(
         default=False,
@@ -153,6 +154,10 @@ class CompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def normalize_effort(self):
+        if self.model is not None:
+            allowed = INKLING_LLM_MODELS | QWEN4_LLM_MODELS
+            if self.model not in allowed and not self.model.startswith("subscription:"):
+                raise ValueError(f"Unsupported chat model {self.model!r}")
         if self.model is not None and self.reasoning_effort is not None:
             self.reasoning_effort = normalize_reasoning_effort(
                 self.reasoning_effort, self.model

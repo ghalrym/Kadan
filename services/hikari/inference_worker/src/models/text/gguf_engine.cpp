@@ -18,14 +18,20 @@ namespace {
 // Prefill reads nearly every routed expert once per chunk, so long chunks
 // spread that pass over more tokens, as llama.cpp's 512-token micro-batches do.
 constexpr std::size_t fixed_bytes = 1024ULL << 20, chunk_rows = 1024;
+constexpr std::size_t qwen35_fixed_bytes = 256ULL << 20;
+
+std::size_t fixed_bytes_for(const std::string& name) {
+    return name == "qwen35" ? qwen35_fixed_bytes : fixed_bytes;
+}
 
 struct Architecture {
     void (*bind)(GgufWeights&);
     std::size_t (*state)(std::size_t);
     std::size_t (*device_state)(std::size_t);
     std::unique_ptr<Model> (*model)(
-        const GgufWeights&, DenseCompute&, std::size_t, std::uint32_t
+        const GgufWeights&, DenseCompute*, std::size_t, std::uint32_t
     );
+    bool requires_gpu = true;
 };
 
 Architecture lookup_architecture(const std::string& name) {
@@ -36,7 +42,14 @@ Architecture lookup_architecture(const std::string& name) {
             [](std::size_t context) {
                 return inkling2_loop_device_state_bytes(context, true);
             },
-            inkling2_loop_model
+            [](const GgufWeights& w,
+               DenseCompute* c,
+               std::size_t context,
+               std::uint32_t variant) {
+                need(c != nullptr, "gguf_text_cuda_required");
+                return inkling2_loop_model(w, *c, context, variant);
+            },
+            true
         };
     if (name == "qwen4exp")
         return {
@@ -45,7 +58,22 @@ Architecture lookup_architecture(const std::string& name) {
             [](std::size_t context) {
                 return qwen4exp_device_state_bytes(context, true);
             },
-            qwen4exp_model
+            [](const GgufWeights& w,
+               DenseCompute* c,
+               std::size_t context,
+               std::uint32_t variant) {
+                need(c != nullptr, "gguf_text_cuda_required");
+                return qwen4exp_model(w, *c, context, variant);
+            },
+            true
+        };
+    if (name == "qwen35")
+        return {
+            bind_qwen35,
+            qwen35_state_bytes,
+            [](std::size_t) -> std::size_t { return 0; },
+            qwen35_model,
+            false
         };
     throw std::runtime_error("gguf_text_architecture");
 }
@@ -76,6 +104,10 @@ std::string validate_metadata(const checkpoint::GgufMetadata& m) {
         validate_qwen4exp(m);
         return "qwen4exp";
     }
+    if (name == "qwen35") {
+        validate_qwen35(m);
+        return "qwen35";
+    }
     throw std::runtime_error("gguf_text_architecture");
 }
 
@@ -85,9 +117,11 @@ void validate_config(
     const auto config = checkpoint::json::read(root, "config.json", 65536, budget);
     const auto type = std::string(config.at("model_type").string());
     const auto maximum = config.at("max_position_embeddings").integer();
+    const bool valid_type =
+        ((type == "inkling2_loop" || type == "qwen4exp") && maximum == 1048576)
+        || (type == "qwen35" && maximum == 262144);
     need(
-        config.at("kadan_checkpoint_format").string() == "gguf"
-            && (type == "inkling2_loop" || type == "qwen4exp") && maximum == 1048576,
+        config.at("kadan_checkpoint_format").string() == "gguf" && valid_type,
         "gguf_text_config"
     );
 }
@@ -96,9 +130,10 @@ Plan plan(const char* root, std::size_t context, const std::atomic_bool* cancel)
     const auto weights = load(root, cancel);
     const auto name = weights->gguf().string("general.architecture");
     const std::size_t one_slot = checkpoint_slot_bytes(name, context);
+    const std::size_t arch_fixed = fixed_bytes_for(name);
     return {
         context,
-        fixed_bytes + 2 * one_slot,
+        arch_fixed + 2 * one_slot,
         weights->packed_bytes(),
         weights->gguf().tensor_count(),
         weights->execution_bytes(),
@@ -181,54 +216,64 @@ struct Engine::Impl {
         const std::atomic_bool* cancel_flag
     )
         : root_dir(root ? root : ""), p(selected),
-          execution(compute_plan, Workload::llm, std::move(owner)),
+          execution(
+              compute_plan,
+              compute_plan.devices.empty() ? Workload::decision : Workload::llm,
+              std::move(owner)
+          ),
           cancel(cancel_flag) {
-        need(bool(execution.compute), "gguf_text_cuda_required");
+        const Workload active_workload = execution.workload;
         memory = execution.resources->reserve(
-            Workload::llm, host_footprint(*execution.resources, p.host + p.cache)
+            active_workload, host_footprint(*execution.resources, p.host + p.cache)
         );
         try {
             prefix = Prefix(p.context);
             weights = load(root, cancel);
             const auto name = weights->gguf().string("general.architecture");
             arch_name = name;
+            const auto arch = lookup_architecture(name);
+            if (arch.requires_gpu)
+                need(bool(execution.compute), "gguf_text_cuda_required");
             const std::size_t one_slot = checkpoint_slot_bytes(name, p.context);
+            const std::size_t arch_fixed = fixed_bytes_for(name);
             const std::size_t pool_budget =
                 p.checkpoint_pool ? p.checkpoint_pool : one_slot;
             need(
                 pool_budget >= one_slot
                     && pool_budget <= std::numeric_limits<std::size_t>::max()
-                                          - fixed_bytes - one_slot
+                                          - arch_fixed - one_slot
                     && weights->packed_bytes() == p.packed
                     && weights->gguf().tensor_count() == p.tensors
                     && weights->execution_bytes() == p.execution_weights
-                    && fixed_bytes + one_slot + pool_budget == p.host,
+                    && arch_fixed + one_slot + pool_budget == p.host,
                 "gguf_text_preflight_changed"
             );
             pool = CheckpointPool(pool_budget);
             weights->set_ram_budget(p.cache);
-            model = lookup_architecture(name).model(
-                *weights, *execution.compute, p.context, 0u
+            model = arch.model(
+                *weights, execution.compute.get(), p.context, 0u
             );
-            // KV mirrors stay out of the weight bank's reservation; hybrid mode
-            // skips GPU boundary snapshots so constrained GPUs keep that VRAM
-            // available for routed experts.
-            execution.compute->reserve_device_state(
-                model->device_state_bytes(), model->hybrid_device_state_bytes()
-            );
-            // GGUF weight banks retain packed tensor bytes rather than decoded
-            // F32 tensors; +12.5% slack keeps Placement's 90% device residency
-            // threshold above the full packed footprint without locking away
-            // spare VRAM needed by KV mirrors.
-            const Bytes model_gpu_weights = model->device_weight_bytes();
-            const Bytes slack = p.packed / 8;
-            const Bytes packed_target =
-                model_gpu_weights > 0
-                    ? model_gpu_weights
-                    : (p.packed > std::numeric_limits<Bytes>::max() - slack
-                           ? std::numeric_limits<Bytes>::max()
-                           : p.packed + slack);
-            execution.compute->prepare_weights(packed_target);
+            if (execution.compute) {
+                // KV mirrors stay out of the weight bank's reservation; hybrid mode
+                // skips GPU boundary snapshots so constrained GPUs keep that VRAM
+                // available for routed experts.
+                execution.compute->reserve_device_state(
+                    model->device_state_bytes(), model->hybrid_device_state_bytes()
+                );
+                // GGUF weight banks retain packed tensor bytes rather than decoded
+                // F32 tensors; +12.5% slack keeps Placement's 90% device residency
+                // threshold above the full packed footprint without locking away
+                // spare VRAM needed by KV mirrors.
+                const Bytes model_gpu_weights = model->device_weight_bytes();
+                const Bytes slack = p.packed / 8;
+                const Bytes packed_target =
+                    model_gpu_weights > 0
+                        ? model_gpu_weights
+                        : (p.packed > std::numeric_limits<Bytes>::max() - slack
+                               ? std::numeric_limits<Bytes>::max()
+                               : p.packed + slack);
+                execution.compute->prepare_weights(packed_target);
+            }
             execution.resources->loaded(memory);
         } catch (...) {
             qwen4_vision.reset();

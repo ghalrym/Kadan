@@ -127,7 +127,7 @@ class PetExpressions:
     @staticmethod
     async def _best_effort(operation: Callable[[], Awaitable[None]]) -> None:
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(12):
                 await operation()
         except Exception:
             logger.debug("Pet expression skipped", exc_info=True)

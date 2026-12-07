@@ -499,76 +499,145 @@ impl ServerSupervisor {
     }
 
     async fn start_workers(&self, cfg: &ServerConfig) -> Result<(), String> {
-        let bin = self.paths.worker_bin.clone().ok_or_else(|| {
-            "Local model worker binary was not found in this installation.".to_string()
-        })?;
         self.set_status(ServiceId::Worker, ServicePhase::Starting, "Starting…", None);
 
-        let has_gpu = !collect_hardware().gpus.is_empty();
-        let probe = Command::new(&bin)
-            .arg("--list-workloads")
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| format!("Could not inspect local model worker: {e}"))?;
-
-        let workloads: Vec<String> = if probe.status.success() {
-            serde_json::from_slice::<WorkerCapabilities>(&probe.stdout)
-                .map(|caps| {
-                    caps.workloads
-                        .into_iter()
-                        .filter(|w| !w.uses_gpu || has_gpu)
-                        .map(|w| w.id)
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let workloads = if workloads.is_empty() {
-            if has_gpu {
-                vec!["llm".into(), "speech".into(), "tts".into(), "image".into()]
-            } else {
-                Vec::new()
-            }
-        } else {
-            workloads
-        };
-
         let data_dir = PathBuf::from(&cfg.data_dir);
+        let local_base = format!("http://127.0.0.1:{}", cfg.server_port);
         let ws_url = format!("ws://127.0.0.1:{}/hikari/v1/workers", cfg.server_port);
         let model_dir = data_dir.join("models").to_string_lossy().to_string();
-        let worker_data = bin
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("share/kadan"))
-            .filter(|p| p.exists());
 
-        let mut spawned = Vec::with_capacity(workloads.len());
-        for workload in &workloads {
-            let mut cmd = Command::new(&bin);
-            cmd.arg(format!("--workload={workload}"))
-                .arg(format!("--api-url={ws_url}"))
-                .arg(format!("--token={}", cfg.worker_token))
-                .arg(format!("--model-dir={model_dir}"))
+        let mut spawned: Vec<Child> = Vec::new();
+
+        if let Some(bin) = self.paths.worker_bin.clone() {
+            let has_gpu = !collect_hardware().gpus.is_empty();
+            let probe = Command::new(&bin)
+                .arg("--list-workloads")
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .map_err(|e| format!("Could not inspect local model worker: {e}"))?;
+
+            let workloads: Vec<String> = if probe.status.success() {
+                serde_json::from_slice::<WorkerCapabilities>(&probe.stdout)
+                    .map(|caps| {
+                        caps.workloads
+                            .into_iter()
+                            .filter(|w| !w.uses_gpu || has_gpu)
+                            .map(|w| w.id)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let workloads = if workloads.is_empty() {
+                if has_gpu {
+                    vec![
+                        "llm".into(),
+                        "decision".into(),
+                        "speech".into(),
+                        "tts".into(),
+                        "image".into(),
+                    ]
+                } else {
+                    vec!["decision".into()]
+                }
+            } else {
+                workloads
+            };
+
+            let worker_data = bin
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("share/kadan"))
+                .filter(|p| p.exists());
+
+            for workload in &workloads {
+                let mut cmd = Command::new(&bin);
+                cmd.arg(format!("--workload={workload}"))
+                    .arg(format!("--api-url={ws_url}"))
+                    .arg(format!("--token={}", cfg.worker_token))
+                    .arg(format!("--model-dir={model_dir}"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                if let Some(ref share) = worker_data {
+                    cmd.env("KADAN_WORKER_DATA_DIR", share);
+                }
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to start {workload} worker: {e}"))?;
+                self.pipe_logs("worker", Some(workload), &mut child);
+                spawned.push(child);
+            }
+        } else {
+            push_log_shared(
+                &self.state,
+                "worker",
+                "Local model worker binary was not found; continuing with subscription worker only.".to_string(),
+            );
+        }
+
+        // Start the zero-VRAM Python subscription LLM worker shim so users can power
+        // Chat & thinking with an attached Claude/Codex/Antigravity/Grok subscription
+        // on both GPU and no-GPU computers.
+        if let (Some(python), Some(services)) = (
+            self.paths.python_bin.clone(),
+            self.paths.services_root.clone(),
+        ) {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let kadan_dir = services.join("kadan");
+            let tracing = services.join("tracing");
+            let mut sub_cmd = Command::new(python);
+            sub_cmd
+                .current_dir(&kadan_dir)
+                .env("PYTHONUNBUFFERED", "1")
+                .env(
+                    "PYTHONPATH",
+                    format!("{}{sep}{}", kadan_dir.display(), tracing.display()),
+                )
+                .env("HIKARI_API_URL", format!("{local_base}/hikari"))
+                .env("HIKARI_WORKER_TOKEN", &cfg.worker_token)
+                .env("HIKARI_MODEL_DIR", &model_dir)
+                .env("KADAN_TSUCHI_URL", format!("{local_base}/tsuchi"))
+                .env("KADAN_HIKARI_URL", format!("{local_base}/hikari"))
+                .env("KADAN_LOCAL_AUTH_TOKEN", &self.local_auth_token)
+                .args(["-m", "kadan.work.subscription_worker"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            if let Some(ref share) = worker_data {
-                cmd.env("KADAN_WORKER_DATA_DIR", share);
-            }
             #[cfg(windows)]
             {
                 const CREATE_NO_WINDOW: u32 = 0x08000000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
+                sub_cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("Failed to start {workload} worker: {e}"))?;
-            self.pipe_logs("worker", Some(workload), &mut child);
-            spawned.push(child);
+            match sub_cmd.spawn() {
+                Ok(mut child) => {
+                    self.pipe_logs("worker", Some("subscription_llm"), &mut child);
+                    spawned.push(child);
+                }
+                Err(err) => {
+                    push_log_shared(
+                        &self.state,
+                        "worker",
+                        format!("[subscription_llm] Failed to start subscription worker: {err}"),
+                    );
+                }
+            }
+        }
+
+        if spawned.is_empty() {
+            return Err(
+                "Local model worker binary was not found in this installation.".to_string(),
+            );
         }
 
         let count = spawned.len();
