@@ -1346,7 +1346,6 @@ private:
         std::span<Vec> targets,
         std::span<const Vec> messages,
         const LoopLayer& loop,
-        std::size_t phys_layer,
         std::size_t ctrl_base,
         std::size_t rows
     ) {
@@ -1461,7 +1460,6 @@ private:
                 std::span(inputs),
                 std::span<const Vec>(messages->data(), 3),
                 *loop,
-                ip,
                 0,
                 rows
             );
@@ -1835,7 +1833,6 @@ private:
                 std::span(target),
                 std::span<const Vec>(messages->data() + 3, 1),
                 *loop,
-                ip,
                 3,
                 rows
             );
