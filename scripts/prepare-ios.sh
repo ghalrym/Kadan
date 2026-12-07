@@ -18,11 +18,22 @@ PYTHON="${ROOT_DIR}/.venv/bin/python"
 if [[ ! -x "${PYTHON}" ]]; then
   PYTHON="python3"
 fi
+if ! "${PYTHON}" -c "import PIL" 2>/dev/null && command -v uv >/dev/null 2>&1; then
+  PIL_PYTHON=(uv run --with pillow python)
+else
+  PIL_PYTHON=("${PYTHON}")
+fi
+
+if command -v tauri >/dev/null 2>&1; then
+  TAURI_CMD=(tauri)
+else
+  TAURI_CMD=(cargo tauri)
+fi
 
 if [[ ! -d "${GEN_APPLE}/kadan.xcodeproj" ]] || grep -q "npm run -- tauri" "${GEN_APPLE}/project.yml" 2>/dev/null; then
   echo "==> Initializing Tauri iOS Xcode project..."
   rm -rf "${GEN_APPLE}"
-  (cd "${APP_DIR}" && cargo tauri ios init --ci)
+  (cd "${APP_DIR}" && "${TAURI_CMD[@]}" ios init --ci)
 fi
 
 # Ensure Xcode GUI builds have Homebrew & Cargo on PATH when invoking tauri xcode-script.
@@ -42,10 +53,10 @@ PY
 fi
 
 echo "==> Generating iOS app icons..."
-(cd "${APP_DIR}" && cargo tauri icon "${TAURI_DIR}/icons/ios-source-1024.png")
+(cd "${APP_DIR}" && "${TAURI_CMD[@]}" icon "${TAURI_DIR}/icons/ios-source-1024.png")
 
 echo "==> Flattening iOS AppIcon PNGs to opaque RGB (required for App Store Connect)..."
-"${PYTHON}" - "${GEN_APPLE}/Assets.xcassets/AppIcon.appiconset" <<'PY'
+"${PIL_PYTHON[@]}" - "${GEN_APPLE}/Assets.xcassets/AppIcon.appiconset" <<'PY'
 import sys
 from pathlib import Path
 from PIL import Image

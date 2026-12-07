@@ -331,3 +331,12 @@ jobs:
           name: Kadan ${{ needs.prepare-release.outputs.tag }}
           files: release-artifacts/*
           generate_release_notes: true
+
+  ios-testflight:
+    name: Kadan iOS (TestFlight)
+    needs: [prepare-release]
+    if: needs.prepare-release.outputs.should_release == 'true'
+    uses: ./.github/workflows/release-ios.yml
+    with:
+      release_version: ${{ needs.prepare-release.outputs.release_version }}
+    secrets: inherit
