@@ -67,8 +67,7 @@ std::optional<WorkerProgram> build_program(std::string_view workload) {
             kadan::Workload::decision, false, [](WorkerEnvironment& env) {
                 auto& ch = env.channel;
                 return decision_engine(
-                    env.resources,
-                    [&ch](const char* phase, std::size_t value) {
+                    env.resources, [&ch](const char* phase, std::size_t value) {
                         ch.progress(phase, value);
                     }
                 );

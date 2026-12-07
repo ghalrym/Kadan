@@ -424,7 +424,9 @@ class LocalServices:
             catalog = HikariModels.model_validate(
                 await self.json_request("Hikari", "GET", "/v1/models")
             )
-            backend = catalog.chat_backend if isinstance(catalog.chat_backend, dict) else {}
+            backend = (
+                catalog.chat_backend if isinstance(catalog.chat_backend, dict) else {}
+            )
             if backend.get("mode") == "subscription":
                 sub_status = (
                     catalog.subscription_status
@@ -520,7 +522,9 @@ class LocalServices:
             catalog = HikariModels.model_validate(
                 await self.json_request("Hikari", "GET", "/v1/models")
             )
-            backend = catalog.chat_backend if isinstance(catalog.chat_backend, dict) else {}
+            backend = (
+                catalog.chat_backend if isinstance(catalog.chat_backend, dict) else {}
+            )
             in_subscription = backend.get("mode") == "subscription"
             if not in_subscription:
                 llm = next(
@@ -535,7 +539,11 @@ class LocalServices:
                     (item for item in catalog.models if item.kind == "llm"),
                     None,
                 )
-                if llm is not None and llm.status == "complete" and llm.inference_available:
+                if (
+                    llm is not None
+                    and llm.status == "complete"
+                    and llm.inference_available
+                ):
                     return InferenceState(
                         state="ready",
                         model_id=llm.id,

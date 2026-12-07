@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,7 @@ from .contract import (
     HarnessSession,
     NormalizedEvent,
     SessionConfig,
+    split_image_data_url,
 )
 from .mcp_bridge import PREFER_KADAN_SUBAGENTS_PROMPT, build_stdio_mcp_spec
 from .stdio_jsonrpc import JsonRpcStdioClient, ProcessFactory, StdioProcess
@@ -315,8 +316,30 @@ def _extract_text_content(content: Any) -> str:
     return ""
 
 
+def _build_acp_prompt_blocks(
+    text: str, images: Sequence[str] | None
+) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    for data_url in images or ():
+        media_type, data = split_image_data_url(data_url)
+        blocks.append({"type": "image", "mimeType": media_type, "data": data})
+    return blocks
+
+
+def _acp_advertises_no_images(init_res: dict[str, Any]) -> bool:
+    caps = init_res.get("agentCapabilities")
+    if not isinstance(caps, dict):
+        return False
+    prompt_caps = caps.get("promptCapabilities")
+    if not isinstance(prompt_caps, dict):
+        return False
+    return prompt_caps.get("image") is False
+
+
 class AcpHarnessSession(HarnessSession):
     """Live ACP coding session negotiating ACP v2 with automatic v1 fallback."""
+
+    supports_images = True
 
     def __init__(
         self,
@@ -335,6 +358,7 @@ class AcpHarnessSession(HarnessSession):
         self._rpc: JsonRpcStdioClient | None = None
         self._session_id: str | None = config.harness_session_id
         self.protocol_version: int = ACP_V2_VERSION
+        self._agent_disallows_images: bool = False
         self._pending_requests: dict[
             str, tuple[int | str, str, list[dict[str, Any]]]
         ] = {}
@@ -401,7 +425,8 @@ class AcpHarnessSession(HarnessSession):
         rpc.start()
         self._rpc = rpc
 
-        await self._initialize_protocol(rpc)
+        init_res = await self._initialize_protocol(rpc)
+        self._agent_disallows_images = _acp_advertises_no_images(init_res)
 
         mcp_servers: list[dict[str, Any]] = []
         server_name = self.config.mcp_server_name or "kadan_work"
@@ -585,15 +610,25 @@ class AcpHarnessSession(HarnessSession):
                 events.append(NormalizedEvent(kind="status", text=summary, raw=update))
         return events
 
-    async def start_turn(self, prompt: str) -> AsyncIterator[NormalizedEvent]:
+    async def start_turn(
+        self, prompt: str, images: Sequence[str] | None = None
+    ) -> AsyncIterator[NormalizedEvent]:
         self._cancelled = False
+        # Validate attached pictures up front before spawning or sending anything.
+        image_blocks = _build_acp_prompt_blocks("", images)[1:]
         rpc = await self._ensure_started()
         assert self._session_id is not None
+        if image_blocks and self._agent_disallows_images:
+            raise HarnessError(
+                f"{self.display_name} does not support image attachments with this version."
+            )
         yield NormalizedEvent(kind="session_started", session_id=self._session_id)
 
         effective_prompt = prompt
         prefix_parts: list[str] = []
-        if self.config.system_prompt and not getattr(self, "_system_prompt_sent", False):
+        if self.config.system_prompt and not getattr(
+            self, "_system_prompt_sent", False
+        ):
             self._system_prompt_sent = True
             prefix_parts.append(self.config.system_prompt)
         if (
@@ -606,12 +641,13 @@ class AcpHarnessSession(HarnessSession):
             prefix_parts.append(PREFER_KADAN_SUBAGENTS_PROMPT)
         if prefix_parts:
             effective_prompt = "\n\n".join([*prefix_parts, prompt])
+        prompt_blocks = [{"type": "text", "text": effective_prompt}, *image_blocks]
         prompt_task = asyncio.create_task(
             rpc.request(
                 "session/prompt",
                 {
                     "sessionId": self._session_id,
-                    "prompt": [{"type": "text", "text": effective_prompt}],
+                    "prompt": prompt_blocks,
                 },
                 timeout=3600.0,
             )

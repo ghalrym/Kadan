@@ -46,7 +46,9 @@ Architecture lookup_architecture(const std::string& name) {
                DenseCompute* c,
                std::size_t context,
                std::uint32_t variant) {
-                need(c != nullptr, "gguf_text_cuda_required");
+                if (c == nullptr) {
+                    throw std::runtime_error("gguf_text_cuda_required");
+                }
                 return inkling2_loop_model(w, *c, context, variant);
             },
             true
@@ -62,7 +64,9 @@ Architecture lookup_architecture(const std::string& name) {
                DenseCompute* c,
                std::size_t context,
                std::uint32_t variant) {
-                need(c != nullptr, "gguf_text_cuda_required");
+                if (c == nullptr) {
+                    throw std::runtime_error("gguf_text_cuda_required");
+                }
                 return qwen4exp_model(w, *c, context, variant);
             },
             true
@@ -250,9 +254,7 @@ struct Engine::Impl {
             );
             pool = CheckpointPool(pool_budget);
             weights->set_ram_budget(p.cache);
-            model = arch.model(
-                *weights, execution.compute.get(), p.context, 0u
-            );
+            model = arch.model(*weights, execution.compute.get(), p.context, 0u);
             if (execution.compute) {
                 // KV mirrors stay out of the weight bank's reservation; hybrid mode
                 // skips GPU boundary snapshots so constrained GPUs keep that VRAM

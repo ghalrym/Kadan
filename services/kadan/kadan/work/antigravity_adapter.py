@@ -302,6 +302,7 @@ class AntigravityHarnessAdapter(HarnessAdapter):
             supports_resume=True,
             supports_approvals=True,
             supports_questions=True,
+            supports_images=True,
         )
 
     async def start_sign_in(

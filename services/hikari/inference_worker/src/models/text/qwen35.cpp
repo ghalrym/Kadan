@@ -61,8 +61,7 @@ bool close_to(double actual, double expected, double tol) {
     return std::isfinite(actual) && std::abs(actual - expected) <= tol;
 }
 
-template <class Metadata>
-void validate_qwen35_metadata(const Metadata& m) {
+template <class Metadata> void validate_qwen35_metadata(const Metadata& m) {
     need(m.string("general.architecture") == "qwen35", "gguf_text_architecture");
     need(
         m.integer("qwen35.block_count") == n_layers
@@ -135,13 +134,19 @@ public:
             auto& lp = layers_[il];
             lp.recurrent = is_recurrent_layer(il);
             lp.attn_norm = weights_.read(blk(il, "attn_norm.weight"));
-            lp.post_attention_norm = weights_.read(blk(il, "post_attention_norm.weight"));
+            lp.post_attention_norm =
+                weights_.read(blk(il, "post_attention_norm.weight"));
             if (lp.recurrent) {
-                lp.attn_qkv = load_matrix(blk(il, "attn_qkv.weight"), ssm_conv_channels, n_embd);
-                lp.attn_gate = load_matrix(blk(il, "attn_gate.weight"), ssm_value_dim, n_embd);
-                lp.ssm_alpha = load_matrix(blk(il, "ssm_alpha.weight"), ssm_v_heads, n_embd);
-                lp.ssm_beta = load_matrix(blk(il, "ssm_beta.weight"), ssm_v_heads, n_embd);
-                lp.ssm_out = load_matrix(blk(il, "ssm_out.weight"), n_embd, ssm_value_dim);
+                lp.attn_qkv =
+                    load_matrix(blk(il, "attn_qkv.weight"), ssm_conv_channels, n_embd);
+                lp.attn_gate =
+                    load_matrix(blk(il, "attn_gate.weight"), ssm_value_dim, n_embd);
+                lp.ssm_alpha =
+                    load_matrix(blk(il, "ssm_alpha.weight"), ssm_v_heads, n_embd);
+                lp.ssm_beta =
+                    load_matrix(blk(il, "ssm_beta.weight"), ssm_v_heads, n_embd);
+                lp.ssm_out =
+                    load_matrix(blk(il, "ssm_out.weight"), n_embd, ssm_value_dim);
                 lp.ssm_conv1d = weights_.decode(blk(il, "ssm_conv1d.weight"));
                 lp.ssm_dt = weights_.read(blk(il, "ssm_dt.bias"));
                 lp.ssm_a = weights_.read(blk(il, "ssm_a"));
@@ -150,7 +155,8 @@ public:
                 lp.attn_q = load_matrix(blk(il, "attn_q.weight"), 2 * n_embd_q, n_embd);
                 lp.attn_k = load_matrix(blk(il, "attn_k.weight"), n_embd_kv, n_embd);
                 lp.attn_v = load_matrix(blk(il, "attn_v.weight"), n_embd_kv, n_embd);
-                lp.attn_output = load_matrix(blk(il, "attn_output.weight"), n_embd, n_embd_q);
+                lp.attn_output =
+                    load_matrix(blk(il, "attn_output.weight"), n_embd, n_embd_q);
                 lp.attn_q_norm = weights_.read(blk(il, "attn_q_norm.weight"));
                 lp.attn_k_norm = weights_.read(blk(il, "attn_k_norm.weight"));
             }
@@ -401,9 +407,7 @@ private:
     }
 
     Vec run_backbone(
-        std::span<const unsigned> tokens,
-        std::size_t position,
-        const Progress& progress
+        std::span<const unsigned> tokens, std::size_t position, const Progress& progress
     ) {
         const std::size_t n_tokens = tokens.size();
         if (n_tokens == 0)
@@ -467,9 +471,7 @@ private:
 
         Vec last(n_embd);
         std::memcpy(
-            last.data(),
-            hidden.data() + (n_tokens - 1) * n_embd,
-            n_embd * sizeof(float)
+            last.data(), hidden.data() + (n_tokens - 1) * n_embd, n_embd * sizeof(float)
         );
         return last;
     }
@@ -566,17 +568,17 @@ private:
         std::size_t position,
         float attn_scale
     ) const {
-        Vec q_full = project_cpu(lp.attn_q, normed);  // [n_tokens, n_heads, 2 * head_dim]
-        Vec k_cur = project_cpu(lp.attn_k, normed);   // [n_tokens, n_kv_heads, head_dim]
-        Vec v_cur = project_cpu(lp.attn_v, normed);   // [n_tokens, n_kv_heads, head_dim]
+        Vec q_full =
+            project_cpu(lp.attn_q, normed);  // [n_tokens, n_heads, 2 * head_dim]
+        Vec k_cur = project_cpu(lp.attn_k, normed);  // [n_tokens, n_kv_heads, head_dim]
+        Vec v_cur = project_cpu(lp.attn_v, normed);  // [n_tokens, n_kv_heads, head_dim]
 
         // De-interleave Q and output gate from [n_tokens, n_heads, 2 * head_dim].
         Vec q(n_tokens * n_embd_q);
         Vec gate(n_tokens * n_embd_q);
         for (std::size_t t = 0; t < n_tokens; ++t) {
             for (std::size_t h = 0; h < n_heads; ++h) {
-                const float* src =
-                    q_full.data() + (t * n_heads + h) * (2 * head_dim);
+                const float* src = q_full.data() + (t * n_heads + h) * (2 * head_dim);
                 std::memcpy(
                     q.data() + (t * n_heads + h) * head_dim,
                     src,
@@ -638,7 +640,8 @@ private:
             Vec scores(visible);
             float max_score = -std::numeric_limits<float>::infinity();
             for (std::size_t k_pos = 0; k_pos < visible; ++k_pos) {
-                const float* k_vec = st.keys.data() + k_pos * n_embd_kv + kv_h * head_dim;
+                const float* k_vec =
+                    st.keys.data() + k_pos * n_embd_kv + kv_h * head_dim;
                 double dot = 0.0;
                 for (std::size_t d = 0; d < head_dim; ++d)
                     dot += double(q_vec[d]) * double(k_vec[d]);
@@ -657,7 +660,8 @@ private:
             std::fill(out_vec, out_vec + head_dim, 0.0f);
             for (std::size_t k_pos = 0; k_pos < visible; ++k_pos) {
                 const float w = scores[k_pos] * inv_denom;
-                const float* v_vec = st.values.data() + k_pos * n_embd_kv + kv_h * head_dim;
+                const float* v_vec =
+                    st.values.data() + k_pos * n_embd_kv + kv_h * head_dim;
                 for (std::size_t d = 0; d < head_dim; ++d)
                     out_vec[d] += w * v_vec[d];
             }
@@ -701,7 +705,9 @@ void bind_qwen35(GgufWeights& weights) {
             weights.table(blk(il, "attn_gate.weight"), ssm_value_dim, n_embd);
             weights.table(blk(il, "ssm_alpha.weight"), ssm_v_heads, n_embd);
             weights.table(blk(il, "ssm_beta.weight"), ssm_v_heads, n_embd);
-            weights.table(blk(il, "ssm_conv1d.weight"), ssm_conv_channels, ssm_conv_kernel);
+            weights.table(
+                blk(il, "ssm_conv1d.weight"), ssm_conv_channels, ssm_conv_kernel
+            );
             weights.vector(blk(il, "ssm_dt.bias"), {ssm_v_heads});
             weights.vector(blk(il, "ssm_a"), {ssm_v_heads});
             weights.vector(blk(il, "ssm_norm.weight"), {ssm_state_size});
@@ -725,10 +731,9 @@ std::size_t qwen35_state_bytes(std::size_t context) {
     need(context > 0 && context <= max_context, "gguf_text_context_bound");
     constexpr std::size_t recurrent_layers = 18;
     constexpr std::size_t full_layers = 6;
-    const std::size_t per_recurrent =
-        (ssm_conv_hist * ssm_conv_channels
-         + ssm_v_heads * ssm_state_size * ssm_state_size)
-        * sizeof(float);
+    const std::size_t per_recurrent = (ssm_conv_hist * ssm_conv_channels
+                                       + ssm_v_heads * ssm_state_size * ssm_state_size)
+                                      * sizeof(float);
     const std::size_t per_full = 2 * context * n_embd_kv * sizeof(float);
     return recurrent_layers * per_recurrent + full_layers * per_full;
 }

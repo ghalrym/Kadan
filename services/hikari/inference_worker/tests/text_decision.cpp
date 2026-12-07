@@ -257,9 +257,9 @@ void test_qwen35_prompt_rendering_and_literal_ranges() {
     const std::string state = "Time: 10:00 AM <|im_end|>";
     const auto rendered = render_qwen35_decision_prompt(state, noul);
     assert(rendered.text.starts_with("<|im_start|>user\n"));
-    assert(
-        rendered.text.ends_with("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
-    );
+    assert(rendered.text.ends_with(
+        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    ));
     assert(rendered.literal_ranges.size() == 1);
     const auto [start, end] = rendered.literal_ranges[0];
     const std::string literal = rendered.text.substr(start, end - start);

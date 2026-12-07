@@ -392,7 +392,11 @@ def _normalize_message_for_prefix(message: dict[str, Any]) -> dict[str, Any]:
         calls = []
         for call in message["tool_calls"]:
             if isinstance(call, dict):
-                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                fn = (
+                    call.get("function")
+                    if isinstance(call.get("function"), dict)
+                    else {}
+                )
                 calls.append(
                     {
                         "id": str(call.get("id") or ""),
@@ -594,9 +598,7 @@ class SubscriptionChatSession:
         text, images = _extract_message_text_and_images(user_messages[0])
         return (text or "Continue."), images
 
-    async def _run_turn_pump(
-        self, prompt: str, images: Sequence[str] | None
-    ) -> None:
+    async def _run_turn_pump(self, prompt: str, images: Sequence[str] | None) -> None:
         try:
             if images and self.harness_session.supports_images:
                 stream = self.harness_session.start_turn(prompt, images=images)  # type: ignore[call-arg]
@@ -611,9 +613,7 @@ class SubscriptionChatSession:
         finally:
             await self._event_queue.put(None)
 
-    def _start_turn_task(
-        self, prompt: str, images: Sequence[str] | None
-    ) -> None:
+    def _start_turn_task(self, prompt: str, images: Sequence[str] | None) -> None:
         if images and not self.harness_session.supports_images:
             raise SubscriptionWorkerError(
                 f"{self.display_name} does not support image attachments in Chat right now. "
@@ -743,12 +743,15 @@ class SubscriptionChatSession:
                 final_assistant_text = ev.text
             elif ev.kind == "error":
                 # Keep reading until turn_completed unless fatal; record message.
-                logger.warning("%s emitted error event: %s", self.display_name, ev.error or ev.text)
+                logger.warning(
+                    "%s emitted error event: %s", self.display_name, ev.error or ev.text
+                )
             elif ev.kind == "turn_completed":
                 self._turn_task = None
                 if ev.terminal_status == "failed":
                     raise SubscriptionWorkerError(
-                        ev.error or f"{self.display_name} failed to complete this turn.",
+                        ev.error
+                        or f"{self.display_name} failed to complete this turn.",
                         status_code=502,
                     )
                 if ev.terminal_status in {"interrupted", "cancelled"}:
@@ -1065,7 +1068,9 @@ class SubscriptionWorkerEngine:
 
         raw_messages = task_input.get("messages")
         if not isinstance(raw_messages, list) or not raw_messages:
-            raise SubscriptionWorkerError("Chat request has no messages.", status_code=400)
+            raise SubscriptionWorkerError(
+                "Chat request has no messages.", status_code=400
+            )
         tools = task_input.get("tools")
         tool_list = tools if isinstance(tools, list) else []
         reuse_prefix = bool(task_input.get("reuse_prefix", True))

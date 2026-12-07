@@ -177,12 +177,16 @@ async def test_dynamic_mcp_bridge_lists_tools_and_suspends_tool_call():
     await bridge.start()
     try:
         unauth = await _mcp_post(
-            bridge.url, "wrong-token", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            bridge.url,
+            "wrong-token",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         assert unauth.status_code == 401
 
         listed = await _mcp_post(
-            bridge.url, bridge.token, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            bridge.url,
+            bridge.token,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         assert listed.status_code == 200
         names = [t["name"] for t in listed.json()["result"]["tools"]]
@@ -196,7 +200,10 @@ async def test_dynamic_mcp_bridge_lists_tools_and_suspends_tool_call():
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "tools/call",
-                    "params": {"name": "search_memory", "arguments": {"query": "coffee"}},
+                    "params": {
+                        "name": "search_memory",
+                        "arguments": {"query": "coffee"},
+                    },
                 },
             )
         )
@@ -447,7 +454,9 @@ async def test_subscription_engine_queues_parallel_mcp_calls_one_per_step():
 async def test_subscription_engine_rejects_images_on_text_only_harness_and_handles_stateless():
     async def script(_session, prompt: str, _images):
         yield NormalizedEvent(
-            kind="turn_completed", text=f"Summary: {prompt}", terminal_status="completed"
+            kind="turn_completed",
+            text=f"Summary: {prompt}",
+            terminal_status="completed",
         )
 
     adapter = _FakeAdapter("grok", "Grok", script, supports_images=False)
@@ -468,7 +477,9 @@ async def test_subscription_engine_rejects_images_on_text_only_harness_and_handl
                                     {"type": "text", "text": "What is this?"},
                                     {
                                         "type": "image_url",
-                                        "image_url": {"url": "data:image/png;base64,AAAA"},
+                                        "image_url": {
+                                            "url": "data:image/png;base64,AAAA"
+                                        },
                                     },
                                 ],
                             }
@@ -542,20 +553,40 @@ async def test_codex_and_acp_chat_mode_lockdown_behaviors(tmp_path):
             method = obj.get("method")
             req_id = obj.get("id")
             if method == "initialize":
-                await self._incoming.put({"id": req_id, "result": {"protocolVersion": 2}})
+                await self._incoming.put(
+                    {"id": req_id, "result": {"protocolVersion": 2}}
+                )
             elif method == "thread/start":
-                await self._incoming.put({"id": req_id, "result": {"thread": {"id": "t-1"}}})
+                await self._incoming.put(
+                    {"id": req_id, "result": {"thread": {"id": "t-1"}}}
+                )
             elif method == "turn/start":
-                await self._incoming.put({"id": req_id, "result": {"turn": {"id": "turn-1"}}})
+                await self._incoming.put(
+                    {"id": req_id, "result": {"turn": {"id": "turn-1"}}}
+                )
                 # Ask for shell approval (should be declined) and MCP approval (should be accepted).
                 await self._incoming.put(
-                    {"id": "srv-1", "method": "item/commandExecution/requestApproval", "params": {"command": "rm -rf /"}}
+                    {
+                        "id": "srv-1",
+                        "method": "item/commandExecution/requestApproval",
+                        "params": {"command": "rm -rf /"},
+                    }
                 )
                 await self._incoming.put(
-                    {"id": "srv-2", "method": "mcp/requestApproval", "params": {"server": "kadan_chat"}}
+                    {
+                        "id": "srv-2",
+                        "method": "mcp/requestApproval",
+                        "params": {"server": "kadan_chat"},
+                    }
                 )
                 await self._incoming.put(
-                    {"method": "turn/completed", "params": {"threadId": "t-1", "turn": {"id": "turn-1", "status": "completed"}}}
+                    {
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "t-1",
+                            "turn": {"id": "turn-1", "status": "completed"},
+                        },
+                    }
                 )
 
         async def read_json(self) -> dict[str, Any] | None:
@@ -589,7 +620,9 @@ async def test_codex_and_acp_chat_mode_lockdown_behaviors(tmp_path):
     assert thread_start["params"]["sandbox"] == "read-only"
     assert thread_start["params"]["approvalPolicy"] == "untrusted"
     assert thread_start["params"]["developerInstructions"] == "Pet system prompt"
-    srv_replies = {m["id"]: m["result"] for m in sent_codex if m.get("id") in {"srv-1", "srv-2"}}
+    srv_replies = {
+        m["id"]: m["result"] for m in sent_codex if m.get("id") in {"srv-1", "srv-2"}
+    }
     assert srv_replies["srv-1"] == {"decision": "decline"}
     assert srv_replies["srv-2"] == {"decision": "accept"}
 
@@ -603,14 +636,29 @@ async def test_codex_and_acp_chat_mode_lockdown_behaviors(tmp_path):
             method = obj.get("method")
             req_id = obj.get("id")
             if method == "initialize":
-                await self._incoming.put({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 2}})
+                await self._incoming.put(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 2}}
+                )
             elif method == "session/new":
-                await self._incoming.put({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "s-1"}})
+                await self._incoming.put(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "s-1"}}
+                )
             elif method == "session/prompt":
                 await self._incoming.put(
-                    {"jsonrpc": "2.0", "id": "fs-1", "method": "fs/read_text_file", "params": {"path": "/etc/passwd"}}
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "fs-1",
+                        "method": "fs/read_text_file",
+                        "params": {"path": "/etc/passwd"},
+                    }
                 )
-                await self._incoming.put({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                await self._incoming.put(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn"},
+                    }
+                )
 
     async def acp_factory(_cmd, _cwd, _env):
         return _FakeAcpTransport(sent_acp, acp_incoming)
@@ -625,13 +673,23 @@ async def test_codex_and_acp_chat_mode_lockdown_behaviors(tmp_path):
     acp_sess = AcpHarnessSession(
         acp_cfg, command=["grok"], display_name="Grok", process_factory=acp_factory
     )
-    acp_events = [ev async for ev in acp_sess.start_turn("hi")]
+    acp_events = [
+        ev
+        async for ev in acp_sess.start_turn(
+            "hi", images=["data:image/png;base64,iVBORw0KGgo="]
+        )
+    ]
     await acp_sess.close()
     assert acp_events[-1].terminal_status == "completed"
     init_call = next(m for m in sent_acp if m.get("method") == "initialize")
     assert init_call["params"]["clientCapabilities"]["fs"]["readTextFile"] is False
     prompt_call = next(m for m in sent_acp if m.get("method") == "session/prompt")
     assert "ACP pet prompt" in prompt_call["params"]["prompt"][0]["text"]
+    assert prompt_call["params"]["prompt"][1] == {
+        "type": "image",
+        "mimeType": "image/png",
+        "data": "iVBORw0KGgo=",
+    }
     fs_reply = next(m for m in sent_acp if m.get("id") == "fs-1")
     assert "error" in fs_reply
 

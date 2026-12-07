@@ -1234,14 +1234,14 @@ private:
             throw AdmissionWait("decision_request_headroom");
         request_memory_ =
             std::make_unique<HostAllocation>(resources_, workload_, scratch);
-        prepared_decisions_ = is_qwen35_ ? text::prepare_qwen35_decisions(
-                                               input.state,
-                                               input.questions,
-                                               *tokenizer_,
-                                               capacity_,
-                                               kDecisionTokenLimit,
-                                               cancel
-                                           )
+        prepared_decisions_ = is_qwen35_  ? text::prepare_qwen35_decisions(
+                                                input.state,
+                                                input.questions,
+                                                *tokenizer_,
+                                                capacity_,
+                                                kDecisionTokenLimit,
+                                                cancel
+                                            )
                               : is_qwen4_ ? text::prepare_qwen4_decisions(
                                                 input.state,
                                                 input.questions,
