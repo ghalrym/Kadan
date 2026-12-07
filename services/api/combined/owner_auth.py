@@ -16,7 +16,7 @@ import re
 from collections.abc import Mapping
 from http.cookies import CookieError, SimpleCookie
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -100,6 +100,13 @@ _DELEGATED_OWNER_AUTH_PATH = "/kadan/api/group-chat/oauth/authorize"
 _MCP_EVENT_WEBHOOK_RE = re.compile(
     r"^/kadan/api/mcp/events/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+# Opaque-origin sandboxed site iframes load relative static assets without
+# SameSite=Lax cookies; Kadan's content handler validates the single-site token.
+# Always blocked on public Tailscale Funnel.
+_SITES_CONTENT_PATH_RE = re.compile(r"^/kadan/api/sites/content/[A-Za-z0-9_-]+/.+$")
+_SITE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MAX_NEXT_PATH_LENGTH = 4096
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _MULTI_SLASH_RE = re.compile(r"/+")
 
 
@@ -154,8 +161,11 @@ def is_public_funnel_headers(headers: Mapping[str, str]) -> bool:
     raw = headers.get(PUBLIC_FUNNEL_HEADER)
     if raw is None:
         return False
-    value = raw.split(",", 1)[0].strip().lower()
-    return bool(value) and value not in {"?0", "0", "false", "no", "off"}
+    for part in raw.split(","):
+        value = part.strip().lower()
+        if value and value not in {"?0", "0", "false", "no", "off"}:
+            return True
+    return False
 
 
 def is_public_funnel_scope(scope: Mapping[str, Any]) -> bool:
@@ -323,10 +333,151 @@ def _matches_prefix(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(f"{prefix}/")
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
 def _has_unsafe_path(path: str) -> bool:
-    if "\x00" in path or "\\" in path:
-        return True
-    return any(segment == ".." for segment in path.split("/"))
+    for candidate in (path, unquote(path)):
+        if "\x00" in candidate or "\\" in candidate or _has_control_chars(candidate):
+            return True
+        if any(segment == ".." for segment in candidate.split("/")):
+            return True
+    return False
+
+
+def _has_non_canonical_sites_path(path: str) -> bool:
+    """True when a /sites or /kadan/api/sites path contains double slashes or dot segments."""
+    for candidate in (path, unquote(path)):
+        if "//" in candidate:
+            return True
+        if any(segment in {".", ".."} for segment in candidate.split("/")):
+            return True
+    return False
+
+
+def _is_sites_path(normalized_path: str) -> bool:
+    return _matches_prefix(normalized_path, "/sites")
+
+
+def _is_sites_surface_path(normalized_path: str) -> bool:
+    return (
+        _matches_prefix(normalized_path, "/sites")
+        or _matches_prefix(normalized_path, "/kadan/sites")
+        or _matches_prefix(normalized_path, "/kadan/api/sites")
+    )
+
+
+def _is_sites_content_path(
+    normalized_path: str, *, scope_type: str, method: str
+) -> bool:
+    return (
+        scope_type == "http"
+        and method.upper() in {"GET", "HEAD"}
+        and bool(_SITES_CONTENT_PATH_RE.match(normalized_path))
+    )
+
+
+def validate_sites_next_path(next_path: str | None) -> str | None:
+    """Return next_path when it is a safe relative /sites/{slug}[/...] path, else None."""
+    if not next_path or not isinstance(next_path, str):
+        return None
+    if next_path != next_path.strip():
+        return None
+    if (
+        len(next_path) > _MAX_NEXT_PATH_LENGTH
+        or not next_path.startswith("/sites/")
+        or next_path.startswith("//")
+        or "\\" in next_path
+        or "\x00" in next_path
+        or _has_control_chars(next_path)
+    ):
+        return None
+
+    parsed = urlsplit(next_path)
+    if parsed.scheme or parsed.netloc:
+        return None
+
+    raw_path = parsed.path
+    decoded_path = unquote(raw_path)
+    if (
+        not raw_path.startswith("/sites/")
+        or not decoded_path.startswith("/sites/")
+        or "//" in raw_path
+        or "//" in decoded_path
+        or "\\" in decoded_path
+        or "\x00" in decoded_path
+        or _has_control_chars(decoded_path)
+    ):
+        return None
+
+    raw_segments = raw_path.split("/")
+    decoded_segments = decoded_path.split("/")
+    if any(seg in {".", ".."} for seg in raw_segments) or any(
+        seg in {".", ".."} for seg in decoded_segments
+    ):
+        return None
+
+    slug = raw_segments[2] if len(raw_segments) > 2 else ""
+    decoded_slug = decoded_segments[2] if len(decoded_segments) > 2 else ""
+    if (
+        not slug
+        or slug != decoded_slug
+        or ".." in slug
+        or not _SITE_SLUG_RE.match(slug)
+    ):
+        return None
+
+    return next_path
+
+
+def _is_safe_sites_redirect_location(location: str) -> bool:
+    """Ensure redirects emitted from delegated /sites/* routes cannot open-redirect."""
+    if not location or location != location.strip():
+        return False
+    if (
+        len(location) > _MAX_NEXT_PATH_LENGTH
+        or not location.startswith("/")
+        or location.startswith("//")
+        or "\\" in location
+        or "\x00" in location
+        or _has_control_chars(location)
+    ):
+        return False
+
+    parsed = urlsplit(location)
+    if parsed.scheme or parsed.netloc:
+        return False
+
+    raw_path = parsed.path
+    decoded_path = unquote(raw_path)
+    if (
+        not raw_path.startswith("/")
+        or not decoded_path.startswith("/")
+        or "//" in raw_path
+        or "//" in decoded_path
+        or "\\" in decoded_path
+        or "\x00" in decoded_path
+        or _has_control_chars(decoded_path)
+    ):
+        return False
+
+    if any(seg in {".", ".."} for seg in raw_path.split("/")) or any(
+        seg in {".", ".."} for seg in decoded_path.split("/")
+    ):
+        return False
+
+    if (
+        _is_sites_path(_normalize_path(raw_path))
+        and validate_sites_next_path(location) is None
+    ):
+        return False
+
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if key.lower() == "next" and validate_sites_next_path(value) is None:
+            return False
+
+    return True
 
 
 def _normalize_path(path: str) -> str:
@@ -362,11 +513,13 @@ def _is_funnel_allowed_request(
     return False
 
 
-def _is_exempt_path(path: str, *, scope_type: str) -> bool:
+def _is_exempt_path(path: str, *, scope_type: str, method: str = "GET") -> bool:
     normalized = _normalize_path(path)
     if normalized in _EXEMPT_EXACT_PATHS:
         return True
     if scope_type == "http" and _MCP_EVENT_WEBHOOK_RE.match(normalized):
+        return True
+    if _is_sites_content_path(normalized, scope_type=scope_type, method=method):
         return True
     if any(_matches_prefix(normalized, prefix) for prefix in _EXEMPT_PREFIXES):
         return True
@@ -399,7 +552,11 @@ class OwnerAuthMiddleware:
     ):
         self.app = app
         self.tsuchi_app = tsuchi_app
-        self.service_prefixes = tuple(f"/{name.strip('/')}" for name in service_names)
+        base_prefixes = tuple(f"/{name.strip('/')}" for name in service_names)
+        if "/kadan" in base_prefixes and "/sites" not in base_prefixes:
+            self.service_prefixes = (*base_prefixes, "/sites")
+        else:
+            self.service_prefixes = base_prefixes
 
     def _repository(self) -> Any | None:
         if self.tsuchi_app is None:
@@ -458,6 +615,39 @@ class OwnerAuthMiddleware:
     async def _reject_websocket(self, send, *, code: int, reason: str) -> None:
         await send({"type": "websocket.close", "code": code, "reason": reason})
 
+    def _guard_sites_redirect_send(self, scope, receive, send):
+        """Defense-in-depth open-redirect guard for redirects returned by /sites/* routes."""
+        blocked_redirect = False
+
+        async def guarded_send(message):
+            nonlocal blocked_redirect
+            if blocked_redirect:
+                return
+            if message["type"] == "http.response.start":
+                status = int(message.get("status", 200))
+                if status in _REDIRECT_STATUS_CODES:
+                    locations = [
+                        raw_value.decode("latin1").strip()
+                        for raw_name, raw_value in (message.get("headers") or ())
+                        if raw_name.decode("latin1").lower() == "location"
+                    ]
+                    if len(locations) != 1 or not _is_safe_sites_redirect_location(
+                        locations[0]
+                    ):
+                        blocked_redirect = True
+                        await self._reject_http(
+                            scope,
+                            receive,
+                            send,
+                            status_code=400,
+                            detail="Invalid redirect target.",
+                            code="invalid_redirect",
+                        )
+                        return
+            await send(message)
+
+        return guarded_send
+
     async def __call__(self, scope, receive, send):
         scope_type = scope.get("type")
         if scope_type not in {"http", "websocket"}:
@@ -485,6 +675,7 @@ class OwnerAuthMiddleware:
 
         # Public Tailscale Funnel traffic is strictly isolated to the Group Chat
         # MCP + OAuth 2.1 surface (plus the owner login-form used during consent).
+        # Sites (/sites/*, /kadan/sites/*, /kadan/api/sites/*) are never exposed on Funnel.
         if is_public_funnel_headers(headers) and not _is_funnel_allowed_request(
             normalized_path, scope_type=scope_type, method=method
         ):
@@ -505,16 +696,45 @@ class OwnerAuthMiddleware:
                 )
             return
 
+        # Reject non-canonical double slashes or dot segments on Sites paths so
+        # they cannot bypass content/delegation boundaries or build protocol-relative URLs.
+        if _is_sites_surface_path(normalized_path) and _has_non_canonical_sites_path(
+            path
+        ):
+            if scope_type == "websocket":
+                await self._reject_websocket(send, code=4400, reason="Invalid path.")
+            else:
+                await self._reject_http(
+                    scope,
+                    receive,
+                    send,
+                    status_code=400,
+                    detail="Invalid request path.",
+                    code="invalid_path",
+                )
+            return
+
         if not _is_protected_service_path(normalized_path, self.service_prefixes):
             await self.app(scope, receive, send)
             return
 
         is_local, local_method = is_trusted_local_scope(scope)
-        exempt = _is_exempt_path(normalized_path, scope_type=scope_type)
+        exempt = _is_exempt_path(normalized_path, scope_type=scope_type, method=method)
         delegated_authorize = (
             scope_type == "http"
             and normalized_path == _DELEGATED_OWNER_AUTH_PATH
             and method in {"GET", "POST"}
+        )
+        delegated_sites = (
+            scope_type == "http"
+            and _is_sites_path(normalized_path)
+            and method in {"GET", "HEAD"}
+        )
+        delegated_owner_auth = delegated_authorize or delegated_sites
+        downstream_send = (
+            self._guard_sites_redirect_send(scope, receive, send)
+            if delegated_sites
+            else send
         )
 
         # Fast-path exempt routes without touching SQLite when not needed.
@@ -535,7 +755,7 @@ class OwnerAuthMiddleware:
                     "password_updated_at": updated_at,
                 },
             )
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, downstream_send)
             return
 
         # Remote request: resolve status + session.
@@ -556,7 +776,7 @@ class OwnerAuthMiddleware:
             }
             self._set_scope_auth(scope, auth_payload)
 
-            if not exempt and not delegated_authorize and token_method == "cookie":
+            if not exempt and not delegated_owner_auth and token_method == "cookie":
                 ok, err_code = _check_csrf(
                     scope, headers, is_websocket=(scope_type == "websocket")
                 )
@@ -576,7 +796,7 @@ class OwnerAuthMiddleware:
                         )
                     return
 
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, downstream_send)
             return
 
         # Unauthenticated remote request.
@@ -591,8 +811,8 @@ class OwnerAuthMiddleware:
                 "password_updated_at": None,
             },
         )
-        if exempt or delegated_authorize:
-            await self.app(scope, receive, send)
+        if exempt or delegated_owner_auth:
+            await self.app(scope, receive, downstream_send)
             return
 
         if scope_type == "websocket":

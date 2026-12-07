@@ -12,14 +12,18 @@ from kadan_tracing import configure, shutdown
 
 from .owner_auth import (
     OwnerAuthMiddleware,
+    _has_non_canonical_sites_path,
     _has_unsafe_path,
+    _is_sites_path,
     _normalize_path,
     is_public_funnel_scope,
 )
 
 _API_PREFIXES = (
     "/.well-known",
+    "/sites",
     "/kadan/.well-known",
+    "/kadan/sites",
     "/kadan/api",
     "/kadan/mcp",
     "/kadan/docs",
@@ -59,19 +63,27 @@ def _is_kadan_well_known_path(path: str) -> bool:
     )
 
 
-class _KadanWellKnownMiddleware:
-    """Forward root RFC 9728 / RFC 8414 OAuth discovery paths to the mounted Kadan app."""
+def _is_kadan_sites_path(path: str) -> bool:
+    if _has_unsafe_path(path) or _has_non_canonical_sites_path(path):
+        return False
+    return _is_sites_path(_normalize_path(path))
+
+
+class _KadanRootForwardMiddleware:
+    """Forward root RFC 9728 / RFC 8414 discovery and /sites paths to the mounted Kadan app."""
 
     def __init__(self, app, kadan_app: FastAPI):
         self.app = app
         self.kadan_app = kadan_app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and _is_kadan_well_known_path(scope.get("path", "")):
-            base_root = str(scope.get("root_path") or "").rstrip("/")
-            forwarded_scope = {**scope, "root_path": f"{base_root}/kadan"}
-            await self.kadan_app(forwarded_scope, receive, send)
-            return
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if _is_kadan_well_known_path(path) or _is_kadan_sites_path(path):
+                base_root = str(scope.get("root_path") or "").rstrip("/")
+                forwarded_scope = {**scope, "root_path": f"{base_root}/kadan"}
+                await self.kadan_app(forwarded_scope, receive, send)
+                return
         await self.app(scope, receive, send)
 
 
@@ -178,7 +190,7 @@ def create_app(apps: Mapping[str, FastAPI]) -> FastAPI:
     for name, service in apps.items():
         app.mount(f"/{name}", service, name=name)
     if "kadan" in apps:
-        app.add_middleware(_KadanWellKnownMiddleware, kadan_app=apps["kadan"])
+        app.add_middleware(_KadanRootForwardMiddleware, kadan_app=apps["kadan"])
     app.add_middleware(
         OwnerAuthMiddleware,
         tsuchi_app=apps.get("tsuchi"),
