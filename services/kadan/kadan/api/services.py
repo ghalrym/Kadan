@@ -378,18 +378,28 @@ class LocalServices:
         q: str = "",
         limit: int = 100,
         offset: int = 0,
+        include_superseded: bool = False,
+        memory_type: str | None = None,
+        profile_slot: str | None = None,
     ) -> list[Resource]:
+        params: dict[str, object] = {
+            "kinds": [kind.value for kind in kinds],
+            "q": q,
+            "limit": limit,
+            "offset": offset,
+            "trash": "false",
+        }
+        if include_superseded:
+            params["include_superseded"] = "true"
+        if memory_type is not None:
+            params["memory_type"] = memory_type
+        if profile_slot is not None:
+            params["profile_slot"] = profile_slot
         values = await self.json_request(
             "Tsuchi",
             "GET",
             f"/api/agents/{key}/resources",
-            params={
-                "kinds": [kind.value for kind in kinds],
-                "q": q,
-                "limit": limit,
-                "offset": offset,
-                "trash": "false",
-            },
+            params=params,
         )
         if not isinstance(values, list):
             raise ServiceError(
@@ -735,7 +745,11 @@ class LocalServices:
                 "core_memories_refreshed_at",
             },
         )
-        content.update(value.model_dump(mode="json"))
+        patch = value.model_dump(mode="json", exclude_unset=True)
+        # If the user explicitly restores a superseded memory as current, clear its superseded_by pointer.
+        if "valid_until" in value.model_fields_set and value.valid_until is None:
+            patch["superseded_by_id"] = None
+        content.update(patch)
         result = parse_resource(
             await self.json_request(
                 "Tsuchi",

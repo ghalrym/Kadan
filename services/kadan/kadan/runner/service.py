@@ -18,6 +18,7 @@ from .config import RunnerSettings
 from .group_chat_events import GroupChatWebhookEvents
 from .heartbeat import AgentHeartbeat
 from .image_jobs import ImageJobs
+from .memory_dreamer import MemoryDreamer
 from .memory_queue import MemoryQueue
 from .network_bridge import NetworkAgentBridge
 from .pet_jobs import PetJobs
@@ -57,6 +58,7 @@ class RunnerServices(LocalServices):
         self.work_reconciler = WorkCentralReconciler(self)
         self.compactor = IdleCompactor(self)
         self.memory_queue = MemoryQueue(self)
+        self.memory_dreamer = MemoryDreamer(self)
 
 
 class AgentRunner:
@@ -133,6 +135,9 @@ class AgentRunner:
             memory_queue = getattr(self.services, "memory_queue", None)
             if memory_queue is not None:
                 memory_queue.preempt()
+            memory_dreamer = getattr(self.services, "memory_dreamer", None)
+            if memory_dreamer is not None:
+                memory_dreamer.preempt()
             heartbeat = getattr(self.services, "heartbeat", None)
             if heartbeat is not None:
                 heartbeat.preempt()
@@ -196,6 +201,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
     runner = AgentRunner(services, runner_settings)
     services.compactor.set_agent_keys_provider(lambda: runner.assigned_keys)
     services.memory_queue.set_agent_keys_provider(lambda: runner.assigned_keys)
+    services.memory_dreamer.set_agent_keys_provider(lambda: runner.assigned_keys)
     services.heartbeat.set_agent_keys_provider(lambda: runner.assigned_keys)
     services.images.start()
     services.plugin_jobs.start()
@@ -215,6 +221,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
         services.work_runner.start()
     services.compactor.start()
     services.memory_queue.start()
+    services.memory_dreamer.start()
     crashed = False
     try:
         await runner.run(stop)
@@ -223,6 +230,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
         raise
     finally:
         await services.runs.expressions.close()
+        await services.memory_dreamer.close()
         await services.memory_queue.close()
         await services.compactor.close()
         await services.heartbeat.close()

@@ -1549,10 +1549,17 @@ class AgentRuns(RunClient):
                     self.services, run.agent_key
                 )
                 core_ids = {item.id for item in select_core_memories(active_memories)}
+            prior_turns = [
+                item.content.strip()
+                for item in included_messages
+                if item.id != trigger_msg.id and item.content.strip()
+            ][:2]
+            recent_context = "\n".join(reversed(prior_turns))[:1200]
             recalled = await recall_archival_memories(
                 self.services,
                 run.agent_key,
                 trigger_msg.content,
+                recent_context=recent_context,
                 exclude_ids=core_ids,
             )
             if recalled:
@@ -2561,6 +2568,9 @@ class AgentRuns(RunClient):
         memory_queue = getattr(self.services, "memory_queue", None)
         if memory_queue is not None and hasattr(memory_queue, "preempt"):
             memory_queue.preempt()
+        memory_dreamer = getattr(self.services, "memory_dreamer", None)
+        if memory_dreamer is not None and hasattr(memory_dreamer, "preempt"):
+            memory_dreamer.preempt()
 
     def _preempt_heartbeat(self) -> None:
         heartbeat = getattr(self.services, "heartbeat", None)
