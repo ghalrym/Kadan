@@ -1027,6 +1027,7 @@ export default function Sidebar(props: Props) {
         sleepPresence={props.sleepPresence}
         groupChat={props.groupChat}
         directChats={props.directChats}
+        networkAgents={props.networkAgents}
         rememberedAgentName={props.rememberedAgentName}
         attention={attention}
         serverConnection={props.serverConnection}

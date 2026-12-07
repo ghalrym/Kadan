@@ -6,6 +6,7 @@ import type { DesktopServerState } from "./desktop";
 import type { GroupChatDirectChat, GroupChatParticipant } from "./groupChat";
 import { isParticipantActive } from "./groupChat";
 import NetworkAgentPet from "./NetworkAgentPet";
+import type { NetworkAgentPublic } from "./networkAgents";
 import Pet from "./Pet.tsx";
 import { useAgentPet, usePetRefSheet } from "./PetContext";
 import type { PetState } from "./pet";
@@ -22,6 +23,7 @@ export interface SidebarPetStageProps {
   sleepPresence?: string | null;
   groupChat: GroupChatSummary | null;
   directChats: GroupChatDirectChat[];
+  networkAgents?: NetworkAgentPublic[];
   rememberedAgentName?: string;
   attention?: SettingsAttention | null;
   serverConnection?: {
@@ -74,11 +76,13 @@ function companionPresence(
 
 function GroupStageParticipant({
   participant,
+  networkAgent,
   localAgentKey,
   size,
   onSelect,
 }: {
   participant: GroupChatParticipant;
+  networkAgent?: NetworkAgentPublic;
   localAgentKey: string;
   size: number;
   onSelect: () => void;
@@ -97,7 +101,7 @@ function GroupStageParticipant({
       <span className="companion-group-pet" aria-hidden="true">
         {participant.kind === "kadan_agent" && participant.machine_id ? (
           <NetworkAgentPet
-            agent={{ machine_id: participant.machine_id }}
+            agent={networkAgent ?? { machine_id: participant.machine_id }}
             state="idle"
             size={size}
           />
@@ -252,6 +256,11 @@ export default function SidebarPetStage(props: SidebarPetStageProps) {
               <GroupStageParticipant
                 key={participant.id}
                 participant={participant}
+                networkAgent={
+                  participant.machine_id
+                    ? props.networkAgents?.find((a) => a.machine_id === participant.machine_id)
+                    : undefined
+                }
                 localAgentKey={key}
                 size={groupMembers.length <= 2 ? 86 : 70}
                 onSelect={() => {
