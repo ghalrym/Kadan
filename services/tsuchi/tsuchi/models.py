@@ -108,6 +108,24 @@ class ResourceKind(StrEnum):
     FOLDER = "folder"
 
 
+MemoryType = Literal[
+    "identity",
+    "preference",
+    "project",
+    "correction",
+    "event",
+    "person",
+    "fact",
+]
+
+ProfileSlot = Literal[
+    "identity",
+    "preferences",
+    "projects",
+    "corrections",
+]
+
+
 class Slide(Model):
     id: UUID
     layout: Literal["title", "text", "split", "image"]
@@ -184,6 +202,53 @@ class MarkdownContent(ResourceContent):
     ]
     deck: None = None
     messages: list[Message] = Field(default_factory=list, max_length=0)
+    # Optional v2 cognitive memory metadata (only meaningful on ResourceKind.MEMORY).
+    memory_type: MemoryType = "fact"
+    profile_slot: ProfileSlot | None = None
+    entities: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=64
+    )
+    cues: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=64
+    )
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    superseded_by_id: UUID | None = None
+    supersedes_id: UUID | None = None
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    source_conversation_id: UUID | None = None
+    source_message_id: UUID | None = None
+    last_recalled_at: datetime | None = None
+    recall_count: int = Field(default=0, ge=0)
+
+    @field_validator("entities", "cues", mode="before")
+    @classmethod
+    def normalize_string_lists(cls, items: Any) -> list[str]:
+        if not isinstance(items, list):
+            return items
+        seen: set[str] = set()
+        out: list[str] = []
+        for raw in items:
+            if not isinstance(raw, str):
+                continue
+            cleaned = " ".join(raw.split()).strip()[:120]
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            if key not in seen:
+                seen.add(key)
+                out.append(cleaned)
+        # Keep the newest 64 items so heavily-updated memories (v10+) never fail validation.
+        return out[-64:]
+
+    @field_validator("valid_from", "valid_until", "last_recalled_at")
+    @classmethod
+    def aware_memory_timestamps(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Memory timestamps require a timezone")
+        return value.astimezone(UTC)
 
     @model_validator(mode="after")
     def empty_folder(self) -> Self:
@@ -382,6 +447,128 @@ class ConversationMemoryStateUpdate(Model):
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("Core memories timestamp requires a timezone")
         return value.astimezone(UTC)
+
+
+class MemoryRecallRequest(Model):
+    query: str = Field(default="", max_length=4000)
+    recent_context: str = Field(default="", max_length=4000)
+    exclude_ids: list[UUID] = Field(default_factory=list, max_length=200)
+    memory_types: list[MemoryType] | None = None
+    include_superseded: bool = False
+    limit: int = Field(default=8, ge=1, le=50)
+    touch_recalled: bool = False
+
+
+class MemoryRecallHit(Model):
+    memory: MarkdownResource
+    score: float
+    match_reasons: list[str] = Field(default_factory=list)
+
+
+class MemoryRecallResponse(Model):
+    hits: list[MemoryRecallHit] = Field(default_factory=list)
+
+
+class MemoryReplacementInput(Model):
+    title: Title
+    markdown: str = Field(default="", max_length=2000000)
+    tags: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(
+        default_factory=list, max_length=100
+    )
+    memory_type: MemoryType = "fact"
+    profile_slot: ProfileSlot | None = None
+    entities: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=64
+    )
+    cues: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=64
+    )
+    valid_from: datetime | None = None
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    pinned: bool = False
+    source_conversation_id: UUID | None = None
+    source_message_id: UUID | None = None
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_title(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Title cannot be blank")
+        return value.strip()
+
+    @field_validator("valid_from")
+    @classmethod
+    def aware_valid_from(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Memory timestamps require a timezone")
+        return value.astimezone(UTC)
+
+
+class MemorySupersedeInput(Model):
+    expected_version: int | None = Field(default=None, ge=1)
+    valid_until: datetime | None = None
+    replacement: MemoryReplacementInput | None = None
+    preserve_memory_snapshot: bool = True
+
+    @field_validator("valid_until")
+    @classmethod
+    def aware_valid_until(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Memory timestamps require a timezone")
+        return value.astimezone(UTC)
+
+
+class MemorySupersedeResult(Model):
+    superseded: MarkdownResource
+    replacement: MarkdownResource | None = None
+
+
+class MemoryObservationInput(Model):
+    observed_date: str = Field(min_length=4, max_length=32)
+    content: str = Field(min_length=1, max_length=4000)
+    entities: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=32
+    )
+    importance: float = Field(default=0.6, ge=0.0, le=1.0)
+    conversation_id: UUID | None = None
+    source_through_message_id: UUID | None = None
+
+    @field_validator("content")
+    @classmethod
+    def nonblank_content(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Observation content cannot be blank")
+        return value.strip()
+
+
+class MemoryObservation(Model):
+    id: UUID
+    agent_key: AgentKey
+    conversation_id: UUID | None = None
+    observed_date: str
+    created_at: datetime
+    content: str
+    entities: list[str] = Field(default_factory=list)
+    importance: float = 0.6
+    compacted: bool = False
+    source_through_message_id: UUID | None = None
+
+
+class MemoryObservationReflectInput(Model):
+    compacted_ids: list[UUID] = Field(min_length=1, max_length=200)
+    summary_observations: list[MemoryObservationInput] = Field(
+        default_factory=list, max_length=20
+    )
+
+
+class MemoryDuplicatePair(Model):
+    first: MarkdownResource
+    second: MarkdownResource
+    similarity: float
 
 
 class AssetMetadata(Metadata):

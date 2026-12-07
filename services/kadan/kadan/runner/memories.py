@@ -18,7 +18,19 @@ def memory_content(resource: Resource) -> dict:
     fields = {"id", "title", "version", "deleted_at"}
     if resource.deleted_at is None:
         fields.update({"markdown", "tags"})
-    return resource.model_dump(mode="json", include=fields)
+    data = resource.model_dump(mode="json", include=fields)
+    if resource.deleted_at is None:
+        if resource.memory_type != "fact":
+            data["memory_type"] = resource.memory_type
+        if resource.profile_slot is not None:
+            data["profile_slot"] = resource.profile_slot
+        if resource.entities:
+            data["entities"] = list(resource.entities)
+        if resource.valid_from is not None:
+            data["valid_from"] = resource.valid_from.isoformat()
+        if resource.valid_until is not None:
+            data["valid_until"] = resource.valid_until.isoformat()
+    return data
 
 
 class AgentMemories:
@@ -58,6 +70,45 @@ class AgentMemories:
         return resource
 
     async def list(self, query: str, limit: int, offset: int) -> dict:
+        if query.strip() and offset == 0:
+            try:
+                recalled = await self.services.json_request(
+                    "Tsuchi",
+                    "POST",
+                    f"/api/agents/{self.agent_key}/memories/recall",
+                    json={
+                        "query": query.strip()[:500],
+                        "limit": min(limit, 50),
+                        "touch_recalled": True,
+                    },
+                )
+                if isinstance(recalled, dict) and isinstance(
+                    recalled.get("hits"), list
+                ):
+                    memories_out = []
+                    for hit in recalled["hits"]:
+                        if isinstance(hit, dict) and "memory" in hit:
+                            mem = self.checked(hit["memory"])
+                            item = mem.model_dump(
+                                mode="json",
+                                include={
+                                    "id",
+                                    "title",
+                                    "tags",
+                                    "version",
+                                    "memory_type",
+                                    "profile_slot",
+                                },
+                            )
+                            item["score"] = hit.get("score")
+                            memories_out.append(item)
+                    return {
+                        "memories": memories_out,
+                        "offset": offset,
+                        "limit": limit,
+                    }
+            except (ServiceError, AssertionError, KeyError, TypeError):
+                pass
         rows = await self.services.json_request(
             "Tsuchi",
             "GET",
@@ -77,7 +128,8 @@ class AgentMemories:
         return {
             "memories": [
                 self.checked(row).model_dump(
-                    mode="json", include={"id", "title", "tags", "version"}
+                    mode="json",
+                    include={"id", "title", "tags", "version"},
                 )
                 for row in rows
             ],
@@ -135,6 +187,19 @@ class AgentMemories:
                 "memory_extracted_through_message_id",
                 "core_memories_snapshot",
                 "core_memories_refreshed_at",
+                "memory_type",
+                "profile_slot",
+                "entities",
+                "cues",
+                "valid_from",
+                "valid_until",
+                "superseded_by_id",
+                "supersedes_id",
+                "confidence",
+                "source_conversation_id",
+                "source_message_id",
+                "last_recalled_at",
+                "recall_count",
             },
         )
         content.update(

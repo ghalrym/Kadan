@@ -1,4 +1,4 @@
-"""Core Memories selection/formatting and append-only archival memory recall."""
+"""3-tier KV-cache-safe memory context: Working Profile, Episodic Timeline, and Hybrid Tail Recall."""
 
 from __future__ import annotations
 
@@ -10,23 +10,62 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from .config import ServiceError
-from .pydantic_models.resources import Resource, ResourceKind
+from .pydantic_models.resources import (
+    MemoryObservation,
+    MemoryRecallResponse,
+    ProfileSlot,
+    Resource,
+    ResourceKind,
+)
 
 if TYPE_CHECKING:
     from .services import LocalServices
 
 CORE_MEMORIES_TAG = "core"
 CORE_MEMORIES_FALLBACK_LIMIT = 5
-CORE_MEMORIES_MAX_ENTRIES = 12
-CORE_MEMORIES_MAX_CHARS = 2500
+CORE_MEMORIES_MAX_ENTRIES = 18
+CORE_MEMORIES_MAX_CHARS = 3600
+OBSERVATIONS_MAX_ENTRIES = 12
+OBSERVATIONS_MAX_CHARS = 1800
+RECALL_MIN_LEXICAL_OR_ENTITY_SCORE = 0.032
+RECALL_MIN_SEMANTIC_ONLY_SCORE = 0.055
+
+PROFILE_SLOT_ORDER: tuple[ProfileSlot, ...] = (
+    "identity",
+    "preferences",
+    "corrections",
+    "projects",
+)
+PROFILE_SLOT_LABELS: dict[ProfileSlot, str] = {
+    "identity": "Identity & People",
+    "preferences": "Standing Preferences",
+    "corrections": "Rules & Guardrails",
+    "projects": "Active Projects & Setup",
+}
+PROFILE_SLOT_CAPS: dict[ProfileSlot, int] = {
+    "identity": 4,
+    "preferences": 5,
+    "corrections": 4,
+    "projects": 5,
+}
+PROFILE_SLOT_CHAR_BUDGETS: dict[ProfileSlot, int] = {
+    "identity": 800,
+    "preferences": 1000,
+    "corrections": 800,
+    "projects": 1000,
+}
+
 CORE_MEMORIES_HEADER = (
     "Core memories (automatically loaded for this conversation; "
     "stay aware of these facts naturally without repeating them mechanically):\n"
 )
+OBSERVATIONS_HEADER = (
+    "Recent episodic timeline (dated events across recent sessions):\n"
+)
 
-RECALL_MAX_ENTRIES = 3
-RECALL_MAX_CHARS = 1500
-RECALL_MAX_SEARCH_TERMS = 3
+RECALL_MAX_ENTRIES = 6
+RECALL_MAX_CHARS = 2200
+RECALL_MAX_SEARCH_TERMS = 8
 RECALL_PER_TERM_LIMIT = 10
 
 _STOP_WORDS = frozenset(
@@ -36,6 +75,7 @@ _STOP_WORDS = frozenset(
         "again",
         "also",
         "always",
+        "and",
         "another",
         "any",
         "anything",
@@ -194,13 +234,55 @@ _STOP_WORDS = frozenset(
 )
 
 
-def is_core_memory(resource: Resource) -> bool:
+def is_active_memory(resource: Resource) -> bool:
+    return (
+        resource.kind == ResourceKind.MEMORY
+        and resource.deleted_at is None
+        and resource.valid_until is None
+    )
+
+
+def has_core_tag(resource: Resource) -> bool:
     return any(tag.strip().lower() == CORE_MEMORIES_TAG for tag in resource.tags)
+
+
+def is_core_memory(resource: Resource) -> bool:
+    return resource.profile_slot is not None or has_core_tag(resource)
+
+
+def resolve_profile_slot(resource: Resource) -> ProfileSlot | None:
+    """Resolve the Tier 1 Working Profile slot for a core/profile memory."""
+    if resource.profile_slot is not None:
+        return resource.profile_slot
+    if not has_core_tag(resource):
+        return None
+    mapping: dict[str, ProfileSlot] = {
+        "identity": "identity",
+        "person": "identity",
+        "preference": "preferences",
+        "correction": "corrections",
+        "project": "projects",
+    }
+    if resource.memory_type in mapping:
+        return mapping[resource.memory_type]
+    # Infer slot from tags/title for legacy untyped 'core' memories.
+    hay = " ".join([resource.title, *resource.tags]).casefold()
+    if any(w in hay for w in ("rule", "guardrail", "never", "correction", "don't")):
+        return "corrections"
+    if any(w in hay for w in ("project", "server", "setup", "workstation", "plan")):
+        return "projects"
+    if any(
+        w in hay for w in ("prefer", "style", "routine", "schedule", "coffee", "diet")
+    ):
+        return "preferences"
+    return "identity"
 
 
 def _memory_sort_key(resource: Resource) -> tuple:
     return (
         0 if resource.pinned else 1,
+        -round(resource.confidence, 2),
+        -resource.recall_count,
         -resource.updated_at.timestamp(),
         resource.title.casefold(),
         str(resource.id),
@@ -212,17 +294,24 @@ def select_core_memories(
     *,
     max_entries: int = CORE_MEMORIES_MAX_ENTRIES,
 ) -> list[Resource]:
-    """Select active core memories (tagged 'core', or <=5 active fallback)."""
-    active = [
-        item
-        for item in memories
-        if item.kind == ResourceKind.MEMORY and item.deleted_at is None
-    ]
+    """Select active Tier 1 Working Profile memories using per-slot budgets (or <=5 fallback)."""
+    active = [item for item in memories if is_active_memory(item)]
     if not active:
         return []
-    tagged = [item for item in active if is_core_memory(item)]
-    if tagged:
-        chosen = sorted(tagged, key=_memory_sort_key)
+    slotted: dict[ProfileSlot, list[Resource]] = {
+        slot: [] for slot in PROFILE_SLOT_ORDER
+    }
+    any_profile = False
+    for item in active:
+        slot = resolve_profile_slot(item)
+        if slot is not None:
+            slotted[slot].append(item)
+            any_profile = True
+    if any_profile:
+        chosen: list[Resource] = []
+        for slot in PROFILE_SLOT_ORDER:
+            items = sorted(slotted[slot], key=_memory_sort_key)
+            chosen.extend(items[: PROFILE_SLOT_CAPS[slot]])
         return chosen[:max_entries]
     if len(active) <= CORE_MEMORIES_FALLBACK_LIMIT:
         chosen = sorted(active, key=_memory_sort_key)
@@ -243,27 +332,100 @@ def format_core_memories(
     max_chars: int = CORE_MEMORIES_MAX_CHARS,
     max_entries: int = CORE_MEMORIES_MAX_ENTRIES,
 ) -> str:
-    """Format selected core memories concisely within max_chars."""
+    """Format Tier 1 Working Profile memories grouped cleanly by slot within max_chars."""
     selected = select_core_memories(memories, max_entries=max_entries)
     if not selected or max_chars <= len(CORE_MEMORIES_HEADER) + 16:
         return ""
+
+    # Group by slot when any memory has explicit profile/core metadata; flat list for small untagged fallback.
+    use_groups = any(resolve_profile_slot(item) is not None for item in selected)
     lines: list[str] = []
     used = len(CORE_MEMORIES_HEADER)
-    for memory in selected:
+
+    def append_entry(memory: Resource, slot_remaining: int) -> bool:
+        nonlocal used
         title = " ".join(memory.title.split())
-        body = _collapse_body(memory.markdown, max_len=360)
+        body = _collapse_body(memory.markdown, max_len=210)
         entry = f"- **{title}**: {body}" if body else f"- **{title}**"
         sep = 1 if lines else 0
-        remaining = max_chars - used - sep
+        remaining = min(max_chars - used - sep, slot_remaining)
         if remaining < len(f"- **{title}**"):
-            break
+            return False
         if len(entry) > remaining:
             entry = entry[: remaining - 1].rstrip() + "…"
         lines.append(entry)
         used += sep + len(entry)
+        return True
+
+    if not use_groups:
+        for memory in selected:
+            if not append_entry(memory, max_chars - used):
+                break
+    else:
+        grouped: dict[ProfileSlot, list[Resource]] = {
+            slot: [] for slot in PROFILE_SLOT_ORDER
+        }
+        for memory in selected:
+            slot = resolve_profile_slot(memory) or "identity"
+            grouped[slot].append(memory)
+        non_empty_slots = [slot for slot in PROFILE_SLOT_ORDER if grouped[slot]]
+        # Scale per-slot budgets cleanly if caller passed a tight max_chars (e.g. voice calls).
+        scale = min(1.0, max_chars / float(CORE_MEMORIES_MAX_CHARS))
+        for slot in non_empty_slots:
+            slot_budget = max(180, int(PROFILE_SLOT_CHAR_BUDGETS[slot] * scale))
+            slot_used = 0
+            if len(non_empty_slots) > 1:
+                heading = f"### {PROFILE_SLOT_LABELS[slot]}"
+                sep = 1 if lines else 0
+                if max_chars - used - sep < len(heading) + 24:
+                    break
+                lines.append(heading)
+                used += sep + len(heading)
+                slot_used += len(heading)
+            for memory in grouped[slot]:
+                rem = slot_budget - slot_used
+                before = used
+                if not append_entry(memory, rem):
+                    break
+                slot_used += used - before
+
     if not lines:
         return ""
     return CORE_MEMORIES_HEADER + "\n".join(lines)
+
+
+def format_episodic_observations(
+    observations: Sequence[MemoryObservation],
+    *,
+    max_entries: int = OBSERVATIONS_MAX_ENTRIES,
+    max_chars: int = OBSERVATIONS_MAX_CHARS,
+) -> str:
+    """Format Tier 2 dated episodic observations: budget newest-first, render chronologically."""
+    active = [obs for obs in observations if not obs.compacted and obs.content.strip()]
+    if not active or max_chars <= len(OBSERVATIONS_HEADER) + 20:
+        return ""
+    # Select from newest to oldest against the char budget so the latest events are NEVER dropped.
+    newest_first = sorted(
+        active,
+        key=lambda obs: (obs.observed_date, obs.created_at.timestamp(), str(obs.id)),
+        reverse=True,
+    )[:max_entries]
+    kept_newest_first: list[str] = []
+    used = len(OBSERVATIONS_HEADER)
+    for obs in newest_first:
+        body = _collapse_body(obs.content, max_len=210)
+        entry = f"- [{obs.observed_date}] {body}"
+        sep = 1 if kept_newest_first else 0
+        remaining = max_chars - used - sep
+        if remaining < 32:
+            break
+        if len(entry) > remaining:
+            entry = entry[: remaining - 1].rstrip() + "…"
+        kept_newest_first.append(entry)
+        used += sep + len(entry)
+    if not kept_newest_first:
+        return ""
+    return OBSERVATIONS_HEADER + "\n".join(reversed(kept_newest_first))
 
 
 def format_core_memories_section(
@@ -281,31 +443,104 @@ def format_core_memories_section(
 
 
 async def fetch_active_memories(
-    services: LocalServices, agent_key: str, *, limit: int = 100
+    services: LocalServices,
+    agent_key: str,
+    *,
+    limit: int = 200,
+    max_total: int = 2000,
 ) -> list[Resource]:
     if (
         not hasattr(services, "list_resource_kinds")
         or getattr(services, "client", object()) is None
     ):
         return []
+    page_size = max(1, min(limit, 200))
+    collected: list[Resource] = []
+    seen_ids: set[UUID] = set()
+    offset = 0
     try:
-        return await services.list_resource_kinds(
-            agent_key, (ResourceKind.MEMORY,), limit=limit
-        )
+        while len(collected) < max_total:
+            if offset == 0:
+                batch = await services.list_resource_kinds(
+                    agent_key, (ResourceKind.MEMORY,), limit=page_size
+                )
+            else:
+                batch = await services.list_resource_kinds(
+                    agent_key,
+                    (ResourceKind.MEMORY,),
+                    limit=page_size,
+                    offset=offset,
+                )
+            if not batch:
+                break
+            added = 0
+            for item in batch:
+                if item.id not in seen_ids:
+                    seen_ids.add(item.id)
+                    collected.append(item)
+                    added += 1
+            if len(batch) < page_size or added == 0:
+                break
+            offset += len(batch)
+        return collected[:max_total]
     except ServiceError:
+        return collected
+
+
+async def fetch_memory_observations(
+    services: LocalServices, agent_key: str, *, limit: int = OBSERVATIONS_MAX_ENTRIES
+) -> list[MemoryObservation]:
+    if (
+        not hasattr(services, "json_request")
+        or getattr(services, "client", object()) is None
+    ):
         return []
+    try:
+        rows = await services.json_request(
+            "Tsuchi",
+            "GET",
+            f"/api/agents/{agent_key}/memory-observations",
+            params={"limit": limit},
+        )
+    except (ServiceError, AssertionError, KeyError, TypeError):
+        # Gracefully skip when an isolated test stub doesn't implement observations.
+        return []
+    if not isinstance(rows, list):
+        return []
+    parsed: list[MemoryObservation] = []
+    for row in rows:
+        try:
+            parsed.append(MemoryObservation.model_validate(row))
+        except (ValueError, TypeError):
+            pass
+    return parsed
 
 
 async def build_core_memories_snapshot(
     services: LocalServices,
     agent_key: str,
     *,
-    max_chars: int = CORE_MEMORIES_MAX_CHARS,
+    max_chars: int = CORE_MEMORIES_MAX_CHARS + OBSERVATIONS_MAX_CHARS,
+    include_observations: bool = True,
 ) -> tuple[str, set[UUID]]:
-    """Fetch active memories and build the Core Memories snapshot + included IDs."""
+    """Build epoch-frozen Tier 1 Working Profile + Tier 2 Episodic Timeline snapshot."""
     memories = await fetch_active_memories(services, agent_key)
     selected = select_core_memories(memories)
-    snapshot = format_core_memories(memories, max_chars=max_chars)
+    core_budget = min(CORE_MEMORIES_MAX_CHARS, max_chars)
+    core_text = format_core_memories(memories, max_chars=core_budget)
+
+    obs_text = ""
+    if include_observations:
+        remaining = max_chars - len(core_text) - (2 if core_text else 0)
+        if remaining >= 120:
+            observations = await fetch_memory_observations(services, agent_key)
+            obs_text = format_episodic_observations(
+                observations,
+                max_chars=min(OBSERVATIONS_MAX_CHARS, remaining),
+            )
+
+    parts = [part for part in (core_text, obs_text) if part]
+    snapshot = "\n\n".join(parts)
     return snapshot, {item.id for item in selected}
 
 
@@ -353,32 +588,82 @@ async def persist_memory_state(
 def extract_recall_terms(
     text: str, *, max_terms: int = RECALL_MAX_SEARCH_TERMS
 ) -> list[str]:
-    """Extract distinctive search terms from a user message, skipping stop words/greetings."""
-    raw_tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9'_-]{2,}", text.casefold())
+    """Extract distinctive query terms (>=2 chars) without dropping short nouns/acronyms."""
+    raw_tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9'_-]*", text)
     candidates: list[str] = []
     seen: set[str] = set()
-    for token in raw_tokens:
-        cleaned = token.strip("'_-")
-        if len(cleaned) < 3 or cleaned in _STOP_WORDS or cleaned.isdigit():
+    for raw in raw_tokens:
+        cleaned = raw.strip("'_-")
+        if cleaned.casefold().endswith("'s") and len(cleaned) > 3:
+            cleaned = cleaned[:-2]
+        if not cleaned or cleaned.isdigit():
             continue
-        if cleaned not in seen:
-            seen.add(cleaned)
-            candidates.append(cleaned)
-    # Prefer longer, more specific terms while keeping deterministic ordering (Timsort is stable).
-    candidates.sort(key=lambda term: -len(term))
-    return candidates[:max_terms]
+        lower = cleaned.casefold()
+        if lower in _STOP_WORDS or len(lower) < 2:
+            continue
+        if len(lower) == 2 and not (
+            cleaned[0].isupper() or any(ch.isdigit() for ch in cleaned)
+        ):
+            continue
+        if lower not in seen:
+            seen.add(lower)
+            candidates.append(lower)
+            if len(candidates) >= max_terms:
+                break
+    return candidates
 
 
-def _score_candidate(memory: Resource, terms: Sequence[str]) -> int:
-    title_tags = " ".join([memory.title, *memory.tags]).casefold()
+def _score_candidate(memory: Resource, terms: Sequence[str]) -> float:
+    title_ent = " ".join([memory.title, *memory.entities]).casefold()
+    cues_tags = " ".join([*memory.cues, *memory.tags]).casefold()
     body = memory.markdown.casefold()
-    score = 0
+    score = 0.0
     for term in terms:
-        if term in title_tags:
-            score += 3
+        if term in title_ent:
+            score += 4.0
+        elif term in cues_tags:
+            score += 2.5
         elif term in body:
-            score += 1
+            score += 1.0
     return score
+
+
+def _format_recalled_items(
+    items: Sequence[Resource],
+    *,
+    max_entries: int,
+    max_chars: int,
+) -> list[dict[str, object]]:
+    recalled: list[dict[str, object]] = []
+    used_chars = 0
+    for item in items[:max_entries]:
+        remaining = max_chars - used_chars
+        if remaining < 60:
+            break
+        title = " ".join(item.title.split())
+        per_entry_budget = max(80, min(480, remaining - len(title) - 64))
+        excerpt = _collapse_body(item.markdown, max_len=per_entry_budget)
+        entry: dict[str, object] = {
+            "id": str(item.id),
+            "title": title,
+            "markdown": excerpt,
+            "memory_type": item.memory_type,
+        }
+        if item.valid_from is not None:
+            entry["recorded_on"] = item.valid_from.astimezone(UTC).strftime("%Y-%m-%d")
+        if item.tags:
+            entry["tags"] = list(item.tags)
+        if item.entities:
+            entry["entities"] = list(item.entities)
+        used_chars += len(title) + len(excerpt) + 64
+        recalled.append(entry)
+    return recalled
+
+
+def _passes_recall_threshold(score: float, match_reasons: Sequence[str]) -> bool:
+    if any(r in {"lexical", "entity"} for r in match_reasons):
+        return score >= RECALL_MIN_LEXICAL_OR_ENTITY_SCORE
+    return score >= RECALL_MIN_SEMANTIC_ONLY_SCORE
 
 
 async def recall_archival_memories(
@@ -386,20 +671,57 @@ async def recall_archival_memories(
     agent_key: str,
     user_text: str,
     *,
+    recent_context: str = "",
     exclude_ids: set[UUID] | None = None,
     max_entries: int = RECALL_MAX_ENTRIES,
     max_chars: int = RECALL_MAX_CHARS,
 ) -> list[dict[str, object]]:
-    """Search non-core active memories relevant to the triggering user message."""
-    if (
-        not hasattr(services, "list_resource_kinds")
-        or getattr(services, "client", object()) is None
-    ):
+    """Recall active non-profile memories via Tsuchi hybrid index (with lexical fallback)."""
+    if getattr(services, "client", object()) is None:
         return []
     terms = extract_recall_terms(user_text)
-    if not terms:
+    if not terms and not recent_context.strip():
         return []
     excluded = set(exclude_ids or ())
+
+    # Preferred path: Tsuchi hybrid recall (Porter BM25 + SQLite vectors + 1-hop entity graph).
+    if hasattr(services, "json_request"):
+        try:
+            raw = await services.json_request(
+                "Tsuchi",
+                "POST",
+                f"/api/agents/{agent_key}/memories/recall",
+                json={
+                    "query": user_text[:2000],
+                    "recent_context": recent_context[:2000],
+                    "exclude_ids": [str(item) for item in excluded],
+                    "limit": max_entries + 6,
+                    "touch_recalled": True,
+                },
+            )
+            response = MemoryRecallResponse.model_validate(raw)
+            # When exclude_ids is provided (exact snapshot IDs already loaded in Tier 1),
+            # do NOT also drop overflow profile-slotted memories that didn't fit in the snapshot.
+            skip_all_core = exclude_ids is None
+            filtered = [
+                hit.memory
+                for hit in response.hits
+                if _passes_recall_threshold(hit.score, hit.match_reasons)
+                and is_active_memory(hit.memory)
+                and hit.memory.id not in excluded
+                and (not skip_all_core or not is_core_memory(hit.memory))
+            ]
+            if filtered:
+                return _format_recalled_items(
+                    filtered, max_entries=max_entries, max_chars=max_chars
+                )
+            return []
+        except (ServiceError, AssertionError, KeyError, TypeError, ValueError):
+            # Fall back to multi-term list search when running against lightweight stubs.
+            pass
+
+    if not hasattr(services, "list_resource_kinds") or not terms:
+        return []
     results = await asyncio.gather(
         *(
             services.list_resource_kinds(
@@ -408,20 +730,20 @@ async def recall_archival_memories(
                 q=term,
                 limit=RECALL_PER_TERM_LIMIT,
             )
-            for term in terms
+            for term in terms[:5]
         ),
         return_exceptions=True,
     )
     candidates: dict[UUID, Resource] = {}
+    skip_all_core = exclude_ids is None
     for batch in results:
         if isinstance(batch, BaseException):
             continue
         for item in batch:
             if (
-                item.kind != ResourceKind.MEMORY
-                or item.deleted_at is not None
+                not is_active_memory(item)
                 or item.id in excluded
-                or is_core_memory(item)
+                or (skip_all_core and is_core_memory(item))
             ):
                 continue
             candidates[item.id] = item
@@ -437,22 +759,8 @@ async def recall_archival_memories(
             str(pair[1].id),
         )
     )
-    recalled: list[dict[str, object]] = []
-    used_chars = 0
-    for _, item in scored[:max_entries]:
-        remaining = max_chars - used_chars
-        if remaining < 60:
-            break
-        title = " ".join(item.title.split())
-        per_entry_budget = max(80, min(480, remaining - len(title) - 48))
-        excerpt = _collapse_body(item.markdown, max_len=per_entry_budget)
-        entry: dict[str, object] = {
-            "id": str(item.id),
-            "title": title,
-            "markdown": excerpt,
-        }
-        if item.tags:
-            entry["tags"] = list(item.tags)
-        used_chars += len(title) + len(excerpt) + 48
-        recalled.append(entry)
-    return recalled
+    return _format_recalled_items(
+        [item for _, item in scored],
+        max_entries=max_entries,
+        max_chars=max_chars,
+    )

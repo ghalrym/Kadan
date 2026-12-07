@@ -1,4 +1,4 @@
-"""Decision-gated background memory and onboarding persona extraction."""
+"""Decision-gated v2 cognitive memory extraction, retrieve-then-reconcile, episodic logging, and persona updates."""
 
 from __future__ import annotations
 
@@ -7,16 +7,27 @@ import json
 import logging
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, ValidationError
 
 from ..api.config import ServiceError
-from ..api.memory_context import persist_memory_state
+from ..api.memory_context import (
+    extract_recall_terms,
+    is_active_memory,
+    persist_memory_state,
+)
 from ..api.pydantic_models.agent_runs import AgentRun
-from ..api.pydantic_models.resources import Message, Resource, ResourceKind
+from ..api.pydantic_models.resources import (
+    MemoryRecallResponse,
+    MemoryType,
+    Message,
+    ProfileSlot,
+    Resource,
+    ResourceKind,
+)
 from ..api.services import parse_resource
 from .agent_inference import AgentInference
 from .image_jobs import has_active_image_jobs
@@ -28,11 +39,80 @@ logger = logging.getLogger(__name__)
 
 MEMORY_QUEUE_POLL_SECONDS = 25.0
 MEMORY_QUEUE_IDLE_DELAY = timedelta(seconds=25)
-DECISION_THRESHOLD = 0.55
-MAX_DECISION_STATE_CHARS = 5500
-MAX_SLICE_MESSAGES = 24
-MAX_EXISTING_MEMORIES_IN_PROMPT = 40
+DECISION_THRESHOLD = 0.42
+PERSONA_ONBOARDING_THRESHOLD = 0.45
+PERSONA_STEADY_THRESHOLD = 0.72
+MAX_DECISION_STATE_CHARS = 6500
+MAX_EXTRACTION_SLICE_CHARS = 6500
+MAX_SLICE_MESSAGES = 12
 MAX_EXTRACTED_MEMORIES_PER_BATCH = 6
+RECONCILE_TOP_K = 5
+RECONCILE_MAX_NEIGHBORS = 9
+# Safety bypass: dense multi-turn user slices run extraction even if a single Noul score is borderline.
+DENSE_SLICE_USER_MESSAGES = 4
+DENSE_SLICE_USER_CHARS = 550
+
+_TYPE_TO_PROFILE_SLOT: dict[str, ProfileSlot] = {
+    "identity": "identity",
+    "person": "identity",
+    "preference": "preferences",
+    "correction": "corrections",
+    "project": "projects",
+}
+
+_GENERIC_SINGLE_WORD_CUES: frozenset[str] = frozenset(
+    {
+        "work",
+        "chat",
+        "chats",
+        "project",
+        "projects",
+        "thing",
+        "things",
+        "stuff",
+        "help",
+        "info",
+        "information",
+        "general",
+        "update",
+        "updates",
+        "note",
+        "notes",
+        "memory",
+        "memories",
+        "fact",
+        "facts",
+        "detail",
+        "details",
+        "topic",
+        "topics",
+        "question",
+        "questions",
+        "task",
+        "tasks",
+        "item",
+        "items",
+        "user",
+        "assistant",
+        "conversation",
+        "message",
+        "messages",
+        "change",
+        "changes",
+        "plan",
+        "plans",
+        "status",
+        "current",
+        "recent",
+        "new",
+        "old",
+        "good",
+        "bad",
+        "code",
+        "coding",
+        "misc",
+    }
+)
 
 CONVERSATION_ONLY_FIELDS = {
     "id",
@@ -50,49 +130,225 @@ CONVERSATION_ONLY_FIELDS = {
 }
 
 EXTRACTION_SYSTEM_PROMPT = (
-    "You extract durable memories (and optional persona updates) from a recent "
-    "conversation slice between a user and their personal AI assistant.\n"
+    "You extract atomic durable memories, state changes/resolutions, and an optional "
+    "dated episodic observation from a recent conversation slice between a user and "
+    "their personal AI assistant.\n"
     "Output ONLY a valid JSON object matching this exact schema (no markdown fences, "
     "no preamble, no extra text):\n"
     "{\n"
-    '  "memories": [\n'
+    '  "episode": "<1 concise sentence with explicit YYYY-MM-DD date summarizing any notable decision, state change, or milestone from this slice, or null>",\n'
+    '  "episode_entities": ["<proper nouns/topics in the episode>"],\n'
+    '  "episode_importance": 0.6,\n'
+    '  "candidates": [\n'
     "    {\n"
-    '      "action": "create" | "update",\n'
-    '      "memory_id": "<UUID from existing memories when action is update, else null>",\n'
+    '      "kind": "fact" | "state_change" | "resolution",\n'
+    '      "memory_type": "identity" | "preference" | "project" | "correction" | "event" | "person" | "fact",\n'
+    '      "profile_slot": "identity" | "preferences" | "projects" | "corrections" | null,\n'
     '      "title": "<concise specific title>",\n'
-    '      "markdown": "<concise factual Markdown summary>",\n'
-    '      "tags": ["<lowercase tags; include \'core\' for always-needed facts>"]\n'
+    '      "markdown": "<self-contained factual summary with resolved names & absolute dates>",\n'
+    '      "entities": ["<people, machines, tools, games, projects, places>"],\n'
+    '      "cues": ["<4-8 specific query synonyms & 2-3 word situation triggers a user might ask later>"],\n'
+    '      "tags": ["<lowercase tags>"],\n'
+    '      "replaces_hint": "<short phrase describing an earlier fact/plan this changes or finishes, or null>",\n'
+    '      "confidence": 0.85\n'
     "    }\n"
-    "  ],\n"
-    '  "persona_markdown": "<full updated persona Markdown, or null if no change>"\n'
+    "  ]\n"
     "}\n\n"
-    "Rules:\n"
-    "- Extract ONLY durable facts explicitly stated or confirmed by the user "
-    "(name, identity, standing preferences, goals, ongoing projects, relationships, "
-    "constraints, corrections). Never invent facts or save trivial small talk.\n"
-    "- Check existing memories first: when a fact refines or updates an existing "
-    "memory, use action='update' with its exact memory_id instead of creating a duplicate.\n"
-    "- Tag core always-needed facts (user's name, core identity, standing preferences, "
-    "major ongoing context) with 'core'.\n"
-    "- Only return non-null persona_markdown when persona updates were requested AND "
-    "the user answered an onboarding TODO or explicitly asked to change how the agent "
-    "acts, speaks, or looks. Preserve all existing persona details, fill in answered TODOs, "
-    "and remove the '# Onboarding' section once every TODO is filled in.\n"
-    '- If nothing warrants saving, return {"memories": [], "persona_markdown": null}.'
+    "Strict rules:\n"
+    "- Extract ONLY facts, preferences, plans, relationships, rules, or state changes "
+    "explicitly stated or confirmed in the slice. Never invent facts or save greetings/small talk.\n"
+    "- Explicitly scan for short reusable standing rules, coding conventions, style preferences, "
+    "and corrections (e.g. 'don't add docstrings in Kadan PRs', 'use voice calls for complex discussions') "
+    "even when tucked inside a long technical discussion — never let big project updates crowd out "
+    "a short standing rule. Do NOT save one-off task requests (e.g. 'rename this variable' or 'fix line 42').\n"
+    "- Keep each candidate's 'markdown' concise: 1-2 crisp factual sentences (under 220 characters) "
+    "and at most 8 'cues'. Never write multi-paragraph summaries.\n"
+    "- Resolve pronouns and floating dates ('he', 'that server', 'tomorrow', 'next Tuesday') into "
+    "explicit names and absolute YYYY-MM-DD calendar dates using the message timestamps.\n"
+    "- Use kind='state_change' when the user switches tools/machines/plans/preferences/appearance (e.g. moved "
+    "from AWS to MacBook Air, approved a new 3D avatar baseline), and kind='resolution' when an earlier plan, "
+    "todo, or temporary issue is completed, cancelled, or shut down (e.g. terminated both AWS servers).\n"
+    "- Be VERY selective with profile_slot (always-loaded working memory). Set profile_slot ONLY for:\n"
+    "    * 'identity': user's name, the assistant's own name (e.g. 'Ai'), family/key people, "
+    "location/timezone, core personal identity (NEVER OAuth/tool accounts like Google Calendar access)\n"
+    "    * 'preferences': standing communication/schedule/diet/lifestyle preferences\n"
+    "    * 'corrections': explicit standing rules, coding conventions, machine boundaries "
+    "('don't run tasks on Omarchy'), or permissions ('full freedom on MacBook Air; ping for logins')\n"
+    "    * 'projects': ONLY major multi-week active builds or the primary active workstation "
+    "(NEVER one-off cleanups, deadlines, service notices, or minor meta-goals)\n"
+    "  Everything else — tool/OAuth accounts, one-off errands (groceries), single birthdays/dates, "
+    "deadlines, cleanups, minor facts, or resolutions — MUST use profile_slot: null (archival memory).\n"
+    "- For 'cues', include 2-4 specific 2-3 word situation/intent trigger phrases describing WHEN "
+    "a user would ask about this without repeating the exact wording (for example, for a voice-first "
+    "workflow include ['complex discussions', 'deep brainstorming', 'communication style', 'voice calls']; "
+    "for dietary restrictions include ['diet', 'dinner plans', 'restaurant food', 'meal prep']). "
+    "NEVER use vague generic single words like 'work', 'chat', 'project', 'code', 'thing', or 'help'. "
+    "Always keep parent service, device, or person names (like 'AWS', 'MacBook Air', 'Google Calendar', 'Kadan') "
+    "in 'entities' and 'cues' even on follow-up or post-cleanup memories.\n"
+    '- If nothing warrants saving, return {"episode": null, "episode_entities": [], "candidates": []}.'
 )
 
+RECONCILE_SYSTEM_PROMPT = (
+    "You reconcile newly extracted memory candidates against a small set of existing "
+    "active memories retrieved from storage.\n"
+    "Output ONLY a valid JSON object matching this exact schema (no markdown fences, no extra text):\n"
+    "{\n"
+    '  "decisions": [\n'
+    "    {\n"
+    '      "candidate_index": 0,\n'
+    '      "operation": "add" | "update" | "supersede" | "resolve" | "noop",\n'
+    '      "target_id": "<exact UUID of the existing memory when operation is update/supersede/resolve/noop, else null>",\n'
+    '      "title": "<merged/final title for add/update/supersede, or null for resolve/noop>",\n'
+    '      "markdown": "<concise 1-2 sentence (<=220 chars) merged/final Markdown for add/update/supersede, or null>",\n'
+    '      "profile_slot": "identity" | "preferences" | "projects" | "corrections" | null,\n'
+    '      "entities": ["<merged entities>"],\n'
+    '      "cues": ["<at most 8 specific merged cues>"],\n'
+    '      "tags": ["<merged tags>"]\n'
+    "    }\n"
+    "  ]\n"
+    "}\n\n"
+    "Decision rules:\n"
+    "- 'noop': The candidate fact is already accurately covered by an existing memory.\n"
+    "- 'update': The candidate refines, expands, or corrects minor details of an existing memory "
+    "about the SAME ongoing topic (rewrite concisely into 1-2 sentences <=220 chars; do not append paragraphs).\n"
+    "- 'supersede': ONLY when the old memory is NO LONGER TRUE because the newer candidate directly "
+    "replaces or contradicts it on the SAME specific aspect (e.g. switched from AWS server to MacBook Air, "
+    "approved a new 3D avatar baseline replacing an older avatar design, moved cities, changed schedule). "
+    "Retires target_id into history and saves the new replacement. If two memories cover DIFFERENT aspects, "
+    "tools, hobbies, or projects of the same person/system, DO NOT supersede — use 'add' to keep both.\n"
+    "- 'resolve': An existing plan, todo, or temporary situation is now finished, cancelled, or terminated "
+    "(retires target_id with no new active memory needed).\n"
+    "- 'add': Distinct new memory not covered by any retrieved existing memory.\n"
+    "- Preserve strict profile_slot discipline: never promote errands, cleanups, deadlines, OAuth accounts, "
+    "or single-date events into a profile_slot."
+)
 
-class ExtractedMemoryItem(BaseModel):
-    action: str = "create"
-    memory_id: UUID | None = None
+PERSONA_UPDATE_SYSTEM_PROMPT = (
+    "You update an AI assistant's saved persona Markdown based on a recent conversation slice.\n"
+    'Output ONLY a valid JSON object: {"persona_markdown": "<full updated Markdown or null>"}.\n'
+    "Rules:\n"
+    "- Only return non-null persona_markdown when the user answered an unfilled onboarding TODO "
+    "(agent name, user's name, tone/vibe, communication style, role, or appearance) OR "
+    "explicitly asked to change how the agent acts, speaks, is named, or looks.\n"
+    "- Rewrite answered TODO bullets cleanly as finished statements (for example: "
+    "'- **Communication Style:** Warm, direct, prefers voice calls for complex topics'). "
+    "NEVER leave 'TODO' or append '— answered:' onto a TODO line.\n"
+    "- NEVER create a '# Context', '# Background', '# Projects', '# Schedule', or '# Facts' section, "
+    "and NEVER copy schedules, errands, birthdays, hardware specs, server plans, or general facts into "
+    "the persona — all of those belong strictly in Memories.\n"
+    "- Keep the entire persona compact (~280 words max), covering ONLY Identity (agent name, user's name), "
+    "Vibe & Tone, Role, Communication Style, and Appearance.\n"
+    "- Once every TODO is filled in, remove the '# Onboarding' heading/section cleanly.\n"
+    '- If no persona change is warranted, return {"persona_markdown": null}.'
+)
+
+_VALID_MEMORY_TYPES = {
+    "identity",
+    "preference",
+    "project",
+    "correction",
+    "event",
+    "person",
+    "fact",
+}
+_VALID_PROFILE_SLOTS = {"identity", "preferences", "projects", "corrections"}
+MAX_ENTITIES = 64
+MAX_CUES = 64
+MAX_TAGS = 50
+
+
+def sanitize_cues(raw_cues: Sequence[str], *, max_len: int = MAX_CUES) -> list[str]:
+    """Keep specific single-word cues and multi-word situation phrases; drop generic single-word filler."""
+    ordered: dict[str, str] = {}
+    for raw in raw_cues:
+        cleaned = " ".join(str(raw).split()).strip()[:120]
+        if not cleaned:
+            continue
+        words = cleaned.split()
+        if len(words) == 1:
+            token = words[0].strip(".,!?;:\"'()[]{}").casefold()
+            if len(token) < 2 or token in _GENERIC_SINGLE_WORD_CUES:
+                continue
+        key = cleaned.casefold()
+        ordered.pop(key, None)
+        ordered[key] = cleaned
+    values = list(ordered.values())
+    return values[-max_len:] if len(values) > max_len else values
+
+
+def merge_capped_strings(
+    existing: Sequence[str],
+    incoming: Sequence[str],
+    *,
+    max_len: int,
+    lowercase: bool = False,
+) -> list[str]:
+    """Deduplicate case-insensitively and keep the newest max_len items."""
+    ordered: dict[str, str] = {}
+    for raw in (*existing, *incoming):
+        cleaned = " ".join(str(raw).split()).strip()[:120]
+        if not cleaned:
+            continue
+        if lowercase:
+            cleaned = cleaned.lower()
+        key = cleaned.casefold()
+        # Re-insert so newer items move to the end and survive capping.
+        ordered.pop(key, None)
+        ordered[key] = cleaned
+    values = list(ordered.values())
+    return values[-max_len:] if len(values) > max_len else values
+
+
+class MemoryCandidate(BaseModel):
+    kind: Literal["fact", "state_change", "resolution"] = "fact"
+    memory_type: MemoryType = "fact"
+    profile_slot: ProfileSlot | None = None
     title: str = Field(min_length=1, max_length=500)
     markdown: str = Field(default="", max_length=16000)
+    entities: list[str] = Field(default_factory=list, max_length=64)
+    cues: list[str] = Field(default_factory=list, max_length=64)
     tags: list[str] = Field(default_factory=list, max_length=50)
+    replaces_hint: str | None = None
+    confidence: float = Field(default=0.82, ge=0.0, le=1.0)
+    # Legacy compatibility fields when tests/callers emit {"memories": [{"action": "update", "memory_id": ...}]}
+    legacy_action: str | None = None
+    legacy_memory_id: UUID | None = None
+
+    @property
+    def action(self) -> str:
+        return self.legacy_action or "create"
+
+    @property
+    def memory_id(self) -> UUID | None:
+        return self.legacy_memory_id
 
 
 class ExtractionPayload(BaseModel):
-    memories: list[ExtractedMemoryItem] = Field(default_factory=list)
+    episode: str | None = None
+    episode_entities: list[str] = Field(default_factory=list, max_length=32)
+    episode_importance: float = Field(default=0.65, ge=0.0, le=1.0)
+    candidates: list[MemoryCandidate] = Field(default_factory=list)
     persona_markdown: str | None = None
+
+    @property
+    def memories(self) -> list[MemoryCandidate]:
+        return self.candidates
+
+
+class ReconcileDecision(BaseModel):
+    candidate_index: int = Field(ge=0)
+    operation: Literal["add", "update", "supersede", "resolve", "noop"] = "add"
+    target_id: UUID | None = None
+    title: str | None = Field(default=None, max_length=500)
+    markdown: str | None = Field(default=None, max_length=16000)
+    profile_slot: ProfileSlot | None = None
+    entities: list[str] | None = None
+    cues: list[str] | None = None
+    tags: list[str] | None = None
+
+
+class ReconcilePayload(BaseModel):
+    decisions: list[ReconcileDecision] = Field(default_factory=list)
 
 
 def unextracted_messages(
@@ -118,23 +374,47 @@ def unextracted_messages(
     return [message for message in messages if message.role in {"user", "assistant"}]
 
 
+def _format_single_message(message: Message) -> str:
+    stamp = message.created_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    speaker = "User" if message.role == "user" else "Assistant"
+    content = message.content.strip()
+    if len(content) > 1200:
+        content = content[:1199].rstrip() + "…"
+    return f"[{stamp}] {speaker}: {content}"
+
+
+def select_turn_slice(
+    messages: Sequence[Message],
+    *,
+    max_messages: int = MAX_SLICE_MESSAGES,
+    max_chars: int = MAX_EXTRACTION_SLICE_CHARS,
+) -> list[Message]:
+    """Select the longest chronological prefix whose formatted text fits within max_chars.
+
+    Guarantees no message is ever truncated past the durable extraction cursor.
+    """
+    selected: list[Message] = []
+    total_chars = 0
+    for message in messages[:max_messages]:
+        formatted = _format_single_message(message)
+        sep = 2 if selected else 0
+        if selected and (total_chars + sep + len(formatted)) > max_chars:
+            break
+        selected.append(message)
+        total_chars += sep + len(formatted)
+    return selected
+
+
 def format_turn_slice(
     messages: Sequence[Message], *, max_chars: int = MAX_DECISION_STATE_CHARS
 ) -> str:
-    """Format the new conversation slice concisely for decision gating and extraction."""
-    selected = list(messages[-MAX_SLICE_MESSAGES:])
-    lines: list[str] = []
-    for message in selected:
-        stamp = message.created_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
-        speaker = "User" if message.role == "user" else "Assistant"
-        content = message.content.strip()
-        if len(content) > 1200:
-            content = content[:1199].rstrip() + "…"
-        lines.append(f"[{stamp}] {speaker}: {content}")
+    """Format the chronological conversation slice concisely with absolute UTC dates."""
+    selected = list(messages[:MAX_SLICE_MESSAGES])
+    lines = [_format_single_message(message) for message in selected]
     joined = "\n\n".join(lines)
     if len(joined) <= max_chars:
         return joined
-    return "…" + joined[-(max_chars - 1) :]
+    return joined[: max_chars - 1].rstrip() + "…"
 
 
 def build_decision_questions(*, include_persona_gate: bool) -> list[dict[str, Any]]:
@@ -143,35 +423,36 @@ def build_decision_questions(*, include_persona_gate: bool) -> list[dict[str, An
             "key": "should_save_memory",
             "type": "Noul",
             "instructions": (
-                "Did the user share any durable personal fact, name, preference, goal, "
-                "project detail, relationship, constraint, or correction worth "
-                "remembering long-term?"
+                "Did the conversation include any durable personal fact, preference, goal, "
+                "project detail, relationship, rule/permission, correction, OR any state change, "
+                "hardware/tool switch, completion, or cancellation that updates or resolves "
+                "earlier plans or facts?"
             ),
             "trueWhen": (
-                "The user stated a concrete personal fact, their name, preference, "
-                "goal, ongoing project, relationship, constraint, or corrected a "
-                "mistake that should be remembered in future conversations."
+                "The user or assistant confirmed a personal fact, name, preference, schedule, "
+                "ongoing project, relationship, guardrail/permission, correction, switched "
+                "devices/tools/plans, or finished/cancelled/terminated an earlier setup or task."
             ),
             "falseWhen": (
-                "Small talk, greetings, one-off factual questions, transient requests, "
-                "or assistant messages without new durable facts from the user."
+                "Pure greetings, brief acknowledgments, one-off trivia questions, or small talk "
+                "with no durable facts, preferences, decisions, or state changes."
             ),
         },
         {
-            "key": "is_core_memory",
+            "key": "should_record_episode",
             "type": "Noul",
             "instructions": (
-                "Is any durable fact shared by the user a core fact the agent should "
-                "always know in every conversation (such as the user's name, identity, "
-                "standing preferences, or major ongoing context)?"
+                "Did a concrete decision, milestone, life/work event, setup change, or "
+                "memorable multi-turn discussion happen that should be noted on the agent's "
+                "dated episodic timeline?"
             ),
             "trueWhen": (
-                "The user shared their name, core identity, standing communication "
-                "or work preferences, or major ongoing life/work context."
+                "A concrete decision was made, a device/service/routine was configured or "
+                "retired, an event occurred, or a meaningful topic was discussed that the user "
+                "might reference later ('remember when we...')."
             ),
             "falseWhen": (
-                "No durable fact was shared, or the fact is minor/situational rather "
-                "than always-needed core context."
+                "Trivial chitchat, greetings, or isolated Q&A with no personal milestone or continuity."
             ),
         },
     ]
@@ -181,25 +462,25 @@ def build_decision_questions(*, include_persona_gate: bool) -> list[dict[str, An
                 "key": "should_update_persona",
                 "type": "Noul",
                 "instructions": (
-                    "Did the user answer an onboarding TODO or ask to change how the "
+                    "Did the user answer an onboarding TODO, describe how they prefer to "
+                    "communicate (voice, tone, routines, directness), or ask to change how the "
                     "agent acts, speaks, is named, or looks?"
                 ),
                 "trueWhen": (
-                    "The user provided an answer to an unfilled onboarding TODO "
-                    "(agent name, user's name, vibe/tone, role, communication style, "
-                    "or appearance) or asked to adjust the agent's personality, style, "
-                    "or persona."
+                    "The user gave their name, named the agent, explained preferred tone, "
+                    "communication channel (e.g. voice calls), morning/daily routine interaction "
+                    "style, avatar/appearance, or asked to change the agent's personality or role."
                 ),
                 "falseWhen": (
-                    "The user did not answer an onboarding TODO and did not request "
-                    "any change to how the agent behaves or looks."
+                    "The user did not answer an onboarding TODO and did not mention preferences "
+                    "about how the agent communicates, behaves, is named, or looks."
                 ),
             }
         )
     return questions
 
 
-def parse_extraction_json(raw: str) -> ExtractionPayload:
+def _strip_json_object(raw: str) -> dict[str, Any]:
     text = raw.strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -213,34 +494,221 @@ def parse_extraction_json(raw: str) -> ExtractionPayload:
     if start != -1 and end > start:
         text = text[start : end + 1]
     parsed = json.loads(text)
-    if isinstance(parsed, dict):
-        if parsed.get("memories") is None:
-            parsed["memories"] = []
-        if isinstance(parsed.get("memories"), list):
-            normalized_memories = []
-            for entry in parsed["memories"]:
-                if not isinstance(entry, dict):
-                    normalized_memories.append(entry)
-                    continue
-                item = dict(entry)
-                raw_id = item.get("memory_id")
-                if isinstance(raw_id, str) and raw_id.strip().lower() in {
-                    "",
-                    "null",
-                    "none",
-                }:
-                    item["memory_id"] = None
-                if item.get("tags") is None:
-                    item["tags"] = []
-                if item.get("markdown") is None:
-                    item["markdown"] = ""
-                normalized_memories.append(item)
-            parsed["memories"] = normalized_memories
-    return ExtractionPayload.model_validate(parsed)
+    if not isinstance(parsed, dict):
+        raise TypeError("Expected JSON object")
+    return parsed
+
+
+def _clean_nullable_uuid(raw_id: Any) -> str | None:
+    if raw_id is None:
+        return None
+    if isinstance(raw_id, str):
+        stripped = raw_id.strip()
+        if stripped.lower() in {"", "null", "none"}:
+            return None
+        return stripped
+    return str(raw_id)
+
+
+def _clean_profile_slot(raw_slot: Any) -> ProfileSlot | None:
+    if not isinstance(raw_slot, str):
+        return None
+    norm = raw_slot.strip().lower()
+    if norm in _VALID_PROFILE_SLOTS:
+        return norm  # type: ignore[return-value]
+    return None
+
+
+def _clean_memory_type(raw_type: Any) -> MemoryType:
+    if isinstance(raw_type, str):
+        norm = raw_type.strip().lower()
+        if norm in _VALID_MEMORY_TYPES:
+            return norm  # type: ignore[return-value]
+    return "fact"
+
+
+def parse_extraction_json(raw: str) -> ExtractionPayload:
+    """Parse either v2 candidate/episode JSON or legacy {'memories': [...]} JSON."""
+    parsed = _strip_json_object(raw)
+    candidates: list[dict[str, Any]] = []
+
+    raw_candidates = parsed.get("candidates")
+    if isinstance(raw_candidates, list):
+        for entry in raw_candidates:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            if not title:
+                continue
+            raw_kind = str(entry.get("kind") or "fact").strip().lower()
+            kind = (
+                raw_kind
+                if raw_kind in {"fact", "state_change", "resolution"}
+                else "fact"
+            )
+            slot = _clean_profile_slot(entry.get("profile_slot"))
+            if kind == "resolution":
+                slot = None
+            candidates.append(
+                {
+                    "kind": kind,
+                    "memory_type": _clean_memory_type(entry.get("memory_type")),
+                    "profile_slot": slot,
+                    "title": title,
+                    "markdown": str(entry.get("markdown") or "").strip(),
+                    "entities": [
+                        str(x).strip()
+                        for x in (entry.get("entities") or [])
+                        if str(x).strip()
+                    ],
+                    "cues": sanitize_cues(
+                        [
+                            str(x).strip()
+                            for x in (entry.get("cues") or [])
+                            if str(x).strip()
+                        ],
+                        max_len=12,
+                    ),
+                    "tags": [
+                        str(x).strip().lower()
+                        for x in (entry.get("tags") or [])
+                        if str(x).strip()
+                    ],
+                    "replaces_hint": (
+                        str(entry.get("replaces_hint")).strip()
+                        if entry.get("replaces_hint")
+                        else None
+                    ),
+                    "confidence": float(entry.get("confidence", 0.82) or 0.82),
+                }
+            )
+    elif isinstance(parsed.get("memories"), list):
+        # Legacy schema compatibility.
+        for entry in parsed["memories"]:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            if not title:
+                continue
+            tags = [
+                str(x).strip().lower()
+                for x in (entry.get("tags") or [])
+                if str(x).strip()
+            ]
+            slot = _clean_profile_slot(entry.get("profile_slot"))
+            candidates.append(
+                {
+                    "kind": "fact",
+                    "memory_type": _clean_memory_type(entry.get("memory_type")),
+                    "profile_slot": slot,
+                    "title": title,
+                    "markdown": str(entry.get("markdown") or "").strip(),
+                    "entities": [
+                        str(x).strip()
+                        for x in (entry.get("entities") or [])
+                        if str(x).strip()
+                    ],
+                    "cues": sanitize_cues(
+                        [
+                            str(x).strip()
+                            for x in (entry.get("cues") or [])
+                            if str(x).strip()
+                        ],
+                        max_len=12,
+                    ),
+                    "tags": tags,
+                    "legacy_action": str(entry.get("action") or "create")
+                    .strip()
+                    .lower(),
+                    "legacy_memory_id": _clean_nullable_uuid(entry.get("memory_id")),
+                }
+            )
+
+    raw_episode = parsed.get("episode")
+    episode = (
+        str(raw_episode).strip()
+        if isinstance(raw_episode, str) and raw_episode.strip()
+        else None
+    )
+    episode_entities = [
+        str(x).strip() for x in (parsed.get("episode_entities") or []) if str(x).strip()
+    ]
+    raw_imp = parsed.get("episode_importance", 0.65)
+    try:
+        episode_importance = max(0.0, min(1.0, float(raw_imp)))
+    except (TypeError, ValueError):
+        episode_importance = 0.65
+
+    raw_persona = parsed.get("persona_markdown")
+    persona_markdown = (
+        str(raw_persona).strip()
+        if isinstance(raw_persona, str) and raw_persona.strip()
+        else None
+    )
+
+    return ExtractionPayload.model_validate(
+        {
+            "episode": episode,
+            "episode_entities": episode_entities,
+            "episode_importance": episode_importance,
+            "candidates": candidates,
+            "persona_markdown": persona_markdown,
+        }
+    )
+
+
+def parse_reconcile_json(raw: str) -> ReconcilePayload:
+    parsed = _strip_json_object(raw)
+    raw_decisions = parsed.get("decisions")
+    if not isinstance(raw_decisions, list):
+        return ReconcilePayload(decisions=[])
+    normalized: list[dict[str, Any]] = []
+    for entry in raw_decisions:
+        if not isinstance(entry, dict):
+            continue
+        op = str(entry.get("operation") or "add").strip().lower()
+        if op not in {"add", "update", "supersede", "resolve", "noop"}:
+            op = "add"
+        item: dict[str, Any] = {
+            "candidate_index": int(entry.get("candidate_index", 0)),
+            "operation": op,
+            "target_id": _clean_nullable_uuid(entry.get("target_id")),
+            "title": (
+                str(entry["title"]).strip()
+                if isinstance(entry.get("title"), str) and entry["title"].strip()
+                else None
+            ),
+            "markdown": (
+                str(entry["markdown"]).strip()
+                if isinstance(entry.get("markdown"), str) and entry["markdown"].strip()
+                else None
+            ),
+            "profile_slot": _clean_profile_slot(entry.get("profile_slot")),
+        }
+        for list_field in ("entities", "cues", "tags"):
+            if isinstance(entry.get(list_field), list):
+                cleaned_items = [
+                    str(x).strip() for x in entry[list_field] if str(x).strip()
+                ]
+                item[list_field] = (
+                    sanitize_cues(cleaned_items, max_len=12)
+                    if list_field == "cues"
+                    else cleaned_items
+                )
+        normalized.append(item)
+    return ReconcilePayload.model_validate({"decisions": normalized})
+
+
+def parse_persona_json(raw: str) -> str | None:
+    parsed = _strip_json_object(raw)
+    value = parsed.get("persona_markdown")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
 
 
 class MemoryQueue:
-    """Decision-gated background worker that extracts memories and onboarding updates."""
+    """Decision-gated background worker for 3-tier memory extraction, reconciliation, and persona updates."""
 
     def __init__(
         self,
@@ -424,6 +892,12 @@ class MemoryQueue:
                     did_process = await work
                     if did_process:
                         processed_count += 1
+                        if len(new_messages) > len(select_turn_slice(new_messages)):
+                            soonest_wait = (
+                                0.25
+                                if soonest_wait is None
+                                else min(soonest_wait, 0.25)
+                            )
                     self._failure_backoff.pop(conversation.id, None)
                 except asyncio.CancelledError:
                     current_task = asyncio.current_task()
@@ -480,10 +954,28 @@ class MemoryQueue:
         new_messages: list[Message],
         model_id: str | None,
     ) -> bool:
-        last_message_id = new_messages[-1].id
-        # If the unprocessed slice has no user messages (e.g. initial onboarding greeting),
-        # advance the cursor directly without spending inference.
-        if not any(message.role == "user" for message in new_messages):
+        # Process the longest chronological prefix that fits within MAX_EXTRACTION_SLICE_CHARS
+        # so dense technical bursts never silently clip messages past the durable cursor.
+        slice_messages = select_turn_slice(new_messages)
+        return await self._process_slice(
+            agent_key=agent_key,
+            conversation=conversation,
+            slice_messages=slice_messages,
+            model_id=model_id,
+        )
+
+    async def _process_slice(
+        self,
+        *,
+        agent_key: str,
+        conversation: Resource,
+        slice_messages: list[Message],
+        model_id: str | None,
+    ) -> bool:
+        last_message = slice_messages[-1]
+        last_message_id = last_message.id
+        user_messages = [m for m in slice_messages if m.role == "user"]
+        if not user_messages:
             await persist_memory_state(
                 self.services,
                 agent_key=agent_key,
@@ -496,7 +988,7 @@ class MemoryQueue:
 
         persona = await self.services.agent_persona(agent_key)
         persona_has_todos = persona is not None and "TODO" in persona.markdown
-        slice_text = format_turn_slice(new_messages)
+        slice_text = format_turn_slice(slice_messages)
 
         decision_state = slice_text
         if persona_has_todos:
@@ -517,11 +1009,24 @@ class MemoryQueue:
             decision_state,
             questions,
         )
-        save_memory = scores.get("should_save_memory", 0.0) >= self.decision_threshold
-        is_core = scores.get("is_core_memory", 0.0) >= self.decision_threshold
+        user_chars = sum(len(m.content.strip()) for m in user_messages)
+        dense_slice = (
+            len(user_messages) >= DENSE_SLICE_USER_MESSAGES
+            or user_chars >= DENSE_SLICE_USER_CHARS
+        )
+        save_memory = (
+            scores.get("should_save_memory", 0.0) >= self.decision_threshold
+            or scores.get("should_record_episode", 0.0) >= self.decision_threshold
+            or dense_slice
+        )
+        persona_threshold = (
+            PERSONA_ONBOARDING_THRESHOLD
+            if persona_has_todos
+            else PERSONA_STEADY_THRESHOLD
+        )
         update_persona = (
             include_persona_gate
-            and scores.get("should_update_persona", 0.0) >= self.decision_threshold
+            and scores.get("should_update_persona", 0.0) >= persona_threshold
         )
 
         if not save_memory and not update_persona:
@@ -541,18 +1046,41 @@ class MemoryQueue:
             )
             return True
 
-        existing_memories = await self.services.list_resource_kinds(
-            agent_key, (ResourceKind.MEMORY,), limit=100
-        )
-        extraction = await self._extract_updates(
-            slice_text=slice_text,
-            existing_memories=existing_memories,
-            persona=persona if update_persona else None,
-            save_memory=save_memory,
-            is_core_hint=is_core,
-            update_persona=update_persona,
-            model_id=model_id,
-        )
+        extraction = ExtractionPayload()
+        if save_memory:
+            try:
+                extraction = await self._extract_candidates(
+                    slice_text=slice_text,
+                    model_id=model_id,
+                )
+            except (ServiceError, ValidationError, ValueError, TypeError) as error:
+                if (
+                    isinstance(error, ServiceError) and error.status in {409, 503}
+                ) or len(slice_messages) <= 2:
+                    raise
+                # Auto-halve dense slices on output_limit / JSON truncation so a big episode never deadlocks.
+                mid = max(2, len(slice_messages) // 2)
+                logger.info(
+                    "Halving memory slice (%d -> %d msgs) for agent=%s after extraction error: %s",
+                    len(slice_messages),
+                    mid,
+                    agent_key,
+                    error,
+                )
+                return await self._process_slice(
+                    agent_key=agent_key,
+                    conversation=conversation,
+                    slice_messages=slice_messages[:mid],
+                    model_id=model_id,
+                )
+
+        persona_markdown = extraction.persona_markdown
+        if update_persona and not persona_markdown and persona is not None:
+            persona_markdown = await self._extract_persona_update(
+                slice_text=slice_text,
+                persona=persona,
+                model_id=model_id,
+            )
 
         # Recheck idle state before mutating memories/persona so we never race an active run.
         active_agents, active_convs = await self._active_run_sets()
@@ -563,20 +1091,32 @@ class MemoryQueue:
                 "active_run",
             )
 
-        if save_memory and extraction.memories:
-            await self._apply_memory_updates(
-                agent_key,
-                existing_memories,
-                extraction.memories[:MAX_EXTRACTED_MEMORIES_PER_BATCH],
-                default_core=is_core,
+        applied_count = 0
+        if save_memory and extraction.candidates:
+            applied_count = await self._reconcile_and_apply(
+                agent_key=agent_key,
+                conversation_id=conversation.id,
+                source_message_id=last_message_id,
+                observed_at=last_message.created_at,
+                candidates=extraction.candidates[:MAX_EXTRACTED_MEMORIES_PER_BATCH],
+                model_id=model_id,
             )
 
-        if (
-            update_persona
-            and extraction.persona_markdown
-            and extraction.persona_markdown.strip()
-        ):
-            new_markdown = extraction.persona_markdown.strip()
+        if save_memory and extraction.episode:
+            await self._record_episode(
+                agent_key=agent_key,
+                conversation_id=conversation.id,
+                source_message_id=last_message_id,
+                observed_date=last_message.created_at.astimezone(UTC).strftime(
+                    "%Y-%m-%d"
+                ),
+                content=extraction.episode,
+                entities=extraction.episode_entities,
+                importance=extraction.episode_importance,
+            )
+
+        if update_persona and persona_markdown and persona_markdown.strip():
+            new_markdown = persona_markdown.strip()
             if persona is None or new_markdown != persona.markdown.strip():
                 try:
                     await self.services.save_agent_persona(
@@ -603,58 +1143,575 @@ class MemoryQueue:
             require_idle=True,
         )
         logger.info(
-            "Memory extraction completed agent=%s conversation=%s memories=%d persona_updated=%s",
+            "Memory extraction completed agent=%s conversation=%s applied=%d episode=%s persona_updated=%s",
             agent_key,
             conversation.id,
-            len(extraction.memories) if save_memory else 0,
-            bool(update_persona and extraction.persona_markdown),
+            applied_count,
+            bool(extraction.episode),
+            bool(update_persona and persona_markdown),
         )
         return True
 
-    async def _extract_updates(
+    async def _extract_candidates(
         self,
         *,
         slice_text: str,
-        existing_memories: Sequence[Resource],
-        persona: Resource | None,
-        save_memory: bool,
-        is_core_hint: bool,
-        update_persona: bool,
         model_id: str | None,
     ) -> ExtractionPayload:
-        sections: list[str] = [
-            f"Tasks: save_memory={save_memory}, is_core_hint={is_core_hint}, update_persona={update_persona}"
-        ]
-        if existing_memories:
-            mem_lines = []
-            for item in existing_memories[:MAX_EXISTING_MEMORIES_IN_PROMPT]:
-                tags = ", ".join(item.tags) if item.tags else "none"
-                excerpt = " ".join(item.markdown.split())[:140]
-                mem_lines.append(
-                    f"- id={item.id} | title={item.title!r} | tags=[{tags}] | {excerpt}"
-                )
-            sections.append("Existing active memories:\n" + "\n".join(mem_lines))
-        else:
-            sections.append("Existing active memories: (none)")
-        if update_persona and persona is not None:
-            sections.append(f"Current persona Markdown:\n{persona.markdown}")
-        sections.append(f"New conversation messages:\n{slice_text}")
-
         is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
         raw = await self.inference.complete_text(
             [
                 SystemMessage(content=EXTRACTION_SYSTEM_PROMPT),
-                HumanMessage(content="\n\n".join(sections)),
+                HumanMessage(content=f"New conversation messages:\n{slice_text}"),
             ],
             model_id,
             conversation_key=None,
             priority="background",
             reuse_prefix=False,
-            max_tokens=2048 if is_qwen4 else 1536,
+            max_tokens=4096 if is_qwen4 else 1536,
             reasoning_tokens=512 if is_qwen4 else 256,
             reasoning_effort="low",
         )
         return parse_extraction_json(raw)
+
+    async def _extract_persona_update(
+        self,
+        *,
+        slice_text: str,
+        persona: Resource,
+        model_id: str | None,
+    ) -> str | None:
+        is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
+        prompt = (
+            f"Current persona Markdown:\n{persona.markdown}\n\n"
+            f"New conversation messages:\n{slice_text}"
+        )
+        raw = await self.inference.complete_text(
+            [
+                SystemMessage(content=PERSONA_UPDATE_SYSTEM_PROMPT),
+                HumanMessage(content=prompt),
+            ],
+            model_id,
+            conversation_key=None,
+            priority="background",
+            reuse_prefix=False,
+            max_tokens=1536 if is_qwen4 else 1024,
+            reasoning_tokens=256,
+            reasoning_effort="low",
+        )
+        return parse_persona_json(raw)
+
+    async def _fetch_slot_memories(
+        self, agent_key: str, slot: ProfileSlot
+    ) -> list[Resource]:
+        """Fetch active Tier 1 memories for a profile slot so Stage 2 catches low-overlap replacements."""
+        try:
+            raw = await self.services.json_request(
+                "Tsuchi",
+                "GET",
+                f"/api/agents/{agent_key}/resources",
+                params={
+                    "kind": "memory",
+                    "profile_slot": slot,
+                    "limit": "12",
+                },
+            )
+        except (ServiceError, AssertionError, KeyError, TypeError, ValueError):
+            return []
+        if not isinstance(raw, list):
+            return []
+        result: list[Resource] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                res = parse_resource(item)
+            except (ValidationError, ValueError, TypeError):
+                continue
+            if is_active_memory(res):
+                result.append(res)
+        return result
+
+    async def _retrieve_neighbors(
+        self,
+        agent_key: str,
+        candidate: MemoryCandidate,
+        *,
+        slot_memories: Sequence[Resource] = (),
+    ) -> list[Resource]:
+        """Retrieve top-K semantically/lexically matching active memories plus same-slot/entity peers."""
+        query_parts = [
+            candidate.title,
+            candidate.markdown,
+            " ".join(candidate.entities),
+            candidate.replaces_hint or "",
+        ]
+        query = " ".join(p for p in query_parts if p).strip()[:1200]
+        neighbors: list[Resource] = []
+        if query:
+            try:
+                raw = await self.services.json_request(
+                    "Tsuchi",
+                    "POST",
+                    f"/api/agents/{agent_key}/memories/recall",
+                    json={
+                        "query": query,
+                        "limit": RECONCILE_TOP_K,
+                        "touch_recalled": False,
+                    },
+                )
+                parsed = MemoryRecallResponse.model_validate(raw)
+                neighbors = [
+                    hit.memory for hit in parsed.hits if is_active_memory(hit.memory)
+                ]
+            except (ServiceError, AssertionError, KeyError, TypeError, ValueError):
+                # Lightweight test stub fallback: search via list_resource_kinds.
+                terms = extract_recall_terms(query, max_terms=4)
+                seen: dict[UUID, Resource] = {}
+                for term in terms:
+                    try:
+                        rows = await self.services.list_resource_kinds(
+                            agent_key,
+                            (ResourceKind.MEMORY,),
+                            q=term,
+                            limit=RECONCILE_TOP_K,
+                        )
+                    except ServiceError:
+                        continue
+                    for row in rows:
+                        if is_active_memory(row):
+                            seen[row.id] = row
+                neighbors = list(seen.values())[:RECONCILE_TOP_K]
+
+        if not slot_memories:
+            return neighbors
+
+        seen_ids = {m.id for m in neighbors}
+        cand_entities = {
+            e.strip().casefold() for e in candidate.entities if len(e.strip()) >= 2
+        }
+        include_all_slot = candidate.profile_slot is not None or candidate.kind in {
+            "state_change",
+            "resolution",
+        }
+        for mem in slot_memories:
+            if len(neighbors) >= RECONCILE_MAX_NEIGHBORS:
+                break
+            if mem.id in seen_ids or not is_active_memory(mem):
+                continue
+            if include_all_slot:
+                neighbors.append(mem)
+                seen_ids.add(mem.id)
+                continue
+            mem_entities = {
+                e.strip().casefold() for e in mem.entities if len(e.strip()) >= 2
+            }
+            if cand_entities and (cand_entities & mem_entities):
+                neighbors.append(mem)
+                seen_ids.add(mem.id)
+        return neighbors
+
+    async def _reconcile_batch(
+        self,
+        *,
+        batch: Sequence[tuple[int, MemoryCandidate, list[Resource]]],
+        model_id: str | None,
+    ) -> list[ReconcileDecision]:
+        lines: list[str] = []
+        for idx, cand, neighbors in batch:
+            lines.append(
+                f"Candidate #{idx} [kind={cand.kind}, type={cand.memory_type}, slot={cand.profile_slot}]:\n"
+                f"  title: {cand.title}\n"
+                f"  markdown: {cand.markdown}\n"
+                f"  entities: {cand.entities}\n"
+                f"  cues: {cand.cues}\n"
+                f"  replaces_hint: {cand.replaces_hint}"
+            )
+            if neighbors:
+                lines.append("  Retrieved existing active memories:")
+                for mem in neighbors:
+                    lines.append(
+                        f"    - id={mem.id} | type={mem.memory_type} | slot={mem.profile_slot} | "
+                        f"title={mem.title!r} | {' '.join(mem.markdown.split())[:220]}"
+                    )
+            else:
+                lines.append("  Retrieved existing active memories: (none)")
+        is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
+        raw = await self.inference.complete_text(
+            [
+                SystemMessage(content=RECONCILE_SYSTEM_PROMPT),
+                HumanMessage(content="\n\n".join(lines)),
+            ],
+            model_id,
+            conversation_key=None,
+            priority="background",
+            reuse_prefix=False,
+            max_tokens=2560 if is_qwen4 else 1536,
+            reasoning_tokens=512 if is_qwen4 else 256,
+            reasoning_effort="low",
+        )
+        return parse_reconcile_json(raw).decisions
+
+    async def _reconcile_and_apply(
+        self,
+        *,
+        agent_key: str,
+        conversation_id: UUID,
+        source_message_id: UUID,
+        observed_at: datetime,
+        candidates: Sequence[MemoryCandidate],
+        model_id: str | None,
+    ) -> int:
+        base_path = f"/api/agents/{agent_key}/resources"
+        valid_from_iso = observed_at.astimezone(UTC).isoformat()
+        applied = 0
+
+        # Separate legacy pre-targeted items from v2 retrieve-then-reconcile candidates.
+        to_reconcile: list[tuple[int, MemoryCandidate, list[Resource]]] = []
+        neighbor_by_id: dict[UUID, Resource] = {}
+        slot_cache: dict[ProfileSlot, list[Resource]] = {}
+
+        for idx, cand in enumerate(candidates):
+            if cand.legacy_action is not None:
+                # Direct legacy test/payload application path.
+                if cand.legacy_action == "update" and cand.legacy_memory_id is not None:
+                    existing = await self.services.list_resource_kinds(
+                        agent_key, (ResourceKind.MEMORY,), limit=100
+                    )
+                    target = next(
+                        (m for m in existing if m.id == cand.legacy_memory_id), None
+                    )
+                    if target is not None:
+                        await self._update_memory_record(
+                            base_path, target, cand.title, cand.markdown, cand.tags
+                        )
+                        applied += 1
+                        continue
+                await self._create_memory_record(
+                    base_path,
+                    cand,
+                    conversation_id=conversation_id,
+                    source_message_id=source_message_id,
+                    valid_from_iso=valid_from_iso,
+                )
+                applied += 1
+                continue
+
+            target_slot = cand.profile_slot or _TYPE_TO_PROFILE_SLOT.get(
+                cand.memory_type
+            )
+            slot_mems: list[Resource] = []
+            if target_slot is not None:
+                if target_slot not in slot_cache:
+                    slot_cache[target_slot] = await self._fetch_slot_memories(
+                        agent_key, target_slot
+                    )
+                slot_mems = slot_cache[target_slot]
+
+            neighbors = await self._retrieve_neighbors(
+                agent_key, cand, slot_memories=slot_mems
+            )
+            for mem in neighbors:
+                neighbor_by_id[mem.id] = mem
+            if not neighbors and cand.kind == "fact":
+                # Brand-new distinct fact with zero close matches: save directly without an extra LLM call.
+                await self._create_memory_record(
+                    base_path,
+                    cand,
+                    conversation_id=conversation_id,
+                    source_message_id=source_message_id,
+                    valid_from_iso=valid_from_iso,
+                )
+                applied += 1
+            elif neighbors or cand.kind in {"state_change", "resolution"}:
+                to_reconcile.append((idx, cand, neighbors))
+
+        if not to_reconcile:
+            return applied
+
+        decisions = await self._reconcile_batch(batch=to_reconcile, model_id=model_id)
+        decision_by_idx = {d.candidate_index: d for d in decisions}
+
+        for idx, cand, neighbors in to_reconcile:
+            dec = decision_by_idx.get(idx)
+            if dec is None:
+                if cand.kind == "resolution":
+                    continue
+                await self._create_memory_record(
+                    base_path,
+                    cand,
+                    conversation_id=conversation_id,
+                    source_message_id=source_message_id,
+                    valid_from_iso=valid_from_iso,
+                )
+                applied += 1
+                continue
+
+            if dec.operation == "noop":
+                # Even when a fact is already saved, enrich the existing record with any new
+                # multi-word situation cues so future abstract phrasings recall it cleanly.
+                target = neighbor_by_id.get(dec.target_id) if dec.target_id else None
+                if target is None and len(neighbors) == 1:
+                    target = neighbors[0]
+                if target is not None and cand.cues:
+                    existing_keys = {c.strip().casefold() for c in target.cues}
+                    novel_phrases = [
+                        c
+                        for c in sanitize_cues(cand.cues, max_len=12)
+                        if len(c.split()) >= 2 and c.casefold() not in existing_keys
+                    ]
+                    if novel_phrases:
+                        enriched_cues = sanitize_cues(
+                            merge_capped_strings(
+                                target.cues, novel_phrases, max_len=MAX_CUES
+                            ),
+                            max_len=MAX_CUES,
+                        )
+                        if enriched_cues != list(target.cues):
+                            await self._update_memory_record(
+                                base_path,
+                                target,
+                                target.title,
+                                target.markdown,
+                                list(target.tags),
+                                cues=enriched_cues,
+                            )
+                            applied += 1
+                continue
+
+            target = neighbor_by_id.get(dec.target_id) if dec.target_id else None
+            if target is None and dec.operation in {"update", "supersede", "resolve"}:
+                if dec.operation == "resolve":
+                    continue
+                # Fallback to add if target UUID wasn't valid.
+                dec_op = "add"
+            else:
+                dec_op = dec.operation
+
+            final_title = (dec.title or cand.title).strip()
+            final_md = (dec.markdown or cand.markdown).strip()
+            final_entities = merge_capped_strings(
+                cand.entities, dec.entities or (), max_len=MAX_ENTITIES
+            )
+            final_cues = sanitize_cues(
+                merge_capped_strings(cand.cues, dec.cues or (), max_len=MAX_CUES),
+                max_len=MAX_CUES,
+            )
+            final_tags = merge_capped_strings(
+                cand.tags, dec.tags or (), max_len=MAX_TAGS, lowercase=True
+            )
+            final_slot = (
+                dec.profile_slot if dec.profile_slot is not None else cand.profile_slot
+            )
+
+            if dec_op == "add":
+                merged_cand = cand.model_copy(
+                    update={
+                        "title": final_title,
+                        "markdown": final_md,
+                        "profile_slot": final_slot,
+                        "entities": final_entities,
+                        "cues": final_cues,
+                        "tags": final_tags,
+                    }
+                )
+                await self._create_memory_record(
+                    base_path,
+                    merged_cand,
+                    conversation_id=conversation_id,
+                    source_message_id=source_message_id,
+                    valid_from_iso=valid_from_iso,
+                )
+                applied += 1
+            elif dec_op == "update" and target is not None:
+                merged_tags = merge_capped_strings(
+                    target.tags, final_tags, max_len=MAX_TAGS, lowercase=True
+                )
+                merged_entities = merge_capped_strings(
+                    target.entities, final_entities, max_len=MAX_ENTITIES
+                )
+                merged_cues = merge_capped_strings(
+                    target.cues, final_cues, max_len=MAX_CUES
+                )
+                await self._update_memory_record(
+                    base_path,
+                    target,
+                    final_title,
+                    final_md,
+                    merged_tags,
+                    memory_type=cand.memory_type,
+                    profile_slot=final_slot
+                    if final_slot is not None
+                    else target.profile_slot,
+                    entities=merged_entities,
+                    cues=merged_cues,
+                )
+                applied += 1
+            elif dec_op == "supersede" and target is not None:
+                await self._supersede_memory_record(
+                    agent_key,
+                    target,
+                    replacement={
+                        "title": final_title,
+                        "markdown": final_md,
+                        "tags": final_tags,
+                        "memory_type": cand.memory_type,
+                        "profile_slot": (
+                            final_slot
+                            if final_slot is not None
+                            else target.profile_slot
+                        ),
+                        "entities": final_entities,
+                        "cues": final_cues,
+                        "valid_from": valid_from_iso,
+                        "confidence": cand.confidence,
+                        "pinned": target.pinned,
+                        "source_conversation_id": str(conversation_id),
+                        "source_message_id": str(source_message_id),
+                    },
+                    valid_until_iso=valid_from_iso,
+                )
+                applied += 1
+            elif dec_op == "resolve" and target is not None:
+                await self._supersede_memory_record(
+                    agent_key,
+                    target,
+                    replacement=None,
+                    valid_until_iso=valid_from_iso,
+                )
+                applied += 1
+
+        return applied
+
+    async def _create_memory_record(
+        self,
+        base_path: str,
+        cand: MemoryCandidate,
+        *,
+        conversation_id: UUID,
+        source_message_id: UUID,
+        valid_from_iso: str,
+    ) -> Resource | None:
+        if not cand.title.strip() or not cand.markdown.strip():
+            return None
+        body: dict[str, Any] = {
+            "kind": "memory",
+            "title": cand.title.strip(),
+            "markdown": cand.markdown.strip(),
+            "tags": cand.tags,
+            "memory_type": cand.memory_type,
+            "profile_slot": cand.profile_slot,
+            "entities": cand.entities,
+            "cues": cand.cues,
+            "valid_from": valid_from_iso,
+            "confidence": cand.confidence,
+            "source_conversation_id": str(conversation_id),
+            "source_message_id": str(source_message_id),
+        }
+        return parse_resource(
+            await self.services.json_request(
+                "Tsuchi",
+                "POST",
+                base_path,
+                params={"preserve_memory_snapshot": "true"},
+                json=body,
+            )
+        )
+
+    async def _update_memory_record(
+        self,
+        base_path: str,
+        target: Resource,
+        title: str,
+        markdown: str,
+        tags: list[str],
+        *,
+        memory_type: MemoryType | None = None,
+        profile_slot: ProfileSlot | None = None,
+        entities: list[str] | None = None,
+        cues: list[str] | None = None,
+    ) -> Resource | None:
+        content = target.model_dump(mode="json", exclude=CONVERSATION_ONLY_FIELDS)
+        content.update(
+            title=title,
+            markdown=markdown,
+            tags=tags,
+            expected_version=target.version,
+        )
+        if memory_type is not None:
+            content["memory_type"] = memory_type
+        if profile_slot is not None:
+            content["profile_slot"] = profile_slot
+        if entities is not None:
+            content["entities"] = entities
+        if cues is not None:
+            content["cues"] = cues
+        try:
+            return parse_resource(
+                await self.services.json_request(
+                    "Tsuchi",
+                    "PUT",
+                    f"{base_path}/{target.id}",
+                    params={"preserve_memory_snapshot": "true"},
+                    json=content,
+                )
+            )
+        except ServiceError as error:
+            if error.status != 409:
+                raise
+            return None
+
+    async def _supersede_memory_record(
+        self,
+        agent_key: str,
+        target: Resource,
+        *,
+        replacement: dict[str, Any] | None,
+        valid_until_iso: str,
+    ) -> None:
+        try:
+            await self.services.json_request(
+                "Tsuchi",
+                "POST",
+                f"/api/agents/{agent_key}/memories/{target.id}/supersede",
+                json={
+                    "expected_version": target.version,
+                    "valid_until": valid_until_iso,
+                    "replacement": replacement,
+                    "preserve_memory_snapshot": True,
+                },
+            )
+        except ServiceError as error:
+            if error.status != 409:
+                raise
+
+    async def _record_episode(
+        self,
+        *,
+        agent_key: str,
+        conversation_id: UUID,
+        source_message_id: UUID,
+        observed_date: str,
+        content: str,
+        entities: list[str],
+        importance: float,
+    ) -> None:
+        try:
+            await self.services.json_request(
+                "Tsuchi",
+                "POST",
+                f"/api/agents/{agent_key}/memory-observations",
+                json={
+                    "observed_date": observed_date,
+                    "content": content[:2000],
+                    "entities": entities[:24],
+                    "importance": importance,
+                    "conversation_id": str(conversation_id),
+                    "source_through_message_id": str(source_message_id),
+                },
+            )
+        except (ServiceError, AssertionError, KeyError, TypeError):
+            logger.debug("Skipped episodic observation write for agent=%s", agent_key)
 
     def _record_failure_backoff(
         self, conversation_id: UUID, last_message_id: UUID, now: datetime
@@ -667,87 +1724,3 @@ class MemoryQueue:
             failures,
             now + timedelta(seconds=delay_seconds),
         )
-
-    async def _apply_memory_updates(
-        self,
-        agent_key: str,
-        existing_memories: Sequence[Resource],
-        items: Sequence[ExtractedMemoryItem],
-        *,
-        default_core: bool,
-    ) -> None:
-        by_id: dict[UUID, Resource] = {item.id: item for item in existing_memories}
-        by_title: dict[str, Resource] = {
-            item.title.strip().casefold(): item for item in existing_memories
-        }
-        base_path = f"/api/agents/{agent_key}/resources"
-        for item in items:
-            title = item.title.strip()
-            markdown = item.markdown.strip()
-            if not title or not markdown:
-                continue
-            tags = list(
-                dict.fromkeys(t.strip().lower() for t in item.tags if t.strip())
-            )
-            if default_core and "core" not in tags:
-                tags.append("core")
-
-            target: Resource | None = None
-            if item.action == "update" and item.memory_id in by_id:
-                target = by_id[item.memory_id]
-            elif title.casefold() in by_title:
-                target = by_title[title.casefold()]
-
-            if target is not None:
-                merged_tags = list(
-                    dict.fromkeys(
-                        [*(t.strip().lower() for t in target.tags if t.strip()), *tags]
-                    )
-                )
-                if (
-                    target.title.strip() == title
-                    and target.markdown.strip() == markdown
-                    and [t.strip().lower() for t in target.tags] == merged_tags
-                ):
-                    continue
-                content = target.model_dump(
-                    mode="json", exclude=CONVERSATION_ONLY_FIELDS
-                )
-                content.update(
-                    title=title,
-                    markdown=markdown,
-                    tags=merged_tags,
-                    expected_version=target.version,
-                )
-                try:
-                    updated = parse_resource(
-                        await self.services.json_request(
-                            "Tsuchi",
-                            "PUT",
-                            f"{base_path}/{target.id}",
-                            params={"preserve_memory_snapshot": "true"},
-                            json=content,
-                        )
-                    )
-                    by_id[updated.id] = updated
-                    by_title[updated.title.strip().casefold()] = updated
-                except ServiceError as error:
-                    if error.status != 409:
-                        raise
-            else:
-                created = parse_resource(
-                    await self.services.json_request(
-                        "Tsuchi",
-                        "POST",
-                        base_path,
-                        params={"preserve_memory_snapshot": "true"},
-                        json={
-                            "kind": "memory",
-                            "title": title,
-                            "markdown": markdown,
-                            "tags": tags,
-                        },
-                    )
-                )
-                by_id[created.id] = created
-                by_title[created.title.strip().casefold()] = created

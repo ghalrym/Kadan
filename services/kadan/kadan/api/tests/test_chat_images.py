@@ -304,7 +304,7 @@ def test_memory_queue_qwen4_budget_and_failure_backoff():
         # First poll attempts extraction with Qwen4 expanded budget and fails -> records backoff.
         await queue.poll_once(now=now)
         assert len(complete_calls) == 1
-        assert complete_calls[0]["max_tokens"] == 2048
+        assert complete_calls[0]["max_tokens"] == 4096
         assert complete_calls[0]["reasoning_tokens"] == 512
 
         # Immediate second poll (25s later) is skipped due to backoff.

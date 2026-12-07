@@ -71,6 +71,14 @@ from .models import (
     McpServer,
     McpServerInput,
     McpServerUpdate,
+    MemoryDuplicatePair,
+    MemoryObservation,
+    MemoryObservationInput,
+    MemoryObservationReflectInput,
+    MemoryRecallRequest,
+    MemoryRecallResponse,
+    MemorySupersedeInput,
+    MemorySupersedeResult,
     Message,
     MessageAppend,
     Model,
@@ -742,10 +750,79 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         limit: Annotated[int, Query(ge=1, le=200)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
         kinds: Annotated[list[ResourceKind] | None, Query()] = None,
+        include_superseded: bool = False,
+        memory_type: str | None = None,
+        profile_slot: str | None = None,
     ):
         return repository.list_resources(
-            key, kind, q, trash, limit, offset, kinds=kinds
+            key,
+            kind,
+            q,
+            trash,
+            limit,
+            offset,
+            kinds=kinds,
+            include_superseded=include_superseded,
+            memory_type=memory_type,
+            profile_slot=profile_slot,
         )
+
+    @router.post(
+        "/agents/{key}/memories/recall",
+        response_model=MemoryRecallResponse,
+    )
+    def recall_memories(key: AgentKey, value: MemoryRecallRequest):
+        return repository.recall_memories(key, value)
+
+    @router.get(
+        "/agents/{key}/memories/duplicates",
+        response_model=list[MemoryDuplicatePair],
+    )
+    def find_memory_duplicates(
+        key: AgentKey,
+        min_similarity: Annotated[float, Query(ge=0.5, le=1.0)] = 0.78,
+        limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    ):
+        return repository.find_memory_duplicates(
+            key, min_similarity=min_similarity, limit=limit
+        )
+
+    @router.post(
+        "/agents/{key}/memories/{resource_id}/supersede",
+        response_model=MemorySupersedeResult,
+    )
+    def supersede_memory(key: AgentKey, resource_id: UUID, value: MemorySupersedeInput):
+        return repository.supersede_memory(key, resource_id, value)
+
+    @router.get(
+        "/agents/{key}/memory-observations",
+        response_model=list[MemoryObservation],
+    )
+    def list_memory_observations(
+        key: AgentKey,
+        include_compacted: bool = False,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ):
+        return repository.list_memory_observations(
+            key, include_compacted=include_compacted, limit=limit
+        )
+
+    @router.post(
+        "/agents/{key}/memory-observations",
+        response_model=MemoryObservation,
+        status_code=201,
+    )
+    def create_memory_observation(key: AgentKey, value: MemoryObservationInput):
+        return repository.create_memory_observation(key, value)
+
+    @router.post(
+        "/agents/{key}/memory-observations/reflect",
+        response_model=list[MemoryObservation],
+    )
+    def reflect_memory_observations(
+        key: AgentKey, value: MemoryObservationReflectInput
+    ):
+        return repository.reflect_memory_observations(key, value)
 
     @router.post("/agents/{key}/resources", response_model=Resource, status_code=201)
     def create_resource(
@@ -785,6 +862,19 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         fields = value.model_dump(exclude={"expected_version"})
         for name in {
             "pinned",
+            "memory_type",
+            "profile_slot",
+            "entities",
+            "cues",
+            "valid_from",
+            "valid_until",
+            "superseded_by_id",
+            "supersedes_id",
+            "confidence",
+            "source_conversation_id",
+            "source_message_id",
+            "last_recalled_at",
+            "recall_count",
             "compacted_summary",
             "compacted_through_message_id",
             "compacted_at",

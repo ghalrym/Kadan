@@ -58,6 +58,24 @@ class Deck(BaseModel):
     slides: list[Slide]
 
 
+MemoryType = Literal[
+    "identity",
+    "preference",
+    "project",
+    "correction",
+    "event",
+    "person",
+    "fact",
+]
+
+ProfileSlot = Literal[
+    "identity",
+    "preferences",
+    "projects",
+    "corrections",
+]
+
+
 class Resource(BaseModel):
     id: UUID
     agent_key: AgentKey
@@ -76,11 +94,48 @@ class Resource(BaseModel):
     memory_extracted_through_message_id: UUID | None = None
     core_memories_snapshot: str | None = None
     core_memories_refreshed_at: datetime | None = None
+    # v2 cognitive memory metadata (meaningful on ResourceKind.MEMORY).
+    memory_type: MemoryType = "fact"
+    profile_slot: ProfileSlot | None = None
+    entities: list[str] = Field(default_factory=list)
+    cues: list[str] = Field(default_factory=list)
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    superseded_by_id: UUID | None = None
+    supersedes_id: UUID | None = None
+    confidence: float = 0.8
+    source_conversation_id: UUID | None = None
+    source_message_id: UUID | None = None
+    last_recalled_at: datetime | None = None
+    recall_count: int = 0
     pinned: bool = False
     version: int
     created_at: datetime
     updated_at: datetime
     deleted_at: datetime | None = None
+
+
+class MemoryObservation(BaseModel):
+    id: UUID
+    agent_key: AgentKey
+    conversation_id: UUID | None = None
+    observed_date: str
+    created_at: datetime
+    content: str
+    entities: list[str] = Field(default_factory=list)
+    importance: float = 0.6
+    compacted: bool = False
+    source_through_message_id: UUID | None = None
+
+
+class MemoryRecallHit(BaseModel):
+    memory: Resource
+    score: float
+    match_reasons: list[str] = Field(default_factory=list)
+
+
+class MemoryRecallResponse(BaseModel):
+    hits: list[MemoryRecallHit] = Field(default_factory=list)
 
 
 class WorkspaceDocument(Resource):

@@ -14,6 +14,20 @@ from uuid import UUID, uuid4, uuid5
 from kadan_tracing import carrier, traced
 
 from .config import StorageError
+from .memory_index import (
+    VECTOR_DIM,
+    VECTOR_MODEL_HASH,
+    build_fts_or_expression,
+    compute_memory_vector,
+    compute_query_vector,
+    extract_entity_candidates,
+    extract_query_terms,
+    find_similar_vector_pairs,
+    fuse_hybrid_rankings,
+    normalize_entity,
+    pack_vector,
+    score_vectors,
+)
 from .models import (
     DEFAULT_GROUP_CHAT_ROOM_ID,
     PET_FRAME_COUNTS,
@@ -75,6 +89,15 @@ from .models import (
     McpServer,
     McpServerInput,
     McpServerUpdate,
+    MemoryDuplicatePair,
+    MemoryObservation,
+    MemoryObservationInput,
+    MemoryObservationReflectInput,
+    MemoryRecallHit,
+    MemoryRecallRequest,
+    MemoryRecallResponse,
+    MemorySupersedeInput,
+    MemorySupersedeResult,
     Message,
     NetworkAgent,
     NetworkAgentChatMessage,
@@ -197,6 +220,9 @@ def search_expression(query: str) -> str:
 
 def resource_search_text(resource: Resource) -> str:
     parts = [resource.title, resource.markdown, *resource.tags]
+    if resource.kind == ResourceKind.MEMORY:
+        parts.extend(resource.entities)
+        parts.extend(resource.cues)
     parts.extend(f"{source.label} {source.url}" for source in resource.sources)
     if resource.deck:
         for slide in resource.deck.slides:
@@ -277,6 +303,64 @@ class Repository:
                 CREATE VIRTUAL TABLE IF NOT EXISTS resource_search USING fts5(
                     id UNINDEXED, agent_key UNINDEXED, text, tokenize='unicode61'
                 );
+                CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                    id UNINDEXED,
+                    agent_key UNINDEXED,
+                    title,
+                    entities,
+                    cues,
+                    tags,
+                    markdown,
+                    tokenize='porter unicode61'
+                );
+                CREATE TABLE IF NOT EXISTS memory_entities (
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    entity_norm TEXT NOT NULL,
+                    entity_display TEXT NOT NULL,
+                    memory_id TEXT NOT NULL REFERENCES resources(id),
+                    PRIMARY KEY (agent_key, entity_norm, memory_id)
+                );
+                CREATE INDEX IF NOT EXISTS memory_entities_lookup
+                    ON memory_entities(agent_key, entity_norm);
+                CREATE INDEX IF NOT EXISTS memory_entities_memory
+                    ON memory_entities(agent_key, memory_id);
+                CREATE TABLE IF NOT EXISTS memory_links (
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    source_memory_id TEXT NOT NULL REFERENCES resources(id),
+                    target_memory_id TEXT NOT NULL REFERENCES resources(id),
+                    relation TEXT NOT NULL,
+                    weight REAL NOT NULL DEFAULT 1.0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (agent_key, source_memory_id, target_memory_id, relation)
+                );
+                CREATE INDEX IF NOT EXISTS memory_links_source
+                    ON memory_links(agent_key, source_memory_id);
+                CREATE INDEX IF NOT EXISTS memory_links_target
+                    ON memory_links(agent_key, target_memory_id);
+                CREATE TABLE IF NOT EXISTS memory_vectors (
+                    memory_id TEXT PRIMARY KEY REFERENCES resources(id),
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    dim INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    vec BLOB NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS memory_vectors_agent
+                    ON memory_vectors(agent_key, model);
+                CREATE TABLE IF NOT EXISTS memory_observations (
+                    id TEXT PRIMARY KEY,
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    conversation_id TEXT,
+                    observed_date TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    entities_json TEXT NOT NULL,
+                    importance REAL NOT NULL DEFAULT 0.6,
+                    compacted INTEGER NOT NULL DEFAULT 0,
+                    source_through_message_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS memory_observations_agent
+                    ON memory_observations(agent_key, compacted, observed_date DESC, created_at DESC);
                 CREATE TABLE IF NOT EXISTS revisions (
                     agent_key TEXT NOT NULL REFERENCES agents(key), resource_id TEXT NOT NULL,
                     version INTEGER NOT NULL, created_at TEXT NOT NULL, snapshot TEXT NOT NULL,
@@ -591,6 +675,7 @@ class Repository:
                 db.execute("ALTER TABLE agents ADD COLUMN persona_id TEXT")
             upgrade_work_storage(db)
             upgrade_transcripts(db)
+            self._backfill_memory_index(db)
             db.commit()
 
     @contextmanager
@@ -1937,6 +2022,11 @@ class Repository:
                 (key,),
             )
             db.execute("DELETE FROM runner_assignments WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM memory_observations WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM memory_links WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM memory_entities WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM memory_vectors WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM memory_fts WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM resource_search WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM revisions WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM resources WHERE agent_key = ?", (key,))
@@ -2474,6 +2564,9 @@ class Repository:
         offset: int = 0,
         *,
         kinds: list[ResourceKind] | None = None,
+        include_superseded: bool = False,
+        memory_type: str | None = None,
+        profile_slot: str | None = None,
     ) -> list[Resource]:
         with self.connect() as db:
             self._agent(db, key)
@@ -2487,6 +2580,17 @@ class Repository:
                 placeholders = ", ".join("?" for _ in kinds)
                 clauses.append(f"r.kind IN ({placeholders})")
                 params.extend(kind.value for kind in kinds)
+            memory_query = kind == ResourceKind.MEMORY or (
+                kinds is not None and kinds == [ResourceKind.MEMORY]
+            )
+            if memory_query and not trash and not include_superseded:
+                clauses.append("json_extract(r.data, '$.valid_until') IS NULL")
+            if memory_type is not None:
+                clauses.append("json_extract(r.data, '$.memory_type') = ?")
+                params.append(memory_type)
+            if profile_slot is not None:
+                clauses.append("json_extract(r.data, '$.profile_slot') = ?")
+                params.append(profile_slot)
             expression = search_expression(query)
             if query.strip() and not expression:
                 return []
@@ -2555,8 +2659,118 @@ class Repository:
                 if target_id != resource_id:
                     self._resource(db, key, target_id)
 
-    @staticmethod
-    def _save_resource(db: sqlite3.Connection, resource: Resource) -> None:
+    @classmethod
+    def _index_memory(cls, db: sqlite3.Connection, resource: Resource) -> None:
+        if resource.kind != ResourceKind.MEMORY:
+            return
+        mid = str(resource.id)
+        key = resource.agent_key
+        db.execute("DELETE FROM memory_fts WHERE id = ? AND agent_key = ?", (mid, key))
+        db.execute(
+            "DELETE FROM memory_entities WHERE memory_id = ? AND agent_key = ?",
+            (mid, key),
+        )
+        db.execute(
+            "DELETE FROM memory_vectors WHERE memory_id = ? AND agent_key = ?",
+            (mid, key),
+        )
+        db.execute(
+            "DELETE FROM memory_links WHERE agent_key = ? AND (source_memory_id = ? OR target_memory_id = ?)",
+            (key, mid, mid),
+        )
+        if resource.deleted_at is not None:
+            return
+        entities = list(getattr(resource, "entities", ()))
+        cues = list(getattr(resource, "cues", ()))
+        db.execute(
+            "INSERT INTO memory_fts VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                mid,
+                key,
+                resource.title,
+                " ".join(entities),
+                " ".join(cues),
+                " ".join(resource.tags),
+                resource.markdown,
+            ),
+        )
+        vec = compute_memory_vector(
+            title=resource.title,
+            markdown=resource.markdown,
+            entities=entities,
+            cues=cues,
+            tags=resource.tags,
+        )
+        now_iso = resource.updated_at.isoformat()
+        db.execute(
+            """INSERT INTO memory_vectors VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(memory_id) DO UPDATE SET dim=excluded.dim, model=excluded.model,
+            vec=excluded.vec, updated_at=excluded.updated_at""",
+            (mid, key, VECTOR_DIM, VECTOR_MODEL_HASH, pack_vector(vec), now_iso),
+        )
+        norm_entities: list[tuple[str, str]] = []
+        seen_ent: set[str] = set()
+        for raw_ent in entities:
+            norm = normalize_entity(raw_ent)
+            if norm and norm not in seen_ent:
+                seen_ent.add(norm)
+                norm_entities.append((norm, raw_ent))
+                db.execute(
+                    """INSERT OR IGNORE INTO memory_entities VALUES (?, ?, ?, ?)""",
+                    (key, norm, raw_ent, mid),
+                )
+        supersedes_id = getattr(resource, "supersedes_id", None)
+        if supersedes_id is not None:
+            exists = db.execute(
+                "SELECT 1 FROM resources WHERE id = ? AND agent_key = ?",
+                (str(supersedes_id), key),
+            ).fetchone()
+            if exists is not None:
+                db.execute(
+                    """INSERT OR REPLACE INTO memory_links VALUES (?, ?, ?, ?, ?, ?)""",
+                    (key, mid, str(supersedes_id), "supersedes", 1.0, now_iso),
+                )
+        if norm_entities:
+            placeholders = ", ".join("?" for _ in norm_entities)
+            peer_rows = db.execute(
+                f"""SELECT DISTINCT me.memory_id
+                FROM memory_entities me
+                JOIN resources r ON r.id = me.memory_id
+                WHERE me.agent_key = ?
+                  AND me.entity_norm IN ({placeholders})
+                  AND me.memory_id != ?
+                  AND r.deleted = 0
+                  AND json_extract(r.data, '$.valid_until') IS NULL
+                LIMIT 12""",
+                [key, *(norm for norm, _ in norm_entities), mid],
+            ).fetchall()
+            for row in peer_rows:
+                peer_id = str(row[0])
+                db.execute(
+                    """INSERT OR REPLACE INTO memory_links VALUES (?, ?, ?, ?, ?, ?)""",
+                    (key, mid, peer_id, "shared_entity", 0.85, now_iso),
+                )
+                db.execute(
+                    """INSERT OR REPLACE INTO memory_links VALUES (?, ?, ?, ?, ?, ?)""",
+                    (key, peer_id, mid, "shared_entity", 0.85, now_iso),
+                )
+
+    @classmethod
+    def _backfill_memory_index(cls, db: sqlite3.Connection) -> None:
+        cursor = db.execute(
+            """SELECT r.data FROM resources r
+            LEFT JOIN memory_vectors mv ON mv.memory_id = r.id
+            WHERE r.kind = 'memory' AND r.deleted = 0 AND mv.memory_id IS NULL"""
+        )
+        if cursor is None:
+            return
+        rows = cursor.fetchall()
+        for row in rows:
+            resource = resource_adapter.validate_json(row[0])
+            cls._index_memory(db, resource)
+
+    @classmethod
+    def _save_resource(cls, db: sqlite3.Connection, resource: Resource) -> None:
         db.execute(
             """INSERT INTO resources VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, parent_id=excluded.parent_id,
@@ -2579,6 +2793,8 @@ class Repository:
             "INSERT INTO resource_search VALUES (?, ?, ?)",
             (str(resource.id), resource.agent_key, resource_search_text(resource)),
         )
+        if resource.kind == ResourceKind.MEMORY:
+            cls._index_memory(db, resource)
         db.execute(
             "INSERT INTO revisions VALUES (?, ?, ?, ?, ?)",
             (
@@ -2622,9 +2838,12 @@ class Repository:
         preserve_memory_snapshot: bool = False,
     ) -> Resource:
         now = utc_now()
+        payload = value.model_dump()
+        if value.kind == ResourceKind.MEMORY and payload.get("valid_from") is None:
+            payload["valid_from"] = now
         resource = resource_adapter.validate_python(
             {
-                **value.model_dump(),
+                **payload,
                 "id": uuid4(),
                 "agent_key": key,
                 "version": 1,
@@ -2739,6 +2958,24 @@ class Repository:
         if "pinned" not in value.model_fields_set:
             # Editors that predate pinning must not unpin a record.
             content["pinned"] = current.pinned
+        if current.kind == ResourceKind.MEMORY:
+            for field_name in (
+                "memory_type",
+                "profile_slot",
+                "entities",
+                "cues",
+                "valid_from",
+                "valid_until",
+                "superseded_by_id",
+                "supersedes_id",
+                "confidence",
+                "source_conversation_id",
+                "source_message_id",
+                "last_recalled_at",
+                "recall_count",
+            ):
+                if field_name not in value.model_fields_set:
+                    content[field_name] = getattr(current, field_name)
         if current.kind == ResourceKind.CONVERSATION:
             for field_name in (
                 "compacted_summary",
@@ -3037,6 +3274,415 @@ class Repository:
                 (updated.model_dump_json(), str(resource_id)),
             )
             return updated
+
+    def recall_memories(
+        self, key: str, request: MemoryRecallRequest
+    ) -> MemoryRecallResponse:
+        """Hybrid 3-signal local recall: Porter BM25 + SQLite vector cosine + 1-hop entity graph."""
+        with self.connect(write=request.touch_recalled) as db:
+            self._agent(db, key)
+            clauses = ["r.agent_key = ?", "r.kind = ?", "r.deleted = 0"]
+            params: list[object] = [key, ResourceKind.MEMORY.value]
+            if not request.include_superseded:
+                clauses.append("json_extract(r.data, '$.valid_until') IS NULL")
+            if request.memory_types:
+                placeholders = ", ".join("?" for _ in request.memory_types)
+                clauses.append(
+                    f"json_extract(r.data, '$.memory_type') IN ({placeholders})"
+                )
+                params.extend(request.memory_types)
+            excluded = {str(item) for item in request.exclude_ids}
+            rows = db.execute(
+                "SELECT r.id, r.data FROM resources r WHERE " + " AND ".join(clauses),
+                params,
+            ).fetchall()
+            eligible: dict[str, MarkdownResource] = {}
+            metadata_by_id: dict[str, dict[str, object]] = {}
+            for row in rows:
+                mid = str(row[0])
+                if mid in excluded:
+                    continue
+                res = resource_adapter.validate_json(row[1])
+                if not isinstance(res, MarkdownResource):
+                    continue
+                eligible[mid] = res
+                metadata_by_id[mid] = {
+                    "confidence": res.confidence,
+                    "recall_count": res.recall_count,
+                    "pinned": res.pinned,
+                    "updated_at": res.updated_at,
+                }
+            if not eligible:
+                return MemoryRecallResponse(hits=[])
+
+            primary_terms = extract_query_terms(request.query, max_terms=16)
+            context_terms = (
+                extract_query_terms(request.recent_context, max_terms=8)
+                if request.recent_context
+                else []
+            )
+            known_entity_rows = db.execute(
+                "SELECT DISTINCT entity_norm FROM memory_entities WHERE agent_key = ?",
+                (key,),
+            ).fetchall()
+            known_entities = [str(r[0]) for r in known_entity_rows]
+            matched_entities = extract_entity_candidates(
+                f"{request.query} {request.recent_context}", known_entities
+            )
+            combined_terms = list(
+                dict.fromkeys([*primary_terms, *matched_entities, *context_terms])
+            )
+            if not combined_terms:
+                return MemoryRecallResponse(hits=[])
+
+            # Signal 1: Porter-stemmed multi-column BM25 FTS5 (title > entities > cues > tags > markdown).
+            lexical_ids: list[str] = []
+            fts_expr = build_fts_or_expression(combined_terms)
+            if fts_expr:
+                try:
+                    fts_rows = db.execute(
+                        """SELECT id, bm25(memory_fts, 0.0, 0.0, 5.0, 4.5, 3.5, 2.5, 1.0) AS rank
+                        FROM memory_fts
+                        WHERE memory_fts MATCH ? AND agent_key = ?
+                        ORDER BY rank ASC
+                        LIMIT 40""",
+                        (fts_expr, key),
+                    ).fetchall()
+                    lexical_ids = [str(r[0]) for r in fts_rows if str(r[0]) in eligible]
+                except sqlite3.OperationalError:
+                    lexical_ids = []
+
+            # Signal 2: Exact cosine similarity over local float32 SQLite vectors.
+            q_vec = compute_query_vector(request.query, request.recent_context)
+            vec_rows = db.execute(
+                "SELECT memory_id, vec FROM memory_vectors WHERE agent_key = ? AND model = ?",
+                (key, VECTOR_MODEL_HASH),
+            ).fetchall()
+            vec_candidates = [
+                (str(r[0]), bytes(r[1])) for r in vec_rows if str(r[0]) in eligible
+            ]
+            semantic_scores = score_vectors(q_vec, vec_candidates, min_score=0.22)[:40]
+
+            # Signal 3: IDF-weighted entity lookup + 1-hop shared-entity graph expansion.
+            # Weighting each matched entity by 1/(1 + doc_freq) ensures rare exact entities
+            # (e.g. 'docstrings', freq=1) always outrank broad project entities ('kadan', freq=35)
+            # instead of losing arbitrary UUID tie-breaks at LIMIT.
+            entity_ids: list[str] = []
+            graph_neighbor_ids: list[str] = []
+            if matched_entities:
+                placeholders = ", ".join("?" for _ in matched_entities)
+                ent_rows = db.execute(
+                    f"""WITH ent_freq AS (
+                        SELECT entity_norm, COUNT(*) AS doc_freq
+                        FROM memory_entities
+                        WHERE agent_key = ? AND entity_norm IN ({placeholders})
+                        GROUP BY entity_norm
+                    )
+                    SELECT me.memory_id, SUM(1.0 / (1.0 + ef.doc_freq)) AS idf_score
+                    FROM memory_entities me
+                    JOIN ent_freq ef ON ef.entity_norm = me.entity_norm
+                    WHERE me.agent_key = ? AND me.entity_norm IN ({placeholders})
+                    GROUP BY me.memory_id
+                    ORDER BY idf_score DESC, me.memory_id
+                    LIMIT 40""",
+                    [key, *matched_entities, key, *matched_entities],
+                ).fetchall()
+                entity_ids = [str(r[0]) for r in ent_rows if str(r[0]) in eligible]
+                if entity_ids:
+                    seed_placeholders = ", ".join("?" for _ in entity_ids[:10])
+                    neighbor_rows = db.execute(
+                        f"""SELECT target_memory_id, SUM(weight) AS total_w
+                        FROM memory_links
+                        WHERE agent_key = ? AND source_memory_id IN ({seed_placeholders})
+                          AND relation = 'shared_entity'
+                        GROUP BY target_memory_id
+                        ORDER BY total_w DESC, target_memory_id
+                        LIMIT 20""",
+                        [key, *entity_ids[:10]],
+                    ).fetchall()
+                    entity_set = set(entity_ids)
+                    graph_neighbor_ids = [
+                        str(r[0])
+                        for r in neighbor_rows
+                        if str(r[0]) in eligible and str(r[0]) not in entity_set
+                    ]
+
+            now = utc_now()
+            fused = fuse_hybrid_rankings(
+                lexical_ids=lexical_ids,
+                semantic_scores=semantic_scores,
+                entity_ids=entity_ids,
+                graph_neighbor_ids=graph_neighbor_ids,
+                metadata_by_id=metadata_by_id,
+                now=now,
+            )[: request.limit]
+
+            hits: list[MemoryRecallHit] = []
+            for mid, score, reasons in fused:
+                mem = eligible[mid]
+                if request.touch_recalled:
+                    mem = mem.model_copy(
+                        update={
+                            "last_recalled_at": now,
+                            "recall_count": mem.recall_count + 1,
+                        }
+                    )
+                    # Update reinforcement stats in place without bumping version or invalidating KV snapshots.
+                    db.execute(
+                        "UPDATE resources SET data = ? WHERE id = ?",
+                        (mem.model_dump_json(), mid),
+                    )
+                hits.append(
+                    MemoryRecallHit(
+                        memory=mem, score=round(score, 6), match_reasons=reasons
+                    )
+                )
+            return MemoryRecallResponse(hits=hits)
+
+    def supersede_memory(
+        self, key: str, resource_id: UUID, value: MemorySupersedeInput
+    ) -> MemorySupersedeResult:
+        """Mark an active memory superseded/resolved and optionally link a replacement."""
+        with self.connect(write=True) as db:
+            current = self._resource(db, key, resource_id)
+            if current.kind != ResourceKind.MEMORY or not isinstance(
+                current, MarkdownResource
+            ):
+                raise StorageError("Only memories can be superseded", 409)
+            self._active(current)
+            if value.expected_version is not None:
+                self._check_version(current, value.expected_version)
+            now = utc_now()
+            valid_until = value.valid_until or now
+            replacement: MarkdownResource | None = None
+            if value.replacement is not None:
+                rep_in = value.replacement
+                rep_id = uuid4()
+                replacement = MarkdownResource.model_validate(
+                    {
+                        "id": rep_id,
+                        "agent_key": key,
+                        "kind": ResourceKind.MEMORY,
+                        "title": rep_in.title,
+                        "markdown": rep_in.markdown,
+                        "tags": rep_in.tags,
+                        "memory_type": rep_in.memory_type,
+                        "profile_slot": rep_in.profile_slot,
+                        "entities": rep_in.entities,
+                        "cues": rep_in.cues,
+                        "valid_from": rep_in.valid_from or now,
+                        "valid_until": None,
+                        "supersedes_id": current.id,
+                        "superseded_by_id": None,
+                        "confidence": rep_in.confidence,
+                        "pinned": rep_in.pinned,
+                        "source_conversation_id": rep_in.source_conversation_id,
+                        "source_message_id": rep_in.source_message_id,
+                        "version": 1,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                )
+                self._save_resource(db, replacement)
+                self._activity(
+                    db,
+                    key,
+                    "created",
+                    "resource",
+                    str(replacement.id),
+                    replacement.title,
+                )
+            superseded = current.model_copy(
+                update={
+                    "valid_until": valid_until,
+                    "superseded_by_id": replacement.id if replacement else None,
+                    "profile_slot": None,
+                    "version": current.version + 1,
+                    "updated_at": now,
+                }
+            )
+            self._save_resource(db, superseded)
+            self._activity(
+                db, key, "superseded", "resource", str(superseded.id), superseded.title
+            )
+            if not value.preserve_memory_snapshot:
+                self._clear_conversation_memory_snapshots(db, key)
+            return MemorySupersedeResult(superseded=superseded, replacement=replacement)
+
+    def find_memory_duplicates(
+        self,
+        key: str,
+        *,
+        min_similarity: float = 0.78,
+        limit: int = 20,
+    ) -> list[MemoryDuplicatePair]:
+        """Find high-similarity active memory pairs for idle dreaming consolidation."""
+        with self.connect() as db:
+            self._agent(db, key)
+            rows = db.execute(
+                """SELECT r.id, r.data, mv.vec
+                FROM resources r
+                JOIN memory_vectors mv ON mv.memory_id = r.id
+                WHERE r.agent_key = ?
+                  AND r.kind = ?
+                  AND r.deleted = 0
+                  AND json_extract(r.data, '$.valid_until') IS NULL
+                  AND mv.model = ?""",
+                (key, ResourceKind.MEMORY.value, VECTOR_MODEL_HASH),
+            ).fetchall()
+            by_id: dict[str, MarkdownResource] = {}
+            vectors: list[tuple[str, bytes]] = []
+            for row in rows:
+                mid = str(row[0])
+                res = resource_adapter.validate_json(row[1])
+                if isinstance(res, MarkdownResource):
+                    by_id[mid] = res
+                    vectors.append((mid, bytes(row[2])))
+            pairs = find_similar_vector_pairs(
+                vectors, min_similarity=min_similarity, limit=limit
+            )
+            return [
+                MemoryDuplicatePair(
+                    first=by_id[a], second=by_id[b], similarity=round(sim, 4)
+                )
+                for a, b, sim in pairs
+                if a in by_id and b in by_id
+            ]
+
+    @staticmethod
+    def _observation_from_row(row: sqlite3.Row) -> MemoryObservation:
+        return MemoryObservation(
+            id=UUID(str(row["id"])),
+            agent_key=str(row["agent_key"]),
+            conversation_id=(
+                UUID(str(row["conversation_id"])) if row["conversation_id"] else None
+            ),
+            observed_date=str(row["observed_date"]),
+            created_at=datetime.fromisoformat(str(row["created_at"])),
+            content=str(row["content"]),
+            entities=json.loads(str(row["entities_json"])),
+            importance=float(row["importance"]),
+            compacted=bool(row["compacted"]),
+            source_through_message_id=(
+                UUID(str(row["source_through_message_id"]))
+                if row["source_through_message_id"]
+                else None
+            ),
+        )
+
+    def list_memory_observations(
+        self,
+        key: str,
+        *,
+        include_compacted: bool = False,
+        limit: int = 50,
+    ) -> list[MemoryObservation]:
+        with self.connect() as db:
+            self._agent(db, key)
+            clause = "" if include_compacted else "AND compacted = 0"
+            rows = db.execute(
+                f"""SELECT * FROM memory_observations
+                WHERE agent_key = ? {clause}
+                ORDER BY observed_date DESC, created_at DESC, id DESC
+                LIMIT ?""",
+                (key, limit),
+            ).fetchall()
+            return [self._observation_from_row(row) for row in rows]
+
+    def create_memory_observation(
+        self, key: str, value: MemoryObservationInput
+    ) -> MemoryObservation:
+        now = utc_now()
+        obs_id = uuid4()
+        entities = list(
+            dict.fromkeys(" ".join(e.split()) for e in value.entities if e.strip())
+        )
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            db.execute(
+                """INSERT INTO memory_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                (
+                    str(obs_id),
+                    key,
+                    str(value.conversation_id) if value.conversation_id else None,
+                    value.observed_date.strip(),
+                    now.isoformat(),
+                    value.content.strip(),
+                    json.dumps(entities),
+                    float(value.importance),
+                    (
+                        str(value.source_through_message_id)
+                        if value.source_through_message_id
+                        else None
+                    ),
+                ),
+            )
+        return MemoryObservation(
+            id=obs_id,
+            agent_key=key,
+            conversation_id=value.conversation_id,
+            observed_date=value.observed_date.strip(),
+            created_at=now,
+            content=value.content.strip(),
+            entities=entities,
+            importance=float(value.importance),
+            compacted=False,
+            source_through_message_id=value.source_through_message_id,
+        )
+
+    def reflect_memory_observations(
+        self, key: str, value: MemoryObservationReflectInput
+    ) -> list[MemoryObservation]:
+        """Mark older observations compacted and append condensed milestone observations."""
+        now = utc_now()
+        created: list[MemoryObservation] = []
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            placeholders = ", ".join("?" for _ in value.compacted_ids)
+            db.execute(
+                f"UPDATE memory_observations SET compacted = 1 WHERE agent_key = ? AND id IN ({placeholders})",
+                [key, *(str(oid) for oid in value.compacted_ids)],
+            )
+            for item in value.summary_observations:
+                obs_id = uuid4()
+                entities = list(
+                    dict.fromkeys(
+                        " ".join(e.split()) for e in item.entities if e.strip()
+                    )
+                )
+                db.execute(
+                    """INSERT INTO memory_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                    (
+                        str(obs_id),
+                        key,
+                        str(item.conversation_id) if item.conversation_id else None,
+                        item.observed_date.strip(),
+                        now.isoformat(),
+                        item.content.strip(),
+                        json.dumps(entities),
+                        float(item.importance),
+                        (
+                            str(item.source_through_message_id)
+                            if item.source_through_message_id
+                            else None
+                        ),
+                    ),
+                )
+                created.append(
+                    MemoryObservation(
+                        id=obs_id,
+                        agent_key=key,
+                        conversation_id=item.conversation_id,
+                        observed_date=item.observed_date.strip(),
+                        created_at=now,
+                        content=item.content.strip(),
+                        entities=entities,
+                        importance=float(item.importance),
+                        compacted=False,
+                        source_through_message_id=item.source_through_message_id,
+                    )
+                )
+        return created
 
     @staticmethod
     def _asset(db: sqlite3.Connection, key: str, asset_id: UUID) -> Asset:
