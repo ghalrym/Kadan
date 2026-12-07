@@ -6,4 +6,12 @@ export const capabilities = [
   { id: 'qwen-tts-1.7b-custom', label: 'Text to speech', short: 'TTS', tone: 'tts' },
 ] as const
 
-export type Capability = (typeof capabilities)[number]
+export const decisionCapability = {
+  id: 'qwen3.5-2b-q4-k-m',
+  kind: 'decision',
+  label: 'Quick decisions',
+  short: 'Decisions',
+  tone: 'llm',
+} as const
+
+export type Capability = (typeof capabilities)[number] | typeof decisionCapability

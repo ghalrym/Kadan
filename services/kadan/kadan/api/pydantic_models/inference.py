@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -26,6 +26,8 @@ class HikariModels(BaseModel):
     selected_model_id: str | None = None
     recommended_parallel_slots: int | None = None
     max_concurrent_llm_slots: int | None = None
+    chat_backend: dict[str, Any] | None = None
+    subscription_status: dict[str, Any] | None = None
 
 
 class HikariInferenceProgress(BaseModel):

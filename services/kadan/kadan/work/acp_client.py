@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,7 @@ from .contract import (
     HarnessSession,
     NormalizedEvent,
     SessionConfig,
+    split_image_data_url,
 )
 from .mcp_bridge import PREFER_KADAN_SUBAGENTS_PROMPT, build_stdio_mcp_spec
 from .stdio_jsonrpc import JsonRpcStdioClient, ProcessFactory, StdioProcess
@@ -315,8 +316,30 @@ def _extract_text_content(content: Any) -> str:
     return ""
 
 
+def _build_acp_prompt_blocks(
+    text: str, images: Sequence[str] | None
+) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    for data_url in images or ():
+        media_type, data = split_image_data_url(data_url)
+        blocks.append({"type": "image", "mimeType": media_type, "data": data})
+    return blocks
+
+
+def _acp_advertises_no_images(init_res: dict[str, Any]) -> bool:
+    caps = init_res.get("agentCapabilities")
+    if not isinstance(caps, dict):
+        return False
+    prompt_caps = caps.get("promptCapabilities")
+    if not isinstance(prompt_caps, dict):
+        return False
+    return prompt_caps.get("image") is False
+
+
 class AcpHarnessSession(HarnessSession):
     """Live ACP coding session negotiating ACP v2 with automatic v1 fallback."""
+
+    supports_images = True
 
     def __init__(
         self,
@@ -335,6 +358,7 @@ class AcpHarnessSession(HarnessSession):
         self._rpc: JsonRpcStdioClient | None = None
         self._session_id: str | None = config.harness_session_id
         self.protocol_version: int = ACP_V2_VERSION
+        self._agent_disallows_images: bool = False
         self._pending_requests: dict[
             str, tuple[int | str, str, list[dict[str, Any]]]
         ] = {}
@@ -347,13 +371,14 @@ class AcpHarnessSession(HarnessSession):
     async def _initialize_protocol(self, rpc: JsonRpcStdioClient) -> dict[str, Any]:
         """Negotiate ACP v2 first; automatically fall back to ACP v1 if rejected."""
         client_info = {"name": "kadan", "title": "Kadan Work", "version": "1.0"}
+        allow_fs = not self.config.disable_builtin_tools
         v2_params = {
             "protocolVersion": ACP_V2_VERSION,
             "clientInfo": client_info,
             "clientCapabilities": {
-                "fs": {"readTextFile": True, "writeTextFile": True},
+                "fs": {"readTextFile": allow_fs, "writeTextFile": allow_fs},
                 "terminal": False,
-                "userInput": True,
+                "userInput": allow_fs,
             },
         }
         try:
@@ -372,7 +397,7 @@ class AcpHarnessSession(HarnessSession):
                 "protocolVersion": ACP_V1_VERSION,
                 "clientInfo": client_info,
                 "clientCapabilities": {
-                    "fs": {"readTextFile": True, "writeTextFile": True},
+                    "fs": {"readTextFile": allow_fs, "writeTextFile": allow_fs},
                 },
             }
             init_res = await rpc.request("initialize", v1_params, timeout=30.0)
@@ -400,14 +425,16 @@ class AcpHarnessSession(HarnessSession):
         rpc.start()
         self._rpc = rpc
 
-        await self._initialize_protocol(rpc)
+        init_res = await self._initialize_protocol(rpc)
+        self._agent_disallows_images = _acp_advertises_no_images(init_res)
 
         mcp_servers: list[dict[str, Any]] = []
+        server_name = self.config.mcp_server_name or "kadan_work"
         if self.config.mcp_url and self.config.mcp_token:
             spec = build_stdio_mcp_spec(self.config.mcp_url, self.config.mcp_token)
             mcp_servers.append(
                 {
-                    "name": "kadan_work",
+                    "name": server_name,
                     "command": spec["command"],
                     "args": spec["args"],
                     "env": [{"name": k, "value": v} for k, v in spec["env"].items()],
@@ -583,13 +610,27 @@ class AcpHarnessSession(HarnessSession):
                 events.append(NormalizedEvent(kind="status", text=summary, raw=update))
         return events
 
-    async def start_turn(self, prompt: str) -> AsyncIterator[NormalizedEvent]:
+    async def start_turn(
+        self, prompt: str, images: Sequence[str] | None = None
+    ) -> AsyncIterator[NormalizedEvent]:
         self._cancelled = False
+        # Validate attached pictures up front before spawning or sending anything.
+        image_blocks = _build_acp_prompt_blocks("", images)[1:]
         rpc = await self._ensure_started()
         assert self._session_id is not None
+        if image_blocks and self._agent_disallows_images:
+            raise HarnessError(
+                f"{self.display_name} does not support image attachments with this version."
+            )
         yield NormalizedEvent(kind="session_started", session_id=self._session_id)
 
         effective_prompt = prompt
+        prefix_parts: list[str] = []
+        if self.config.system_prompt and not getattr(
+            self, "_system_prompt_sent", False
+        ):
+            self._system_prompt_sent = True
+            prefix_parts.append(self.config.system_prompt)
         if (
             self.config.prefer_kadan_subagents
             and self.config.mcp_url
@@ -597,13 +638,16 @@ class AcpHarnessSession(HarnessSession):
             and not getattr(self, "_prefer_prompt_sent", False)
         ):
             self._prefer_prompt_sent = True
-            effective_prompt = f"{PREFER_KADAN_SUBAGENTS_PROMPT}\n\n{prompt}"
+            prefix_parts.append(PREFER_KADAN_SUBAGENTS_PROMPT)
+        if prefix_parts:
+            effective_prompt = "\n\n".join([*prefix_parts, prompt])
+        prompt_blocks = [{"type": "text", "text": effective_prompt}, *image_blocks]
         prompt_task = asyncio.create_task(
             rpc.request(
                 "session/prompt",
                 {
                     "sessionId": self._session_id,
-                    "prompt": [{"type": "text", "text": effective_prompt}],
+                    "prompt": prompt_blocks,
                 },
                 timeout=3600.0,
             )
@@ -640,7 +684,62 @@ class AcpHarnessSession(HarnessSession):
                     if "id" in frame and isinstance(method, str):
                         req_id = frame["id"]
                         if method in {"fs/read_text_file", "fs/write_text_file"}:
+                            if self.config.disable_builtin_tools:
+                                await rpc.respond(
+                                    req_id,
+                                    error={
+                                        "code": -32000,
+                                        "message": "Direct filesystem access is disabled in Kadan chat mode. Use the Kadan tools instead.",
+                                    },
+                                )
+                                continue
                             await self._handle_fs_request(rpc, req_id, method, params)
+                            continue
+                        if self.config.disable_builtin_tools:
+                            options = (
+                                params.get("options")
+                                if isinstance(params.get("options"), list)
+                                else []
+                            )
+                            tool_call = (
+                                params.get("toolCall")
+                                if isinstance(params.get("toolCall"), dict)
+                                else {}
+                            )
+                            server_name = self.config.mcp_server_name or "kadan_work"
+                            raw_label = " ".join(
+                                str(v)
+                                for v in (
+                                    tool_call.get("title"),
+                                    tool_call.get("name"),
+                                    params.get("toolName"),
+                                )
+                                if v
+                            ).lower()
+                            is_mcp = (
+                                server_name.lower() in raw_label
+                                or raw_label.startswith("mcp")
+                            )
+                            want_prefix = "allow" if is_mcp else "reject"
+                            chosen_id = "allow_once" if is_mcp else "reject_once"
+                            for opt in options:
+                                if isinstance(opt, dict) and str(
+                                    opt.get("kind") or ""
+                                ).startswith(want_prefix):
+                                    chosen_id = (
+                                        str(opt.get("optionId") or opt.get("id") or "")
+                                        or chosen_id
+                                    )
+                                    break
+                            await rpc.respond(
+                                req_id,
+                                result={
+                                    "outcome": {
+                                        "outcome": "selected",
+                                        "optionId": chosen_id,
+                                    }
+                                },
+                            )
                             continue
                         req_key = f"acp-{req_id}"
                         options = (

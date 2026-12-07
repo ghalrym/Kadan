@@ -1608,3 +1608,106 @@ async def test_codex_turn_sends_attached_pictures_as_image_inputs(tmp_path):
         ],
         [{"type": "text", "text": "Thanks"}],
     ]
+
+
+@pytest.mark.anyio
+async def test_acp_turn_sends_attached_pictures_for_antigravity_and_grok(tmp_path):
+    sent_prompts: list[list[dict[str, Any]]] = []
+
+    def handle_acp(frame: dict[str, Any], transport: FakeStdioTransport) -> None:
+        method = frame.get("method")
+        req_id = frame.get("id")
+        if method == "initialize":
+            transport.push(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 2,
+                        "agentCapabilities": {"promptCapabilities": {"image": True}},
+                    },
+                }
+            )
+        elif method == "session/new":
+            transport.push(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-img"}}
+            )
+        elif method == "session/prompt":
+            sent_prompts.append(frame["params"]["prompt"])
+            transport.push(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}
+            )
+
+    transport = FakeStdioTransport(handle_acp)
+
+    async def factory(cmd, cwd, env):
+        return transport
+
+    session = AcpHarnessSession(
+        SessionConfig(thread_id=uuid4(), working_dir=str(tmp_path)),
+        command=["antigravity-acp"],
+        display_name="Antigravity",
+        process_factory=factory,
+    )
+    assert session.supports_images is True
+    async for _ in session.start_turn(
+        "What is wrong here?", images=[PNG_DATA_URL, JPEG_DATA_URL]
+    ):
+        pass
+    async for _ in session.start_turn("Thanks"):
+        pass
+    with pytest.raises(HarnessError, match="picture could not be read"):
+        async for _ in session.start_turn("Look", images=["not a picture"]):
+            pass
+    await session.close()
+
+    assert sent_prompts == [
+        [
+            {"type": "text", "text": "What is wrong here?"},
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+            {"type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAQ"},
+        ],
+        [{"type": "text", "text": "Thanks"}],
+    ]
+
+    # When an ACP agent explicitly advertises promptCapabilities.image = False, fail cleanly.
+    no_img_prompts: list[Any] = []
+
+    def handle_no_img_acp(frame: dict[str, Any], t: FakeStdioTransport) -> None:
+        method = frame.get("method")
+        req_id = frame.get("id")
+        if method == "initialize":
+            t.push(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 2,
+                        "agentCapabilities": {"promptCapabilities": {"image": False}},
+                    },
+                }
+            )
+        elif method == "session/new":
+            t.push({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-no"}})
+        elif method == "session/prompt":
+            no_img_prompts.append(frame["params"]["prompt"])
+            t.push(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}
+            )
+
+    no_img_transport = FakeStdioTransport(handle_no_img_acp)
+
+    async def no_img_factory(cmd, cwd, env):
+        return no_img_transport
+
+    no_img_session = AcpHarnessSession(
+        SessionConfig(thread_id=uuid4(), working_dir=str(tmp_path)),
+        command=["grok", "--acp"],
+        display_name="Grok",
+        process_factory=no_img_factory,
+    )
+    with pytest.raises(HarnessError, match="does not support image attachments"):
+        async for _ in no_img_session.start_turn("Look", images=[PNG_DATA_URL]):
+            pass
+    await no_img_session.close()
+    assert no_img_prompts == []

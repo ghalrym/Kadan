@@ -94,8 +94,9 @@ class ChatTask(TaskInput):
     feature: Literal["llm"] = "llm"
     messages: list[ChatMessage] = Field(default_factory=list)
     tools: list[ChatTool] | None = Field(default=None, max_length=256)
-    model: LlmModel | None = None
-    model_id: LlmModel | None = None
+    model: str | None = None
+    model_id: str | None = None
+    chat_backend: dict | None = None
     context_limit: int | None = None
     stream: bool = False
     include_reasoning: bool = False

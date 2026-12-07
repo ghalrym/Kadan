@@ -60,4 +60,5 @@ std::unique_ptr<InferenceEngine> chat_engine(
     std::function<void(const std::string&)>,
     std::function<void(const std::string&)> reasoning = {}
 );
+std::unique_ptr<InferenceEngine> decision_engine(std::shared_ptr<Resources>, Progress);
 }  // namespace kadan::serving

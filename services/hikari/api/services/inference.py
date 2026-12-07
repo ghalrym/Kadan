@@ -132,6 +132,72 @@ class InferenceService:
         }
 
     def language_status(self):
+        if self.worker.chat_backend.mode == "subscription":
+            sub = self.worker._compute_subscription_status()
+            active = [
+                job
+                for job in self.worker.jobs.values()
+                if job.worker == "subscription_llm" and not job.result.done()
+            ]
+            sub_model_id = (
+                f"subscription:{sub.provider}:{sub.model}"
+                if sub and sub.provider and sub.model
+                else f"subscription:{sub.provider}"
+                if sub and sub.provider
+                else None
+            )
+            if sub is None or not sub.connected:
+                return {
+                    "state": "error",
+                    "model_id": sub_model_id,
+                    "error": (
+                        sub.message
+                        if sub and sub.message
+                        else "The subscription worker is unavailable."
+                    ),
+                    "memory": self.worker.memory.model_dump()
+                    if self.worker.memory
+                    else None,
+                    "configured_context_limit": None,
+                    "effective_context_limit": None,
+                    "supported_context_limit": None,
+                    "max_output_tokens": None,
+                    "inference_progress": None,
+                }
+            if not sub.ready:
+                return {
+                    "state": "error",
+                    "model_id": sub_model_id,
+                    "error": sub.message
+                    or "Connect your subscription in Settings → Coding tools.",
+                    "memory": self.worker.memory.model_dump()
+                    if self.worker.memory
+                    else None,
+                    "configured_context_limit": sub.context_limit,
+                    "effective_context_limit": None,
+                    "supported_context_limit": sub.context_limit,
+                    "max_output_tokens": None,
+                    "inference_progress": None,
+                }
+            return {
+                "state": "ready",
+                "model_id": sub_model_id,
+                "error": None,
+                "memory": self.worker.memory.model_dump()
+                if self.worker.memory
+                else None,
+                "configured_context_limit": sub.context_limit,
+                "effective_context_limit": sub.context_limit,
+                "supported_context_limit": sub.context_limit,
+                "max_output_tokens": None,
+                "inference_progress": (
+                    self.progress
+                    if active
+                    and self.progress is not None
+                    and self.progress.workload == "llm"
+                    else None
+                ),
+            }
         model_id = (
             self.worker.models.selected_model_id
             if self.worker.models

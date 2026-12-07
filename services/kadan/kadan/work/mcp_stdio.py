@@ -59,6 +59,10 @@ def main() -> int:
     stdout = sys.stdout.buffer
     # Bypass any system HTTP proxies for 127.0.0.1 loopback calls.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        request_timeout = max(30, int(os.environ.get("KADAN_WORK_MCP_TIMEOUT", "600")))
+    except ValueError:
+        request_timeout = 600
 
     while True:
         raw, lsp_framed = _read_message(stdin)
@@ -74,7 +78,7 @@ def main() -> int:
             },
         )
         try:
-            with opener.open(req, timeout=120) as resp:
+            with opener.open(req, timeout=request_timeout) as resp:
                 if resp.status == 202:
                     continue
                 body = resp.read()

@@ -93,11 +93,11 @@ void Workers::work() {
             std::unique_lock lock(mutex_);
             sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
             start_.wait(lock, [&] {
-                return stop_atomic_.load(std::memory_order_acquire)
-                       || generation_atomic_.load(std::memory_order_acquire) != seen;
+                return stop_atomic_.load(std::memory_order_seq_cst)
+                       || generation_atomic_.load(std::memory_order_seq_cst) != seen;
             });
-            sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
-            g = generation_atomic_.load(std::memory_order_acquire);
+            sleeping_workers_.fetch_sub(1, std::memory_order_seq_cst);
+            g = generation_atomic_.load(std::memory_order_seq_cst);
         }
         if (stop_atomic_.load(std::memory_order_acquire))
             return;
@@ -148,9 +148,9 @@ void Workers::wait() {
         std::unique_lock lock(mutex_);
         waiter_sleeping_.store(true, std::memory_order_seq_cst);
         done_.wait(lock, [&] {
-            return active_atomic_.load(std::memory_order_acquire) == 0;
+            return active_atomic_.load(std::memory_order_seq_cst) == 0;
         });
-        waiter_sleeping_.store(false, std::memory_order_relaxed);
+        waiter_sleeping_.store(false, std::memory_order_seq_cst);
     }
     started_ = false;
     task_ = {};

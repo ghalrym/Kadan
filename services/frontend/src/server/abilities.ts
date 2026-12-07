@@ -16,6 +16,7 @@ const QWEN4_MEMORY_LABEL = {
 /** What each AI model lets Kadan do, in the words a person would use. */
 export const ABILITY_TEXT: Record<string, { name: string; description: string }> = {
   "inkling-2-mini": { name: "Chat & thinking", description: "Writes replies, works on tasks and makes decisions." },
+  "qwen3.5-2b-q4-k-m": { name: "Quick decisions", description: "Runs automatic check-ins, memory checks and pet moods locally on your CPU." },
   "flux.2-klein-4b": { name: "Images", description: "Makes and edits pictures." },
   "qwen3-asr-1.7b": { name: "Dictation", description: "Turns what you say into text." },
   "qwen-tts-1.7b-custom": { name: "Reading aloud", description: "Reads text out loud." },

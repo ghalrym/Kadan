@@ -215,3 +215,152 @@ test("Qwen 4 35B controls use plain language, map all 6 variants, hide Inkling-o
   memoryChoice.props.onChange("q4");
   assert.equal(ran.length, 2);
 });
+
+test("Subscription mode lets users pick a signed-in provider, model, and download Quick decisions on CPU", async () => {
+  const savedBackends = [];
+  const downloaded = [];
+  const decisionRow = {
+    capability: { id: "qwen3.5-2b-q4-k-m", kind: "decision", label: "Quick decisions" },
+    model: model("qwen3.5-2b-q4-k-m", "not_downloaded", {
+      display_name: "Qwen 3.5 2B (Decisions)",
+      estimated_bytes: 1_280_835_840,
+    }),
+  };
+  const subscriptionStatus = {
+    connected: true,
+    ready: true,
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    harnesses: [
+      {
+        harness_id: "claude",
+        display_name: "Claude Code",
+        installed: true,
+        ready: true,
+        auth_status: "ready",
+        account_label: "Claude Pro",
+        models: [
+          {
+            id: "claude-sonnet-4-6",
+            label: "Claude Sonnet 4.6",
+            options: { effort: ["low", "medium", "high"] },
+          },
+        ],
+        default_model: "claude-sonnet-4-6",
+        supports_images: true,
+      },
+      {
+        harness_id: "codex",
+        display_name: "Codex",
+        installed: true,
+        ready: false,
+        auth_status: "sign_in_required",
+        models: [],
+        supports_images: true,
+      },
+    ],
+  };
+
+  const { render, all } = section(
+    models({
+      rows: [{ capability: { id: "inkling-2-mini", label: "Language" }, model: null }],
+      decisionRow,
+      chatBackend: {
+        mode: "subscription",
+        subscription: { provider: "claude", model: "claude-sonnet-4-6", effort: "medium" },
+      },
+      subscriptionStatus,
+      runSnapshot: async (fn) => {
+        await fn(new AbortController().signal);
+        return true;
+      },
+    }),
+    undefined,
+    {
+      updateChatBackend: async (next) => {
+        savedBackends.push(next);
+        return { rows, decisionRow, chatBackend: next, subscriptionStatus };
+      },
+      downloadModelsSnapshot: async (pending) => {
+        downloaded.push(Array.from(pending, (row) => row.model.id));
+        return { rows, decisionRow, chatBackend: { mode: "subscription" }, subscriptionStatus };
+      },
+    },
+  );
+
+  const view = all(render());
+  const fullText = text(view);
+  assert.match(fullText, /Chat is ready/);
+  assert.match(fullText, /Quick decisions/);
+  assert.match(fullText, /Signed in as Claude Pro/);
+
+  // Download button queues Qwen 3.5 2B directly without any license popup.
+  const downloadBtn = view.find((node) => node.type === "button" && text(node) === "Download");
+  assert.ok(downloadBtn);
+  downloadBtn.props.onClick();
+  await Promise.resolve();
+  assert.deepEqual(downloaded, [["qwen3.5-2b-q4-k-m"]]);
+
+  // Switching provider saves the new subscription config.
+  const providerChoice = view.find(
+    (node) => node.type === "Choice" && node.props.label === "Subscription provider",
+  );
+  assert.ok(providerChoice);
+  providerChoice.props.onChange("codex");
+  await Promise.resolve();
+  assert.equal(savedBackends[0].mode, "subscription");
+  assert.equal(savedBackends[0].subscription.provider, "codex");
+});
+
+test("Subscription mode points to Coding tools when the selected provider needs sign-in", () => {
+  const opened = [];
+  const { render, all } = section(
+    models({
+      rows: [{ capability: { id: "inkling-2-mini", label: "Language" }, model: null }],
+      chatBackend: {
+        mode: "subscription",
+        subscription: { provider: "codex", model: null, effort: null },
+      },
+      subscriptionStatus: {
+        connected: true,
+        ready: false,
+        provider: "codex",
+        harnesses: [
+          {
+            harness_id: "codex",
+            display_name: "Codex",
+            installed: true,
+            ready: false,
+            auth_status: "sign_in_required",
+            models: [],
+          },
+        ],
+      },
+    }),
+  );
+
+  const view = all(render({ onOpenSection: (id) => opened.push(id) }));
+  const btn = view.find((node) => node.type === "button" && text(node) === "Open Coding tools");
+  assert.ok(btn);
+  btn.props.onClick();
+  assert.deepEqual(opened, ["coding-tools"]);
+});
+
+test("Chat & thinking source toggle stays visible even when subscription worker is not connected yet", () => {
+  const { render, all } = section(
+    models({
+      subscriptionStatus: {
+        connected: false,
+        ready: false,
+        harnesses: [],
+        message: "Subscription worker isn't connected right now.",
+      },
+    }),
+  );
+  const view = all(render());
+  const sourceChoice = view.find(
+    (node) => node.type === "Choice" && node.props.label === "Chat & thinking source",
+  );
+  assert.ok(sourceChoice);
+  assert.equal(sourceChoice.props.value, "local");
+});

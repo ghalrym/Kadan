@@ -211,9 +211,10 @@ class ClaudeHarnessSession(HarnessSession):
             return None
         if self._mcp_config_path is not None and self._mcp_config_path.exists():
             return self._mcp_config_path
+        server_name = self.config.mcp_server_name or "kadan_work"
         payload = {
             "mcpServers": {
-                "kadan_work": build_stdio_mcp_spec(
+                server_name: build_stdio_mcp_spec(
                     self.config.mcp_url, self.config.mcp_token
                 )
             }
@@ -256,6 +257,10 @@ class ClaudeHarnessSession(HarnessSession):
             "--permission-mode",
             _claude_permission_mode(self.config.permission_mode),
         ]
+        if self.config.disable_builtin_tools:
+            cmd.extend(["--tools", "", "--strict-mcp-config"])
+        if self.config.system_prompt:
+            cmd.extend(["--system-prompt", self.config.system_prompt])
         mcp_config = self._ensure_mcp_config_file()
         if mcp_config is not None:
             cmd.extend(["--mcp-config", str(mcp_config)])
@@ -464,6 +469,29 @@ class ClaudeHarnessSession(HarnessSession):
                         "tool_name": tool_name,
                         "input": tool_input,
                     }
+                    if self.config.disable_builtin_tools:
+                        self._pending_controls.pop(req_id, None)
+                        server_name = self.config.mcp_server_name or "kadan_work"
+                        allowed = tool_name.startswith(f"mcp__{server_name}__")
+                        control_reply = (
+                            {"behavior": "allow", "updatedInput": tool_input}
+                            if allowed
+                            else {
+                                "behavior": "deny",
+                                "message": "Built-in coding tools are disabled in Kadan chat mode. Use the Kadan tools instead.",
+                            }
+                        )
+                        await transport.write_json(
+                            {
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": req_id,
+                                    "response": control_reply,
+                                },
+                            }
+                        )
+                        continue
                     if tool_name == "AskUserQuestion":
                         questions = tool_input.get("questions") or []
                         first_q = (

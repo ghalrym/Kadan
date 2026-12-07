@@ -241,6 +241,26 @@ DecisionPrompt render_qwen4_decision_prompt(
     return prompt;
 }
 
+DecisionPrompt render_qwen35_decision_prompt(
+    std::string_view state,
+    const DecisionQuestion& q,
+    std::span<const std::string> choice_codes
+) {
+    const std::string body = format_decision_question_body(q, choice_codes);
+    // Qwen 3.5 native chat template with empty <think>\n\n</think>\n\n so the
+    // very next token distribution is directly the answer token with zero decoding.
+    DecisionPrompt prompt;
+    prompt.text += "<|im_start|>user\n";
+    const std::size_t literal_start = prompt.text.size();
+    prompt.text += state;
+    prompt.text += "\n\nQUESTION:\n";
+    prompt.text += body;
+    if (prompt.text.size() > literal_start)
+        prompt.literal_ranges.emplace_back(literal_start, prompt.text.size());
+    prompt.text += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    return prompt;
+}
+
 std::vector<std::vector<std::uint32_t>> decision_readout_groups(
     Tokenizer& tokenizer,
     const DecisionQuestion& q,
@@ -577,6 +597,25 @@ std::vector<PreparedDecisionQuestion> prepare_qwen4_decisions(
         max_total_tokens,
         cancel,
         render_qwen4_decision_prompt
+    );
+}
+
+std::vector<PreparedDecisionQuestion> prepare_qwen35_decisions(
+    std::string_view state,
+    std::span<const DecisionQuestion> questions,
+    Tokenizer& tokenizer,
+    std::size_t max_context_tokens,
+    std::size_t max_total_tokens,
+    const std::atomic_bool& cancel
+) {
+    return prepare_decisions_with(
+        state,
+        questions,
+        tokenizer,
+        max_context_tokens,
+        max_total_tokens,
+        cancel,
+        render_qwen35_decision_prompt
     );
 }
 

@@ -3,11 +3,23 @@ import {
   listModelsV1ModelsGet,
   updateSettings,
 } from './generated/sdk.gen'
-import type { CheckpointStatus } from './generated/types.gen'
-import { capabilities, type Capability } from '../data/models'
+import type {
+  ChatBackendConfig,
+  CheckpointStatus,
+  SubscriptionHarnessInfo,
+  SubscriptionWorkerStatus,
+} from './generated/types.gen'
+import { capabilities, decisionCapability, type Capability } from '../data/models'
 import { ApiError } from '../../kadan/api'
 
-export type { CheckpointStatus }
+export type {
+  ChatBackendConfig,
+  CheckpointStatus,
+  SubscriptionHarnessInfo,
+  SubscriptionWorkerStatus,
+}
+export type ChatBackendMode = 'local' | 'subscription'
+export type SubscriptionProvider = 'claude' | 'codex' | 'antigravity' | 'grok'
 export type LlmModelId =
   | 'inkling-2-mini-iq4-nl'
   | 'inkling-2-mini-q8-0'
@@ -73,6 +85,18 @@ export interface CapabilityModel {
   model: CheckpointStatus | null
 }
 
+export interface ModelsSnapshot {
+  rows: CapabilityModel[]
+  decisionRow: CapabilityModel
+  chatBackend: ChatBackendConfig
+  subscriptionStatus: SubscriptionWorkerStatus | null
+}
+
+export const DEFAULT_CHAT_BACKEND: ChatBackendConfig = {
+  mode: 'local',
+  subscription: null,
+}
+
 /** Hikari's API is served under /hikari; generated paths start at /v1. */
 const HIKARI_BASE_URL = '/hikari'
 
@@ -103,14 +127,57 @@ export function capabilityModels(
   }))
 }
 
+export function decisionCapabilityModel(models: CheckpointStatus[]): CapabilityModel {
+  return {
+    capability: decisionCapability,
+    model:
+      models.find((model) => model.kind === 'decision' || model.id === decisionCapability.id) ??
+      null,
+  }
+}
+
+function toSnapshot(data: {
+  models: CheckpointStatus[]
+  selected_model_id?: string | null
+  defaults?: { llm?: string | null } | null
+  chat_backend?: ChatBackendConfig | null
+  subscription_status?: SubscriptionWorkerStatus | null
+}): ModelsSnapshot {
+  return {
+    rows: capabilityModels(data.models, data.selected_model_id ?? data.defaults?.llm),
+    decisionRow: decisionCapabilityModel(data.models),
+    chatBackend: data.chat_backend ?? DEFAULT_CHAT_BACKEND,
+    subscriptionStatus: data.subscription_status ?? null,
+  }
+}
+
+/** Read each capability's checkpoint, chat backend mode, and subscription status. */
+export async function fetchModelsSnapshot(
+  signal: AbortSignal,
+  baseUrl: string = HIKARI_BASE_URL,
+): Promise<ModelsSnapshot> {
+  const result = await listModelsV1ModelsGet({ baseUrl, signal })
+  if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
+  return toSnapshot(result.data)
+}
+
 /** Read each capability's checkpoint and download state. */
 export async function fetchModels(
   signal: AbortSignal,
   baseUrl: string = HIKARI_BASE_URL,
 ): Promise<CapabilityModel[]> {
-  const result = await listModelsV1ModelsGet({ baseUrl, signal })
+  return (await fetchModelsSnapshot(signal, baseUrl)).rows
+}
+
+/** Switch the active local language model (Inkling 2 Mini or Qwen 4 35B variant). */
+export async function updateLlmModelSnapshot(
+  modelId: LlmModelId,
+  signal: AbortSignal,
+  baseUrl: string = HIKARI_BASE_URL,
+): Promise<ModelsSnapshot> {
+  const result = await updateSettings({ baseUrl, body: { llm_model: modelId }, signal })
   if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
-  return capabilityModels(result.data.models, result.data.selected_model_id)
+  return toSnapshot(result.data)
 }
 
 /** Switch the active local language model (Inkling 2 Mini or Qwen 4 35B variant). */
@@ -119,9 +186,40 @@ export async function updateLlmModel(
   signal: AbortSignal,
   baseUrl: string = HIKARI_BASE_URL,
 ): Promise<CapabilityModel[]> {
-  const result = await updateSettings({ baseUrl, body: { llm_model: modelId }, signal })
+  return (await updateLlmModelSnapshot(modelId, signal, baseUrl)).rows
+}
+
+/** Switch between local AI and an attached subscription provider for Chat & thinking. */
+export async function updateChatBackend(
+  chatBackend: ChatBackendConfig,
+  signal: AbortSignal,
+  baseUrl: string = HIKARI_BASE_URL,
+): Promise<ModelsSnapshot> {
+  const result = await updateSettings({
+    baseUrl,
+    body: { chat_backend: chatBackend },
+    signal,
+  })
   if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
-  return capabilityModels(result.data.models, result.data.defaults?.llm)
+  return toSnapshot(result.data)
+}
+
+/** Queue the selected incomplete, idle checkpoints in order, returning the full snapshot. */
+export async function downloadModelsSnapshot(
+  rows: CapabilityModel[],
+  signal: AbortSignal,
+  baseUrl: string = HIKARI_BASE_URL,
+): Promise<ModelsSnapshot> {
+  let latest: ModelsSnapshot | null = null
+  for (const { model } of rows) {
+    if (!model || !canDownload(model)) continue
+    const result = await downloadModelV1ModelsModelIdDownloadPost({
+      baseUrl, path: { model_id: model.id }, signal,
+    })
+    if (!result.response?.ok || !Array.isArray(result.data?.models)) throw settingsError(result.response, result.error)
+    latest = toSnapshot(result.data)
+  }
+  return latest ?? fetchModelsSnapshot(signal, baseUrl)
 }
 
 /** Queue the selected incomplete, idle checkpoints in order. */

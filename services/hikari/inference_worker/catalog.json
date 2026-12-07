@@ -542,6 +542,37 @@
       "asset_url": null,
       "asset_name": null,
       "manifest": []
+    },
+    {
+      "id": "qwen3.5-2b-q4-k-m",
+      "repo_id": "unsloth/Qwen3.5-2B-GGUF",
+      "revision": "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+      "license": "apache-2.0",
+      "estimated_bytes": 1280835840,
+      "kind": "decision",
+      "display_name": "Qwen 3.5 2B (Q4_K_M)",
+      "short_name": "Qwen 3.5 2B",
+      "layout": "gguf",
+      "subfolder": "",
+      "component_paths": [],
+      "required_files": [
+        "Qwen3.5-2B-Q4_K_M.gguf"
+      ],
+      "weight_paths": [],
+      "license_url": "https://huggingface.co/Qwen/Qwen3.5-2B/blob/main/LICENSE",
+      "license_notice": null,
+      "inference_available": true,
+      "asset_url": null,
+      "asset_name": "Qwen3.5-2B-Q4_K_M.gguf",
+      "manifest": [
+        {
+          "name": "Qwen3.5-2B-Q4_K_M.gguf",
+          "size": 1280835840,
+          "digest": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+          "algorithm": "sha256",
+          "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
+        }
+      ]
     }
   ],
   "assets": [

@@ -169,11 +169,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(kadan_layer_math PRIVATE ${KADAN_STRICT_CXX_FLAGS})
 endif()
 
-# Retained native GGUF text + vision models (Inkling 2 Mini and Qwen4-35B-A3B) and single-pass decisions.
+# Retained native GGUF text + vision models (Inkling 2 Mini, Qwen4-35B-A3B, and CPU Qwen3.5-2B) and single-pass decisions.
 add_library(kadan_gguf_text src/models/text/gguf_engine.cpp src/models/text/gguf_weights.cpp
   src/models/text/gguf_placement.cpp src/models/text/cpu_matvec.cpp
   src/models/text/inkling2_loop.cpp src/models/text/inkling2_vision.cpp
   src/models/text/qwen4exp.cpp src/models/text/qwen4_vision.cpp
+  src/models/text/qwen35.cpp
   src/models/text/text_decision.cpp)
 target_link_libraries(kadan_gguf_text PUBLIC kadan_gguf_checkpoint kadan_metadata kadan_resources
   kadan_text_tokenizer
@@ -617,16 +618,16 @@ endif()
 
 # Unified multi-workload worker binary: runs any compiled workload via
 # `--workload=<kind>` for desktop tray supervision and single-binary releases.
-add_executable(kadan-worker workers/unified/main.cpp)
-target_link_libraries(kadan-worker PRIVATE kadan_worker_runtime)
+add_executable(kadan-worker workers/unified/main.cpp src/inference/inference_chat.cpp)
+target_link_libraries(kadan-worker PRIVATE kadan_worker_runtime kadan_gguf_text
+  kadan_text_tokenizer)
 target_compile_options(kadan-worker PRIVATE ${KADAN_STRICT_CXX_FLAGS})
 if(KADAN_ENABLE_CUDA OR KADAN_ENABLE_METAL)
   target_sources(kadan-worker PRIVATE
-    src/inference/inference_chat.cpp
     src/inference/inference_qwen3_asr.cpp)
   target_compile_definitions(kadan-worker PRIVATE ${_KADAN_GPU_DEF})
-  target_link_libraries(kadan-worker PRIVATE kadan_gguf_text kadan_qwen3_asr
-    kadan_stt kadan_text_tokenizer ${_KADAN_GPU_LIB})
+  target_link_libraries(kadan-worker PRIVATE kadan_qwen3_asr
+    kadan_stt ${_KADAN_GPU_LIB})
   if(KADAN_ENABLE_TTS_WORKER)
     target_sources(kadan-worker PRIVATE src/inference/inference_speech.cpp)
     target_compile_definitions(kadan-worker PRIVATE KADAN_HAS_TTS_ENGINE=1)

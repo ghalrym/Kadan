@@ -479,7 +479,7 @@ CatalogEntry CatalogEntry::parse(const Json& value) {
     // tensor-free first split acquired before any weight split.
     if (entry.layout == "gguf")
         preparation_check(
-            entry.kind == "llm" && !entry.manifest.empty()
+            (entry.kind == "llm" || entry.kind == "decision") && !entry.manifest.empty()
                 && !fs::path(entry.asset_name).has_parent_path()
                 && entry.manifest.front().name == entry.asset_name,
             "Invalid GGUF catalog metadata"

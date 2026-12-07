@@ -28,6 +28,7 @@ struct CompiledWorkload {
 
 std::vector<CompiledWorkload> compiled_workloads() {
     std::vector<CompiledWorkload> out;
+    out.push_back({"decision", "Decisions (Qwen 3.5 2B, CPU)", false});
 #if defined(KADAN_WORKER_CUDA) || defined(KADAN_WORKER_METAL)
     out.push_back({"llm", "Language, Vision & Decisions (Inkling 2 Mini)", true});
     out.push_back({"speech", "Speech to Text (Qwen3-ASR 1.7B)", true});
@@ -61,6 +62,18 @@ void print_help() {
 }
 
 std::optional<WorkerProgram> build_program(std::string_view workload) {
+    if (workload == "decision") {
+        return WorkerProgram{
+            kadan::Workload::decision, false, [](WorkerEnvironment& env) {
+                auto& ch = env.channel;
+                return decision_engine(
+                    env.resources, [&ch](const char* phase, std::size_t value) {
+                        ch.progress(phase, value);
+                    }
+                );
+            }
+        };
+    }
 #if defined(KADAN_WORKER_CUDA) || defined(KADAN_WORKER_METAL)
     if (workload == "llm") {
         return WorkerProgram{
@@ -135,8 +148,6 @@ std::optional<WorkerProgram> build_program(std::string_view workload) {
         };
     }
 #endif
-#else
-    (void)workload;
 #endif
     return std::nullopt;
 }

@@ -74,6 +74,15 @@ DecisionPrompt render_qwen4_decision_prompt(
     std::span<const std::string> choice_codes = {}
 );
 
+// Renders a single decision question using Qwen 3.5's native chat template with
+// an empty `<think>\n\n</think>\n\n` block so the very next token distribution
+// is the direct answer token without autoregressive reasoning.
+DecisionPrompt render_qwen35_decision_prompt(
+    std::string_view state,
+    const DecisionQuestion& question,
+    std::span<const std::string> choice_codes = {}
+);
+
 // Builds candidate token-ID groups (e.g. yes/no variants, option codes with optional
 // leading space, or score digits 0..K-1) for single-forward-pass logit readout.
 std::vector<std::vector<std::uint32_t>> decision_readout_groups(
@@ -126,6 +135,15 @@ std::vector<PreparedDecisionQuestion> prepare_inkling_decisions(
 );
 
 std::vector<PreparedDecisionQuestion> prepare_qwen4_decisions(
+    std::string_view state,
+    std::span<const DecisionQuestion> questions,
+    Tokenizer& tokenizer,
+    std::size_t max_context_tokens,
+    std::size_t max_total_tokens,
+    const std::atomic_bool& cancel
+);
+
+std::vector<PreparedDecisionQuestion> prepare_qwen35_decisions(
     std::string_view state,
     std::span<const DecisionQuestion> questions,
     Tokenizer& tokenizer,

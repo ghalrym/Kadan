@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
+  DEFAULT_CHAT_BACKEND,
   downloadModels,
+  downloadModelsSnapshot,
   llmFamily,
   llmModelId,
   llmVariantParts,
@@ -10,13 +12,18 @@ import {
   modelsProgress,
   qwen4ModelId,
   qwen4Parts,
+  updateChatBackend,
   updateLlmModel,
   type CapabilityModel,
+  type ChatBackendConfig,
+  type ChatBackendMode,
   type LlmFamily,
   type LlmModelId,
   type LlmQuant,
   type Qwen4MemoryDetail,
   type Qwen4Size,
+  type SubscriptionHarnessInfo,
+  type SubscriptionProvider,
 } from "../../hikari/api/settings";
 import { modelsSummary, STATE_LABEL, STATE_TONE, toAbility } from "../../server/abilities";
 import { formatBytes } from "../../server/api";
@@ -29,8 +36,35 @@ import {
   type NetworkAgentPublic,
 } from "../networkAgents";
 import { useServerConnection } from "../serverConnection";
-import { Button, Choice, Loading, Notice, StatusPill } from "../ui";
+import { Button, Choice, Loading, Notice, StatusPill, type StatusTone } from "../ui";
 import type { SettingsSectionProps } from "./types";
+
+const SUBSCRIPTION_PROVIDER_ORDER: readonly { id: SubscriptionProvider; label: string }[] = [
+  { id: "claude", label: "Claude" },
+  { id: "codex", label: "Codex" },
+  { id: "antigravity", label: "Antigravity" },
+  { id: "grok", label: "Grok" },
+];
+
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+};
+
+function effortLabel(level: string): string {
+  return EFFORT_LABELS[level] ?? level.charAt(0).toUpperCase() + level.slice(1);
+}
+
+function subscriptionPill(tool: SubscriptionHarnessInfo | null): { tone: StatusTone; label: string } {
+  if (!tool) return { tone: "warn", label: "Choose a provider" };
+  if (!tool.installed) return { tone: "problem", label: "Not installed" };
+  if (tool.ready) return { tone: "ok", label: "Ready" };
+  return { tone: "warn", label: "Sign in needed" };
+}
 
 const FAMILY_HINT: Record<LlmFamily, string> = {
   "inkling-2-mini": "Fast everyday model for chat, vision, and local Work tasks.",
@@ -110,6 +144,13 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
     (serverConnection.state === "connected" || targetingOwnLocalOffline);
   const models = useModels(hikariBase, canPoll);
   const rows = models.rows;
+  const decisionRow = models.decisionRow ?? null;
+  const chatBackend: ChatBackendConfig = models.chatBackend ?? DEFAULT_CHAT_BACKEND;
+  const subscriptionStatus = models.subscriptionStatus ?? null;
+  const chatMode: ChatBackendMode = chatBackend.mode === "subscription" ? "subscription" : "local";
+  const subscriptionAvailable = subscriptionStatus !== null || chatMode === "subscription";
+  const subscriptionConnected = Boolean(subscriptionStatus?.connected);
+  const isSubscription = chatMode === "subscription";
 
   if (selectedRemoteOffline && activeNetAgent) {
     return (
@@ -149,33 +190,198 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
       </Notice>
     );
   }
-  const abilities = rows?.map(toAbility) ?? [];
-  const summary = rows ? modelsSummary(abilities) : null;
-  const downloading = !!rows && modelsDownloading(rows);
-  const canDownload = !!rows && modelsCanDownload(rows);
-  const optionalCanDownload = !!rows && modelsCanDownload(rows.slice(1));
-  const complete = !!rows && modelsComplete(rows);
+  const subscriptionTools = subscriptionStatus?.harnesses ?? [];
+  const selectedProvider = (
+    chatBackend.subscription?.provider ??
+    subscriptionStatus?.provider ??
+    subscriptionTools.find((item) => item.ready)?.harness_id ??
+    subscriptionTools.find((item) => item.installed)?.harness_id ??
+    "claude"
+  ) as SubscriptionProvider;
+  const activeTool =
+    subscriptionTools.find((item) => item.harness_id === selectedProvider) ?? null;
+  const activeModels = activeTool?.models ?? [];
+  const selectedSubModel =
+    chatBackend.subscription?.model ??
+    activeTool?.default_model ??
+    activeModels[0]?.id ??
+    "";
+  const selectedModelMeta =
+    activeModels.find((item) => item.id === selectedSubModel) ?? activeModels[0] ?? null;
+  const availableEfforts = selectedModelMeta?.options?.effort ?? [];
+  const selectedEffort = chatBackend.subscription?.effort ?? "";
+  const subscriptionReady = Boolean(subscriptionStatus?.ready);
+
+  // In Subscription mode, Chat & thinking is handled by the subscription card above,
+  // and local downloads lead with Quick decisions (CPU) plus any optional media abilities.
+  const mediaRows = rows ? rows.slice(1) : [];
+  const subscriptionLocalRows: CapabilityModel[] = isSubscription
+    ? [
+        ...(decisionRow ? [decisionRow] : []),
+        ...mediaRows.filter((row) => row.model !== null),
+      ]
+    : [];
+  const displayRows = isSubscription ? subscriptionLocalRows : (rows ?? []);
+
+  const abilities = displayRows.map(toAbility);
+  const decisionAbility = isSubscription
+    ? abilities.find((ability) => ability.id === "qwen3.5-2b-q4-k-m") ?? null
+    : null;
+  const summary = rows
+    ? isSubscription
+      ? (() => {
+          if (!subscriptionReady) {
+            return {
+              tone: (activeTool?.installed === false ? "problem" : "warn") as StatusTone,
+              title: activeTool?.installed === false ? "Coding tool not installed" : "Sign in to start chatting",
+              detail:
+                subscriptionStatus?.message ||
+                "Connect a coding tool in Coding tools to power Chat & thinking.",
+            };
+          }
+          if (decisionAbility && (decisionAbility.state === "downloading" || decisionAbility.state === "waiting")) {
+            return {
+              tone: "busy" as StatusTone,
+              title: "Downloading Quick decisions…",
+              detail: "Your agent can chat now. Automatic check-ins and pet moods start once Quick decisions finishes.",
+            };
+          }
+          if (decisionAbility && decisionAbility.state !== "ready") {
+            return {
+              tone: "ok" as StatusTone,
+              title: "Chat is ready",
+              detail: "Your agent can chat now. Download Quick decisions for automatic check-ins and pet moods.",
+            };
+          }
+          return {
+            tone: "ok" as StatusTone,
+            title: "Chat & quick decisions ready",
+            detail: "Your agent chats with your subscription and runs quiet checks locally on your CPU.",
+          };
+        })()
+      : modelsSummary(abilities)
+    : null;
+  const downloading = displayRows.length > 0 && modelsDownloading(displayRows);
+  const canDownload = displayRows.length > 0 && modelsCanDownload(displayRows);
+  const optionalCanDownload = !isSubscription && !!rows && modelsCanDownload(rows.slice(1));
+  const complete = displayRows.length > 0 && modelsComplete(displayRows);
   const totalBytes = abilities.reduce((sum, ability) => sum + ability.sizeBytes, 0);
   const blocked = models.submitting || models.needsRefresh;
 
   function startDownload(selection: CapabilityModel[]) {
     const pending = selection.filter((row) => modelsCanDownload([row]));
     if (pending.length === 0) return;
+    if (models.runSnapshot) {
+      void models.runSnapshot(
+        (signal) => downloadModelsSnapshot(pending, signal, hikariBase),
+        "Couldn't start the download.",
+      );
+      return;
+    }
     void models.run(
       (signal) => downloadModels(pending, signal, hikariBase),
       "Couldn't start the download.",
     );
   }
 
-  const languageRow = rows?.find((row) => row.capability.id === "inkling-2-mini") ?? null;
+  function saveChatBackend(next: ChatBackendConfig) {
+    if (models.runSnapshot) {
+      void models.runSnapshot(
+        (signal) => updateChatBackend(next, signal, hikariBase),
+        "Couldn't update the Chat & thinking source.",
+      );
+      return;
+    }
+    void models.run(
+      async (signal) => (await updateChatBackend(next, signal, hikariBase)).rows,
+      "Couldn't update the Chat & thinking source.",
+    );
+  }
+
+  function switchChatMode(nextMode: ChatBackendMode) {
+    if (nextMode === chatMode) return;
+    if (nextMode === "local") {
+      saveChatBackend({
+        mode: "local",
+        subscription: chatBackend.subscription ?? null,
+      });
+      return;
+    }
+    const defaultTool =
+      subscriptionTools.find((item) => item.harness_id === chatBackend.subscription?.provider) ??
+      subscriptionTools.find((item) => item.ready) ??
+      subscriptionTools.find((item) => item.installed) ??
+      null;
+    const provider = (defaultTool?.harness_id ?? "claude") as SubscriptionProvider;
+    saveChatBackend({
+      mode: "subscription",
+      subscription: {
+        provider,
+        model:
+          provider === chatBackend.subscription?.provider
+            ? (chatBackend.subscription?.model ?? defaultTool?.default_model ?? null)
+            : (defaultTool?.default_model ?? null),
+        effort:
+          provider === chatBackend.subscription?.provider
+            ? (chatBackend.subscription?.effort ?? null)
+            : null,
+      },
+    });
+  }
+
+  function selectSubscriptionProvider(provider: SubscriptionProvider) {
+    if (provider === selectedProvider && isSubscription) return;
+    const tool = subscriptionTools.find((item) => item.harness_id === provider) ?? null;
+    saveChatBackend({
+      mode: "subscription",
+      subscription: {
+        provider,
+        model: tool?.default_model ?? tool?.models?.[0]?.id ?? null,
+        effort: null,
+      },
+    });
+  }
+
+  function selectSubscriptionModel(modelId: string) {
+    saveChatBackend({
+      mode: "subscription",
+      subscription: {
+        provider: selectedProvider,
+        model: modelId || null,
+        effort: null,
+      },
+    });
+  }
+
+  function selectSubscriptionEffort(effort: string) {
+    saveChatBackend({
+      mode: "subscription",
+      subscription: {
+        provider: selectedProvider,
+        model: selectedSubModel || null,
+        effort: effort || null,
+      },
+    });
+  }
+
+  const languageRow = !isSubscription
+    ? (rows?.find((row) => row.capability.id === "inkling-2-mini") ?? null)
+    : null;
   const language = languageRow?.model ?? null;
   const family = language ? llmFamily(language.id) : null;
   const inklingVariant = language && family === "inkling-2-mini" ? llmVariantParts(language.id) : null;
   const qwen4Variant = language && family === "qwen4-35b" ? qwen4Parts(language.id) : null;
-  const languageAbility = abilities.find((ability) => ability.id === "inkling-2-mini");
+  const languageAbility = !isSubscription
+    ? abilities.find((ability) => ability.id === "inkling-2-mini")
+    : undefined;
   const languageBusy = languageAbility?.state === "downloading" || languageAbility?.state === "waiting";
   /** Chat can't be used yet, so the page leads with it and calls the rest optional. */
-  const chatPending = Boolean(languageAbility && languageAbility.state !== "ready" && abilities[0]?.id === "inkling-2-mini");
+  const chatPending = Boolean(
+    !isSubscription &&
+      languageAbility &&
+      languageAbility.state !== "ready" &&
+      abilities[0]?.id === "inkling-2-mini",
+  );
   function selectLanguageModel(next: LlmModelId) {
     if (!language || next === language.id) return;
     void models.run(
@@ -227,7 +433,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                       ? `Getting chat ready · ${modelsProgress([languageRow])}%`
                       : "Getting chat ready"
                     : downloading
-                      ? `Downloading… ${modelsProgress(rows)}%`
+                      ? `Downloading… ${modelsProgress(displayRows)}%`
                       : summary.title}
                 </StatusPill>
               </h3>
@@ -235,29 +441,183 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                 {chatPending
                   ? "Your agent can chat as soon as Chat & thinking finishes. The other abilities are optional."
                   : summary.detail}
-                {` All AI models need ${formatBytes(totalBytes).replace(" ", "\u00a0")} of disk space.`}
+                {totalBytes > 0 &&
+                  ` ${isSubscription ? "Local downloads here need" : "All AI models need"} ${formatBytes(totalBytes).replace(" ", "\u00a0")} of disk space.`}
               </span>
             </div>
-            {!complete && canDownload && !chatPending && (
-              <Button variant="primary" disabled={blocked} onClick={() => startDownload(rows)}>
+            {!complete && canDownload && !chatPending && !isSubscription && (
+              <Button variant="primary" disabled={blocked} onClick={() => startDownload(displayRows)}>
                 Download everything
               </Button>
             )}
           </div>
 
+          {subscriptionAvailable && (
+            <div className="models-backend-box">
+              <div className="settings-row models-option">
+                <div className="settings-setting-text">
+                  <strong>Chat &amp; thinking source</strong>
+                  <span className="field-hint">
+                    {isSubscription
+                      ? "Uses your signed-in subscription for replies and tools. No graphics card required."
+                      : "Runs privately on this computer, or switch to a subscription if this computer has no graphics card."}
+                  </span>
+                </div>
+                <Choice<ChatBackendMode>
+                  label="Chat & thinking source"
+                  value={chatMode}
+                  disabled={blocked || languageBusy}
+                  options={[
+                    { value: "local", label: "Local AI" },
+                    { value: "subscription", label: "Subscription" },
+                  ]}
+                  onChange={switchChatMode}
+                />
+              </div>
+
+              {isSubscription && (
+                <div className="models-subscription-panel">
+                  {!subscriptionConnected ? (
+                    <div className="settings-row models-note">
+                      <div className="settings-setting-text">
+                        <StatusPill tone="problem">Not connected</StatusPill>
+                        <p className="field-hint settings-row-note">
+                          The subscription service isn't running on this computer yet. Wait a moment or restart Kadan under Advanced.
+                        </p>
+                      </div>
+                      <Button onClick={() => onOpenSection("advanced")}>
+                        Open Advanced
+                      </Button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="settings-row models-option">
+                        <div className="settings-setting-text">
+                          <strong>Subscription provider</strong>
+                          <span className="field-hint">
+                            Uses the same sign-in as Coding tools.
+                          </span>
+                        </div>
+                        <div className="settings-row-actions">
+                          <StatusPill tone={subscriptionPill(activeTool).tone}>
+                            {subscriptionPill(activeTool).label}
+                          </StatusPill>
+                        </div>
+                      </div>
+
+                      <div className="models-provider-picker">
+                        <Choice<SubscriptionProvider>
+                          label="Subscription provider"
+                          value={selectedProvider}
+                          disabled={blocked}
+                          options={SUBSCRIPTION_PROVIDER_ORDER.map(({ id, label }) => {
+                            const info = subscriptionTools.find((item) => item.harness_id === id);
+                            return { value: id, label: info?.display_name ?? label };
+                          })}
+                          onChange={selectSubscriptionProvider}
+                        />
+                      </div>
+
+                      {activeTool && activeTool.ready ? (
+                        <>
+                          {activeModels.length > 0 && (
+                            <div className="settings-row models-option">
+                              <div className="settings-setting-text">
+                                <label htmlFor="subscription-model-select">
+                                  <strong>AI model</strong>
+                                </label>
+                                <span className="field-hint">
+                                  {activeTool.account_label
+                                    ? `Signed in as ${activeTool.account_label}.`
+                                    : `Connected to ${activeTool.display_name}.`}
+                                </span>
+                              </div>
+                              <select
+                                id="subscription-model-select"
+                                className="models-select"
+                                value={selectedSubModel}
+                                disabled={blocked}
+                                onChange={(event) => selectSubscriptionModel(event.target.value)}
+                              >
+                                {activeModels.map((item) => (
+                                  <option key={item.id} value={item.id}>
+                                    {item.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                          {availableEfforts.length > 0 && (
+                            <div className="settings-row models-option">
+                              <div className="settings-setting-text">
+                                <strong>Thinking level</strong>
+                                <span className="field-hint">
+                                  Higher levels spend more time reasoning before replying.
+                                </span>
+                              </div>
+                              <Choice<string>
+                                label="Thinking level"
+                                value={selectedEffort || availableEfforts[0]}
+                                disabled={blocked}
+                                options={availableEfforts.map((level) => ({
+                                  value: level,
+                                  label: effortLabel(level),
+                                }))}
+                                onChange={selectSubscriptionEffort}
+                              />
+                            </div>
+                          )}
+
+                          {activeTool.supports_images === false && (
+                            <p className="field-hint settings-row-note">
+                              Picture attachments in chat aren't supported with {activeTool.display_name} yet.
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <div className="settings-row models-note">
+                          <p className="field-hint settings-row-note">
+                            {activeTool && !activeTool.installed
+                              ? `${activeTool.display_name} is not installed on this computer. Install it and sign in under Coding tools, or switch back to Local AI.`
+                              : `Sign in to ${activeTool?.display_name ?? "your coding tool"} in Coding tools to start chatting.`}
+                          </p>
+                          <Button variant="primary" onClick={() => onOpenSection("coding-tools")}>
+                            Open Coding tools
+                          </Button>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  <p className="field-hint settings-row-note">
+                    Messages, replies and scheduled routines use your subscription. Automatic check-ins and pet moods stay local with Quick decisions below.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
           <ul className="settings-list models-list">
             {abilities.map((ability, index) => {
-              const row = rows[index];
+              const row = displayRows[index];
+              const isPrimaryDownload =
+                ability.id === "inkling-2-mini" || ability.id === "qwen3.5-2b-q4-k-m";
               return (
                 <li key={ability.id} className="settings-list-item">
                   {chatPending && index === 1 && (
                     <div className="models-optional-heading">
                       <span>Optional abilities</span>
                       {optionalCanDownload && (
-                        <Button disabled={blocked} onClick={() => startDownload(rows.slice(1))}>
+                        <Button disabled={blocked} onClick={() => startDownload(displayRows.slice(1))}>
                           Download all optional
                         </Button>
                       )}
+                    </div>
+                  )}
+                  {isSubscription && index === 1 && decisionAbility && (
+                    <div className="models-optional-heading">
+                      <span>Optional local abilities</span>
                     </div>
                   )}
                   <div className="settings-row">
@@ -279,7 +639,7 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                     <div className="settings-row-actions">
                       {ability.state === "needs_download" ? (
                         <Button
-                          variant={ability.id === "inkling-2-mini" ? "primary" : "secondary"}
+                          variant={isPrimaryDownload ? "primary" : "secondary"}
                           disabled={blocked}
                           onClick={() => startDownload([row])}
                         >

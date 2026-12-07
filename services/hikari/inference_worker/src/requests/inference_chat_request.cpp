@@ -100,6 +100,30 @@ void prepare_input(
     ModelStore& store,
     const std::atomic_bool& cancel
 ) {
+    if (request.workload == Workload::decision) {
+        constexpr std::size_t kCpuDecisionContextLimit = 16384;
+        const std::string model_id = input.model.value_or("qwen3.5-2b-q4-k-m");
+        request.model = model_id;
+        preparation_check(
+            store.entry(request.model).inference_available,
+            "This checkpoint has no supported inference engine.",
+            422
+        );
+        request.configuration.checkpoint = store.require_local(request.model, cancel);
+        const auto config =
+            read_document(request.configuration.checkpoint / "config.json");
+        const auto text = config.value("text_config", config);
+        const auto supported = text.at("max_position_embeddings").get<std::size_t>();
+        const auto effective = std::min(kCpuDecisionContextLimit, supported);
+        preparation_check(
+            supported > 0 && effective > 0 && effective <= supported,
+            "Configured context exceeds the checkpoint limit.",
+            422
+        );
+        request.context = ContextLimits{effective, effective, supported};
+        request.configuration.context_limit = effective;
+        return;
+    }
     // Share the active language checkpoint and context limit so the
     // resident ChatEngine serves decisions without reloading or evicting chat.
     prepare_llm_configuration(input.model, false, std::nullopt, request, store, cancel);

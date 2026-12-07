@@ -17,6 +17,7 @@ using Handle = std::uint64_t;
 using Footprint = std::vector<Bytes>;
 enum class Workload {
     llm,
+    decision,
     image,
     speech,
     tts

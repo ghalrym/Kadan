@@ -157,17 +157,35 @@ class CodexHarnessSession(HarnessSession):
             env.pop("OPENAI_API_KEY", None)
 
         cmd = [self.binary, "app-server", "--listen", "stdio://"]
+        if self.config.disable_builtin_tools:
+            cmd.extend(
+                [
+                    "-c",
+                    "features.shell_tool=false",
+                    "-c",
+                    "features.unified_exec=false",
+                    "-c",
+                    "features.multi_agent=false",
+                    "-c",
+                    "features.multi_agent_v2=false",
+                    "-c",
+                    "features.apps=false",
+                    "-c",
+                    "features.sleep_tool=false",
+                ]
+            )
+        server_name = self.config.mcp_server_name or "kadan_work"
         if self.config.mcp_url and self.config.mcp_token:
             spec = build_stdio_mcp_spec(self.config.mcp_url, self.config.mcp_token)
             env.update(spec["env"])
             cmd.extend(
                 [
                     "-c",
-                    f"mcp_servers.kadan_work.command={json.dumps(spec['command'])}",
+                    f"mcp_servers.{server_name}.command={json.dumps(spec['command'])}",
                     "-c",
-                    f"mcp_servers.kadan_work.args={json.dumps(spec['args'])}",
+                    f"mcp_servers.{server_name}.args={json.dumps(spec['args'])}",
                     "-c",
-                    f"mcp_servers.kadan_work.env_vars={json.dumps(list(spec['env'].keys()))}",
+                    f"mcp_servers.{server_name}.env_vars={json.dumps(list(spec['env'].keys()))}",
                 ]
             )
         if self._process_factory is not None:
@@ -198,16 +216,33 @@ class CodexHarnessSession(HarnessSession):
 
         thread_params: dict[str, Any] = {
             "cwd": self.config.working_dir,
-            "approvalPolicy": _approval_policy(self.config.permission_mode),
+            "approvalPolicy": (
+                "untrusted"
+                if self.config.disable_builtin_tools
+                else _approval_policy(self.config.permission_mode)
+            ),
         }
-        if self.config.permission_mode == "full_auto":
+        if self.config.disable_builtin_tools:
+            thread_params["sandbox"] = "read-only"
+        elif self.config.permission_mode == "full_auto":
             thread_params["sandbox"] = "danger-full-access"
+        instructions_parts: list[str] = []
+        if self.config.system_prompt:
+            instructions_parts.append(self.config.system_prompt)
         if (
             self.config.prefer_kadan_subagents
             and self.config.mcp_url
             and self.config.mcp_token
         ):
-            thread_params["developerInstructions"] = PREFER_KADAN_SUBAGENTS_PROMPT
+            instructions_parts.append(PREFER_KADAN_SUBAGENTS_PROMPT)
+        if instructions_parts:
+            combined_instructions = "\n\n".join(instructions_parts)
+            if self.config.disable_builtin_tools:
+                # Replace Codex's built-in coding-agent prompt so Kadan's agent
+                # stays in first-person character instead of talking as Codex.
+                thread_params["baseInstructions"] = combined_instructions
+            else:
+                thread_params["developerInstructions"] = combined_instructions
         if self.config.model:
             thread_params["model"] = self.config.model
         effort = self.config.model_options.get("effort")
@@ -279,6 +314,75 @@ class CodexHarnessSession(HarnessSession):
             # Server-initiated JSON-RPC requests (approvals / user input questions).
             if "id" in frame and isinstance(method, str):
                 server_req_id = frame["id"]
+                if self.config.disable_builtin_tools:
+                    server_name = self.config.mcp_server_name or "kadan_work"
+                    if method == "mcpServer/elicitation/request":
+                        target_server = (
+                            params.get("serverName")
+                            or params.get("server")
+                            or params.get("mcpServer")
+                        )
+                        await rpc.respond(
+                            server_req_id,
+                            result={
+                                "action": (
+                                    "accept"
+                                    if target_server == server_name
+                                    else "decline"
+                                )
+                            },
+                        )
+                    elif "requestUserInput" in method or "request_user_input" in method:
+                        answers: dict[str, dict[str, list[str]]] = {}
+                        for q in params.get("questions") or []:
+                            if not isinstance(q, dict):
+                                continue
+                            qid = str(q.get("id") or "")
+                            qtext = f"{q.get('header') or ''} {q.get('question') or ''}"
+                            is_mcp_q = server_name in qtext and (
+                                qid.startswith("mcp_tool_call_approval")
+                                or "mcp" in qid.lower()
+                                or f'"{server_name}"' in qtext
+                                or f"mcp__{server_name}__" in qtext
+                            )
+                            if not is_mcp_q:
+                                continue
+                            opts = [
+                                str(opt.get("label") or "")
+                                for opt in (q.get("options") or [])
+                                if isinstance(opt, dict) and opt.get("label")
+                            ]
+                            chosen = next(
+                                (
+                                    label
+                                    for label in opts
+                                    if any(
+                                        kw in label.lower()
+                                        for kw in ("approve", "allow", "accept")
+                                    )
+                                ),
+                                opts[0] if opts else None,
+                            )
+                            if chosen and qid:
+                                answers[qid] = {"answers": [chosen]}
+                        await rpc.respond(server_req_id, result={"answers": answers})
+                    elif "permissions/requestApproval" in method:
+                        await rpc.respond(server_req_id, result={"permissions": {}})
+                    else:
+                        is_mcp = (
+                            "mcp" in method.lower()
+                            or params.get("server") == server_name
+                            or params.get("serverName") == server_name
+                            or params.get("mcpServer") == server_name
+                            or str(params.get("tool") or "").startswith(
+                                f"mcp__{server_name}__"
+                            )
+                        )
+                        await rpc.respond(
+                            server_req_id,
+                            result={"decision": "accept" if is_mcp else "decline"},
+                        )
+                    continue
                 req_key = f"codex-{server_req_id}"
                 self._pending_server_requests[req_key] = (server_req_id, method)
                 if "requestUserInput" in method or "request_user_input" in method:

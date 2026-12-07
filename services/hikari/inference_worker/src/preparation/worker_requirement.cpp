@@ -17,6 +17,8 @@ std::string default_model(Workload workload, const ModelStore& store) {
     switch (workload) {
     case Workload::llm:
         return store.selected_llm_id();
+    case Workload::decision:
+        return "qwen3.5-2b-q4-k-m";
     case Workload::speech:
         return "qwen3-asr-1.7b";
     case Workload::image:
@@ -112,6 +114,29 @@ Json worker_requirement(
             weights + device_headroom,
             device_headroom
         );
+    case Workload::decision: {
+        // Pure-CPU Qwen3.5-2B single-pass decisions: zero GPU VRAM required.
+        // ChatEngine::load(cpu_only_=true) reserves layout.host + layout.packed
+        // plus Tokenizer::load()'s 768 MiB transient admission peak.
+        constexpr Bytes decision_host_headroom = 768ULL * 1024 * 1024;
+        if (!store.complete(entry)) {
+            const Bytes host_min = weights + 2 * gib;
+            const Bytes host_pref = weights + 2 * gib + 256ULL * 1024 * 1024;
+            return footprint(model, host_min, host_pref, 0, 0, 0);
+        }
+        constexpr std::size_t kCpuDecisionContextLimit = 16384;
+        const auto root = store.root() / (model + "-" + entry.revision);
+        const auto config = read_document(root / "config.json");
+        const auto supported = config.value("text_config", config)
+                                   .at("max_position_embeddings")
+                                   .get<std::size_t>();
+        const auto context = std::min(kCpuDecisionContextLimit, supported);
+        const std::atomic_bool cancel = false;
+        const auto layout = text::plan(root.string().c_str(), context, &cancel);
+        const Bytes host_min = layout.host + layout.packed + decision_host_headroom;
+        const Bytes host_pref = host_min + 256ULL * 1024 * 1024;
+        return footprint(model, host_min, host_pref, 0, 0, 0);
+    }
     case Workload::llm:
         break;
     }

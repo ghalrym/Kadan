@@ -8,8 +8,10 @@ from api.pydantic_models.inference_task import (
     LlmSelectionTask,
 )
 from api.pydantic_models.model_store import (
+    ChatBackendConfig,
     CheckpointStatus,
     ModelAssignments,
+    SubscriptionWorkerStatus,
 )
 from api.services.inference import inference
 from api.services.inference_errors import InferenceFailure
@@ -20,11 +22,14 @@ router = APIRouter(prefix="/v1/settings", tags=["Settings"])
 class SettingsResponse(BaseModel):
     models: list[CheckpointStatus]
     defaults: ModelAssignments
+    chat_backend: ChatBackendConfig = ChatBackendConfig()
+    subscription_status: SubscriptionWorkerStatus | None = None
 
 
 class SettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     llm_model: LlmModel | None = None
+    chat_backend: ChatBackendConfig | None = None
 
 
 @router.get("", operation_id="getSettings")
@@ -36,12 +41,16 @@ def get_settings() -> SettingsResponse:
     return SettingsResponse(
         models=status.models,
         defaults=status.defaults,
+        chat_backend=status.chat_backend,
+        subscription_status=status.subscription_status,
     )
 
 
 @router.put("", operation_id="updateSettings")
 async def update_settings(body: SettingsRequest) -> SettingsResponse:
     try:
+        if body.chat_backend is not None:
+            await inference.worker.set_chat_backend(body.chat_backend)
         if body.llm_model is not None:
             await inference.submit(
                 LlmSelectionTask(model_id=body.llm_model),

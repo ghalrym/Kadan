@@ -1,6 +1,18 @@
 # AI models
 
-**Settings › AI models** shows which abilities are ready to use and which ones still need a download. Kadan runs one built-in AI model for each ability (and lets you choose between **Inkling 2 Mini** and **Qwen 4 35B** for **Chat & thinking** under **More options**, one active at a time).
+**Settings › AI models** shows which abilities are ready to use and which ones still need a download. Kadan runs one built-in AI model for each local ability (letting you choose between **Inkling 2 Mini** and **Qwen 4 35B** for **Chat & thinking** under **More options**, one active at a time), and also lets you switch **Chat & thinking** to a connected subscription (**Claude**, **Codex**, **Antigravity**, or **Grok**) so computers without a graphics card can run a full Kadan agent.
+
+## Chat & thinking source (Local AI vs. Subscription)
+
+Under **Chat & thinking source**, you can choose between:
+
+- **Local AI** (default): runs privately on your computer using the selected local chat model (**Inkling 2 Mini** or **Qwen 4 35B**).
+- **Subscription**: routes chat replies, tool calls, routines, and summaries through a coding tool you have installed and signed in to under **Settings › Coding tools** (**Claude**, **Codex**, **Antigravity**, or **Grok**).
+  - Select your subscription provider, AI model, and thinking level directly in **AI models**.
+  - If the selected provider is not signed in or not installed on this computer, the page explains what is missing and offers **Open Coding tools**.
+  - Chat works as soon as your subscription provider is signed in—you do not have to wait for local downloads to finish.
+  - Because external subscriptions are not used for high-frequency background scoring, Subscription mode offers a lightweight CPU-only **Quick decisions** download (**Qwen 3.5 2B**, ~1.3 GB) to run automatic check-ins, memory checks, and pet moods locally with no graphics card required.
+  - Picture attachments in chat work across all supported subscription providers (**Claude**, **Codex**, **Antigravity**, and **Grok**); if a provider version advertises no image support, Kadan reports a clear error.
 
 When more than one computer is running a Kadan agent, a computer switcher at the top lets you choose which computer's AI models to inspect and download. Each computer stores and runs its own downloaded AI models—models are not shared across computers. If a chosen computer is offline, **AI models** explains that the computer must come back online before you can inspect or download models on it. See [Network Kadan agents](../kadan/network-agents.md).
 

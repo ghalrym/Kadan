@@ -18,7 +18,7 @@ Pretokenizer pretokenizer(const std::string& name) {
             false,
             true
         };
-    if (name == "qwen4")
+    if (name == "qwen4" || name == "qwen35")
         return {
             R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)",
             false,

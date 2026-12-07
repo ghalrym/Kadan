@@ -17,8 +17,13 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from api.pydantic_models.inference_task import InferenceTask
-from api.pydantic_models.model_store import ModelStoreStatus
+from api.pydantic_models.inference_task import ChatTask, InferenceTask
+from api.pydantic_models.model_store import (
+    ChatBackendConfig,
+    ModelStoreStatus,
+    SubscriptionWorkerStatus,
+)
+from api.services.chat_backend import load_chat_backend, save_chat_backend
 from api.services.inference_cancellation import await_cleanup
 from api.services.inference_errors import InferenceFailure
 from api.services.inference_worker import (
@@ -61,11 +66,12 @@ FEATURE_WORKERS = {
     "image": "image",
 }
 
-NATIVE_MODEL_STORES = frozenset(FEATURE_WORKERS.values())
+NATIVE_MODEL_STORES = frozenset({"llm", "decision", "tts", "speech", "image"})
 
 # A checkpoint's catalog kind and the worker type that downloads and runs it.
 CHECKPOINT_WORKERS = {
     "llm": "llm",
+    "decision": "decision",
     "speech": "tts",
     "transcription": "speech",
     "image": "image",
@@ -180,6 +186,7 @@ class Worker:
             computer.gpu_index(device) for device in hello["machine"]["devices"]
         ]
         self.models: ModelStoreStatus | None = None
+        self.subscription_status: SubscriptionWorkerStatus | None = None
         # A budget grant permits work; only engine observations prove residency.
         self.resident_model: str | None = None
         self.resident_context: dict[str, int | None] = {}
@@ -311,10 +318,129 @@ class WorkerHub:
         self.primary: str | None = None
         # The first worker's model store; settings are mirrored to the rest.
         self.models: ModelStoreStatus | None = None
+        self.chat_backend: ChatBackendConfig = load_chat_backend()
         self.wake = asyncio.Event()
         self.joined = asyncio.Condition()
         self.scheduler: asyncio.Task | None = None
         self.closing = False
+
+    def _target_worker(self, request: InferenceTask) -> str | None:
+        if request.operation in ("download", "configure"):
+            return None
+        if request.feature == "llm":
+            if self.chat_backend.mode == "subscription":
+                return "subscription_llm"
+            return "llm"
+        if request.feature == "decisions":
+            if self.chat_backend.mode == "subscription":
+                return "decision"
+            # In local mode, prefer the resident GPU llm worker when its selected
+            # local checkpoint is complete; fall back to CPU decision worker if
+            # no local GPU llm checkpoint is ready.
+            local_llm_ready = any(
+                worker.kind == "llm"
+                and worker.ready.is_set()
+                and worker.models is not None
+                and any(
+                    m.id == worker.models.selected_model_id and m.status == "complete"
+                    for m in worker.models.models
+                )
+                for worker in self.workers.values()
+            )
+            if local_llm_ready:
+                return "llm"
+            if any(
+                worker.kind == "decision" and worker.ready.is_set()
+                for worker in self.workers.values()
+            ):
+                return "decision"
+            return "llm"
+        return target_worker(request)
+
+    def _compute_subscription_status(self) -> SubscriptionWorkerStatus | None:
+        sub_worker = next(
+            (
+                worker
+                for worker in self.workers.values()
+                if worker.kind == "subscription_llm"
+            ),
+            None,
+        )
+        if sub_worker is None:
+            cfg = self.chat_backend.subscription
+            return SubscriptionWorkerStatus(
+                connected=False,
+                ready=False,
+                provider=cfg.provider if cfg else None,
+                model=cfg.model if cfg else None,
+                effort=cfg.effort if cfg else None,
+                message="Subscription worker isn't connected right now. Check Settings → Advanced.",
+                harnesses=[],
+            )
+        raw = sub_worker.subscription_status
+        harnesses = list(raw.harnesses) if raw is not None else []
+        cfg = self.chat_backend.subscription
+        if cfg is None:
+            return SubscriptionWorkerStatus(
+                connected=True,
+                ready=False,
+                message="Choose a subscription provider in Settings → AI models.",
+                harnesses=harnesses,
+            )
+        selected = next((h for h in harnesses if h.harness_id == cfg.provider), None)
+        if selected is None:
+            return SubscriptionWorkerStatus(
+                connected=True,
+                ready=False,
+                provider=cfg.provider,
+                model=cfg.model,
+                effort=cfg.effort,
+                message=f"{cfg.provider.title()} isn't available on this computer.",
+                harnesses=harnesses,
+            )
+        resolved_model = cfg.model or selected.default_model
+        if not selected.installed:
+            msg = f"{selected.display_name} isn't installed on this computer."
+        elif not selected.ready:
+            msg = (
+                selected.message
+                or f"Sign in to {selected.display_name} in Settings → Coding tools."
+            )
+        else:
+            label = (
+                f"{selected.display_name} ({resolved_model})"
+                if resolved_model
+                else selected.display_name
+            )
+            msg = f"Powered by {label}."
+        return SubscriptionWorkerStatus(
+            connected=True,
+            ready=selected.ready,
+            provider=cfg.provider,
+            model=resolved_model,
+            effort=cfg.effort,
+            message=msg,
+            context_limit=(
+                raw.context_limit if raw is not None and raw.context_limit else 128000
+            ),
+            supports_images=selected.supports_images,
+            harnesses=harnesses,
+        )
+
+    async def set_chat_backend(self, config: ChatBackendConfig) -> ChatBackendConfig:
+        saved = save_chat_backend(config)
+        self.chat_backend = saved
+        self._refresh_models()
+        for worker in tuple(self.workers.values()):
+            if worker.kind == "subscription_llm":
+                with suppress(Exception):
+                    await worker.send(
+                        {
+                            "command": "configure_subscription",
+                            "chat_backend": saved.model_dump(mode="json"),
+                        }
+                    )
+        return saved
 
     def _refresh_models(self):
         """Combine fixed checkpoints from their connected workers."""
@@ -333,11 +459,30 @@ class WorkerHub:
             ),
             None,
         )
+        decision_worker = next(
+            (
+                worker
+                for worker in self.workers.values()
+                if worker.kind == "decision" and worker.models is not None
+            ),
+            None,
+        )
         if llm_worker is not None:
             snapshot.selected_model_id = llm_worker.models.selected_model_id
         snapshot.defaults.llm = snapshot.selected_model_id
-        snapshot.defaults.decisions = snapshot.selected_model_id
+        local_llm_complete = llm_worker is not None and any(
+            m.id == snapshot.selected_model_id and m.status == "complete"
+            for m in llm_worker.models.models
+        )
+        if self.chat_backend.mode == "subscription" or (
+            decision_worker is not None and not local_llm_complete
+        ):
+            snapshot.defaults.decisions = "qwen3.5-2b-q4-k-m"
+        else:
+            snapshot.defaults.decisions = snapshot.selected_model_id
         visible = set(snapshot.defaults.model_dump().values())
+        if decision_worker is not None:
+            visible.add("qwen3.5-2b-q4-k-m")
         snapshot.models = []
         known = set()
         for worker in self.workers.values():
@@ -360,7 +505,12 @@ class WorkerHub:
         )
         snapshot.recommended_parallel_slots = recommended_slots
         snapshot.max_concurrent_llm_slots = max_slots
-        self.models = snapshot if base is not None or snapshot.models else None
+        snapshot.chat_backend = self.chat_backend.model_copy(deep=True)
+        snapshot.subscription_status = self._compute_subscription_status()
+        has_any_worker = bool(self.workers)
+        self.models = (
+            snapshot if base is not None or snapshot.models or has_any_worker else None
+        )
 
     async def start(self):
         self.scheduler = asyncio.create_task(self._schedule_loop())
@@ -407,8 +557,15 @@ class WorkerHub:
             last_used=time.monotonic(),
         )
         self.workers[worker.id] = worker
-        if self.primary is None:
+        if self.primary is None and worker.kind in NATIVE_MODEL_STORES:
             self.primary = worker.id
+        if worker.kind == "subscription_llm" and isinstance(
+            hello.get("subscription"), dict
+        ):
+            worker.subscription_status = SubscriptionWorkerStatus.model_validate(
+                hello["subscription"]
+            )
+            self._refresh_models()
         log.info("Worker %s connected on %s", worker.name, computer.name)
         try:
             while True:
@@ -432,6 +589,12 @@ class WorkerHub:
                 worker.slot.requirement = None
                 self.wake.set()
             worker.models = models
+            self._refresh_models()
+            return
+        if state == "subscription":
+            worker.subscription_status = SubscriptionWorkerStatus.model_validate(
+                message["subscription"]
+            )
             self._refresh_models()
             return
         if state == "ready":
@@ -492,7 +655,14 @@ class WorkerHub:
         if not computer.ledger.workers:
             self.computers.pop(computer.id, None)
         if self.primary == worker.id:
-            self.primary = next(iter(self.workers), None)
+            self.primary = next(
+                (
+                    wid
+                    for wid, candidate in self.workers.items()
+                    if candidate.kind in NATIVE_MODEL_STORES
+                ),
+                None,
+            )
         self._refresh_models()
         for future in worker.controls.values():
             if not future.done():
@@ -608,7 +778,7 @@ class WorkerHub:
 
     async def _wait_for_worker(self, request: InferenceTask):
         """Gives worker containers that are still starting time to connect."""
-        kind = target_worker(request)
+        kind = self._target_worker(request)
         deadline = time.monotonic() + CONNECT_TIMEOUT
         async with self.joined:
             while not self._ready(kind):
@@ -622,6 +792,17 @@ class WorkerHub:
         if self.closing:
             raise InferenceFailure("Inference is stopping.")
         await self._wait_for_worker(request)
+        chosen_worker = self._target_worker(request)
+        if chosen_worker == "subscription_llm" and isinstance(request.input, ChatTask):
+            request = request.model_copy(
+                update={
+                    "input": request.input.model_copy(
+                        update={
+                            "chat_backend": self.chat_backend.model_dump(mode="json")
+                        }
+                    )
+                }
+            )
         tracing = JobTracing()
         payload_dict = request.model_dump(mode="json")
         payload_dict.update(tracing.parent)
@@ -638,7 +819,7 @@ class WorkerHub:
         job = InferenceJob(request, streaming)
         job.tracing = tracing
         job.encoded_payload = encoded_payload
-        job.worker = target_worker(request)
+        job.worker = chosen_worker
         self.jobs[request.id] = job
         try:
             await self._send_job(job)

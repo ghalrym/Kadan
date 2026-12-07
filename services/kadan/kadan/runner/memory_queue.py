@@ -340,6 +340,11 @@ class MemoryQueue:
         status = await self.services.inference_status()
         if status.state != "ready":
             return 0
+        decisions_fn = getattr(self.services, "decisions_status", None)
+        if callable(decisions_fn):
+            decision_status = await decisions_fn()
+            if decision_status.state != "ready":
+                return 0
 
         agent_keys = await self._resolve_agent_keys()
         if not agent_keys:
