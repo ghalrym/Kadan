@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "ai.kadan.mobile",
+  "build": {
+    "beforeBuildCommand": "npm --prefix ../../services/frontend run build"
+  },
+  "bundle": {
+    "resources": {},
+    "iOS": {
+      "bundleVersion": "2",
+      "developmentTeam": "38BAV8BA3T",
+      "minimumSystemVersion": "15.0"
+    }
+  }
+}

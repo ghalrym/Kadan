@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>ITSAppUsesNonExemptEncryption</key>
+  <false/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Kadan uses the microphone so you can dictate messages to your agents and coding tools.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Kadan uses the camera so you can take photos to attach in chats and tasks.</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>Kadan accesses your photos so you can attach pictures to chats and tasks.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Kadan connects to your computer running Kadan over your local Wi-Fi network.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>CFBundleURLName</key>
+      <string>ai.kadan.mobile</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>kadan</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

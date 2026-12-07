@@ -15,6 +15,14 @@ Coding tools keep running while Kadan restarts, for example to install an update
 
 Existing installations keep working as before: a computer running Kadan keeps running with its existing data, and a Kadan app pointed at another computer stays connected to it.
 
+## Phone app (iOS & Android)
+
+The Kadan mobile app connects directly to your existing Kadan computer so you can chat with your agents, join Group Chat, manage routines, browse Space, and start, supervise, or approve tasks running on your computers' coding tools. The phone app does not run AI models, a local agent, or local coding tools on the phone itself.
+
+- **Connecting:** On the computer running Kadan, open **Settings → Access from other devices**, create a Kadan password (and turn on Tailscale sharing for away-from-home access), and select **Show QR code**. Point your phone's camera at the QR code—or paste the pairing link or address in the phone app—to connect and sign in.
+- **Automatic switching between home Wi-Fi and Tailscale:** When paired via QR code with Tailscale sharing enabled, Kadan saves both your Tailscale address and local network address and connects over whichever one is reachable. Away from home, Tailscale must be turned on on your phone; if the computer cannot be reached, Kadan explains what to check and offers **Try again** and **Change computer**.
+- **Switching computers & signing out:** Open **Settings → Computers & folders → Connected computer → Change** on your phone to switch to another Kadan computer or pair a new one. You can sign a phone out immediately from **Settings → Access from other devices → Manage → Signed-in devices**.
+
 ## AI models and hardware
 
 Starting Kadan never downloads or runs AI models automatically. Open **Settings → AI models** to download the AI models you want; each download waits for you to start it.

@@ -1,0 +1,7 @@
+{
+  "identifier": "mobile",
+  "description": "Capability for the Kadan mobile webview",
+  "platforms": ["iOS", "android"],
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

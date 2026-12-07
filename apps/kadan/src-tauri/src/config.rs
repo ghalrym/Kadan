@@ -1,7 +1,10 @@
+#[cfg(desktop)]
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(desktop)]
+use std::path::PathBuf;
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -9,6 +12,8 @@ pub struct SavedServer {
     pub id: String,
     pub label: String,
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_host: Option<String>,
 }
 
 /// Where Kadan's services run: here (this app starts them) or on another computer.
@@ -20,6 +25,7 @@ pub enum RunMode {
 }
 
 impl RunMode {
+    #[cfg(any(desktop, test))]
     pub fn work_role(self) -> &'static str {
         match self {
             Self::Host => "host",
@@ -48,6 +54,7 @@ impl Default for DesktopConfig {
                 id: "local".to_string(),
                 label: "This computer".to_string(),
                 host: "http://127.0.0.1:8000".to_string(),
+                fallback_host: None,
             }],
         }
     }
@@ -59,6 +66,7 @@ impl DesktopConfig {
     }
 
     /// The address every request goes to: this computer's services, or the chosen server.
+    #[cfg(any(desktop, test))]
     pub fn upstream(&self, host_port: u16) -> String {
         match self.run_mode() {
             RunMode::Host => format!("http://127.0.0.1:{host_port}"),
@@ -88,6 +96,7 @@ pub fn normalize_host(raw: &str) -> Result<String, String> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
+#[cfg(desktop)]
 fn is_loopback(host: &str) -> bool {
     Url::parse(host)
         .ok()
@@ -98,6 +107,7 @@ fn is_loopback(host: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(desktop)]
 pub fn config_path() -> PathBuf {
     if let Some(dirs) = ProjectDirs::from("ai", "Kadan", "KadanDesktop") {
         return dirs.config_dir().join("servers.json");
@@ -108,6 +118,7 @@ pub fn config_path() -> PathBuf {
 /// Settings saved before the merge have no mode. A client pointed at another computer
 /// keeps connecting to it; one pointed at this computer runs Kadan here. A computer that
 /// only ran Kadan Server has no client settings at all and gets the default, hosting.
+#[cfg(desktop)]
 pub fn resolve_mode(saved: Option<RunMode>, active_host: &str) -> RunMode {
     saved.unwrap_or(if is_loopback(active_host) {
         RunMode::Host
@@ -116,6 +127,7 @@ pub fn resolve_mode(saved: Option<RunMode>, active_host: &str) -> RunMode {
     })
 }
 
+#[cfg(desktop)]
 pub fn load_config() -> DesktopConfig {
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -128,9 +140,24 @@ pub fn load_config() -> DesktopConfig {
 
 pub fn save_config(path: &Path, mut config: DesktopConfig) -> Result<DesktopConfig, String> {
     config.mode = Some(config.run_mode());
-    config.active_host = normalize_host(&config.active_host)?;
+    if !config.active_host.trim().is_empty() {
+        config.active_host = normalize_host(&config.active_host)?;
+    } else if config.run_mode() == RunMode::Host {
+        config.active_host = normalize_host(&config.active_host)?;
+    } else {
+        config.active_host.clear();
+    }
     for server in &mut config.saved_servers {
         server.host = normalize_host(&server.host)?;
+        if let Some(fallback) = server.fallback_host.take() {
+            let trimmed = fallback.trim();
+            if !trimmed.is_empty() {
+                let normalized = normalize_host(trimmed)?;
+                if normalized != server.host {
+                    server.fallback_host = Some(normalized);
+                }
+            }
+        }
         if server.label.trim().is_empty() {
             server.label = server
                 .host
@@ -166,6 +193,7 @@ mod tests {
         assert!(normalize_host("ftp://example.com").is_err());
     }
 
+    #[cfg(desktop)]
     #[test]
     fn older_settings_keep_doing_what_they_did() {
         assert_eq!(

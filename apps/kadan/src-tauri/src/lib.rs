@@ -1,28 +1,56 @@
+#[cfg(desktop)]
 mod clipboard;
+#[cfg(desktop)]
 mod computer_config;
 mod config;
+#[cfg(desktop)]
 mod control;
+#[cfg(desktop)]
 mod hardware;
+#[cfg(desktop)]
 mod host_config;
+#[cfg(desktop)]
 mod host_updater;
+#[cfg(any(mobile, test))]
+mod mobile;
+#[cfg(desktop)]
 mod proxy;
+#[cfg(desktop)]
 mod supervisor;
+#[cfg(desktop)]
 mod tray;
+#[cfg(desktop)]
 mod updater;
+#[cfg(desktop)]
 mod work_computer;
+#[cfg(desktop)]
 mod work_sidecar;
 
+#[cfg(desktop)]
 use computer_config::ComputerConfig;
+#[cfg(desktop)]
 use config::RunMode;
+#[cfg(desktop)]
 use host_updater::AppUpdater;
+#[cfg(desktop)]
 use proxy::ProxyState;
+#[cfg(desktop)]
 use std::path::{Path, PathBuf};
+#[cfg(desktop)]
 use std::sync::Arc;
+#[cfg(desktop)]
 use std::time::Duration;
+#[cfg(desktop)]
 use supervisor::ServerSupervisor;
+#[cfg(desktop)]
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+#[cfg(desktop)]
 use work_sidecar::WorkSidecar;
 
+#[cfg(mobile)]
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+
+#[cfg(desktop)]
 fn resolve_web_root(app: &tauri::AppHandle) -> PathBuf {
     if let Ok(res_dir) = app.path().resource_dir() {
         let bundled = res_dir.join("web");
@@ -38,7 +66,16 @@ fn resolve_web_root(app: &tauri::AppHandle) -> PathBuf {
     PathBuf::from("web")
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(desktop)]
+    run_desktop();
+    #[cfg(mobile)]
+    run_mobile();
+}
+
+#[cfg(desktop)]
+fn run_desktop() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -173,6 +210,81 @@ pub fn run() {
         if let RunEvent::Exit = event {
             if let Some(desktop) = app_handle.try_state::<ProxyState>() {
                 tauri::async_runtime::block_on(desktop.shutdown());
+            }
+        }
+    });
+}
+
+#[cfg(mobile)]
+fn run_mobile() {
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let data_dir = handle
+                .path()
+                .app_data_dir()
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+            let platform_os = if cfg!(target_os = "ios") {
+                "ios"
+            } else {
+                "android"
+            };
+            let (addr, mobile_state) = tauri::async_runtime::block_on(
+                mobile::start_mobile_loopback_proxy(
+                    data_dir,
+                    platform_os,
+                    mobile::AssetSource::TauriResolver(handle.clone()),
+                ),
+            )
+            .map_err(std::io::Error::other)?;
+            app.manage(mobile_state);
+
+            let url: url::Url = format!("http://{addr}/")
+                .parse()
+                .expect("valid loopback URL");
+            #[cfg_attr(not(target_os = "ios"), allow(unused_variables))]
+            let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).build()?;
+            #[cfg(target_os = "ios")]
+            {
+                let _ = win.with_webview(|platform_webview| {
+                    use objc2::runtime::AnyObject;
+                    // Let CSS handle safe areas via env(safe-area-inset-*) instead of WKWebView
+                    // shrinking the layout viewport by top+bottom insets (which leaves a blank
+                    // band behind the home indicator).
+                    unsafe {
+                        let wk_webview = platform_webview.inner() as *mut AnyObject;
+                        if !wk_webview.is_null() {
+                            let scroll_view: *mut AnyObject =
+                                objc2::msg_send![wk_webview, scrollView];
+                            if !scroll_view.is_null() {
+                                // UIScrollViewContentInsetAdjustmentBehavior::Never == 2
+                                let _: () = objc2::msg_send![
+                                    scroll_view,
+                                    setContentInsetAdjustmentBehavior: 2_isize
+                                ];
+                            }
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Kadan mobile");
+
+    app.run(move |app_handle, event| {
+        #[cfg(target_os = "ios")]
+        if let RunEvent::Opened { urls } = event {
+            if let Some(pair_url) = urls
+                .into_iter()
+                .find(|u| u.scheme().eq_ignore_ascii_case("kadan"))
+            {
+                if let Some(state) = app_handle.try_state::<mobile::MobileProxyState>() {
+                    state.set_pending_pair_uri(pair_url.to_string());
+                }
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.eval("window.dispatchEvent(new CustomEvent('kadan:pair-uri'))");
+                }
             }
         }
     });
