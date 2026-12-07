@@ -36,6 +36,8 @@ from kadan.api.tests.work_fixtures import register_work_host
 from kadan.work.client import WorkClient
 from kadan.work.contract import HarnessError, SessionConfig
 from kadan.work.inkling_adapter import (
+    COORDINATOR_PREFIX_DIGEST,
+    COORDINATOR_SYSTEM_PROMPT,
     INKLING_DEFAULT_EFFORT,
     INKLING_EFFORT_LEVELS,
     INKLING_MIN_P,
@@ -66,6 +68,7 @@ from kadan.work.inkling_policy import (
     evaluate_loop_state,
 )
 from kadan.work.inkling_tools import (
+    COORDINATOR_TOOL_SCHEMAS,
     INKLING_TOOL_NAMES,
     INKLING_TOOL_SCHEMAS,
     EditFileArgs,
@@ -444,6 +447,48 @@ def test_guided_argument_validation_null_coercion_and_cap_tool_output():
     assert "output truncated" in capped
 
 
+def test_run_command_overlong_recovery_hint():
+    # Exact boundary (8000 chars) succeeds.
+    ok_model, ok_err = validate_tool_arguments("run_command", {"command": "x" * 8000})
+    assert ok_err is None
+    assert isinstance(ok_model, RunCommandArgs)
+
+    # Exceeding the limit (dict or JSON string, or paired with other errors) steers to write_file.
+    for raw_args in (
+        {"command": "x" * 8001},
+        json.dumps({"command": "x" * 8001}),
+        {"command": "x" * 8001, "cwd": "y" * 1025, "timeout_seconds": 601},
+    ):
+        model, err = validate_tool_arguments("run_command", raw_args)
+        assert model is None
+        assert err is not None
+        assert err["error_type"] == "invalid_arguments"
+        assert any(
+            p["field"] == "command" and p["code"] == "string_too_long"
+            for p in err["problems"]
+        )
+        assert err["hint"].startswith("No tool was executed.")
+        assert "write_file" in err["hint"]
+        assert "run_command" in err["hint"]
+
+    # Unrelated validation errors keep the generic schema hint.
+    for tool_name, bad_args in (
+        ("run_command", {"command": ""}),
+        ("run_command", {}),
+        ("run_command", {"command": 123}),
+        ("run_command", {"command": "echo hi", "cwd": "y" * 1025}),
+        ("run_command", {"command": "echo hi", "timeout_seconds": 601}),
+        ("run_command", {"command": "echo hi", "extra_bad": 1}),
+        ("read_file", {"path": "x" * 1025}),
+    ):
+        model, err = validate_tool_arguments(tool_name, bad_args)
+        assert model is None
+        assert err is not None
+        assert err["error_type"] == "invalid_arguments"
+        assert "write_file" not in err["hint"]
+        assert "bound tool schema" in err["hint"]
+
+
 # ── 2. Compact static prefix, TokenAnchor, Tier-1 pruning & Tier-2 compaction ─
 
 
@@ -453,6 +498,16 @@ def test_static_prefix_compactness_token_anchor_and_two_tier_context_management(
     )
     digest_b = compute_static_prefix_digest()
     assert digest_a == digest_b == STATIC_PREFIX_DIGEST
+    assert (
+        compute_static_prefix_digest(
+            COORDINATOR_SYSTEM_PROMPT,
+            canonical_tool_schemas_json(COORDINATOR_TOOL_SCHEMAS),
+        )
+        == COORDINATOR_PREFIX_DIGEST
+    )
+    assert "write_file/edit_file" in STATIC_SYSTEM_PROMPT
+    assert "inlining the content in a run_command" in STATIC_SYSTEM_PROMPT
+    assert "inlining the content in a run_command" in COORDINATOR_SYSTEM_PROMPT
     assert len(INKLING_TOOL_SCHEMAS) == 9
     # Compact hand-crafted schemas stay lean (< 4,500 chars for 9 tools, zero Pydantic bloat).
     assert len(canonical_tool_schemas_json()) < 4_500
