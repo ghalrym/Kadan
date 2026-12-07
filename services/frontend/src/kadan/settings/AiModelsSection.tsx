@@ -459,8 +459,8 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
                   <strong>Chat &amp; thinking source</strong>
                   <span className="field-hint">
                     {isSubscription
-                      ? "Uses your signed-in subscription for replies and tools. No graphics card required."
-                      : "Runs privately on this computer, or switch to a subscription if this computer has no graphics card."}
+                      ? "Sends your chats, saved memories, and preferences to your signed-in provider for replies and tools. No graphics card required."
+                      : "Runs privately on this computer, or switch to a subscription (which sends chats, memories, and preferences to your chosen provider)."}
                   </span>
                 </div>
                 <Choice<ChatBackendMode>
@@ -477,6 +477,16 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
 
               {isSubscription && (
                 <div className="models-subscription-panel">
+                  <Notice tone="warning">
+                    <strong>Privacy notice:</strong> While Subscription is enabled, your chats, saved
+                    memories, and preferences are sent to{" "}
+                    {activeTool?.display_name ??
+                      SUBSCRIPTION_PROVIDER_ORDER.find((item) => item.id === selectedProvider)?.label ??
+                      "your selected provider"}{" "}
+                    to generate replies and update memories. Quick background memory checks still stay
+                    on this computer. Switch back to <strong>Local AI</strong> anytime to keep
+                    everything private on this computer.
+                  </Notice>
                   {!subscriptionConnected ? (
                     <div className="settings-row models-note">
                       <div className="settings-setting-text">

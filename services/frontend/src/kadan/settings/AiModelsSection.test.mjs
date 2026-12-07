@@ -363,4 +363,40 @@ test("Chat & thinking source toggle stays visible even when subscription worker 
   );
   assert.ok(sourceChoice);
   assert.equal(sourceChoice.props.value, "local");
+  // Local AI mode does not display the Subscription provider privacy warning.
+  const warn = view.find((node) => node.type === "Notice" && node.props.tone === "warning");
+  assert.equal(warn, undefined);
+});
+
+test("Subscription mode warns users clearly that chats, saved memories, and preferences are sent to the provider", () => {
+  const { render, all } = section(
+    models({
+      chatBackend: {
+        mode: "subscription",
+        subscription: { provider: "claude", model: "claude-sonnet-4-6", effort: "medium" },
+      },
+      subscriptionStatus: {
+        connected: true,
+        ready: true,
+        provider: "claude",
+        harnesses: [
+          {
+            harness_id: "claude",
+            display_name: "Claude",
+            installed: true,
+            authenticated: true,
+            ready: true,
+            default_model: "claude-sonnet-4-6",
+            models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", supports_effort: true }],
+          },
+        ],
+      },
+    }),
+  );
+  const view = all(render());
+  const warn = view.find((node) => node.type === "Notice" && node.props.tone === "warning");
+  assert.ok(warn);
+  const msg = text(warn);
+  assert.match(msg, /saved memories, and preferences are sent to Claude/i);
+  assert.match(msg, /Local AI/i);
 });

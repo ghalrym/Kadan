@@ -21,6 +21,30 @@ export interface Message {
   attachment_ids: string[];
   sources: { label: string; url: string }[];
 }
+export type MemoryType =
+  | "identity"
+  | "preference"
+  | "project"
+  | "correction"
+  | "event"
+  | "person"
+  | "fact";
+
+export type ProfileSlot = "identity" | "preferences" | "projects" | "corrections";
+
+export interface MemoryObservation {
+  id: string;
+  agent_key: string;
+  conversation_id?: string | null;
+  observed_date: string;
+  created_at: string;
+  content: string;
+  entities: string[];
+  importance: number;
+  compacted: boolean;
+  source_through_message_id?: string | null;
+}
+
 export interface Resource {
   id: string;
   agent_key: string;
@@ -36,6 +60,20 @@ export interface Resource {
   compacted_through_message_id?: string | null;
   compacted_at?: string | null;
   memory_extracted_through_message_id?: string | null;
+  memory_type?: MemoryType;
+  profile_slot?: ProfileSlot | null;
+  entities?: string[];
+  cues?: string[];
+  valid_from?: string | null;
+  valid_until?: string | null;
+  superseded_by_id?: string | null;
+  supersedes_id?: string | null;
+  confidence?: number;
+  source_conversation_id?: string | null;
+  source_message_id?: string | null;
+  last_recalled_at?: string | null;
+  recall_count?: number;
+  pinned?: boolean;
   version: number;
   created_at: string;
   updated_at: string;
