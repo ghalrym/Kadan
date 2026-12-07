@@ -1,10 +1,11 @@
 import { useContext, useEffect, useState } from "react";
-import { ArrowLeft, ChevronRight, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronRight, Trash2, Upload } from "lucide-react";
 import AgentHistory from "../../server/AgentHistory";
 import AgentMemories from "../../server/AgentMemories";
 import { AgentBackup } from "../../server/AgentPage";
 import AgentTrash from "../../server/AgentTrash";
 import { AgentSettingsContext, type AgentSettings, type AgentSettingsView } from "../agentSettings";
+import ChatGptImportDialog from "../ChatGptImportDialog";
 import DeleteAgent from "../DeleteAgent";
 import PersonaEditor from "../PersonaEditor";
 import PetAvatar from "../PetAvatar";
@@ -28,6 +29,7 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
   const requested = settings?.view ?? null;
   const [view, setView] = useState<AgentSettingsView | null>(requested);
   const [seen, setSeen] = useState<AgentSettingsView | null>(requested);
+  const [importingChatGpt, setImportingChatGpt] = useState(false);
   if (requested !== seen) {
     // Another screen asked for a part of this section while it was open.
     setSeen(requested);
@@ -111,8 +113,23 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
               <AgentBackup agent={agent} />
             </div>
           </li>
+          <li className="settings-list-item">
+            <div className="settings-row">
+              <span className="settings-setting-text">
+                <strong>Import from ChatGPT</strong>
+                <span className="field-hint">Bring over your chat history and memories from a ChatGPT data export zip.</span>
+              </span>
+              <Button disabled={!ready} onClick={() => setImportingChatGpt(true)}>
+                <Upload size={15} aria-hidden="true" />
+                Import from ChatGPT
+              </Button>
+            </div>
+          </li>
         </ul>
       </section>
+      {importingChatGpt && (
+        <ChatGptImportDialog agentName={agent.name} onClose={() => setImportingChatGpt(false)} />
+      )}
       <DeleteCard settings={settings} disabled={!ready} />
     </div>
   );

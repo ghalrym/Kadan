@@ -4355,6 +4355,174 @@ dialog.pet-editor {
   font: var(--text-xs) var(--mono);
   overflow-wrap: anywhere;
 }
+.chatgpt-import-form {
+  display: grid;
+  gap: 14px;
+}
+.chatgpt-import-form > .field-hint,
+.chatgpt-import-form .problem,
+.chatgpt-import-form .notice {
+  margin: 0;
+}
+.chatgpt-import-drop {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 28px 18px;
+  border: 2px dashed var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--text);
+  text-align: center;
+  transition: border-color 160ms, background 160ms;
+}
+.chatgpt-import-drop[hidden] { display: none; }
+.chatgpt-import-drop.dragging {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.chatgpt-import-drop-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-md, 12px);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-line, var(--accent));
+}
+.chatgpt-import-drop-title {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text);
+}
+.chatgpt-import-drop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.chatgpt-import-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 12px 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+.chatgpt-import-file-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.chatgpt-import-file-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.chatgpt-import-file-meta strong {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+.chatgpt-import-file-meta .field-hint {
+  margin: 0;
+}
+.chatgpt-import-options {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: 8px;
+}
+.chatgpt-import-options legend {
+  padding: 0;
+  margin-bottom: 2px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+.chatgpt-import-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.chatgpt-import-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color 140ms, background 140ms;
+}
+.chatgpt-import-option:hover {
+  border-color: var(--accent);
+}
+.chatgpt-import-option.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.chatgpt-import-option.missing {
+  opacity: 0.78;
+}
+.chatgpt-import-option input[type="checkbox"] {
+  margin: 3px 0 0;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.chatgpt-import-option-text {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.chatgpt-import-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.chatgpt-import-option-head strong {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+.chatgpt-import-option-text .field-hint {
+  margin: 0;
+}
+.chatgpt-import-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line, var(--accent));
+  background: var(--panel, var(--surface));
+  color: var(--accent-text);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.chatgpt-import-badge.muted {
+  border-color: var(--line-strong);
+  color: var(--muted);
+  font-weight: 500;
+}
 .pet-stage { display: grid; gap: 12px; justify-items: center; }
 .pet-stage-dial {
   position: relative;

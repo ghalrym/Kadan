@@ -3,8 +3,7 @@ import { describeProblem, PlainError } from "./problem.ts";
 import { randomUuid } from "./uuid.ts";
 
 export const MAX_ATTACHMENTS = 10;
-export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
-export const ATTACH_TITLE = "Attach files · up to 10 files, 100 MB total";
+export const ATTACH_TITLE = "Attach files · up to 10 files";
 
 /** A file size for people: always in MB, never bytes. */
 export function attachmentSize(bytes: number): string {
@@ -54,8 +53,7 @@ export class ChatAttachments {
         item && typeof item.id === "string" && typeof item.name === "string"
         && Number.isSafeInteger(item.size) && item.size >= 0
         && ["queued", "uploading", "checking", "ready", "error", "reselect"].includes(item.status))
-        && new Set(saved.map(item => item.id)).size === saved.length
-        && saved.reduce((total, item) => total + item.size, 0) <= MAX_ATTACHMENT_BYTES) {
+        && new Set(saved.map(item => item.id)).size === saved.length) {
         this.entries = saved.map(item => ({ id: item.id, name: item.name, size: item.size,
           status: item.status === "ready" ? "ready" : "reselect" }));
       }
@@ -74,9 +72,6 @@ export class ChatAttachments {
   }
   add(files: File[]) {
     if (this.entries.length + files.length > MAX_ATTACHMENTS) throw new PlainError("Attach up to 10 files per message.");
-    if (this.entries.reduce((total, item) => total + item.size, 0) + files.reduce((total, file) => total + file.size, 0) > MAX_ATTACHMENT_BYTES) {
-      throw new PlainError("Attach up to 100 MB per message.");
-    }
     const added = files.map(file => {
       const item: DraftAttachment = { id: this.createId(), name: file.name, size: file.size, status: "queued" };
       this.files.set(item.id, file);
@@ -91,9 +86,6 @@ export class ChatAttachments {
     const fresh = items.filter(item => !this.entries.some(entry => entry.id === item.id));
     if (!fresh.length) return;
     if (this.entries.length + fresh.length > MAX_ATTACHMENTS) throw new PlainError("Attach up to 10 files per message.");
-    if ([...this.entries, ...fresh].reduce((total, item) => total + item.size, 0) > MAX_ATTACHMENT_BYTES) {
-      throw new PlainError("Attach up to 100 MB per message.");
-    }
     this.entries = [...this.entries, ...fresh.map(({ id, name, size }) => ({ id, name, size, status: "ready" as const }))];
     this.publish();
   }
