@@ -526,6 +526,7 @@ def test_claude_chat_mode_command_locks_down_builtin_tools_and_sets_system_promp
         cmd, _env = sess._build_command()
         assert "--tools" in cmd
         assert cmd[cmd.index("--tools") + 1] == ""
+        assert "--strict-mcp-config" in cmd
         assert "--system-prompt" in cmd
         assert cmd[cmd.index("--system-prompt") + 1] == "You are Kadan the pet."
         assert "--mcp-config" in cmd
@@ -583,6 +584,49 @@ async def test_codex_and_acp_chat_mode_lockdown_behaviors(tmp_path):
                 )
                 await self._incoming.put(
                     {
+                        "id": "srv-3",
+                        "method": "mcpServer/elicitation/request",
+                        "params": {"serverName": "kadan_chat"},
+                    }
+                )
+                await self._incoming.put(
+                    {
+                        "id": "srv-4",
+                        "method": "mcpServer/elicitation/request",
+                        "params": {"serverName": "other_mcp"},
+                    }
+                )
+                await self._incoming.put(
+                    {
+                        "id": "srv-5",
+                        "method": "item/tool/requestUserInput",
+                        "params": {
+                            "questions": [
+                                {
+                                    "id": "mcp_tool_call_approval_1",
+                                    "header": "Approve app tool call?",
+                                    "question": 'The kadan_chat MCP server wants to run the tool "rename_self".',
+                                    "options": [
+                                        {
+                                            "label": "Approve Once",
+                                            "description": "Run once",
+                                        },
+                                        {"label": "Cancel", "description": "Decline"},
+                                    ],
+                                }
+                            ]
+                        },
+                    }
+                )
+                await self._incoming.put(
+                    {
+                        "id": "srv-6",
+                        "method": "item/permissions/requestApproval",
+                        "params": {"permissions": {"network": {"enabled": True}}},
+                    }
+                )
+                await self._incoming.put(
+                    {
                         "method": "turn/completed",
                         "params": {
                             "threadId": "t-1",
@@ -621,12 +665,21 @@ async def test_codex_and_acp_chat_mode_lockdown_behaviors(tmp_path):
     thread_start = next(m for m in sent_codex if m.get("method") == "thread/start")
     assert thread_start["params"]["sandbox"] == "read-only"
     assert thread_start["params"]["approvalPolicy"] == "untrusted"
-    assert thread_start["params"]["developerInstructions"] == "Pet system prompt"
+    assert thread_start["params"]["baseInstructions"] == "Pet system prompt"
+    assert "developerInstructions" not in thread_start["params"]
     srv_replies = {
-        m["id"]: m["result"] for m in sent_codex if m.get("id") in {"srv-1", "srv-2"}
+        m["id"]: m["result"]
+        for m in sent_codex
+        if m.get("id") in {"srv-1", "srv-2", "srv-3", "srv-4", "srv-5", "srv-6"}
     }
     assert srv_replies["srv-1"] == {"decision": "decline"}
     assert srv_replies["srv-2"] == {"decision": "accept"}
+    assert srv_replies["srv-3"] == {"action": "accept"}
+    assert srv_replies["srv-4"] == {"action": "decline"}
+    assert srv_replies["srv-5"] == {
+        "answers": {"mcp_tool_call_approval_1": {"answers": ["Approve Once"]}}
+    }
+    assert srv_replies["srv-6"] == {"permissions": {}}
 
     # Verify ACP disables fs capabilities, prepends system_prompt, and rejects fs/read_text_file.
     sent_acp: list[dict[str, Any]] = []
@@ -803,3 +856,364 @@ async def test_main_async_initializes_settings_and_defaults_worker_token(monkeyp
         "hikari_url": "http://127.0.0.1:8123/hikari",
         "worker_token": "insecure-api-key",
     }
+
+
+@pytest.mark.anyio
+async def test_subscription_worker_client_handles_hikari_protocol_v5_commands():
+    sent: list[dict[str, Any]] = []
+
+    class _FakeWs:
+        async def send(self, payload: str) -> None:
+            sent.append(json.loads(payload))
+
+    async def script(_session, prompt: str, _images):
+        reply = f"Hello back: {prompt}"
+        yield NormalizedEvent(kind="text_delta", text=reply)
+        yield NormalizedEvent(
+            kind="turn_completed", text=reply, terminal_status="completed"
+        )
+
+    adapter = _FakeAdapter("codex", "Codex", script)
+    ws = _FakeWs()
+    async with httpx.AsyncClient() as http_client:
+        services = LocalServices(http_client, Settings())
+        engine = SubscriptionWorkerEngine(services, adapters={"codex": adapter})
+        client = SubscriptionWorkerClient(
+            hikari_url="http://127.0.0.1:8000/hikari",
+            worker_token="tok",
+            engine=engine,
+        )
+        try:
+            await client._handle_message(ws, {"id": "req-1", "command": "requirement"})
+            assert sent[-1] == {
+                "id": "req-1",
+                "state": "requirement",
+                "worker": "subscription_llm",
+                "model": "",
+                "minimum": [0, 0],
+                "preferred": [0, 0],
+                "device_floor": 0,
+            }
+
+            await client._handle_message(
+                ws, {"id": "load-1", "command": "load", "budget": [0]}
+            )
+            assert sent[-1]["id"] == "load-1"
+            assert sent[-1]["ok"] is True
+
+            await client._handle_message(ws, {"id": "stat-1", "command": "status"})
+            assert sent[-1]["state"] == "status"
+            assert sent[-1]["workers"][0]["loaded"] is True
+
+            await client._handle_message(ws, {"id": "off-1", "command": "offload"})
+            assert sent[-2]["id"] == "off-1"
+            assert sent[-2]["ok"] is True
+            assert sent[-1] == {
+                "state": "worker",
+                "worker": "subscription_llm",
+                "loaded": False,
+                "budget": [0],
+                "event": "offloaded",
+            }
+
+            await client._handle_message(
+                ws,
+                {
+                    "command": "configure_subscription",
+                    "chat_backend": {
+                        "mode": "subscription",
+                        "subscription": {"provider": "codex", "model": "codex-default"},
+                    },
+                },
+            )
+            assert sent[-1]["state"] == "subscription"
+
+            # Non-chat configure submit completes immediately without invoking the CLI.
+            await client._handle_message(
+                ws,
+                {
+                    "id": "cfg-1",
+                    "command": "submit",
+                    "operation": "configure",
+                    "input": {"feature": "model_context", "model_id": "x"},
+                },
+            )
+            assert sent[-2] == {
+                "id": "cfg-1",
+                "state": "queued",
+                "worker": "subscription_llm",
+            }
+            assert sent[-1] == {
+                "id": "cfg-1",
+                "state": "succeeded",
+                "worker": "subscription_llm",
+                "result": {},
+            }
+
+            # Chat completion submit streams and settles via protocol v5 events.
+            sent.clear()
+            await client._handle_message(
+                ws,
+                {
+                    "id": "job-1",
+                    "command": "submit",
+                    "operation": "completion",
+                    "input": {
+                        "feature": "llm",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "chat_backend": {
+                            "mode": "subscription",
+                            "subscription": {
+                                "provider": "codex",
+                                "model": "codex-default",
+                            },
+                        },
+                    },
+                },
+            )
+            task = client._active_jobs["job-1"]
+            await asyncio.wait_for(task, timeout=5.0)
+            states = [event["state"] for event in sent]
+            assert states[0] == "queued"
+            assert "running" in states
+            assert "content" in states
+            assert states[-1] == "succeeded"
+            assert sent[-1]["result"]["text"] == "Hello back: hi"
+        finally:
+            await engine.close_all()
+
+
+@pytest.mark.anyio
+async def test_subscription_engine_reads_hikari_text_field_and_dict_tool_arguments():
+    seen_system_prompts: list[str] = []
+    seen_prompts: list[str] = []
+
+    async def script(session: _ScriptedHarnessSession, prompt: str, _images):
+        seen_system_prompts.append(session.config.system_prompt or "")
+        seen_prompts.append(prompt)
+        resp = await _mcp_post(
+            session.config.mcp_url or "",
+            session.config.mcp_token or "",
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "search_memory", "arguments": {"query": "name"}},
+            },
+        )
+        tool_text = resp.json()["result"]["content"][0]["text"]
+        reply = f"Nice to meet you! Memory says: {tool_text}"
+        yield NormalizedEvent(kind="text_delta", text=reply)
+        yield NormalizedEvent(
+            kind="turn_completed", text=reply, terminal_status="completed"
+        )
+
+    adapter = _FakeAdapter("codex", "Codex", script)
+    async with httpx.AsyncClient() as http_client:
+        services = LocalServices(http_client, Settings())
+        engine = SubscriptionWorkerEngine(services, adapters={"codex": adapter})
+        backend = {
+            "mode": "subscription",
+            "subscription": {"provider": "codex", "model": "codex-default"},
+        }
+        try:
+            # Hikari serializes string ChatMessage.content as `text` (omitting `content`).
+            step1_msgs = [
+                {"role": "system", "text": "You are Gi, a friendly Kadan pet."},
+                {"role": "assistant", "text": "Hey! What would you like to call me?"},
+                {"role": "user", "text": "Hi! Your name is Gi"},
+            ]
+            res1 = await engine.execute_chat(
+                {
+                    "messages": step1_msgs,
+                    "tools": SAMPLE_TOOLS,
+                    "conversation_id": "conv-hikari-text",
+                    "chat_backend": backend,
+                }
+            )
+            assert res1["finish_reason"] == "tool_calls"
+            assert "You are Gi, a friendly Kadan pet." in seen_system_prompts[0]
+            assert "Hi! Your name is Gi" in seen_prompts[0]
+            assert "Hey! What would you like to call me?" in seen_prompts[0]
+
+            call = res1["tool_calls"][0]
+            # Hikari parses tool call arguments into a dict when resending history.
+            hikari_call = {
+                "id": call["id"],
+                "type": "function",
+                "function": {
+                    "name": call["function"]["name"],
+                    "arguments": json.loads(call["function"]["arguments"]),
+                },
+            }
+            step2_msgs = [
+                *step1_msgs,
+                {"role": "assistant", "text": "", "tool_calls": [hikari_call]},
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "name": "search_memory",
+                    "text": "User calls me Gi",
+                },
+            ]
+            res2 = await engine.execute_chat(
+                {
+                    "messages": step2_msgs,
+                    "tools": SAMPLE_TOOLS,
+                    "conversation_id": "conv-hikari-text",
+                    "chat_backend": backend,
+                }
+            )
+            assert res2["finish_reason"] == "stop"
+            assert res2["text"] == "Nice to meet you! Memory says: User calls me Gi"
+            assert len(adapter.opened) == 1
+
+            # Next turn omits ephemeral mid-turn tool messages AND updates the system prompt
+            # (e.g. after rename_self or memory extraction) — session MUST stay warm!
+            step3_msgs = [
+                {
+                    "role": "system",
+                    "text": "You are Gi, a friendly Kadan pet.\n- **User's Name:** Andrew",
+                },
+                {"role": "assistant", "text": "Hey! What would you like to call me?"},
+                {"role": "user", "text": "Hi! Your name is Gi"},
+                {
+                    "role": "assistant",
+                    "text": "Nice to meet you! Memory says: User calls me Gi",
+                },
+                {"role": "user", "text": "My name is Andrew"},
+            ]
+            res3 = await engine.execute_chat(
+                {
+                    "messages": step3_msgs,
+                    "tools": SAMPLE_TOOLS,
+                    "conversation_id": "conv-hikari-text",
+                    "chat_backend": backend,
+                }
+            )
+            assert res3["finish_reason"] == "tool_calls"
+            assert len(adapter.opened) == 1
+            assert "My name is Andrew" in seen_prompts[-1]
+            assert "User's Name" in seen_prompts[-1]
+        finally:
+            await engine.close_all()
+
+
+@pytest.mark.anyio
+async def test_subscription_engine_preserves_images_with_attachment_observation_pairs():
+    seen_turns: list[tuple[str, list[str]]] = []
+
+    async def script(_session, prompt: str, images):
+        seen_turns.append((prompt, list(images or [])))
+        reply = f"Saw {len(images or [])} image(s)"
+        yield NormalizedEvent(kind="text_delta", text=reply)
+        yield NormalizedEvent(
+            kind="turn_completed", text=reply, terminal_status="completed"
+        )
+
+    adapter = _FakeAdapter("codex", "Codex", script, supports_images=True)
+    img1 = "data:image/png;base64,iVBORw0KGgo="
+    img2 = (
+        "data:image/png;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    )
+    async with httpx.AsyncClient() as http_client:
+        services = LocalServices(http_client, Settings())
+        engine = SubscriptionWorkerEngine(services, adapters={"codex": adapter})
+        backend = {
+            "mode": "subscription",
+            "subscription": {"provider": "codex", "model": "codex-default"},
+        }
+        try:
+            # Fresh session where Kadan's runner appends a synthetic `observation_2`
+            # `message_attachments` tool call + tool result after the user image turn.
+            fresh_msgs = [
+                {"role": "system", "text": "You are Gi."},
+                {"role": "assistant", "text": "How do you picture me looking?"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Heres a picture of you :)"},
+                        {"type": "image_url", "image_url": {"url": img1}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "text": "",
+                    "tool_calls": [
+                        {
+                            "id": "observation_2",
+                            "type": "function",
+                            "function": {
+                                "name": "message_attachments",
+                                "arguments": {},
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "observation_2",
+                    "name": "message_attachments",
+                    "text": '{"attachment_ids": ["img-1"]}',
+                },
+            ]
+            res1 = await engine.execute_chat(
+                {
+                    "messages": fresh_msgs,
+                    "tools": SAMPLE_TOOLS,
+                    "conversation_id": "conv-img-obs",
+                    "chat_backend": backend,
+                }
+            )
+            assert res1["text"] == "Saw 1 image(s)"
+            assert seen_turns[0][1] == [img1]
+            assert "Heres a picture of you :)" in seen_turns[0][0]
+            assert len(adapter.opened) == 1
+
+            # Warm continuation with another attached image + synthetic observation pair
+            # must reuse the SAME session and forward the new image!
+            warm_msgs = [
+                *fresh_msgs,
+                {"role": "assistant", "text": "Saw 1 image(s)"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "And here is another one"},
+                        {"type": "image_url", "image_url": {"url": img2}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "text": "",
+                    "tool_calls": [
+                        {
+                            "id": "observation_5",
+                            "type": "function",
+                            "function": {
+                                "name": "message_attachments",
+                                "arguments": {},
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "observation_5",
+                    "name": "message_attachments",
+                    "text": '{"attachment_ids": ["img-2"]}',
+                },
+            ]
+            res2 = await engine.execute_chat(
+                {
+                    "messages": warm_msgs,
+                    "tools": SAMPLE_TOOLS,
+                    "conversation_id": "conv-img-obs",
+                    "chat_backend": backend,
+                }
+            )
+            assert res2["text"] == "Saw 1 image(s)"
+            assert seen_turns[1][1] == [img2]
+            assert "And here is another one" in seen_turns[1][0]
+            assert len(adapter.opened) == 1
+        finally:
+            await engine.close_all()

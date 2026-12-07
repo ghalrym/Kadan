@@ -346,23 +346,25 @@ class DynamicToolMcpBridge:
 def _extract_message_text_and_images(
     message: dict[str, Any],
 ) -> tuple[str, list[str]]:
-    """Extract plain text and image data URLs from an OpenAI chat message."""
+    """Extract plain text and image data URLs from an OpenAI or Hikari ChatMessage."""
     images: list[str] = []
     if isinstance(message.get("images"), list):
         for img in message["images"]:
             if isinstance(img, str) and img:
                 images.append(img)
+    text_parts: list[str] = []
     content = message.get("content")
     if isinstance(content, str):
-        return content, images
-    if isinstance(content, list):
-        text_parts: list[str] = []
+        if content:
+            text_parts.append(content)
+    elif isinstance(content, list):
         for part in content:
             if not isinstance(part, dict):
                 continue
             ptype = part.get("type")
             if ptype == "text" and isinstance(part.get("text"), str):
-                text_parts.append(part["text"])
+                if part["text"]:
+                    text_parts.append(part["text"])
             elif ptype == "image_url":
                 url_obj = part.get("image_url")
                 url = (
@@ -374,8 +376,26 @@ def _extract_message_text_and_images(
                 )
                 if isinstance(url, str) and url:
                     images.append(url)
-        return "\n".join(p for p in text_parts if p), images
-    return "", images
+    raw_text = message.get("text")
+    if isinstance(raw_text, str) and raw_text:
+        text_parts.append(raw_text)
+    return "\n".join(text_parts), images
+
+
+def _canonical_tool_arguments(raw_args: Any) -> str:
+    """Serialize tool call arguments deterministically across dict and JSON-string forms."""
+    if isinstance(raw_args, dict):
+        return json.dumps(raw_args, sort_keys=True, ensure_ascii=False)
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return ""
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return raw_args
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+    return ""
 
 
 def _normalize_message_for_prefix(message: dict[str, Any]) -> dict[str, Any]:
@@ -401,7 +421,7 @@ def _normalize_message_for_prefix(message: dict[str, Any]) -> dict[str, Any]:
                     {
                         "id": str(call.get("id") or ""),
                         "name": str(fn.get("name") or ""),
-                        "arguments": str(fn.get("arguments") or ""),
+                        "arguments": _canonical_tool_arguments(fn.get("arguments")),
                     }
                 )
         norm["tool_calls"] = calls
@@ -425,6 +445,21 @@ def _split_system_and_chat_messages(
     return "\n\n".join(system_parts), chat_messages
 
 
+def _is_observation_tool_message(msg: dict[str, Any]) -> bool:
+    """Return True for Kadan runner's synthetic `observation_*` tool call/result entries."""
+    role = msg.get("role")
+    if role == "tool":
+        return str(msg.get("tool_call_id") or "").startswith("observation_")
+    if role == "assistant":
+        calls = msg.get("tool_calls") or []
+        return bool(calls) and all(
+            isinstance(call, dict)
+            and str(call.get("id") or "").startswith("observation_")
+            for call in calls
+        )
+    return False
+
+
 def _render_initial_prompt(
     chat_messages: Sequence[dict[str, Any]],
 ) -> tuple[str, list[str]]:
@@ -435,43 +470,72 @@ def _render_initial_prompt(
         text, images = _extract_message_text_and_images(chat_messages[0])
         return text or "Continue.", images
 
-    lines: list[str] = ["[Conversation history]"]
-    latest_images: list[str] = []
-    last_idx = len(chat_messages) - 1
-    for idx, msg in enumerate(chat_messages):
+    # Kadan's runner appends synthetic `observation_*` tool pairs (e.g.
+    # `message_attachments`) immediately after a user message with attachments.
+    # Keep the trailing user message and its observations together as the current
+    # turn so attached images are never dropped into plain-text history.
+    trailing_user_idx: int | None = None
+    scan = len(chat_messages) - 1
+    while scan >= 0 and _is_observation_tool_message(chat_messages[scan]):
+        scan -= 1
+    if scan >= 0 and chat_messages[scan].get("role") == "user":
+        trailing_user_idx = scan
+
+    history_end = (
+        trailing_user_idx if trailing_user_idx is not None else len(chat_messages)
+    )
+    lines: list[str] = []
+    if history_end > 0:
+        lines.append("[Conversation history]")
+    for idx in range(history_end):
+        msg = chat_messages[idx]
         role = str(msg.get("role") or "user")
-        text, imgs = _extract_message_text_and_images(msg)
-        if idx == last_idx and role == "user":
-            latest_images = imgs
-            continue
+        text, _imgs = _extract_message_text_and_images(msg)
         if role == "user":
             lines.append(f"User: {text}")
         elif role == "assistant":
             if text:
                 lines.append(f"Assistant: {text}")
-            for call in msg.get("tool_calls") or []:
-                if isinstance(call, dict):
-                    fn = call.get("function") or {}
-                    lines.append(
-                        f"Assistant called tool {fn.get('name')}({fn.get('arguments')})"
-                    )
+            if not _is_observation_tool_message(msg):
+                for call in msg.get("tool_calls") or []:
+                    if isinstance(call, dict):
+                        fn = call.get("function") or {}
+                        lines.append(
+                            f"Assistant called tool {fn.get('name')}({_canonical_tool_arguments(fn.get('arguments'))})"
+                        )
         elif role == "tool":
             name = msg.get("name") or msg.get("tool_call_id") or "tool"
-            lines.append(f"Tool result ({name}): {text}")
+            if _is_observation_tool_message(msg):
+                lines.append(f"[Observation {name}]: {text}")
+            else:
+                lines.append(f"Tool result ({name}): {text}")
         elif role == "system" and text:
             lines.append(f"System note: {text}")
 
-    last = chat_messages[last_idx]
-    last_text, last_imgs = _extract_message_text_and_images(last)
-    if last.get("role") == "user":
-        lines.append("")
-        lines.append(last_text or "Continue.")
-        return "\n".join(lines), latest_images
-    if last_imgs:
-        latest_images = last_imgs
+    if trailing_user_idx is not None:
+        user_text, latest_images = _extract_message_text_and_images(
+            chat_messages[trailing_user_idx]
+        )
+        turn_notes: list[str] = []
+        for msg in chat_messages[trailing_user_idx + 1 :]:
+            if msg.get("role") == "tool":
+                obs_text, obs_imgs = _extract_message_text_and_images(msg)
+                if obs_imgs:
+                    latest_images.extend(obs_imgs)
+                if obs_text.strip():
+                    name = msg.get("name") or "observation"
+                    turn_notes.append(f"[Observation {name}]: {obs_text.strip()}")
+        prompt_parts: list[str] = []
+        if lines:
+            prompt_parts.append("\n".join(lines))
+        prompt_parts.append(user_text or "Continue.")
+        prompt_parts.extend(turn_notes)
+        return "\n\n".join(prompt_parts), latest_images
+
+    _last_text, last_imgs = _extract_message_text_and_images(chat_messages[-1])
     lines.append("")
     lines.append("Continue based on the conversation above.")
-    return "\n".join(lines), latest_images
+    return "\n".join(lines), last_imgs
 
 
 def _build_chat_system_prompt(base_system: str, has_tools: bool) -> str:
@@ -480,8 +544,11 @@ def _build_chat_system_prompt(base_system: str, has_tools: bool) -> str:
         parts.append(base_system.strip())
     if has_tools:
         parts.append(
-            "You are running inside Kadan Chat. Only use the Kadan tools provided to you; "
-            "do not attempt to run shell commands, edit files, or inspect the host filesystem directly."
+            "You are the Kadan agent described above, speaking directly to the user in "
+            "first person. Stay in that persona and never refer to yourself in the third "
+            "person or as a separate coding assistant. Only use the Kadan tools provided "
+            "to you; do not attempt to run shell commands, edit files, or inspect the "
+            "host filesystem directly."
         )
     else:
         parts.append(
@@ -489,6 +556,22 @@ def _build_chat_system_prompt(base_system: str, has_tools: bool) -> str:
             "Respond with plain text only and do not invoke tools."
         )
     return "\n\n".join(parts)
+
+
+def _format_system_prompt_delta(previous: str, current: str) -> str:
+    """Summarize newly added or modified system prompt lines for a warm session."""
+    if not current.strip() or previous == current:
+        return ""
+    prev_lines = set(previous.splitlines())
+    changed = [
+        line for line in current.splitlines() if line.strip() and line not in prev_lines
+    ]
+    if not changed:
+        return ""
+    summary = "\n".join(changed[:40])
+    if len(summary) > 3000:
+        summary = summary[:3000] + "\n..."
+    return f"[Updated agent context]\n{summary}"
 
 
 @dataclass
@@ -535,7 +618,9 @@ class SubscriptionChatSession:
         self._inflight_call: PendingToolCall | None = None
         self._queued_calls: deque[PendingToolCall] = deque()
         self._synced_prefix: list[dict[str, Any]] = []
-        self._system_prompt_hash: str = ""
+        self._synced_chat_prefix: list[dict[str, Any]] = []
+        self._turn_base_chat_prefix: list[dict[str, Any]] = []
+        self._last_system_prompt: str = ""
         self._closed = False
 
     def matches_config(
@@ -544,7 +629,6 @@ class SubscriptionChatSession:
         model: str | None,
         effort: str | None,
         tools_sig: str,
-        system_hash: str,
     ) -> bool:
         return (
             not self._closed
@@ -552,7 +636,6 @@ class SubscriptionChatSession:
             and self.model == model
             and self.effort == effort
             and self.tools_sig == tools_sig
-            and self._system_prompt_hash == system_hash
         )
 
     def can_resume_tool_call(self, norm_messages: list[dict[str, Any]]) -> str | None:
@@ -576,27 +659,53 @@ class SubscriptionChatSession:
 
     def can_continue_warm_turn(
         self,
-        norm_messages: list[dict[str, Any]],
         raw_messages: Sequence[dict[str, Any]],
+        system_prompt: str,
     ) -> tuple[str, list[str]] | None:
         """Check if a completed warm session can accept the next user message cleanly."""
         if self._inflight_call is not None or self._turn_task is not None:
             return None
-        prefix_len = len(self._synced_prefix)
-        if prefix_len == 0 or len(norm_messages) <= prefix_len:
+        _, chat_raw = _split_system_and_chat_messages(raw_messages)
+        chat_norm = [_normalize_message_for_prefix(m) for m in chat_raw]
+        new_raw: list[dict[str, Any]] | None = None
+        for candidate_prefix in (self._synced_chat_prefix, self._turn_base_chat_prefix):
+            prefix_len = len(candidate_prefix)
+            if (
+                prefix_len > 0
+                and len(chat_norm) > prefix_len
+                and chat_norm[:prefix_len] == candidate_prefix
+            ):
+                tail = list(chat_raw[prefix_len:])
+                if not any(
+                    m.get("role") == "tool" and not _is_observation_tool_message(m)
+                    for m in tail
+                ):
+                    new_raw = tail
+                    break
+        if new_raw is None:
             return None
-        if norm_messages[:prefix_len] != self._synced_prefix:
-            return None
-        new_raw = raw_messages[prefix_len:]
-        # Common path: previous assistant message was appended to history, followed by new user message.
         user_messages = [m for m in new_raw if m.get("role") == "user"]
-        if not user_messages:
-            return None
-        # If there are unexpected tool messages or multiple user turns, let a fresh session re-sync.
-        if any(m.get("role") == "tool" for m in new_raw) or len(user_messages) != 1:
+        if len(user_messages) != 1:
             return None
         text, images = _extract_message_text_and_images(user_messages[0])
-        return (text or "Continue."), images
+        prompt_parts: list[str] = []
+        delta = _format_system_prompt_delta(self._last_system_prompt, system_prompt)
+        if delta:
+            prompt_parts.append(delta)
+        for msg in new_raw:
+            if msg.get("role") == "system":
+                note, _ = _extract_message_text_and_images(msg)
+                if note.strip():
+                    prompt_parts.append(f"System note: {note.strip()}")
+            elif msg.get("role") == "tool" and _is_observation_tool_message(msg):
+                obs_text, obs_imgs = _extract_message_text_and_images(msg)
+                if obs_imgs:
+                    images.extend(obs_imgs)
+                if obs_text.strip():
+                    name = msg.get("name") or "observation"
+                    prompt_parts.append(f"[Observation {name}]: {obs_text.strip()}")
+        prompt_parts.append(text or "Continue.")
+        return "\n\n".join(prompt_parts), images
 
     async def _run_turn_pump(self, prompt: str, images: Sequence[str] | None) -> None:
         try:
@@ -771,15 +880,18 @@ class SubscriptionChatSession:
         self,
         raw_messages: Sequence[dict[str, Any]],
         norm_messages: list[dict[str, Any]],
-        system_hash: str,
+        system_prompt: str,
         *,
         on_text_delta: Callable[[str], Awaitable[None]] | None,
         on_reasoning_delta: Callable[[str], Awaitable[None]] | None,
     ) -> StepOutcome:
         _, chat_messages = _split_system_and_chat_messages(raw_messages)
         prompt, images = _render_initial_prompt(chat_messages)
-        self._system_prompt_hash = system_hash
+        chat_norm = [_normalize_message_for_prefix(m) for m in chat_messages]
+        self._last_system_prompt = system_prompt
         self._synced_prefix = list(norm_messages)
+        self._synced_chat_prefix = list(chat_norm)
+        self._turn_base_chat_prefix = list(chat_norm)
         self._start_turn_task(prompt, images)
         self.last_used = time.monotonic()
         return await self._drain_until_yield(
@@ -790,6 +902,7 @@ class SubscriptionChatSession:
     async def resume_tool_call(
         self,
         tool_output: str,
+        raw_messages: Sequence[dict[str, Any]],
         norm_messages: list[dict[str, Any]],
         *,
         on_text_delta: Callable[[str], Awaitable[None]] | None,
@@ -798,7 +911,11 @@ class SubscriptionChatSession:
         assert self._inflight_call is not None
         pending = self._inflight_call
         self._inflight_call = None
+        _, chat_messages = _split_system_and_chat_messages(raw_messages)
         self._synced_prefix = list(norm_messages)
+        self._synced_chat_prefix = [
+            _normalize_message_for_prefix(m) for m in chat_messages
+        ]
         self.last_used = time.monotonic()
         if not pending.future.done():
             pending.future.set_result((tool_output, False))
@@ -811,12 +928,19 @@ class SubscriptionChatSession:
         self,
         prompt: str,
         images: Sequence[str],
+        raw_messages: Sequence[dict[str, Any]],
         norm_messages: list[dict[str, Any]],
+        system_prompt: str,
         *,
         on_text_delta: Callable[[str], Awaitable[None]] | None,
         on_reasoning_delta: Callable[[str], Awaitable[None]] | None,
     ) -> StepOutcome:
+        _, chat_messages = _split_system_and_chat_messages(raw_messages)
+        chat_norm = [_normalize_message_for_prefix(m) for m in chat_messages]
+        self._last_system_prompt = system_prompt
         self._synced_prefix = list(norm_messages)
+        self._synced_chat_prefix = list(chat_norm)
+        self._turn_base_chat_prefix = list(chat_norm)
         self._start_turn_task(prompt, images)
         self.last_used = time.monotonic()
         return await self._drain_until_yield(
@@ -1083,7 +1207,6 @@ class SubscriptionWorkerEngine:
         )
 
         system_prompt, _ = _split_system_and_chat_messages(raw_messages)
-        system_hash = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:16]
         t_sig = tools_signature(tool_list)
         norm_messages = [_normalize_message_for_prefix(m) for m in raw_messages]
 
@@ -1099,7 +1222,7 @@ class SubscriptionWorkerEngine:
                 outcome = await session.start_fresh(
                     raw_messages,
                     norm_messages,
-                    system_hash,
+                    system_prompt,
                     on_text_delta=on_text_delta,
                     on_reasoning_delta=on_reasoning_delta,
                 )
@@ -1110,7 +1233,7 @@ class SubscriptionWorkerEngine:
             async with self._lock_for(conv_key):
                 existing = self._sessions.get(conv_key)
                 if existing is not None and not existing.matches_config(
-                    provider, resolved_model, effort, t_sig, system_hash
+                    provider, resolved_model, effort, t_sig
                 ):
                     await self._close_session(conv_key)
                     existing = None
@@ -1121,20 +1244,23 @@ class SubscriptionWorkerEngine:
                         if resumed_output is not None:
                             outcome = await existing.resume_tool_call(
                                 resumed_output,
+                                raw_messages,
                                 norm_messages,
                                 on_text_delta=on_text_delta,
                                 on_reasoning_delta=on_reasoning_delta,
                             )
                         else:
                             warm_next = existing.can_continue_warm_turn(
-                                norm_messages, raw_messages
+                                raw_messages, system_prompt
                             )
                             if warm_next is not None:
                                 next_prompt, next_images = warm_next
                                 outcome = await existing.continue_warm(
                                     next_prompt,
                                     next_images,
+                                    raw_messages,
                                     norm_messages,
+                                    system_prompt,
                                     on_text_delta=on_text_delta,
                                     on_reasoning_delta=on_reasoning_delta,
                                 )
@@ -1154,7 +1280,7 @@ class SubscriptionWorkerEngine:
                         outcome = await session.start_fresh(
                             raw_messages,
                             norm_messages,
-                            system_hash,
+                            system_prompt,
                             on_text_delta=on_text_delta,
                             on_reasoning_delta=on_reasoning_delta,
                         )
@@ -1210,6 +1336,7 @@ class SubscriptionWorkerClient:
         self.instance_id = instance_id or f"subscription-{uuid4().hex[:8]}"
         self._active_jobs: dict[str, asyncio.Task[None]] = {}
         self._send_lock = asyncio.Lock()
+        self._loaded = False
 
     async def _send(self, ws: Any, payload: dict[str, Any]) -> None:
         async with self._send_lock:
@@ -1344,6 +1471,119 @@ class SubscriptionWorkerClient:
                     {"state": "subscription", "subscription": snapshot},
                 )
 
+    async def _handle_message(self, ws: Any, msg: dict[str, Any]) -> None:
+        command = msg.get("command")
+        if command == "requirement":
+            await self._send(
+                ws,
+                {
+                    "id": msg.get("id"),
+                    "state": "requirement",
+                    "worker": "subscription_llm",
+                    "model": "",
+                    "minimum": [0, 0],
+                    "preferred": [0, 0],
+                    "device_floor": 0,
+                },
+            )
+        elif command == "load":
+            self._loaded = True
+            await self._send(
+                ws,
+                {
+                    "id": msg.get("id"),
+                    "state": "control",
+                    "worker": "subscription_llm",
+                    "ok": True,
+                    "error": None,
+                },
+            )
+        elif command == "offload":
+            self._loaded = False
+            await self._send(
+                ws,
+                {
+                    "id": msg.get("id"),
+                    "state": "control",
+                    "worker": "subscription_llm",
+                    "ok": True,
+                    "error": None,
+                },
+            )
+            await self._send(
+                ws,
+                {
+                    "state": "worker",
+                    "worker": "subscription_llm",
+                    "loaded": False,
+                    "budget": [0],
+                    "event": "offloaded",
+                },
+            )
+        elif command == "status":
+            await self._send(
+                ws,
+                {
+                    "id": msg.get("id"),
+                    "state": "status",
+                    "machine": _machine_info(),
+                    "workers": [
+                        {
+                            "worker": "subscription_llm",
+                            "loaded": self._loaded,
+                            "releasing": False,
+                            "budget": [0],
+                            "used": [0],
+                        }
+                    ],
+                },
+            )
+        elif command == "is_busy":
+            await self._send(
+                ws,
+                {
+                    "id": msg.get("id"),
+                    "state": "control",
+                    "worker": "subscription_llm",
+                    "ok": True,
+                    "busy": bool(self._active_jobs),
+                },
+            )
+        elif command == "configure_subscription":
+            cfg = msg.get("chat_backend")
+            if isinstance(cfg, dict):
+                self.engine.set_chat_backend(cfg)
+            fresh = await self.engine.probe_harnesses()
+            await self._send(ws, {"state": "subscription", "subscription": fresh})
+        elif command == "cancel":
+            job_id = str(msg.get("id") or "")
+            task = self._active_jobs.get(job_id)
+            if task is not None and not task.done():
+                task.cancel()
+        elif command == "submit":
+            job_id = str(msg.get("id") or "")
+            if not job_id:
+                return
+            operation = str(msg.get("operation") or "completion")
+            if operation in {"configure", "load", "unload"}:
+                await self._send(
+                    ws,
+                    {"id": job_id, "state": "queued", "worker": "subscription_llm"},
+                )
+                await self._send(
+                    ws,
+                    {
+                        "id": job_id,
+                        "state": "succeeded",
+                        "worker": "subscription_llm",
+                        "result": {},
+                    },
+                )
+            else:
+                self._active_jobs[job_id] = asyncio.create_task(
+                    self._handle_job(ws, msg)
+                )
+
     async def run_once(self) -> None:
         import websockets
 
@@ -1389,39 +1629,7 @@ class SubscriptionWorkerClient:
                         continue
                     if not isinstance(msg, dict):
                         continue
-                    action = msg.get("action")
-                    if action == "requirement":
-                        await self._send(
-                            ws,
-                            {
-                                "id": msg.get("id"),
-                                "model": "",
-                                "minimum": [0, 0],
-                                "preferred": [0, 0],
-                                "device_floor": 0,
-                            },
-                        )
-                    elif action in {"load", "offload"}:
-                        await self._send(ws, {"id": msg.get("id"), "ok": True})
-                    elif action == "configure_subscription":
-                        cfg = msg.get("chat_backend")
-                        if isinstance(cfg, dict):
-                            self.engine.set_chat_backend(cfg)
-                        fresh = await self.engine.probe_harnesses()
-                        await self._send(
-                            ws, {"state": "subscription", "subscription": fresh}
-                        )
-                    elif action == "cancel":
-                        job_id = str(msg.get("id") or "")
-                        task = self._active_jobs.get(job_id)
-                        if task is not None and not task.done():
-                            task.cancel()
-                    elif action == "submit":
-                        job_id = str(msg.get("id") or "")
-                        if job_id:
-                            self._active_jobs[job_id] = asyncio.create_task(
-                                self._handle_job(ws, msg)
-                            )
+                    await self._handle_message(ws, msg)
             finally:
                 probe_task.cancel()
                 with suppress(asyncio.CancelledError):

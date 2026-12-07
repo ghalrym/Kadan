@@ -258,7 +258,7 @@ class ClaudeHarnessSession(HarnessSession):
             _claude_permission_mode(self.config.permission_mode),
         ]
         if self.config.disable_builtin_tools:
-            cmd.extend(["--tools", ""])
+            cmd.extend(["--tools", "", "--strict-mcp-config"])
         if self.config.system_prompt:
             cmd.extend(["--system-prompt", self.config.system_prompt])
         mcp_config = self._ensure_mcp_config_file()

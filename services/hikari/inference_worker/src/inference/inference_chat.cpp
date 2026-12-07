@@ -97,7 +97,7 @@ public:
         ComputePlan plan{available, {}};
         auto layout = text::plan(root.c_str(), capacity_, &cancel);
         if (cpu_only_) {
-            constexpr Bytes kCpuDecisionHeadroom = 256ULL * 1024 * 1024;
+            constexpr Bytes kCpuDecisionHeadroom = 768ULL * 1024 * 1024;
             const Bytes needed = layout.host + layout.packed + kCpuDecisionHeadroom;
             if (available[0] < needed)
                 throw AdmissionWait("decision_host_headroom");
