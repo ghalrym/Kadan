@@ -260,6 +260,14 @@ class GroupChatClient:
         }
         if host_network_agent is not None:
             payload["machine_id"] = str(host_network_agent.machine_id)
+        else:
+            settings = getattr(self.services, "settings", None)
+            if (
+                settings is not None
+                and getattr(settings, "machine_role", "host") == "host"
+                and getattr(settings, "machine_id", None)
+            ):
+                payload["machine_id"] = str(settings.machine_id)
         data = await self.services.json_request(
             "Tsuchi",
             "POST",
