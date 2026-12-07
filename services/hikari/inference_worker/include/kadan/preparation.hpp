@@ -187,9 +187,6 @@ void prepare_input(
     DecisionRequest&, InferenceRequest&, ModelStore&, const std::atomic_bool&
 );
 void prepare_input(
-    TrainAdapterRequest&, InferenceRequest&, ModelStore&, const std::atomic_bool&
-);
-void prepare_input(
     ImageRequest&, InferenceRequest&, ModelStore&, const std::atomic_bool&
 );
 void prepare_input(

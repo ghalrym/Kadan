@@ -11,16 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from api.pydantic_models.chat import ChatMessage, ChatTool
 from api.pydantic_models.inference_task import (
-    AdapterSlotMode,
-    AdapterTaskClass,
     LlmModel,
-    PersonalAdapterDomain,
     ReasoningEffort,
-    WeightVariant,
-    inkling_model_variant,
     normalize_reasoning_effort,
-    validate_and_normalize_adapter_routing,
-    validate_qwen4_gating,
 )
 from api.services.inference import inference
 from api.services.inference_errors import InferenceFailure
@@ -34,27 +27,6 @@ class CompletionRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     tools: list[ChatTool] | None = Field(default=None, max_length=256)
     model: LlmModel | None = None
-    weight_variant: WeightVariant | None = Field(
-        default=None,
-        description="Optional local Inkling 2 Mini weight variant ('base' or 'abliterated') hot-swapped in place without reloading the language worker; omitted uses the configured default.",
-    )
-    task_class: AdapterTaskClass | None = Field(
-        default=None,
-        description="Optional adapter routing class ('persona_chat', 'harness', 'web_search', 'judge_eval').",
-    )
-    adapter_slot: AdapterSlotMode | None = Field(
-        default=None,
-        description="Optional GPU adapter slot mode ('off', 'active', 'candidate').",
-    )
-    cognitive_adapter_id: str | None = Field(default=None, max_length=128)
-    cognitive_adapter_path: str | None = Field(default=None, max_length=1024)
-    domain_adapter_id: str | None = Field(default=None, max_length=128)
-    domain_adapter_path: str | None = Field(default=None, max_length=1024)
-    domain_adapter_domain: PersonalAdapterDomain | None = Field(default=None)
-    web_search_mode: bool = Field(
-        default=False,
-        description="When true, forces clean 'base' weights with all adapters bypassed.",
-    )
     stream: bool = False
     include_reasoning: bool = Field(
         default=False,
@@ -180,39 +152,7 @@ class CompletionRequest(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def validate_weight_variant(self):
-        validate_qwen4_gating(
-            self.model,
-            weight_variant=self.weight_variant,
-            adapter_slot=self.adapter_slot,
-            cognitive_adapter_id=self.cognitive_adapter_id,
-            cognitive_adapter_path=self.cognitive_adapter_path,
-            domain_adapter_id=self.domain_adapter_id,
-            domain_adapter_path=self.domain_adapter_path,
-            domain_adapter_domain=self.domain_adapter_domain,
-            web_search_mode=self.web_search_mode,
-            task_class=self.task_class,
-        )
-        if (
-            self.weight_variant is not None
-            and self.model is not None
-            and inkling_model_variant(self.model) != self.weight_variant
-        ):
-            raise ValueError("Requested model does not match requested weight_variant")
-        effective_slot, clear_adapters = validate_and_normalize_adapter_routing(
-            weight_variant=self.weight_variant or inkling_model_variant(self.model),
-            task_class=self.task_class,
-            adapter_slot=self.adapter_slot,
-            domain_adapter_domain=self.domain_adapter_domain,
-            web_search_mode=self.web_search_mode,
-        )
-        if clear_adapters:
-            self.adapter_slot = effective_slot
-            self.cognitive_adapter_id = None
-            self.cognitive_adapter_path = None
-            self.domain_adapter_id = None
-            self.domain_adapter_path = None
-            self.domain_adapter_domain = None
+    def normalize_effort(self):
         if self.model is not None and self.reasoning_effort is not None:
             self.reasoning_effort = normalize_reasoning_effort(
                 self.reasoning_effort, self.model

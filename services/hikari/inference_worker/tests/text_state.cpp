@@ -441,7 +441,6 @@ void hybrid_host_cache_lru_and_variant_eviction() {
     } cleanup{root};
 
     write_expert_gguf(root / "base", 1.0f);
-    write_expert_gguf(root / "abliterated", 2.0f);
 
     const std::atomic_bool cancel{false};
     GgufWeights weights((root / "base").c_str(), &cancel);
@@ -476,24 +475,6 @@ void hybrid_host_cache_lru_and_variant_eviction() {
     check(
         reinterpret_cast<const float*>(dn0->data())[0] == 1.0f,
         "hybrid_cache_evicted_ptr_alive"
-    );
-
-    // Variant hot-swap evicts ONLY differing ffn_down slices while keeping shared
-    // ffn_gate_up slices cached, and subsequent reads pull from the new checkpoint.
-    auto target = std::make_unique<kadan::checkpoint::GgufCheckpoint>(
-        (root / "abliterated").c_str(), cancel
-    );
-    weights.commit_variant_checkpoint(std::move(target), nullptr);
-    check(
-        weights.hybrid_host_cache_stats()
-            == std::pair<kadan::Bytes, std::size_t>{64, 1},
-        "hybrid_cache_variant_evict"
-    );
-    std::vector<std::byte> buf(64);
-    weights.read_host_slice_into("blk.6.ffn_down_exps.weight", 0, buf, cancel);
-    check(
-        reinterpret_cast<const float*>(buf.data())[0] == 2.0f,
-        "hybrid_cache_reads_new_variant"
     );
 
     // Zero budget reads directly without caching, and clear frees everything.
@@ -557,17 +538,11 @@ void chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom() {
             "roomy_host_expanded"
         );
         check(p.host + p.cache <= avail_host, "roomy_within_budget");
-        const std::size_t spare_host = avail_host - (p.host + p.cache);
-        check(
-            kadan::select_inkling_swap_tier(variant_delta, 0, spare_host)
-                == kadan::InklingSwapTier::pinned_host_ram,
-            "roomy_pinned_swap_tier"
-        );
     }
 
     // 2. Moderate host RAM (28 GiB) + 24 GiB full-resident GPU:
-    //    prioritizes 4-slot baseline CheckpointPool and pinned swap headroom ahead of
-    //    unneeded host weight cache since weights already fit in VRAM.
+    //    prioritizes 4-slot baseline CheckpointPool ahead of unneeded host weight
+    //    cache.
     {
         auto p = make_plan();
         const std::size_t avail_host = 28ULL * gib;
@@ -576,12 +551,6 @@ void chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom() {
             p.checkpoint_pool >= kBaselineCheckpointPoolSlots * one_slot
                 && p.checkpoint_pool <= kMaxCheckpointPoolSlots * one_slot,
             "moderate_pool_4x"
-        );
-        const std::size_t spare_host = avail_host - (p.host + p.cache);
-        check(
-            kadan::select_inkling_swap_tier(variant_delta, 0, spare_host)
-                == kadan::InklingSwapTier::pinned_host_ram,
-            "moderate_pinned_swap_tier"
         );
     }
 

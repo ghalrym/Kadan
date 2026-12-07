@@ -8,7 +8,6 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -21,7 +20,6 @@ from kadan.api.pydantic_models.agent_runs import (
     RunMessage,
     RunObservation,
 )
-from kadan.api.pydantic_models.dreaming import AgentDreamSettings
 from kadan.api.pydantic_models.resources import Message, Resource, ResourceKind
 from kadan.runner.agent_runs import AgentRuns
 from kadan.runner.compaction import (
@@ -30,7 +28,6 @@ from kadan.runner.compaction import (
     format_message_for_compaction,
 )
 from kadan.runner.routine_runs import EXCLUDED_ROUTINE_TOOL_NAMES, RoutineRuns
-from kadan.runner.sleep_lifecycle import SleepLifecycleManager
 from kadan.runner.time_context import (
     format_current_time_payload,
     format_elapsed_gap,
@@ -49,28 +46,12 @@ def _msg(role: str, content: str, created_at: datetime) -> Message:
     return Message(id=uuid4(), role=role, content=content, created_at=created_at)
 
 
-def _dream_settings(**overrides) -> AgentDreamSettings:
-    ts = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
-    defaults = {
-        "agent_key": "alpha",
-        "enabled": False,
-        "sleep_time": "23:00",
-        "wake_time": "07:00",
-        "timezone": None,
-        "created_at": ts,
-        "updated_at": ts,
-    }
-    defaults.update(overrides)
-    return AgentDreamSettings(**defaults)
-
-
 class _TimeBoundary:
     def __init__(
         self,
         instruction_file: Path,
         messages: list[Message],
         *,
-        sleep_settings: AgentDreamSettings | None = None,
         compacted_summary: str | None = None,
         compacted_through_message_id=None,
         compacted_at: datetime | None = None,
@@ -99,10 +80,6 @@ class _TimeBoundary:
             created_at=now,
             updated_at=now,
         )
-        self.dreaming = SimpleNamespace(
-            get_settings=AsyncMock(return_value=sleep_settings)
-        )
-        self.sleep = SleepLifecycleManager(self) if sleep_settings is not None else None
         self.status = SimpleNamespace(
             state="ready", model_id="inkling-2-mini-iq4-nl", context_limit=32768
         )
@@ -270,15 +247,19 @@ def test_immediate_assistant_reply_across_period_rollover_does_not_split_turn():
     assert "since_last_message" not in boundaries[2].data
 
 
-def test_context_preserves_user_text_and_kv_prefix_across_active_turns(tmp_path):
+def test_context_preserves_user_text_and_kv_prefix_across_active_turns(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "kadan.runner.time_context.local_timezone_name", lambda: "America/New_York"
+    )
     instructions = tmp_path / "AGENT.md"
     instructions.write_text("Base instructions.")
-    tz_settings = _dream_settings(enabled=False, timezone="America/New_York")
 
     m0 = _msg(
         "user", "Hey mi!", datetime(2026, 12, 2, 4, 30, tzinfo=UTC)
     )  # Tue 11:30 PM
-    boundary = _TimeBoundary(instructions, [m0], sleep_settings=tz_settings)
+    boundary = _TimeBoundary(instructions, [m0])
 
     ctx1 = asyncio.run(
         boundary.controller.context(
@@ -315,17 +296,20 @@ def test_context_preserves_user_text_and_kv_prefix_across_active_turns(tmp_path)
     assert ctx2[-1] == RunMessage(role="user", content="Just chilling.")
 
 
-def test_post_compaction_boundary_computes_gap_from_compacted_anchor(tmp_path):
+def test_post_compaction_boundary_computes_gap_from_compacted_anchor(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "kadan.runner.time_context.local_timezone_name", lambda: "America/New_York"
+    )
     instructions = tmp_path / "AGENT.md"
     instructions.write_text("Base instructions.")
-    tz_settings = _dream_settings(enabled=False, timezone="America/New_York")
 
     old_msg = _msg("user", "See you tonight!", datetime(2026, 12, 1, 20, 0, tzinfo=UTC))
     new_msg = _msg("user", "Hey I'm back", datetime(2026, 12, 2, 4, 0, tzinfo=UTC))
     boundary = _TimeBoundary(
         instructions,
         [old_msg, new_msg],
-        sleep_settings=tz_settings,
         compacted_summary="User said see you tonight on Dec 1 afternoon.",
         compacted_through_message_id=old_msg.id,
         compacted_at=datetime(2026, 12, 1, 21, 0, tzinfo=UTC),
@@ -350,85 +334,17 @@ def test_post_compaction_boundary_computes_gap_from_compacted_anchor(tmp_path):
     }
 
 
-def test_sleep_cue_folds_into_time_context_keeping_system_prompt_frozen(
+def test_event_run_receives_time_context_only_when_empty_or_shifted(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(
+        "kadan.runner.time_context.local_timezone_name", lambda: "America/New_York"
+    )
     instructions = tmp_path / "AGENT.md"
     instructions.write_text("Base instructions.")
-    sleep_settings = _dream_settings(
-        enabled=True,
-        sleep_time="23:00",
-        wake_time="07:00",
-        timezone="UTC",
-    )
-
-    # First turn while wide awake at 21:00 UTC.
-    m0 = _msg("user", "Hey!", datetime(2026, 12, 1, 21, 0, tzinfo=UTC))
-    boundary = _TimeBoundary(instructions, [m0], sleep_settings=sleep_settings)
-
-    class _FrozenDatetime(datetime):
-        current = datetime(2026, 12, 1, 21, 0, tzinfo=UTC)
-
-        @classmethod
-        def now(cls, tz=None):
-            return cls.current if tz is None else cls.current.astimezone(tz)
-
-    monkeypatch.setattr("kadan.runner.agent_runs.datetime", _FrozenDatetime)
-
-    ctx_awake = asyncio.run(
-        boundary.controller.context(
-            boundary.make_run(trigger_message_id=m0.id), limit=20000
-        )
-    )
-    awake_system = ctx_awake[0].content
-
-    # Second turn during drowsy window at 22:35 UTC: system prompt stays byte-identical!
-    a0 = _msg("assistant", "Hey!", datetime(2026, 12, 1, 21, 1, tzinfo=UTC))
-    m1 = _msg("user", "Still around?", datetime(2026, 12, 1, 22, 35, tzinfo=UTC))
-    boundary.conversation = boundary.conversation.model_copy(
-        update={"messages": [m0, a0, m1]}
-    )
-    _FrozenDatetime.current = datetime(2026, 12, 1, 22, 35, tzinfo=UTC)
-    ctx_drowsy = asyncio.run(
-        boundary.controller.context(
-            boundary.make_run(trigger_message_id=m1.id), limit=20000
-        )
-    )
-    assert ctx_drowsy[0].content == awake_system
-    assert "Sleep wind-down context" not in ctx_drowsy[0].content
-    drowsy_obs = ctx_drowsy[-2]
-    assert isinstance(drowsy_obs, RunObservation)
-    assert drowsy_obs.name == "time_context"
-    assert drowsy_obs.data["period"] == "late night"
-    assert "Sleep wind-down context" in drowsy_obs.data["sleep_context"]
-
-    # Third turn: overnight queued message sent at 02:00 UTC, waking at 07:01 UTC.
-    queued_at = datetime(2026, 12, 2, 2, 0, tzinfo=UTC)
-    wake_at = datetime(2026, 12, 2, 7, 1, tzinfo=UTC)
-    m2 = _msg("user", "When you wake up, let's plan the day.", queued_at)
-    boundary.conversation = boundary.conversation.model_copy(
-        update={"messages": [m0, a0, m1, m2]}
-    )
-    _FrozenDatetime.current = wake_at
-    wake_run = boundary.make_run(trigger_message_id=m2.id, created_at=queued_at)
-    ctx_wake = asyncio.run(boundary.controller.context(wake_run, limit=20000))
-    assert ctx_wake[0].content == awake_system
-    wake_obs = ctx_wake[-2]
-    assert isinstance(wake_obs, RunObservation)
-    assert wake_obs.name == "time_context"
-    assert wake_obs.data["day"] == "Wednesday"
-    assert wake_obs.data["date"] == "Dec 2, 2026"
-    assert wake_obs.data["period"] == "early morning"
-    assert "Morning wake-up context" in wake_obs.data["sleep_context"]
-
-
-def test_event_run_receives_time_context_only_when_empty_or_shifted(tmp_path):
-    instructions = tmp_path / "AGENT.md"
-    instructions.write_text("Base instructions.")
-    tz_settings = _dream_settings(enabled=False, timezone="America/New_York")
 
     # 1. Empty conversation woken by a Work event -> emits time_context before event.
-    boundary = _TimeBoundary(instructions, [], sleep_settings=tz_settings)
+    boundary = _TimeBoundary(instructions, [])
     ev = RunEvent(
         kind="work", content=json.dumps({"thread_id": "t1", "status": "done"})
     )
@@ -477,7 +393,10 @@ def test_event_run_receives_time_context_only_when_empty_or_shifted(tmp_path):
     }
 
 
-def test_get_current_time_tool_payload_and_exposure():
+def test_get_current_time_tool_payload_and_exposure(monkeypatch):
+    monkeypatch.setattr(
+        "kadan.runner.time_context.local_timezone_name", lambda: "America/New_York"
+    )
     assert "get_current_time" in TIME_TOOLS_BY_NAME
     assert "get_current_time" in {t.name for t in CONVERSATION_TOOLS}
     assert "get_current_time" in {t.name for t in ALL_TOOLS}
@@ -503,11 +422,7 @@ def test_get_current_time_tool_payload_and_exposure():
         "local_iso": "2026-12-01T23:32:14-05:00",
     }
 
-    # Invoke tool with an agent whose sleep settings specify America/New_York.
-    sleep_settings = _dream_settings(enabled=True, timezone="America/New_York")
-    services = SimpleNamespace(
-        dreaming=SimpleNamespace(get_settings=AsyncMock(return_value=sleep_settings))
-    )
+    services = SimpleNamespace()
     conversation = SimpleNamespace(
         runs=SimpleNamespace(services=services),
         run=SimpleNamespace(agent_key="alpha"),
@@ -545,7 +460,10 @@ def test_get_current_time_tool_payload_and_exposure():
     assert "get_current_time" in {t.name for t in routine_runs.bound_tools()}
 
 
-def test_compaction_uses_coarse_local_time_and_date_anchoring(tmp_path):
+def test_compaction_uses_coarse_local_time_and_date_anchoring(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "kadan.runner.time_context.local_timezone_name", lambda: "America/New_York"
+    )
     # 2026-12-02 04:32 UTC is Tue Dec 1, 2026 11:32 PM in America/New_York (late night).
     late_msg = _msg(
         "user", "Heading to bed soon.", datetime(2026, 12, 2, 4, 32, tzinfo=UTC)
@@ -562,8 +480,7 @@ def test_compaction_uses_coarse_local_time_and_date_anchoring(tmp_path):
     # IdleCompactor resolves the agent's timezone and passes coarse local stamps to inference.
     instructions = tmp_path / "AGENT.md"
     instructions.write_text("Base instructions.")
-    tz_settings = _dream_settings(enabled=False, timezone="America/New_York")
-    boundary = _TimeBoundary(instructions, [late_msg], sleep_settings=tz_settings)
+    boundary = _TimeBoundary(instructions, [late_msg])
 
     captured_prompts: list[str] = []
 
@@ -586,24 +503,27 @@ def test_compaction_uses_coarse_local_time_and_date_anchoring(tmp_path):
     assert "UTC" not in captured_prompts[0]
 
 
-def test_resolve_agent_timezone_falls_back_cleanly(monkeypatch):
+def test_resolve_agent_timezone_uses_host_local_timezone(monkeypatch):
     monkeypatch.setattr(
         "kadan.runner.time_context.local_timezone_name", lambda: "Europe/Paris"
     )
-    bad_settings = SimpleNamespace(timezone="Invalid/Zone")
-    services = SimpleNamespace(
-        dreaming=SimpleNamespace(get_settings=AsyncMock(return_value=bad_settings))
+    assert (
+        asyncio.run(resolve_agent_timezone(SimpleNamespace(), "alpha"))
+        == "Europe/Paris"
     )
-    assert asyncio.run(resolve_agent_timezone(services, "alpha")) == "Europe/Paris"
     assert asyncio.run(resolve_agent_timezone(None, None)) == "Europe/Paris"
 
 
-def test_tight_budget_skips_optional_time_context_without_failing(tmp_path):
+def test_tight_budget_skips_optional_time_context_without_failing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "kadan.runner.time_context.local_timezone_name", lambda: "America/New_York"
+    )
     instructions = tmp_path / "AGENT.md"
     instructions.write_text("Base instructions.")
-    tz_settings = _dream_settings(enabled=False, timezone="America/New_York")
     m0 = _msg("user", "Hey!", datetime(2026, 12, 1, 19, 0, tzinfo=UTC))
-    boundary = _TimeBoundary(instructions, [m0], sleep_settings=tz_settings)
+    boundary = _TimeBoundary(instructions, [m0])
 
     full = asyncio.run(
         boundary.controller.context(

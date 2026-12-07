@@ -32,10 +32,8 @@ import { useServerConnection } from "../serverConnection";
 import { Button, Choice, Loading, Notice, StatusPill } from "../ui";
 import type { SettingsSectionProps } from "./types";
 
-type Filter = "standard" | "unfiltered";
-
 const FAMILY_HINT: Record<LlmFamily, string> = {
-  "inkling-2-mini": "Fast everyday model with overnight learning and custom filter options.",
+  "inkling-2-mini": "Fast everyday model for chat, vision, and local Work tasks.",
   "qwen4-35b": "Larger reasoning and vision model for deeper answers. Only one chat model is active at a time.",
 };
 
@@ -55,12 +53,7 @@ const QWEN4_MEMORY_HINT: Record<Qwen4MemoryDetail, string> = {
   q8: "More accurate built-in facts table (separate from Kadan Memories). Uses more disk space and system RAM.",
 };
 
-const FILTER_HINT: Record<Filter, string> = {
-  standard: "The AI model may turn down some requests.",
-  unfiltered: "The AI model replies more freely. You're responsible for how it's used.",
-};
-
-/** AI models: what the agent can do, the downloads behind it, and the chat model's size and filter. */
+/** AI models: what the agent can do, the downloads behind it, and the chat model's size options. */
 export default function AiModelsSection({ desktopMode, onOpenSection }: SettingsSectionProps) {
   const serverConnection = useServerConnection();
   const [networkAgents, setNetworkAgents] = useState<NetworkAgentPublic[]>([]);
@@ -192,10 +185,10 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
   }
   function switchFamily(nextFamily: LlmFamily) {
     if (nextFamily === family) return;
-    selectLanguageModel(nextFamily === "qwen4-35b" ? qwen4ModelId("q4", "q4") : llmModelId("q4", false));
+    selectLanguageModel(nextFamily === "qwen4-35b" ? qwen4ModelId("q4", "q4") : llmModelId("q4"));
   }
-  function switchInkling(quant: LlmQuant, abliterated: boolean) {
-    selectLanguageModel(llmModelId(quant, abliterated));
+  function switchInkling(quant: LlmQuant) {
+    selectLanguageModel(llmModelId(quant));
   }
   function switchQwen4(size: Qwen4Size, memoryDetail: Qwen4MemoryDetail) {
     selectLanguageModel(qwen4ModelId(size, memoryDetail));
@@ -354,34 +347,19 @@ export default function AiModelsSection({ desktopMode, onOpenSection }: Settings
             />
           </div>
           {inklingVariant && (
-            <>
-              <div className="settings-row models-option">
-                <div className="settings-setting-text">
-                  <strong>Chat AI model size</strong>
-                  <span className="field-hint">{SIZE_HINT[inklingVariant.quant]}</span>
-                </div>
-                <Choice<LlmQuant>
-                  label="Chat AI model size"
-                  value={inklingVariant.quant}
-                  disabled={blocked || languageBusy}
-                  options={[{ value: "q4", label: "Smaller" }, { value: "q8", label: "Higher quality" }]}
-                  onChange={(quant) => switchInkling(quant, inklingVariant.abliterated)}
-                />
+            <div className="settings-row models-option">
+              <div className="settings-setting-text">
+                <strong>Chat AI model size</strong>
+                <span className="field-hint">{SIZE_HINT[inklingVariant.quant]}</span>
               </div>
-              <div className="settings-row models-option">
-                <div className="settings-setting-text">
-                  <strong>Content filter</strong>
-                  <span className="field-hint">{FILTER_HINT[inklingVariant.abliterated ? "unfiltered" : "standard"]}</span>
-                </div>
-                <Choice<Filter>
-                  label="Content filter"
-                  value={inklingVariant.abliterated ? "unfiltered" : "standard"}
-                  disabled={blocked || languageBusy}
-                  options={[{ value: "standard", label: "Standard" }, { value: "unfiltered", label: "Unfiltered" }]}
-                  onChange={(filter) => switchInkling(inklingVariant.quant, filter === "unfiltered")}
-                />
-              </div>
-            </>
+              <Choice<LlmQuant>
+                label="Chat AI model size"
+                value={inklingVariant.quant}
+                disabled={blocked || languageBusy}
+                options={[{ value: "q4", label: "Smaller" }, { value: "q8", label: "Higher quality" }]}
+                onChange={(quant) => switchInkling(quant)}
+              />
+            </div>
           )}
           {qwen4Variant && (
             <>

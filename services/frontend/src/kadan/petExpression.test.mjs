@@ -117,20 +117,3 @@ test("the mood hook schedules expiry and plays a pat for the atlas cycle", async
   advance(0);
   assert.equal(render()[0], "idle");
 });
-
-test("sleepPhase and dreamingStage drive drowsy, sleeping, dreaming, reading and writing pet states", () => {
-  assert.equal(resolveChatPetState("idle", { sleepPhase: "drowsy" }, now), "drowsy");
-  // Active typing or running overrides drowsy wind-down until bedtime.
-  assert.equal(resolveChatPetState("running", { sleepPhase: "drowsy" }, now), "running");
-  // Sleeping overrides idle and queued waiting states with stage-aware animations.
-  assert.equal(resolveChatPetState("waiting", { sleepPhase: "sleeping", dreamingStage: null }, now), "sleeping");
-  assert.equal(resolveChatPetState("idle", { sleepPhase: "sleeping", dreamingStage: "day_review" }, now), "dreaming");
-  assert.equal(resolveChatPetState("idle", { sleepPhase: "sleeping", dreamingStage: "memory_consolidation" }, now), "writing");
-  assert.equal(resolveChatPetState("idle", { sleepPhase: "sleeping", dreamingStage: "web_research" }, now), "reading");
-  assert.equal(resolveChatPetState("idle", { sleepPhase: "sleeping", dreamingStage: "dataset_curation" }, now), "dreaming");
-  // An explicit live sleep expression (e.g. startled on early wake) still takes priority.
-  assert.equal(
-    resolveChatPetState("idle", { expression: expression("startled", "sleep"), sleepPhase: "awake" }, now),
-    "startled",
-  );
-});

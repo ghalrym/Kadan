@@ -14,7 +14,6 @@
 #include "cpu_matvec.hpp"
 #include "gguf_model.hpp"
 #include "kadan/gguf_quantization.hpp"
-#include "kadan/inkling_variant.hpp"
 #include "kadan/quantization.hpp"
 #include "kadan/weight_inventory.hpp"
 
@@ -235,16 +234,7 @@ void GgufWeights::matrix(
             ptrs[i].store(nullptr, std::memory_order_relaxed);
     }
     matrices_.emplace(
-        name,
-        Matrix{
-            rows,
-            columns,
-            experts,
-            next_matrix_id_++,
-            is_inkling_variant_tensor(name),
-            {},
-            std::move(ptrs)
-        }
+        name, Matrix{rows, columns, experts, next_matrix_id_++, {}, std::move(ptrs)}
     );
     execution_ = checkpoint::weight_bytes_add(
         execution_, std::uint64_t(rows) * columns * experts * sizeof(float)
@@ -269,16 +259,7 @@ void GgufWeights::table(
             ptrs[i].store(nullptr, std::memory_order_relaxed);
     }
     matrices_.emplace(
-        name,
-        Matrix{
-            rows,
-            columns,
-            experts,
-            next_matrix_id_++,
-            is_inkling_variant_tensor(name),
-            {},
-            std::move(ptrs)
-        }
+        name, Matrix{rows, columns, experts, next_matrix_id_++, {}, std::move(ptrs)}
     );
 }
 
@@ -829,8 +810,8 @@ void GgufWeights::parallel(
 }
 
 const checkpoint::GgufCheckpoint&
-GgufWeights::tensor_checkpoint(std::string_view name) const {
-    return (variant_gguf_ && is_inkling_variant_tensor(name)) ? *variant_gguf_ : *gguf_;
+GgufWeights::tensor_checkpoint(std::string_view /*name*/) const {
+    return *gguf_;
 }
 
 WeightIdentity
@@ -846,106 +827,6 @@ GgufWeights::tensor_identity(const std::string& name, std::size_t expert) const 
 
 void GgufWeights::check_unchanged() const {
     gguf_->check_unchanged();
-    if (variant_gguf_)
-        variant_gguf_->check_unchanged();
-}
-
-std::unique_ptr<checkpoint::GgufCheckpoint> GgufWeights::prepare_variant_checkpoint(
-    const char* target_root, const std::atomic_bool& cancel
-) const {
-    if (!target_root || !*target_root)
-        return {};
-    auto target = std::make_unique<checkpoint::GgufCheckpoint>(target_root, cancel);
-    if (target->has("prism.hadamard.sign_values"))
-        return {};
-    if (target->string("general.architecture") != gguf_->string("general.architecture")
-        || target->tensor_count() != gguf_->tensor_count())
-        return {};
-    std::uint64_t target_packed = 0;
-    for (std::size_t i = 0; i < gguf_->tensor_count(); ++i) {
-        const auto& base = gguf_->tensor_at(i);
-        const auto& cand = target->tensor_at(i);
-        if (base.name != cand.name || base.type != cand.type || base.rank != cand.rank
-            || base.shape != cand.shape || base.bytes != cand.bytes)
-            return {};
-        target_packed = checkpoint::weight_bytes_add(target_packed, cand.bytes);
-    }
-    if (target_packed != packed_)
-        return {};
-    // Verify small host-resident F32 vectors and tables (norms, clips, rel bias,
-    // conv weights, loop msg_query) are identical; any divergence requires full reload.
-    for (const auto& [name, count] : vectors_) {
-        Vec base_v(count), cand_v(count);
-        gguf_->read_vector(name, base_v, cancel);
-        target->read_vector(name, cand_v, cancel);
-        if (std::memcmp(base_v.data(), cand_v.data(), count * sizeof(float)) != 0)
-            return {};
-    }
-    for (const auto& [name, m] : matrices_) {
-        const std::size_t elems = m.rows * m.columns * m.experts;
-        if (m.experts != 1 || elems > (1ULL << 20))
-            continue;
-        const auto& t = gguf_->tensor(name);
-        if (t.type != 0 || is_inkling_variant_tensor(name))
-            continue;
-        Vec base_v(elems), cand_v(elems);
-        gguf_->read_rows(name, 0, 0, base_v, cancel);
-        target->read_rows(name, 0, 0, cand_v, cancel);
-        if (std::memcmp(base_v.data(), cand_v.data(), elems * sizeof(float)) != 0)
-            return {};
-    }
-    return target;
-}
-
-void GgufWeights::commit_variant_checkpoint(
-    std::unique_ptr<checkpoint::GgufCheckpoint> target, DenseCompute* strata_compute
-) {
-    if (strata_compute) {
-        std::vector<WeightIdentity> retired;
-        for (const auto& [name, m] : matrices_) {
-            if (!is_inkling_variant_tensor(name))
-                continue;
-            const auto evicted = placement_.evict_tensor(name);
-            for (const auto& slice : evicted.device_evicted)
-                retired.push_back(tensor_identity(slice.tensor, slice.expert));
-            for (const auto& slice : evicted.ram_evicted)
-                ram_.erase(slice);
-            for (std::size_t e = 0; e < m.experts; ++e) {
-                SliceKey key{name, e};
-                ram_.erase(key);
-                identities_.erase(key);
-            }
-        }
-        if (!retired.empty())
-            strata_compute->release_weights(retired);
-    } else {
-        for (const auto& [name, m] : matrices_) {
-            if (!is_inkling_variant_tensor(name))
-                continue;
-            for (std::size_t e = 0; e < m.experts; ++e)
-                identities_.erase(SliceKey{name, e});
-        }
-        std::lock_guard lock(hybrid_cache_mutex_);
-        for (auto it = hybrid_cache_.begin(); it != hybrid_cache_.end();) {
-            if (it->second.is_variant) {
-                if (it->second.matrix) {
-                    if (it->second.matrix->host_ptrs
-                        && it->second.expert < it->second.matrix->experts)
-                        it->second.matrix->host_ptrs[it->second.expert].store(
-                            nullptr, std::memory_order_release
-                        );
-                    if (it->second.expert < it->second.matrix->host_slots.size())
-                        it->second.matrix->host_slots[it->second.expert].reset();
-                }
-                hybrid_cache_used_ -= it->second.data->size();
-                hybrid_cache_lru_.erase(it->second.lru_it);
-                it = hybrid_cache_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    variant_gguf_ = std::move(target);
 }
 
 void GgufWeights::set_hybrid_pin_compute(
@@ -1117,8 +998,7 @@ GgufWeights::read_or_cache_host_slice(
         if (m.host_ptrs)
             m.host_ptrs[expert].store(slab->data(), std::memory_order_release);
         hybrid_cache_.emplace(
-            key,
-            HybridCacheEntry{slab, hybrid_cache_lru_.begin(), &m, expert, m.is_variant}
+            key, HybridCacheEntry{slab, hybrid_cache_lru_.begin(), &m, expert}
         );
         hybrid_cache_used_ += bytes;
     }
@@ -1255,8 +1135,7 @@ void GgufWeights::read_or_cache_host_slices(
             if (m.host_ptrs)
                 m.host_ptrs[e].store(out[i]->data(), std::memory_order_release);
             hybrid_cache_.emplace(
-                key,
-                HybridCacheEntry{out[i], hybrid_cache_lru_.begin(), &m, e, m.is_variant}
+                key, HybridCacheEntry{out[i], hybrid_cache_lru_.begin(), &m, e}
             );
             hybrid_cache_used_ += bytes;
         }

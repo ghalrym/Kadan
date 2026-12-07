@@ -1064,7 +1064,7 @@ async def test_inkling_session_full_loop_uncapped_live_thinking_parallel_tools_a
         assert req["min_p"] == INKLING_MIN_P
         assert req["reasoning_effort"] == INKLING_DEFAULT_EFFORT
         assert req["include_reasoning"] is True
-        assert req["weight_variant"] == "base"
+        assert "weight_variant" not in req
         assert req["priority"] == "background"
         assert req["reuse_prefix"] is True
         assert req["conversation_id"] == f"kadan:{config.thread_id}"
@@ -1282,7 +1282,7 @@ async def test_inkling_compaction_resets_onto_static_prefix_and_rejects_oversize
             chat_requests.append(body)
             if body.get("stream") is False:
                 compaction_called["n"] += 1
-                assert body["weight_variant"] == "base"
+                assert "weight_variant" not in body
                 assert body["reuse_prefix"] is False
                 return httpx.Response(
                     200,
@@ -1591,7 +1591,7 @@ async def test_default_registry_and_work_runner_integration_with_inkling(tmp_pat
     assert detail.thread.run_status == "completed"
     assert detail.thread.harness == "inkling"
     assert detail.thread.harness_session_id == f"kadan:{thread.id}"
-    assert seen_variants == ["base"]
+    assert seen_variants == [None]
     assert seen_priorities == ["interactive"]
     assert isinstance(seen_images[0], list)
     assert any(
@@ -1819,7 +1819,7 @@ async def test_inkling_works_out_of_the_box_with_abliterated_server_and_auto_tit
         await runner.close()
 
     assert detail.thread.run_status == "completed"
-    assert seen_variants == ["abliterated"]
+    assert seen_variants == [None]
 
 
 def test_build_workspace_context_lists_files_and_skips_ignored_dirs(tmp_path):

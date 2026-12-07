@@ -6,7 +6,6 @@ import { AgentBackup } from "../../server/AgentPage";
 import AgentTrash from "../../server/AgentTrash";
 import { AgentSettingsContext, type AgentSettings, type AgentSettingsView } from "../agentSettings";
 import DeleteAgent from "../DeleteAgent";
-import DreamJournalView from "../DreamJournalView";
 import PersonaEditor from "../PersonaEditor";
 import PetAvatar from "../PetAvatar";
 import PetEditor from "../PetEditor";
@@ -14,15 +13,12 @@ import { useAgentPet } from "../PetContext";
 import RenameAgent from "../RenameAgent";
 import { useServerConnection } from "../serverConnection";
 import { Button, Loading, Notice } from "../ui";
-import { isQwen4ModelId } from "../../hikari/api/settings";
-import SleepDreamingCard from "./SleepDreamingCard";
 import type { SettingsSectionProps } from "./types";
 
 const VIEW_TITLES: Record<AgentSettingsView, string> = {
   memories: "Memories",
   history: "Chat history",
   trash: "Trash",
-  "dream-journal": "Dream journal",
 };
 
 /** Settings › Your agent: the agent's name, pet, personality and saved things, and the person's own name and pet. */
@@ -77,8 +73,7 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
         </nav>
         {view === "memories" ? <AgentMemories agent={agent} />
           : view === "history" ? <AgentHistory agent={agent} />
-            : view === "dream-journal" ? <DreamJournalView agentKey={agent.key} agentName={agent.name} />
-              : <AgentTrash agent={agent} />}
+            : <AgentTrash agent={agent} />}
       </div>
     );
   }
@@ -97,14 +92,6 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
         selected={settings.selectedPet ?? null}
         onSelect={settings.onSelectAgentPet}
         onRefreshSelection={settings.onRefreshAgentPet}
-      />
-      <SleepDreamingCard
-        key={`sleep:${agent.key}`}
-        agentKey={agent.key}
-        agentName={agent.name}
-        disabled={!ready}
-        supportsDeepDreaming={!isQwen4ModelId(status?.hikari?.model_id)}
-        onOpenJournal={() => setView("dream-journal")}
       />
       <section className="page-card settings-card" aria-labelledby="agent-settings-saved">
         <header>

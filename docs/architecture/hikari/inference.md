@@ -4,7 +4,7 @@ Hikari manages model loading and memory allocations across inference workers so 
 
 ## Language model execution
 
-Public conversations, agent runs, and screenshot vision use Thinking Machines Lab's Inkling 2 Mini (`inkling-2-mini-iq4-nl` by default, or `inkling-2-mini-q8-0` via `HIKARI_LLM_QUANT`, and the abliterated `inkling-2-mini-abliterated-*` variants via `HIKARI_LLM_ABLITERATED=true`) running natively on Hikari's C++ Strata engine (`hikari-worker-llm`). The checkpoint is a dense GGUF multimodal model with a bundled vision projector (`mmproj`) and shares host RAM and GPU VRAM with other workers (such as FLUX.2 Klein 4B, Qwen3-TTS, and Qwen3-ASR 1.7B) through the memory scheduler.
+Public conversations, agent runs, and screenshot vision use the active local language model — Thinking Machines Lab's Inkling 2 Mini (`inkling-2-mini-iq4-nl` by default, or `inkling-2-mini-q8-0` via `HIKARI_LLM_QUANT`) or Qwen 4 35B (`qwen4-35b-{q2,q4,q8}-engram-{q4,q8}`) — running natively on Hikari's C++ Strata engine (`hikari-worker-llm`). Each checkpoint includes a bundled vision projector (`mmproj`) and shares host RAM and GPU VRAM with other workers (such as FLUX.2 Klein 4B, Qwen3-TTS, and Qwen3-ASR 1.7B) through the memory scheduler.
 
 The engine keeps model weights, vision projector, and KV cache within the memory budget granted by the API. Offloading and admission preserve the configured checkpoint rather than substituting another model or silently truncating context.
 
@@ -61,7 +61,7 @@ Request cleanup releases transient scratch while keeping prefix allocations char
 
 The inference owner can detach one completed prefix before model eviction or budget changes. That RAM snapshot survives destruction of the engine and contains no weights, open checkpoint files or device allocations. Attention keys/values already have complete host copies, and KV device mirrors can be rebuilt from the host copy on restoration.
 
-Restoration requires the same model ID, weight variant, workload, checkpoint path, context, tokenizer file identity and every GGUF tensor's immutable shard identity. The exact committed token/conversation/variant match still decides whether any prefix is reused. An incompatible request replaces the one retained entry. There is no cross-worker affinity or disk-cache layer.
+Restoration requires the same model ID, workload, checkpoint path, context, tokenizer file identity and every GGUF tensor's immutable shard identity. The exact committed token/conversation match still decides whether any prefix is reused. An incompatible request replaces the one retained entry. There is no cross-worker affinity or disk-cache layer.
 
 Detached bytes remain charged as a host-only worker budget after confirmed offload. A second scheduler offload can reclaim that RAM before admitting another job, with the same busy/queued-work rules. Physical RAM pressure can also discard optional state; cache admission failure must not prevent model eviction or make a job wait indefinitely. Engine cleanup still independently proves that its device/model allocations are gone.
 

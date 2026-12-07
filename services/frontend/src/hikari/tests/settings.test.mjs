@@ -141,26 +141,22 @@ test('speech to text uses fixed Qwen3-ASR 1.7B checkpoint and downloads directly
   assert.equal(api.capabilityModels([]).find(row => row.capability.id === stt.id).model, null)
 })
 
-test('language model variant helpers and updateLlmModel switch between Q4/Q8 and Standard/Abliterated', async () => {
+test('language model variant helpers and updateLlmModel switch between Q4 and Q8', async () => {
   const { api, calls } = await settingsApi({ ok: true }, {
-    defaults: { llm: 'inkling-2-mini-abliterated-q8-0' },
-    models: [checkpoint('inkling-2-mini-abliterated-q8-0')],
+    defaults: { llm: 'inkling-2-mini-q8-0' },
+    models: [checkpoint('inkling-2-mini-q8-0')],
   })
-  assert.deepEqual(api.llmVariantParts('inkling-2-mini-iq4-nl'), { quant: 'q4', abliterated: false })
-  assert.deepEqual(api.llmVariantParts('inkling-2-mini-q8-0'), { quant: 'q8', abliterated: false })
-  assert.deepEqual(api.llmVariantParts('inkling-2-mini-abliterated-iq4-nl'), { quant: 'q4', abliterated: true })
-  assert.deepEqual(api.llmVariantParts('inkling-2-mini-abliterated-q8-0'), { quant: 'q8', abliterated: true })
-  assert.equal(api.llmModelId('q4', false), 'inkling-2-mini-iq4-nl')
-  assert.equal(api.llmModelId('q8', false), 'inkling-2-mini-q8-0')
-  assert.equal(api.llmModelId('q4', true), 'inkling-2-mini-abliterated-iq4-nl')
-  assert.equal(api.llmModelId('q8', true), 'inkling-2-mini-abliterated-q8-0')
+  assert.deepEqual(api.llmVariantParts('inkling-2-mini-iq4-nl'), { quant: 'q4' })
+  assert.deepEqual(api.llmVariantParts('inkling-2-mini-q8-0'), { quant: 'q8' })
+  assert.equal(api.llmModelId('q4'), 'inkling-2-mini-iq4-nl')
+  assert.equal(api.llmModelId('q8'), 'inkling-2-mini-q8-0')
 
   const signal = new AbortController().signal
-  const next = await api.updateLlmModel('inkling-2-mini-abliterated-q8-0', signal)
+  const next = await api.updateLlmModel('inkling-2-mini-q8-0', signal)
   assert.equal(calls[0].name, 'updateSettings')
   assert.equal(calls[0].args.baseUrl, '/hikari')
-  assert.deepEqual(calls[0].args.body, { llm_model: 'inkling-2-mini-abliterated-q8-0' })
-  assert.equal(next[0].model.id, 'inkling-2-mini-abliterated-q8-0')
+  assert.deepEqual(calls[0].args.body, { llm_model: 'inkling-2-mini-q8-0' })
+  assert.equal(next[0].model.id, 'inkling-2-mini-q8-0')
 })
 
 test('every Hikari settings request targets /hikari and rejects non-JSON fallback bodies cleanly', async () => {

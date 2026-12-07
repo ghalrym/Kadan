@@ -2378,60 +2378,6 @@ class LoadContextTests(HubTestCase):
         await self.hub._schedule(worker.computer)
         self.assertEqual(asked[-1], {"model": "inkling-2-mini-iq4-nl", "context": 4096})
 
-    def test_requested_model_resolves_weight_variant_against_selected_llm(self):
-        chat_base = InferenceTask(
-            operation="generate",
-            input={
-                "feature": "llm",
-                "messages": [{"role": "user", "content": "hi"}],
-                "weight_variant": "base",
-            },
-        )
-        decision_ablit = InferenceTask(
-            operation="generate",
-            input={
-                "feature": "decisions",
-                "state": "context",
-                "questions": [{"key": "q1", "type": "Noul", "instructions": "yes?"}],
-                "weight_variant": "abliterated",
-            },
-        )
-        self.assertEqual(
-            requested_model(chat_base, "inkling-2-mini-abliterated-iq4-nl"),
-            "inkling-2-mini-iq4-nl",
-        )
-        self.assertEqual(
-            requested_model(decision_ablit, "inkling-2-mini-q8-0"),
-            "inkling-2-mini-abliterated-q8-0",
-        )
-        self.assertEqual(
-            requested_model(chat_base),
-            "inkling-2-mini-iq4-nl",
-        )
-
-    async def test_refresh_models_exposes_completed_same_precision_inkling_companion(
-        self,
-    ):
-        await self.connect(
-            "llm",
-            store=models(
-                selected_model_id="inkling-2-mini-abliterated-iq4-nl",
-                checkpoints=(
-                    checkpoint("inkling-2-mini-abliterated-iq4-nl", kind="llm"),
-                    checkpoint("inkling-2-mini-iq4-nl", kind="llm"),
-                    checkpoint("inkling-2-mini-q8-0", kind="llm"),
-                    {
-                        **checkpoint("inkling-2-mini-abliterated-q8-0", kind="llm"),
-                        "status": "not_downloaded",
-                    },
-                ),
-            ),
-        )
-        ids = {model.id for model in self.hub.models.models}
-        self.assertEqual(
-            ids, {"inkling-2-mini-abliterated-iq4-nl", "inkling-2-mini-iq4-nl"}
-        )
-
     async def test_unified_memory_refreshes_idle_capacity_before_rejecting(self):
         computer = Computer(
             {

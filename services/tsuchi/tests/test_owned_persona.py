@@ -234,7 +234,6 @@ def test_edit_preserves_identity_metadata_and_adds_a_revision(storage):
     )
     reads(db, current)
     repository._validate_links = Mock()
-    repository._flag_dream_domain_rebuild = Mock()
 
     saved = repository.save_owned_persona(
         "alpha",
@@ -242,8 +241,6 @@ def test_edit_preserves_identity_metadata_and_adds_a_revision(storage):
             title="Revised", markdown="Updated instructions", expected_version=3
         ),
     )
-
-    repository._flag_dream_domain_rebuild.assert_called_once_with(db, "alpha", {"chat"})
 
     assert saved.model_dump(
         exclude={"title", "markdown", "version", "updated_at"}

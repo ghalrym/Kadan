@@ -7,7 +7,6 @@ from kadan_tracing import RequestTracing, configure, shutdown
 from api.database import ensure_database_ready
 from api.routes import health, model_lifecycle
 from api.routes.v1 import (
-    adapters,
     decisions,
     images,
     metrics,
@@ -59,7 +58,6 @@ for router in (
     messages.router,
     completions.router,
     decisions.router,
-    adapters.router,
     images.router,
     image_generations.router,
     edits.router,

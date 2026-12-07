@@ -168,13 +168,6 @@ target_link_libraries(kadan_layer_math PUBLIC kadan_resources)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(kadan_layer_math PRIVATE ${KADAN_STRICT_CXX_FLAGS})
 endif()
-add_library(kadan_inkling_adapter src/models/text/inkling_adapter.cpp)
-target_link_libraries(kadan_inkling_adapter PUBLIC kadan_resources)
-target_compile_options(kadan_inkling_adapter PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
-
-add_library(kadan_inkling_trainer src/models/text/inkling_trainer.cpp)
-target_link_libraries(kadan_inkling_trainer PUBLIC kadan_inkling_adapter)
-target_compile_options(kadan_inkling_trainer PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 
 # Retained native GGUF text + vision models (Inkling 2 Mini and Qwen4-35B-A3B) and single-pass decisions.
 add_library(kadan_gguf_text src/models/text/gguf_engine.cpp src/models/text/gguf_weights.cpp
@@ -183,7 +176,7 @@ add_library(kadan_gguf_text src/models/text/gguf_engine.cpp src/models/text/gguf
   src/models/text/qwen4exp.cpp src/models/text/qwen4_vision.cpp
   src/models/text/text_decision.cpp)
 target_link_libraries(kadan_gguf_text PUBLIC kadan_gguf_checkpoint kadan_metadata kadan_resources
-  kadan_inkling_adapter kadan_inkling_trainer kadan_text_tokenizer
+  kadan_text_tokenizer
   PRIVATE ggml-base ggml-cpu PNG::PNG)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(kadan_gguf_text PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
@@ -226,7 +219,7 @@ if(KADAN_ENABLE_CUDA)
   target_compile_definitions(kadan_gguf_text PRIVATE KADAN_WORKER_CUDA=1)
   target_link_libraries(kadan_gguf_text PUBLIC kadan_h3_cuda)
 
-  target_link_libraries(kadan_h3_cuda PUBLIC kadan_resources kadan_checkpoint kadan_inkling_adapter CUDA::cudart CUDA::cublas CUDA::cuda_driver)
+  target_link_libraries(kadan_h3_cuda PUBLIC kadan_resources kadan_checkpoint CUDA::cudart CUDA::cublas CUDA::cuda_driver)
   set_target_properties(kadan_h3_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
   target_compile_options(kadan_h3_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread;--ftz=false>)
 elseif(KADAN_ENABLE_METAL)
@@ -497,14 +490,6 @@ if(BUILD_TESTING)
   target_link_libraries(text-prefix-tests PRIVATE kadan_resources)
   target_compile_options(text-prefix-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_test(NAME text-prefix COMMAND text-prefix-tests)
-  add_executable(inkling-adapter-tests tests/inkling_adapter.cpp)
-  target_link_libraries(inkling-adapter-tests PRIVATE kadan_inkling_adapter)
-  target_compile_options(inkling-adapter-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
-  add_test(NAME inkling-adapter COMMAND inkling-adapter-tests)
-  add_executable(inkling-trainer-tests tests/inkling_trainer.cpp)
-  target_link_libraries(inkling-trainer-tests PRIVATE kadan_inkling_trainer)
-  target_compile_options(inkling-trainer-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
-  add_test(NAME inkling-trainer COMMAND inkling-trainer-tests)
   add_executable(text-sampling-tests tests/text_sampling.cpp)
   target_link_libraries(text-sampling-tests PRIVATE kadan_resources)
   target_compile_options(text-sampling-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})

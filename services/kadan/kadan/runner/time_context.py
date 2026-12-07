@@ -6,11 +6,7 @@ import logging
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
-from uuid import UUID
 
-from pydantic import ValidationError
-
-from ..api.config import ServiceError
 from ..api.pydantic_models.agent_runs import RunObservation
 from ..api.pydantic_models.resources import Message
 from ..api.routine_schedules import (
@@ -19,9 +15,17 @@ from ..api.routine_schedules import (
     local_timezone_name,
     resolve_timezone,
 )
-from ..api.sleep_schedule import format_local_clock
 
 logger = logging.getLogger(__name__)
+
+
+def format_local_clock(at: datetime, tz_name: str | None = None) -> str:
+    """Format a UTC datetime as a clean 12-hour local clock label (e.g. '7:00 AM')."""
+    local_dt = _as_utc(at).astimezone(resolve_timezone(tz_name))
+    hour12 = local_dt.hour % 12 or 12
+    meridiem = "AM" if local_dt.hour < 12 else "PM"
+    return f"{hour12}:{local_dt.minute:02d} {meridiem}"
+
 
 EPISODE_GAP_THRESHOLD = timedelta(minutes=45)
 
@@ -134,29 +138,8 @@ def format_current_time_payload(
 
 
 async def resolve_agent_timezone(services: Any, agent_key: str | None) -> str:
-    """Resolve the effective local timezone for an agent (sleep setting or host local)."""
-    settings = None
-    if services is not None and agent_key:
-        sleep_manager = getattr(services, "sleep", None)
-        if sleep_manager is not None and hasattr(sleep_manager, "get_settings_safe"):
-            try:
-                settings = await sleep_manager.get_settings_safe(agent_key)
-            except (ServiceError, ValidationError, ValueError, TypeError):
-                settings = None
-        if settings is None:
-            dreaming = getattr(services, "dreaming", None)
-            if dreaming is not None and hasattr(dreaming, "get_settings"):
-                try:
-                    settings = await dreaming.get_settings(agent_key)
-                except (ServiceError, ValidationError, ValueError, TypeError):
-                    settings = None
-    configured = getattr(settings, "timezone", None) if settings is not None else None
-    if isinstance(configured, str) and configured.strip():
-        try:
-            resolve_timezone(configured.strip())
-            return configured.strip()
-        except ValueError:
-            logger.debug("Ignoring invalid configured timezone %r", configured)
+    """Resolve the effective local timezone for an agent (host local timezone)."""
+    _ = (services, agent_key)
     return local_timezone_name()
 
 
@@ -165,7 +148,6 @@ def build_time_context_observation(
     *,
     tz_name: str,
     previous_at: datetime | None = None,
-    sleep_cue: str | None = None,
 ) -> RunObservation:
     """Create a coarse, clock-free ambient time_context RunObservation."""
     tz = resolve_timezone(tz_name)
@@ -180,8 +162,6 @@ def build_time_context_observation(
         gap = format_elapsed_gap(utc_at - _as_utc(previous_at))
         if gap is not None:
             data["since_last_message"] = gap
-    if sleep_cue:
-        data["sleep_context"] = sleep_cue
     return RunObservation(name="time_context", data=data)
 
 
@@ -195,9 +175,6 @@ def plan_episode_boundaries(
     *,
     tz_name: str,
     previous_message: Message | None = None,
-    trigger_message_id: UUID | None = None,
-    sleep_cue: str | None = None,
-    sleep_now: datetime | None = None,
 ) -> dict[int, RunObservation]:
     """Determine where quiet episode boundaries belong in an oldest-first message window.
 
@@ -213,22 +190,14 @@ def plan_episode_boundaries(
     )
 
     for index, message in enumerate(messages):
-        is_sleep_trigger = (
-            sleep_cue is not None
-            and trigger_message_id is not None
-            and message.id == trigger_message_id
-        )
         effective_at = message.created_at
-        if is_sleep_trigger and sleep_now is not None:
-            effective_at = max(_as_utc(message.created_at), _as_utc(sleep_now))
-
         key = _episode_key(effective_at, tz_name)
         has_gap = (
             prev_at is not None
             and (_as_utc(effective_at) - _as_utc(prev_at)) >= EPISODE_GAP_THRESHOLD
         )
 
-        if index == 0 or is_sleep_trigger:
+        if index == 0:
             emit = True
         elif message.role == "assistant" and not has_gap:
             # Never split a prompt and its immediate reply over a period boundary.
@@ -241,7 +210,6 @@ def plan_episode_boundaries(
                 effective_at,
                 tz_name=tz_name,
                 previous_at=prev_at,
-                sleep_cue=sleep_cue if is_sleep_trigger else None,
             )
             last_episode_key = key
 
@@ -257,7 +225,6 @@ def build_event_time_boundary(
     previous_message: Message | None,
     tz_name: str,
     boundaries: dict[int, RunObservation],
-    sleep_cue: str | None = None,
 ) -> RunObservation | None:
     """Return a tail time_context boundary for an event-triggered run when time shifted."""
     if not included_messages:
@@ -265,7 +232,6 @@ def build_event_time_boundary(
             event_at,
             tz_name=tz_name,
             previous_at=previous_message.created_at if previous_message else None,
-            sleep_cue=sleep_cue,
         )
 
     last_message = included_messages[-1]
@@ -281,11 +247,10 @@ def build_event_time_boundary(
 
     event_key = _episode_key(event_at, tz_name)
     has_gap = (_as_utc(event_at) - _as_utc(last_at)) >= EPISODE_GAP_THRESHOLD
-    if sleep_cue is not None or has_gap or event_key != last_key:
+    if has_gap or event_key != last_key:
         return build_time_context_observation(
             event_at,
             tz_name=tz_name,
             previous_at=last_at,
-            sleep_cue=sleep_cue,
         )
     return None

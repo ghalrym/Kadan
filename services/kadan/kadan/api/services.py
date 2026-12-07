@@ -11,7 +11,6 @@ from ..work.command_broker import WorkCommandBroker
 from .builtin_plugins import BuiltinPluginClient
 from .config import ServiceError, Settings
 from .conversation_client import DEFAULT_CONVERSATION_TITLE, ConversationClient
-from .dreaming_client import DreamingClient
 from .group_chat_client import GroupChatClient
 from .mcp_client import McpClient
 from .memory_context import CORE_MEMORIES_MAX_CHARS, format_core_memories
@@ -114,7 +113,6 @@ class LocalServices:
         self.network_agents = NetworkAgentClient(self)
         self.model_pool = FederatedModelPool()
         self.routines = RoutinesClient(self)
-        self.dreaming = DreamingClient(self)
         self._bootstrap_lock = asyncio.Lock()
 
     def auth_headers(self, headers: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -450,17 +448,6 @@ class LocalServices:
                     else catalog.selected_model_id,
                     message="Chat isn’t running on Kadan Server right now. Check AI models in Kadan Server.",
                 )
-            abliterated_available = model.id.startswith("inkling-2-mini-") and any(
-                item.status == "complete"
-                and item.inference_available
-                and item.id
-                in (
-                    "inkling-2-mini-abliterated-iq4-nl",
-                    "inkling-2-mini-abliterated-q8-0",
-                )
-                and item.id.endswith("-q8-0") == model.id.endswith("-q8-0")
-                for item in catalog.models
-            )
             downloading = model.status == "downloading" and bool(model.total_bytes)
             return InferenceState(
                 state="ready" if model.status == "complete" else "model_required",
@@ -469,7 +456,6 @@ class LocalServices:
                 downloaded_bytes=model.downloaded_bytes if downloading else None,
                 total_bytes=model.total_bytes if downloading else None,
                 context_limit=model.context_limit or model.architecture_context_limit,
-                abliterated_available=abliterated_available,
                 message=(
                     "Inkling 2 Mini is downloaded. Hikari loads it when chat starts."
                     if model.status == "complete"

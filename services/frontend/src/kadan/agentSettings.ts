@@ -4,7 +4,7 @@ import { saveProfile, type PetRef, type UserProfile } from "./profile";
 import type { Agent, PetJob } from "./types";
 
 /** The parts of **Your agent** that open on their own page inside the section. */
-export type AgentSettingsView = "memories" | "history" | "trash" | "dream-journal";
+export type AgentSettingsView = "memories" | "history" | "trash";
 
 /** What the app hands the **Your agent** Settings section. */
 export interface AgentSettings {

@@ -14,7 +14,6 @@
 
 #include "../weights/metadata_json.hpp"
 #include "kadan/gguf_text.hpp"
-#include "kadan/inkling_variant.hpp"
 #include "kadan/platform.hpp"
 #include "kadan/preparation.hpp"
 
@@ -302,8 +301,6 @@ bool has_no_symlink_ancestors(const fs::path& path, const fs::path& stop_root) {
 
 bool is_supported_llm_variant(std::string_view model) {
     return model == "inkling-2-mini-iq4-nl" || model == "inkling-2-mini-q8-0"
-           || model == "inkling-2-mini-abliterated-iq4-nl"
-           || model == "inkling-2-mini-abliterated-q8-0"
            || model == "qwen4-35b-q2-engram-q4" || model == "qwen4-35b-q2-engram-q8"
            || model == "qwen4-35b-q4-engram-q4" || model == "qwen4-35b-q4-engram-q8"
            || model == "qwen4-35b-q8-engram-q4" || model == "qwen4-35b-q8-engram-q8";
@@ -1116,24 +1113,10 @@ std::string ModelStore::selected_llm_id() const {
         return explicit_model;
     }
     const auto quant = lowercase_env("HIKARI_LLM_QUANT");
-    const auto abliterated_raw = lowercase_env("HIKARI_LLM_ABLITERATED");
-    bool abliterated = false;
-    if (abliterated_raw == "true" || abliterated_raw == "1" || abliterated_raw == "yes"
-        || abliterated_raw == "on") {
-        abliterated = true;
-    } else if (
-        !abliterated_raw.empty() && abliterated_raw != "false" && abliterated_raw != "0"
-        && abliterated_raw != "no" && abliterated_raw != "off"
-    ) {
-        throw RequestError(
-            "Unsupported HIKARI_LLM_ABLITERATED; expected true or false.", 422
-        );
-    }
     if (quant.empty() || quant == "iq4_nl" || quant == "iq4-nl" || quant == "q4")
-        return abliterated ? "inkling-2-mini-abliterated-iq4-nl"
-                           : "inkling-2-mini-iq4-nl";
+        return "inkling-2-mini-iq4-nl";
     if (quant == "q8_0" || quant == "q8-0" || quant == "q8")
-        return abliterated ? "inkling-2-mini-abliterated-q8-0" : "inkling-2-mini-q8-0";
+        return "inkling-2-mini-q8-0";
     throw RequestError("Unsupported HIKARI_LLM_QUANT; expected IQ4_NL or Q8_0.", 422);
 }
 
@@ -1227,11 +1210,8 @@ Json ModelStore::status() const {
         });
     Json models = Json::array();
     for (const auto& item : catalog_) {
-        if (has_active_llm && item.kind == "llm" && item.id != active_llm) {
-            if (!inkling_hot_swap_compatible(active_llm, item.id)
-                || !completed_bytes(item))
-                continue;
-        }
+        if (has_active_llm && item.kind == "llm" && item.id != active_llm)
+            continue;
         const auto id = item.id;
         const auto text = [](const std::optional<std::string>& value) -> Json {
             return value ? Json(*value) : Json(nullptr);

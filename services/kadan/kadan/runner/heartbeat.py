@@ -993,12 +993,6 @@ class AgentHeartbeat:
         soonest_wait: float | None = None
 
         for agent_key in agent_keys:
-            sleep_manager = getattr(self.services, "sleep", None)
-            if sleep_manager is not None and await sleep_manager.is_sleeping(
-                agent_key, now=current
-            ):
-                continue
-
             try:
                 hb_state = await self.services.routines.get_heartbeat_state(agent_key)
             except ServiceError as error:

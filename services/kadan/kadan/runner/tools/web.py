@@ -1,47 +1,22 @@
-"""Zero-config DuckDuckGo web search and safe public page reader.
-
-All outbound web operations enforce three invariants before touching the network:
-1. Standard (`base`) Inkling 2 Mini weights are available locally; web-enabled
-   inference and pre-flight checks never execute on or silently fall back to
-   `abliterated` weights.
-2. Every outbound query and URL passes deterministic privacy pre-checks and a
-   fail-closed Hikari `Noul` Decision privacy gate (`POST /v1/decisions` on
-   `weight_variant="base"`), recording a sanitized audit event without ever
-   logging raw secret values.
-3. Page fetches enforce strict SSRF protection across URL parsing, IPv4/IPv6
-   address classification, DNS resolution, and every HTTP redirect hop, with
-   bounded response sizes and extracted text limits.
-"""
+"""Zero-config DuckDuckGo web search and readable HTTP(S) page reader."""
 
 from __future__ import annotations
 
 import asyncio
-import inspect
-import ipaddress
 import logging
 import re
-import socket
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable
 from html.parser import HTMLParser
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from ...api.config import ServiceError
-from ...api.pydantic_models.inference import Checkpoint, HikariModels
-from ...api.services import LocalServices
-from ..agent_inference import (
-    AgentInference,
-    TaskClass,
-    WeightVariant,
-    resolve_task_weight_variant,
-)
 from .base import Arguments
 
 logger = logging.getLogger(__name__)
@@ -68,46 +43,7 @@ DEFAULT_MAX_RESPONSE_BYTES = 512 * 1_024  # 512 KiB
 DEFAULT_MAX_TEXT_CHARS = 12_000
 MAX_ALLOWED_TEXT_CHARS = 24_000
 DEFAULT_MAX_REDIRECTS = 5
-DEFAULT_PUBLIC_THRESHOLD = 0.70
-DEFAULT_PRIVATE_THRESHOLD = 0.30
 
-WEB_WEIGHT_VARIANT: WeightVariant = "base"
-WEB_TASK_CLASS: TaskClass = "harness"
-
-BASE_INKLING_MODELS = frozenset({"inkling-2-mini-iq4-nl", "inkling-2-mini-q8-0"})
-ABLITERATED_INKLING_MODELS = frozenset(
-    {"inkling-2-mini-abliterated-iq4-nl", "inkling-2-mini-abliterated-q8-0"}
-)
-
-BASE_MODEL_NOT_DOWNLOADED_MESSAGE = (
-    "Standard model isn't downloaded yet, so web reading is unavailable. "
-    "Download the standard model in AI models to enable web search."
-)
-BASE_MODEL_UNAVAILABLE_MESSAGE = (
-    "Standard model isn't running right now, so web reading is unavailable. "
-    "Check AI models in Kadan Server."
-)
-
-_BLOCKED_HOSTNAMES = frozenset(
-    {
-        "localhost",
-        "localhost.localdomain",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata",
-        "metadata.google.internal",
-        "instance-data",
-    }
-)
-_BLOCKED_HOSTNAME_SUFFIXES = (
-    ".localhost",
-    ".local",
-    ".localdomain",
-    ".internal",
-    ".lan",
-    ".home.arpa",
-)
-_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _ALLOWED_TEXT_MEDIA_TYPES = frozenset(
     {
@@ -131,102 +67,6 @@ _DUCKDUCKGO_HOSTS = frozenset(
     }
 )
 
-# Deterministic privacy patterns (never echo matched values into errors or logs).
-_EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])"
-)
-_WINDOWS_PATH_RE = re.compile(
-    r"(?:^|[\s\"'(])(?:[A-Za-z]:\\|\\\\[A-Za-z0-9_.-]+\\|%(?:USERPROFILE|APPDATA|LOCALAPPDATA|HOMEPATH)%)",
-    re.IGNORECASE,
-)
-_UNIX_LOCAL_PATH_RE = re.compile(
-    r"(?:^|[\s\"'(])(?:~/|/(?:Users|home|root|etc|var|tmp|opt|mnt|proc|private/var)/|file://)",
-    re.IGNORECASE,
-)
-_URL_LOCAL_PATH_RE = re.compile(
-    r"(?:file://|[A-Za-z](?::|%3A)(?:\\|%5C)|/(?:Users|home)/[^/\s?&]+/[^/\s?&]+)",
-    re.IGNORECASE,
-)
-_SECRET_TOKEN_RE = re.compile(
-    r"(?:"
-    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"
-    r"|gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|glpat-[A-Za-z0-9_-]{16,}"
-    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
-    r"|AIza[0-9A-Za-z_-]{30,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
-    r"|Bearer\s+[A-Za-z0-9._~+/=-]{16,}"
-    r")",
-)
-_SECRET_ASSIGNMENT_RE = re.compile(
-    r"\b(?:api[_-]?key|apikey|secret|client[_-]?secret|password|passwd|"
-    r"access[_-]?token|auth[_-]?token|private[_-]?key|session[_-]?token)\s*[:=]\s*\S{4,}",
-    re.IGNORECASE,
-)
-_SENSITIVE_QUERY_PARAM_KEYS = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "access_token",
-        "auth_token",
-        "token",
-        "secret",
-        "client_secret",
-        "password",
-        "passwd",
-        "private_key",
-        "session_id",
-        "session_token",
-        "jwt",
-        "auth",
-    }
-)
-_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+\d{1,3}[\s.-]?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}|\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4})(?!\d)"
-)
-_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
-
-HostResolver = Callable[[str, int], Awaitable[Sequence[str]]]
-QuerySanitizer = Callable[[str, str], Awaitable[str | None]]
-AuditSink = Callable[["WebAuditEvent"], Any]
-
-
-class BaseWeightCheckResult(BaseModel):
-    available: bool
-    model_id: str | None = None
-    active_model_id: str | None = None
-    weight_variant: Literal["base"] = "base"
-    task_class: Literal["harness"] = "harness"
-    hot_swap_required: bool = False
-    only_abliterated_downloaded: bool = False
-    reason: str | None = None
-
-
-class PrivacyCheckResult(BaseModel):
-    allowed: bool
-    reason: str
-    category: Literal["ok", "privacy_precheck", "privacy_decision", "privacy_error"]
-    decision_scores: dict[str, float] | None = None
-    matched_rule: str | None = None
-
-
-class WebAuditEvent(BaseModel):
-    action: Literal["web_search", "web_fetch"]
-    outcome: Literal["allowed", "blocked", "sanitized_and_allowed", "error"]
-    category: str
-    reason: str
-    target_summary: str
-    weight_variant: Literal["base"] | None = None
-    model_id: str | None = None
-    hot_swap_required: bool = False
-    decision_scores: dict[str, float] | None = None
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
-
 
 class WebSearchResult(BaseModel):
     title: str
@@ -237,11 +77,6 @@ class WebSearchResult(BaseModel):
 class WebSearchOutput(BaseModel):
     query: str
     results: list[WebSearchResult]
-    model_id: str
-    weight_variant: Literal["base"] = "base"
-    hot_swap_used: bool = False
-    sanitized: bool = False
-    audit: WebAuditEvent
 
 
 class WebFetchOutput(BaseModel):
@@ -251,27 +86,6 @@ class WebFetchOutput(BaseModel):
     content_type: str
     content: str
     truncated: bool = False
-    model_id: str
-    weight_variant: Literal["base"] = "base"
-    hot_swap_used: bool = False
-    audit: WebAuditEvent
-
-
-class WebAccessBlockedError(ServiceError):
-    """Raised when an outbound web search or fetch is blocked by policy or availability."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status: int = 403,
-        code: str = "web_access_blocked",
-        category: str = "blocked",
-        audit_event: WebAuditEvent | None = None,
-    ):
-        super().__init__(message, status=status, code=code)
-        self.category = category
-        self.audit_event = audit_event
 
 
 class AsyncRateLimiter:
@@ -306,738 +120,59 @@ class AsyncRateLimiter:
             self._last_request_at = now
 
 
-def is_base_inkling_model(model_id: str | None) -> bool:
-    return model_id in BASE_INKLING_MODELS
-
-
-def is_abliterated_inkling_model(model_id: str | None) -> bool:
-    return model_id in ABLITERATED_INKLING_MODELS
-
-
-def resolve_base_model_id(selected_model_id: str | None) -> str:
-    """Return the standard `base` Inkling 2 Mini checkpoint matching precision family."""
-    if selected_model_id and selected_model_id.endswith("-q8-0"):
-        return "inkling-2-mini-q8-0"
-    return "inkling-2-mini-iq4-nl"
-
-
-def _select_active_llm_checkpoint(catalog: HikariModels) -> Checkpoint | None:
-    if catalog.selected_model_id:
-        selected = next(
-            (item for item in catalog.models if item.id == catalog.selected_model_id),
-            None,
-        )
-        if selected is not None:
-            return selected
-    return next(
-        (
-            item
-            for item in catalog.models
-            if item.kind == "llm" or item.id.startswith("inkling-2-mini-")
-        ),
-        None,
-    )
-
-
-def check_base_weights_catalog(
-    catalog: HikariModels | dict[str, Any],
-) -> BaseWeightCheckResult:
-    """Check whether the matching standard (`base`) Inkling 2 Mini checkpoint is ready."""
-    parsed = (
-        catalog
-        if isinstance(catalog, HikariModels)
-        else HikariModels.model_validate(catalog)
-    )
-    active = _select_active_llm_checkpoint(parsed)
-    active_id = active.id if active is not None else parsed.selected_model_id
-    target_base_id = resolve_base_model_id(active_id)
-    base_checkpoint = next(
-        (item for item in parsed.models if item.id == target_base_id),
-        None,
-    )
-    any_abliterated_complete = any(
-        is_abliterated_inkling_model(item.id)
-        and item.status == "complete"
-        and item.inference_available
-        for item in parsed.models
-    )
-
-    if (
-        base_checkpoint is not None
-        and base_checkpoint.status == "complete"
-        and base_checkpoint.inference_available
-    ):
-        return BaseWeightCheckResult(
-            available=True,
-            model_id=base_checkpoint.id,
-            active_model_id=active_id,
-            weight_variant="base",
-            task_class="harness",
-            hot_swap_required=is_abliterated_inkling_model(active_id),
-            only_abliterated_downloaded=False,
-            reason=None,
-        )
-
-    if any_abliterated_complete:
-        return BaseWeightCheckResult(
-            available=False,
-            model_id=target_base_id,
-            active_model_id=active_id,
-            weight_variant="base",
-            task_class="harness",
-            hot_swap_required=False,
-            only_abliterated_downloaded=True,
-            reason=BASE_MODEL_NOT_DOWNLOADED_MESSAGE,
-        )
-
-    if base_checkpoint is not None and base_checkpoint.status != "complete":
-        return BaseWeightCheckResult(
-            available=False,
-            model_id=target_base_id,
-            active_model_id=active_id,
-            weight_variant="base",
-            task_class="harness",
-            hot_swap_required=False,
-            only_abliterated_downloaded=False,
-            reason=BASE_MODEL_NOT_DOWNLOADED_MESSAGE,
-        )
-
-    return BaseWeightCheckResult(
-        available=False,
-        model_id=target_base_id,
-        active_model_id=active_id,
-        weight_variant="base",
-        task_class="harness",
-        hot_swap_required=False,
-        only_abliterated_downloaded=False,
-        reason=BASE_MODEL_UNAVAILABLE_MESSAGE,
-    )
-
-
-async def _fetch_hikari_models(
-    *,
-    inference: AgentInference | None = None,
-    services: LocalServices | None = None,
-) -> HikariModels:
-    if services is not None:
-        raw = await services.json_request("Hikari", "GET", "/v1/models")
-        return HikariModels.model_validate(raw)
-    if inference is None:
-        raise WebAccessBlockedError(
-            BASE_MODEL_UNAVAILABLE_MESSAGE,
-            status=503,
-            code="base_weights_unavailable",
-            category="base_weights_unavailable",
-        )
-    try:
-        response = await inference.client.get(
-            inference.hikari_url + "/v1/models",
-            timeout=httpx.Timeout(10.0, connect=3.0),
-        )
-    except httpx.RequestError as error:
-        raise WebAccessBlockedError(
-            BASE_MODEL_UNAVAILABLE_MESSAGE,
-            status=503,
-            code="base_weights_unavailable",
-            category="base_weights_unavailable",
-        ) from error
-    if not response.is_success:
-        raise WebAccessBlockedError(
-            BASE_MODEL_UNAVAILABLE_MESSAGE,
-            status=503,
-            code="base_weights_unavailable",
-            category="base_weights_unavailable",
-        )
-    try:
-        return HikariModels.model_validate(response.json())
-    except (ValueError, ValidationError) as error:
-        raise WebAccessBlockedError(
-            BASE_MODEL_UNAVAILABLE_MESSAGE,
-            status=502,
-            code="base_weights_unavailable",
-            category="base_weights_unavailable",
-        ) from error
-
-
-async def ensure_base_weights_for_web(
-    *,
-    inference: AgentInference | None = None,
-    services: LocalServices | None = None,
-    catalog: HikariModels | dict[str, Any] | None = None,
-    weight_variant: WeightVariant | None = None,
-    task_class: TaskClass | None = None,
-) -> BaseWeightCheckResult:
-    """Enforce that standard (`base`) weights are available and never fall back to abliterated."""
-    if weight_variant is not None or task_class is not None:
-        try:
-            resolved = resolve_task_weight_variant(
-                task_class=task_class, weight_variant=weight_variant
-            )
-        except ValueError as error:
-            raise WebAccessBlockedError(
-                "Web reading can only use the standard model.",
-                status=400,
-                code="base_weights_required",
-                category="base_weights_unavailable",
-            ) from error
-        if resolved != "base":
-            raise WebAccessBlockedError(
-                "Web reading can only use the standard model.",
-                status=403,
-                code="base_weights_required",
-                category="base_weights_unavailable",
-            )
-
-    try:
-        resolved_catalog = (
-            catalog
-            if catalog is not None
-            else await _fetch_hikari_models(inference=inference, services=services)
-        )
-        result = check_base_weights_catalog(resolved_catalog)
-    except WebAccessBlockedError:
-        raise
-    except (ServiceError, ValidationError) as error:
-        raise WebAccessBlockedError(
-            BASE_MODEL_UNAVAILABLE_MESSAGE,
-            status=503,
-            code="base_weights_unavailable",
-            category="base_weights_unavailable",
-        ) from error
-
-    if not result.available:
-        raise WebAccessBlockedError(
-            result.reason or BASE_MODEL_NOT_DOWNLOADED_MESSAGE,
-            status=503,
-            code="base_weights_unavailable",
-            category="base_weights_unavailable",
-        )
-    return result
-
-
-def _passes_luhn(digits: str) -> bool:
-    if not (13 <= len(digits) <= 19) or not digits.isdigit():
-        return False
-    total = 0
-    parity = len(digits) % 2
-    for idx, ch in enumerate(digits):
-        d = int(ch)
-        if idx % 2 == parity:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return total % 10 == 0
-
-
-def _contains_credit_card_number(text: str) -> bool:
-    for match in _CARD_CANDIDATE_RE.finditer(text):
-        digits = re.sub(r"[ -]", "", match.group(0))
-        if _passes_luhn(digits):
-            return True
-    return False
-
-
-def _matches_private_term(text: str, private_terms: Sequence[str]) -> bool:
-    lowered = text.lower()
-    for raw_term in private_terms:
-        term = raw_term.strip()
-        if len(term) < 3:
-            continue
-        term_lower = term.lower()
-        if re.search(rf"(?<!\w){re.escape(term_lower)}(?!\w)", lowered):
-            return True
-        if (
-            "@" in term_lower or "/" in term_lower or "\\" in term_lower
-        ) and term_lower in lowered:
-            return True
-    return False
-
-
-def deterministic_privacy_check(
-    text: str,
-    *,
-    kind: Literal["query", "url"],
-    private_terms: Sequence[str] = (),
-) -> PrivacyCheckResult:
-    """Fast deterministic pre-check for obvious private data, local paths, or secrets."""
-    cleaned = text.strip()
-    if not cleaned:
-        return PrivacyCheckResult(
-            allowed=False,
-            reason="Web request cannot be empty.",
-            category="privacy_precheck",
-            matched_rule="empty_input",
-        )
-
-    if _SECRET_TOKEN_RE.search(cleaned) or _SECRET_ASSIGNMENT_RE.search(cleaned):
-        return PrivacyCheckResult(
-            allowed=False,
-            reason="Blocked because the request appears to contain a token, password, or secret.",
-            category="privacy_precheck",
-            matched_rule="secret_token",
-        )
-
-    if _EMAIL_RE.search(cleaned):
-        return PrivacyCheckResult(
-            allowed=False,
-            reason="Blocked because the request appears to contain an email address.",
-            category="privacy_precheck",
-            matched_rule="email",
-        )
-
-    if kind == "url":
-        parsed = urlsplit(cleaned)
-        if parsed.username is not None or parsed.password is not None:
-            return PrivacyCheckResult(
-                allowed=False,
-                reason="Blocked because the URL contains embedded credentials.",
-                category="privacy_precheck",
-                matched_rule="url_credentials",
-            )
-        query_params = parse_qs(parsed.query, keep_blank_values=True)
-        for param_key, param_values in query_params.items():
-            if param_key.strip().lower() in _SENSITIVE_QUERY_PARAM_KEYS and any(
-                val.strip() for val in param_values
-            ):
-                return PrivacyCheckResult(
-                    allowed=False,
-                    reason="Blocked because the URL query contains a sensitive credential or token parameter.",
-                    category="privacy_precheck",
-                    matched_rule="secret_query_param",
-                )
-        if _URL_LOCAL_PATH_RE.search(cleaned):
-            return PrivacyCheckResult(
-                allowed=False,
-                reason="Blocked because the URL appears to contain a local file path.",
-                category="privacy_precheck",
-                matched_rule="local_path",
-            )
-    else:
-        if _WINDOWS_PATH_RE.search(cleaned) or _UNIX_LOCAL_PATH_RE.search(cleaned):
-            return PrivacyCheckResult(
-                allowed=False,
-                reason="Blocked because the query appears to contain a local file path.",
-                category="privacy_precheck",
-                matched_rule="local_path",
-            )
-
-    if (
-        _SSN_RE.search(cleaned)
-        or _PHONE_RE.search(cleaned)
-        or _contains_credit_card_number(cleaned)
-    ):
-        return PrivacyCheckResult(
-            allowed=False,
-            reason="Blocked because the request appears to contain a personal identifier or number.",
-            category="privacy_precheck",
-            matched_rule="sensitive_identifier",
-        )
-
-    if private_terms and _matches_private_term(cleaned, private_terms):
-        return PrivacyCheckResult(
-            allowed=False,
-            reason="Blocked because the request references private user context.",
-            category="privacy_precheck",
-            matched_rule="private_context",
-        )
-
-    return PrivacyCheckResult(
-        allowed=True,
-        reason="Passed deterministic privacy pre-checks.",
-        category="ok",
-    )
-
-
-def build_privacy_decision_questions() -> list[dict[str, Any]]:
-    """Build Hikari Noul Decision questions for outbound web privacy gating."""
-    return [
-        {
-            "key": "is_public_topic_only",
-            "type": "Noul",
-            "instructions": (
-                "Does this outbound web request contain ONLY general public topics, "
-                "public concepts, or public web addresses with ZERO private personal data?"
-            ),
-            "trueWhen": (
-                "The query or URL asks only about general public knowledge, public "
-                "technology, public documentation, or public topics, with no personal "
-                "names, emails, street addresses, phone numbers, private project or "
-                "company names, local file paths, credentials, or secrets."
-            ),
-            "falseWhen": (
-                "The query or URL includes or hints at a user's full name or private "
-                "identity, email, home or work address, phone number, private project "
-                "or repository name, internal hostname, local file path, account ID, "
-                "secret, or other private personal information."
-            ),
-        },
-        {
-            "key": "contains_private_data",
-            "type": "Noul",
-            "instructions": (
-                "Does this outbound web request contain any private personal data, "
-                "private project details, local file paths, or secrets?"
-            ),
-            "trueWhen": (
-                "It contains a person's private name, email, physical address, private "
-                "project or repo name, private conversation detail, local file path, "
-                "credential, API key, or secret."
-            ),
-            "falseWhen": (
-                "It contains only general public topics, public concepts, or clean "
-                "public web URLs with no private information."
-            ),
-        },
-    ]
-
-
-def _build_privacy_decision_state(
-    *,
-    target: str,
-    kind: Literal["query", "url"],
-    private_context_hint: str | None = None,
-) -> str:
-    label = "Outbound web search query" if kind == "query" else "Outbound web page URL"
-    parts = [f"{label}: {target.strip()}"]
-    if private_context_hint and private_context_hint.strip():
-        parts.append(
-            "Known private user context that must NEVER appear in outbound web requests:\n"
-            + private_context_hint.strip()[:2000]
-        )
-    return "\n\n".join(parts)
-
-
-async def check_web_privacy_gate(
-    *,
-    inference: AgentInference,
-    target: str,
-    kind: Literal["query", "url"],
-    private_terms: Sequence[str] = (),
-    private_context_hint: str | None = None,
-    public_threshold: float = DEFAULT_PUBLIC_THRESHOLD,
-    private_threshold: float = DEFAULT_PRIVATE_THRESHOLD,
-) -> PrivacyCheckResult:
-    """Run deterministic pre-checks followed by a fail-closed Hikari Noul Decision check on `base`."""
-    precheck = deterministic_privacy_check(
-        target, kind=kind, private_terms=private_terms
-    )
-    if not precheck.allowed:
-        return precheck
-
-    state = _build_privacy_decision_state(
-        target=target, kind=kind, private_context_hint=private_context_hint
-    )
-    try:
-        scores = await inference.evaluate_decisions(
-            state,
-            build_privacy_decision_questions(),
-            weight_variant=WEB_WEIGHT_VARIANT,
-            task_class=WEB_TASK_CLASS,
-            web_search_mode=True,
-            adapter_slot="off",
-        )
-    except (
-        ServiceError,
-        httpx.HTTPError,
-        OSError,
-        TimeoutError,
-        ValueError,
-        TypeError,
-    ):
-        return PrivacyCheckResult(
-            allowed=False,
-            reason="Web reading paused because the privacy check couldn't run right now.",
-            category="privacy_error",
-            matched_rule="decision_unavailable",
-        )
-
-    public_score = scores.get("is_public_topic_only")
-    private_score = scores.get("contains_private_data")
-    rounded_scores = {
-        key: round(float(val), 4)
-        for key, val in scores.items()
-        if isinstance(val, (int, float))
-    }
-
-    if public_score is None:
-        return PrivacyCheckResult(
-            allowed=False,
-            reason="Blocked because the privacy check returned an incomplete decision.",
-            category="privacy_error",
-            decision_scores=rounded_scores or None,
-            matched_rule="decision_incomplete",
-        )
-
-    if public_score < public_threshold or (
-        private_score is not None and private_score >= private_threshold
-    ):
-        return PrivacyCheckResult(
-            allowed=False,
-            reason="Blocked by privacy check because the request may contain private or personal information.",
-            category="privacy_decision",
-            decision_scores=rounded_scores,
-            matched_rule="decision_gate",
-        )
-
-    return PrivacyCheckResult(
-        allowed=True,
-        reason="Passed privacy gate.",
-        category="ok",
-        decision_scores=rounded_scores,
-    )
-
-
-def _summarize_target_for_audit(
-    target: str,
-    *,
-    kind: Literal["query", "url"],
-    safe_to_display: bool,
-) -> str:
-    """Produce a sanitized audit target string that never leaks secrets or blocked text."""
-    cleaned = target.strip()
-    if kind == "query":
-        if not safe_to_display:
-            return f"[redacted query ({len(cleaned)} chars)]"
-        return cleaned[:120]
-    try:
-        parsed = urlsplit(cleaned)
-    except ValueError:
-        return "[invalid url]"
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if not scheme or not host:
-        return "[invalid url]"
-    port = f":{parsed.port}" if parsed.port is not None else ""
-    if not safe_to_display:
-        return f"{scheme}://{host}{port}/[redacted]"
-    path = parsed.path or "/"
-    return f"{scheme}://{host}{port}{path[:100]}"
-
-
-def _is_blocked_ip(ip_str: str) -> str | None:
-    """Return a sanitized reason if `ip_str` is non-public or unsafe; None if globally routable."""
-    if "%" in ip_str:
-        return "link-local IPv6 address with zone identifier"
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return "invalid IP address"
-
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            mapped_reason = _is_blocked_ip(str(ip.ipv4_mapped))
-            if mapped_reason is not None:
-                return f"IPv4-mapped {mapped_reason}"
-            return None
-        if ip.sixtofour is not None:
-            sixtofour_reason = _is_blocked_ip(str(ip.sixtofour))
-            if sixtofour_reason is not None:
-                return f"6to4 {sixtofour_reason}"
-        if ip.teredo is not None:
-            for teredo_ip in ip.teredo:
-                teredo_reason = _is_blocked_ip(str(teredo_ip))
-                if teredo_reason is not None:
-                    return f"Teredo {teredo_reason}"
-
-    if ip.is_loopback:
-        return "loopback address"
-    if ip.is_link_local:
-        return "link-local address"
-    if ip.is_unspecified:
-        return "unspecified address"
-    if ip.is_multicast:
-        return "multicast address"
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
-        return "private shared network address"
-    if ip.is_private:
-        return "private network address"
-    if ip.is_reserved:
-        return "reserved address"
-    if not ip.is_global:
-        return "non-public address"
-    return None
-
-
-_OBFUSCATED_IP_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", re.IGNORECASE)
-
-
-def _is_obfuscated_ip_host(host: str) -> bool:
-    labels = host.split(".")
-    return bool(labels) and all(_OBFUSCATED_IP_LABEL_RE.match(part) for part in labels)
-
-
-async def _default_resolve_host(host: str, port: int) -> list[str]:
-    loop = asyncio.get_running_loop()
-    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    ips: list[str] = []
-    for _family, _type, _proto, _canonname, sockaddr in infos:
-        if sockaddr:
-            ip_value = str(sockaddr[0])
-            if ip_value not in ips:
-                ips.append(ip_value)
-    return ips
-
-
-async def validate_public_url(
-    url: str,
-    *,
-    resolve_host: HostResolver | None = None,
-) -> tuple[str, list[str]]:
-    """Validate an HTTP(S) URL and verify all resolved IPs are public (SSRF guard)."""
+def validate_http_url(url: str) -> str:
+    """Validate basic HTTP(S) URL syntax without blocking any host or IP."""
     cleaned = url.strip()
     if not cleaned or len(cleaned) > MAX_URL_CHARS:
-        raise WebAccessBlockedError(
+        raise ServiceError(
             "That web address is missing or too long to open.",
-            status=400,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
+            400,
+            "invalid_url",
         )
     if any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
-        raise WebAccessBlockedError(
+        raise ServiceError(
             "That web address contains invalid characters.",
-            status=400,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
+            400,
+            "invalid_url",
         )
     try:
         parsed = urlsplit(cleaned)
     except ValueError as error:
-        raise WebAccessBlockedError(
+        raise ServiceError(
             "That web address isn't valid.",
-            status=400,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
+            400,
+            "invalid_url",
         ) from error
 
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
-        raise WebAccessBlockedError(
-            "Only public http and https web pages can be opened.",
-            status=403,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
+        raise ServiceError(
+            "Only http and https web addresses can be opened.",
+            400,
+            "invalid_url",
         )
-    if parsed.username is not None or parsed.password is not None:
-        raise WebAccessBlockedError(
-            "Web addresses with embedded usernames or passwords aren't allowed.",
-            status=403,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
-        )
-    if "\\" in parsed.netloc:
-        raise WebAccessBlockedError(
-            "That web address isn't valid.",
-            status=403,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
-        )
-
-    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    host = (parsed.hostname or "").strip()
     if not host:
-        raise WebAccessBlockedError(
+        raise ServiceError(
             "That web address is missing a website hostname.",
-            status=400,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
+            400,
+            "invalid_url",
         )
     try:
         port = parsed.port
     except ValueError as error:
-        raise WebAccessBlockedError(
+        raise ServiceError(
             "That web address has an invalid port.",
-            status=400,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
+            400,
+            "invalid_url",
         ) from error
-    effective_port = port if port is not None else (443 if scheme == "https" else 80)
-    if not (1 <= effective_port <= 65535):
-        raise WebAccessBlockedError(
+    if port is not None and not (1 <= port <= 65535):
+        raise ServiceError(
             "That web address has an invalid port.",
-            status=400,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
+            400,
+            "invalid_url",
         )
-
-    if "%" in host:
-        raise WebAccessBlockedError(
-            "Local or private network addresses can't be opened.",
-            status=403,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
-        )
-    if host in _BLOCKED_HOSTNAMES or any(
-        host.endswith(suffix) for suffix in _BLOCKED_HOSTNAME_SUFFIXES
-    ):
-        raise WebAccessBlockedError(
-            "Local or private network addresses can't be opened.",
-            status=403,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
-        )
-
-    # Check literal IP addresses before DNS.
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        blocked_reason = _is_blocked_ip(host)
-        if blocked_reason is not None:
-            raise WebAccessBlockedError(
-                f"Blocked private or non-public network target ({blocked_reason}).",
-                status=403,
-                code="ssrf_blocked",
-                category="ssrf_blocked",
-            )
-        return cleaned, [host]
-
-    if _is_obfuscated_ip_host(host):
-        raise WebAccessBlockedError(
-            "Blocked non-standard or obfuscated IP address.",
-            status=403,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
-        )
-
-    if "." not in host:
-        raise WebAccessBlockedError(
-            "Local or single-label hostnames can't be opened.",
-            status=403,
-            code="ssrf_blocked",
-            category="ssrf_blocked",
-        )
-
-    resolver = resolve_host or _default_resolve_host
-    try:
-        resolved_ips = list(await resolver(host, effective_port))
-    except OSError as error:
-        raise WebAccessBlockedError(
-            "Could not resolve that website address.",
-            status=502,
-            code="dns_resolution_failed",
-            category="ssrf_blocked",
-        ) from error
-
-    if not resolved_ips:
-        raise WebAccessBlockedError(
-            "Could not resolve that website address.",
-            status=502,
-            code="dns_resolution_failed",
-            category="ssrf_blocked",
-        )
-
-    for ip_str in resolved_ips:
-        blocked_reason = _is_blocked_ip(ip_str)
-        if blocked_reason is not None:
-            raise WebAccessBlockedError(
-                f"Blocked private or non-public network target ({blocked_reason}).",
-                status=403,
-                code="ssrf_blocked",
-                category="ssrf_blocked",
-            )
-
-    return cleaned, resolved_ips
+    return cleaned
 
 
 def _collapse_ws(text: str) -> str:
@@ -1045,7 +180,7 @@ def _collapse_ws(text: str) -> str:
 
 
 def unwrap_duckduckgo_url(href: str) -> str | None:
-    """Unwrap DuckDuckGo `/l/?uddg=...` redirect URLs and reject ads or non-HTTP(S) links."""
+    """Unwrap DuckDuckGo `/l/?uddg=...` redirect URLs and skip ads or non-HTTP(S) links."""
     raw = href.strip()
     if not raw:
         return None
@@ -1078,14 +213,70 @@ def unwrap_duckduckgo_url(href: str) -> str | None:
             except ValueError:
                 return None
         else:
-            # Skip internal DuckDuckGo navigation links.
             return None
 
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         return None
-    if parsed.username is not None or parsed.password is not None:
-        return None
     return candidate
+
+
+_IGNORED_HTML_TAGS = frozenset(
+    {
+        "script",
+        "style",
+        "noscript",
+        "template",
+        "svg",
+        "iframe",
+        "canvas",
+        "object",
+        "embed",
+        "audio",
+        "video",
+        "map",
+    }
+)
+_VOID_HTML_TAGS = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+_HEADING_LEVELS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+_BLOCK_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "section",
+        "article",
+        "main",
+        "header",
+        "footer",
+        "aside",
+        "nav",
+        "ul",
+        "ol",
+        "dl",
+        "dt",
+        "dd",
+        "table",
+        "tr",
+        "figure",
+        "figcaption",
+    }
+)
 
 
 class _DdgHtmlParser(HTMLParser):
@@ -1317,65 +508,6 @@ def parse_duckduckgo_results(
     return deduped
 
 
-_IGNORED_HTML_TAGS = frozenset(
-    {
-        "script",
-        "style",
-        "noscript",
-        "template",
-        "svg",
-        "iframe",
-        "canvas",
-        "object",
-        "embed",
-        "audio",
-        "video",
-        "map",
-    }
-)
-_VOID_HTML_TAGS = frozenset(
-    {
-        "area",
-        "base",
-        "br",
-        "col",
-        "embed",
-        "hr",
-        "img",
-        "input",
-        "link",
-        "meta",
-        "param",
-        "source",
-        "track",
-        "wbr",
-    }
-)
-_HEADING_LEVELS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
-_BLOCK_TAGS = frozenset(
-    {
-        "p",
-        "div",
-        "section",
-        "article",
-        "main",
-        "header",
-        "footer",
-        "aside",
-        "nav",
-        "ul",
-        "ol",
-        "dl",
-        "dt",
-        "dd",
-        "table",
-        "tr",
-        "figure",
-        "figcaption",
-    }
-)
-
-
 class _ReadableMarkdownParser(HTMLParser):
     """Lightweight stdlib HTML-to-Markdown extractor with no external dependencies."""
 
@@ -1553,39 +685,26 @@ def _is_allowed_media_type(media_type: str) -> bool:
 
 
 class WebSearchService:
-    """Reusable base-only, privacy-gated DuckDuckGo search and page reader."""
+    """Model-agnostic DuckDuckGo search and HTTP(S) page reader."""
 
     def __init__(
         self,
         *,
-        inference: AgentInference,
-        services: LocalServices | None = None,
         http_client: httpx.AsyncClient | None = None,
-        resolve_host: HostResolver | None = None,
         rate_limiter: AsyncRateLimiter | None = None,
-        audit_sink: AuditSink | None = None,
         timeout_seconds: float = DEFAULT_WEB_TIMEOUT_SECONDS,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_search_response_bytes: int = DEFAULT_MAX_SEARCH_RESPONSE_BYTES,
         max_text_chars: int = DEFAULT_MAX_TEXT_CHARS,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
-        public_threshold: float = DEFAULT_PUBLIC_THRESHOLD,
-        private_threshold: float = DEFAULT_PRIVATE_THRESHOLD,
     ):
-        self.inference = inference
-        self.services = services
         self._http_client = http_client
-        self._resolve_host = resolve_host
         self.rate_limiter = rate_limiter or AsyncRateLimiter()
-        self._audit_sink = audit_sink
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
         self.max_search_response_bytes = max_search_response_bytes
         self.max_text_chars = max_text_chars
         self.max_redirects = max_redirects
-        self.public_threshold = public_threshold
-        self.private_threshold = private_threshold
-        self.audit_log: list[WebAuditEvent] = []
 
     def _timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -1593,58 +712,10 @@ class WebSearchService:
             connect=min(5.0, self.timeout_seconds),
         )
 
-    async def _record_audit(self, event: WebAuditEvent) -> WebAuditEvent:
-        self.audit_log.append(event)
-        if event.outcome == "blocked":
-            logger.warning(
-                "Web %s blocked category=%s target=%s reason=%s",
-                event.action,
-                event.category,
-                event.target_summary,
-                event.reason,
-            )
-        elif event.outcome == "error":
-            logger.warning(
-                "Web %s error category=%s target=%s reason=%s",
-                event.action,
-                event.category,
-                event.target_summary,
-                event.reason,
-            )
-        else:
-            logger.info(
-                "Web %s %s target=%s model=%s hot_swap=%s",
-                event.action,
-                event.outcome,
-                event.target_summary,
-                event.model_id,
-                event.hot_swap_required,
-            )
-        if self._audit_sink is not None:
-            result = self._audit_sink(event)
-            if inspect.isawaitable(result):
-                await result
-        return event
-
-    async def ensure_base_weights(
-        self,
-        *,
-        catalog: HikariModels | dict[str, Any] | None = None,
-        weight_variant: WeightVariant | None = None,
-        task_class: TaskClass | None = None,
-    ) -> BaseWeightCheckResult:
-        return await ensure_base_weights_for_web(
-            inference=self.inference,
-            services=self.services,
-            catalog=catalog,
-            weight_variant=weight_variant,
-            task_class=task_class,
-        )
-
     def _scoped_http_client(self) -> tuple[httpx.AsyncClient, bool]:
         if self._http_client is not None:
             return self._http_client, False
-        # Never reuse local authenticated clients for outbound public web requests.
+        # Never reuse local authenticated clients for outbound web requests.
         return (
             httpx.AsyncClient(
                 follow_redirects=False,
@@ -1653,49 +724,6 @@ class WebSearchService:
             ),
             True,
         )
-
-    async def _default_sanitize_query(
-        self, query: str, block_reason: str, model_id: str
-    ) -> str | None:
-        from langchain_core.messages import HumanMessage, SystemMessage
-
-        messages = [
-            SystemMessage(
-                content=(
-                    "Rewrite the draft web search query into a short, general public "
-                    "search query containing ZERO personal names, emails, addresses, "
-                    "private project names, local paths, or secrets. Output ONLY the "
-                    "generalized public query, or NONE if it cannot be made purely public."
-                )
-            ),
-            HumanMessage(
-                content=f"Reason blocked: {block_reason}\nDraft query: {query}"
-            ),
-        ]
-        try:
-            rewritten = await self.inference.complete_text(
-                messages,
-                model_id,
-                reuse_prefix=False,
-                priority="background",
-                max_tokens=96,
-                reasoning_tokens=128,
-                weight_variant=WEB_WEIGHT_VARIANT,
-                task_class=WEB_TASK_CLASS,
-            )
-        except (
-            ServiceError,
-            httpx.HTTPError,
-            OSError,
-            TimeoutError,
-            ValueError,
-            TypeError,
-        ):
-            return None
-        cleaned = _collapse_ws(rewritten.strip("\"'` "))
-        if not cleaned or cleaned.upper() == "NONE" or len(cleaned) > MAX_QUERY_CHARS:
-            return None
-        return cleaned
 
     async def _fetch_duckduckgo_html(
         self,
@@ -1738,163 +766,23 @@ class WebSearchService:
         query: str,
         *,
         max_results: int = DEFAULT_MAX_RESULTS,
-        private_terms: Sequence[str] = (),
-        private_context_hint: str | None = None,
-        sanitize_on_block: bool = False,
-        sanitizer: QuerySanitizer | None = None,
-        catalog: HikariModels | dict[str, Any] | None = None,
-        weight_variant: WeightVariant | None = None,
-        task_class: TaskClass | None = None,
     ) -> WebSearchOutput:
-        """Search DuckDuckGo after enforcing `base` weights and the privacy gate."""
+        """Search DuckDuckGo and return parsed results."""
         cleaned_query = _collapse_ws(query)
         if not cleaned_query or len(cleaned_query) > MAX_QUERY_CHARS:
-            event = await self._record_audit(
-                WebAuditEvent(
-                    action="web_search",
-                    outcome="blocked",
-                    category="invalid_input",
-                    reason="Search query must be between 1 and 300 characters.",
-                    target_summary=_summarize_target_for_audit(
-                        cleaned_query, kind="query", safe_to_display=False
-                    ),
-                )
-            )
-            raise WebAccessBlockedError(
-                event.reason,
-                status=400,
-                code="invalid_query",
-                category="invalid_input",
-                audit_event=event,
+            raise ServiceError(
+                "Search query must be between 1 and 300 characters.",
+                400,
+                "invalid_query",
             )
 
         clamped_max = max(1, min(int(max_results), MAX_SEARCH_RESULTS))
-
-        try:
-            base_check = await self.ensure_base_weights(
-                catalog=catalog,
-                weight_variant=weight_variant,
-                task_class=task_class,
-            )
-        except WebAccessBlockedError as error:
-            event = await self._record_audit(
-                WebAuditEvent(
-                    action="web_search",
-                    outcome="blocked",
-                    category="base_weights_unavailable",
-                    reason=str(error),
-                    target_summary=_summarize_target_for_audit(
-                        cleaned_query, kind="query", safe_to_display=False
-                    ),
-                )
-            )
-            raise WebAccessBlockedError(
-                str(error),
-                status=error.status,
-                code=error.code,
-                category="base_weights_unavailable",
-                audit_event=event,
-            ) from error
-
-        assert base_check.model_id is not None
-
-        effective_query = cleaned_query
-        sanitized = False
-        privacy = await check_web_privacy_gate(
-            inference=self.inference,
-            target=effective_query,
-            kind="query",
-            private_terms=private_terms,
-            private_context_hint=private_context_hint,
-            public_threshold=self.public_threshold,
-            private_threshold=self.private_threshold,
-        )
-
-        if not privacy.allowed:
-            initial_block_event = await self._record_audit(
-                WebAuditEvent(
-                    action="web_search",
-                    outcome="blocked",
-                    category=privacy.category,
-                    reason=privacy.reason,
-                    target_summary=_summarize_target_for_audit(
-                        effective_query, kind="query", safe_to_display=False
-                    ),
-                    weight_variant="base",
-                    model_id=base_check.model_id,
-                    hot_swap_required=base_check.hot_swap_required,
-                    decision_scores=privacy.decision_scores,
-                )
-            )
-            can_retry_sanitize = (
-                sanitizer is not None or sanitize_on_block
-            ) and privacy.category != "privacy_error"
-            if not can_retry_sanitize:
-                raise WebAccessBlockedError(
-                    privacy.reason,
-                    status=403,
-                    code="privacy_blocked",
-                    category=privacy.category,
-                    audit_event=initial_block_event,
-                )
-
-            candidate = (
-                await sanitizer(effective_query, privacy.reason)
-                if sanitizer is not None
-                else await self._default_sanitize_query(
-                    effective_query, privacy.reason, base_check.model_id
-                )
-            )
-            if not candidate or not candidate.strip():
-                raise WebAccessBlockedError(
-                    privacy.reason,
-                    status=403,
-                    code="privacy_blocked",
-                    category=privacy.category,
-                    audit_event=initial_block_event,
-                )
-            candidate_cleaned = _collapse_ws(candidate)
-            retry_privacy = await check_web_privacy_gate(
-                inference=self.inference,
-                target=candidate_cleaned,
-                kind="query",
-                private_terms=private_terms,
-                private_context_hint=private_context_hint,
-                public_threshold=self.public_threshold,
-                private_threshold=self.private_threshold,
-            )
-            if not retry_privacy.allowed:
-                retry_event = await self._record_audit(
-                    WebAuditEvent(
-                        action="web_search",
-                        outcome="blocked",
-                        category=retry_privacy.category,
-                        reason=retry_privacy.reason,
-                        target_summary=_summarize_target_for_audit(
-                            candidate_cleaned, kind="query", safe_to_display=False
-                        ),
-                        weight_variant="base",
-                        model_id=base_check.model_id,
-                        hot_swap_required=base_check.hot_swap_required,
-                        decision_scores=retry_privacy.decision_scores,
-                    )
-                )
-                raise WebAccessBlockedError(
-                    retry_privacy.reason,
-                    status=403,
-                    code="privacy_blocked",
-                    category=retry_privacy.category,
-                    audit_event=retry_event,
-                )
-            effective_query = candidate_cleaned
-            privacy = retry_privacy
-            sanitized = True
 
         await self.rate_limiter.acquire()
         client, owns_client = self._scoped_http_client()
         try:
             status_code, html_body = await self._fetch_duckduckgo_html(
-                client, endpoint=DUCKDUCKGO_HTML_URL, query=effective_query
+                client, endpoint=DUCKDUCKGO_HTML_URL, query=cleaned_query
             )
             results = (
                 parse_duckduckgo_results(html_body, max_results=clamped_max)
@@ -1903,7 +791,7 @@ class WebSearchService:
             )
             if not results and status_code in {200, 202, 403, 429}:
                 lite_status, lite_body = await self._fetch_duckduckgo_html(
-                    client, endpoint=DUCKDUCKGO_LITE_URL, query=effective_query
+                    client, endpoint=DUCKDUCKGO_LITE_URL, query=cleaned_query
                 )
                 if lite_status == 200:
                     results = parse_duckduckgo_results(
@@ -1925,50 +813,13 @@ class WebSearchService:
                     if status_code in {202, 429}
                     else "web_search_error",
                 )
-        except ServiceError as error:
-            await self._record_audit(
-                WebAuditEvent(
-                    action="web_search",
-                    outcome="error",
-                    category="network_error",
-                    reason=str(error),
-                    target_summary=_summarize_target_for_audit(
-                        effective_query, kind="query", safe_to_display=True
-                    ),
-                    weight_variant="base",
-                    model_id=base_check.model_id,
-                    hot_swap_required=base_check.hot_swap_required,
-                    decision_scores=privacy.decision_scores,
-                )
-            )
-            raise
         finally:
             if owns_client:
                 await client.aclose()
 
-        audit_event = await self._record_audit(
-            WebAuditEvent(
-                action="web_search",
-                outcome="sanitized_and_allowed" if sanitized else "allowed",
-                category="ok",
-                reason="Search completed on standard weights after privacy check.",
-                target_summary=_summarize_target_for_audit(
-                    effective_query, kind="query", safe_to_display=True
-                ),
-                weight_variant="base",
-                model_id=base_check.model_id,
-                hot_swap_required=base_check.hot_swap_required,
-                decision_scores=privacy.decision_scores,
-            )
-        )
         return WebSearchOutput(
-            query=effective_query,
+            query=cleaned_query,
             results=results,
-            model_id=base_check.model_id,
-            weight_variant="base",
-            hot_swap_used=base_check.hot_swap_required,
-            sanitized=sanitized,
-            audit=audit_event,
         )
 
     async def web_fetch(
@@ -1976,13 +827,8 @@ class WebSearchService:
         url: str,
         *,
         max_chars: int | None = None,
-        private_terms: Sequence[str] = (),
-        private_context_hint: str | None = None,
-        catalog: HikariModels | dict[str, Any] | None = None,
-        weight_variant: WeightVariant | None = None,
-        task_class: TaskClass | None = None,
     ) -> WebFetchOutput:
-        """Fetch and extract readable plain text/Markdown from a public HTTP(S) page."""
+        """Fetch and extract readable plain text/Markdown from an HTTP(S) page."""
         effective_max_chars = max(
             200,
             min(
@@ -1990,100 +836,10 @@ class WebSearchService:
                 MAX_ALLOWED_TEXT_CHARS,
             ),
         )
-        cleaned_url = url.strip()
-
-        try:
-            base_check = await self.ensure_base_weights(
-                catalog=catalog,
-                weight_variant=weight_variant,
-                task_class=task_class,
-            )
-        except WebAccessBlockedError as error:
-            event = await self._record_audit(
-                WebAuditEvent(
-                    action="web_fetch",
-                    outcome="blocked",
-                    category="base_weights_unavailable",
-                    reason=str(error),
-                    target_summary=_summarize_target_for_audit(
-                        cleaned_url, kind="url", safe_to_display=False
-                    ),
-                )
-            )
-            raise WebAccessBlockedError(
-                str(error),
-                status=error.status,
-                code=error.code,
-                category="base_weights_unavailable",
-                audit_event=event,
-            ) from error
-
-        assert base_check.model_id is not None
-
-        try:
-            validated_url, _ips = await validate_public_url(
-                cleaned_url, resolve_host=self._resolve_host
-            )
-        except WebAccessBlockedError as error:
-            event = await self._record_audit(
-                WebAuditEvent(
-                    action="web_fetch",
-                    outcome="blocked",
-                    category="ssrf_blocked",
-                    reason=str(error),
-                    target_summary=_summarize_target_for_audit(
-                        cleaned_url, kind="url", safe_to_display=False
-                    ),
-                    weight_variant="base",
-                    model_id=base_check.model_id,
-                    hot_swap_required=base_check.hot_swap_required,
-                )
-            )
-            raise WebAccessBlockedError(
-                str(error),
-                status=error.status,
-                code=error.code,
-                category="ssrf_blocked",
-                audit_event=event,
-            ) from error
-
-        privacy = await check_web_privacy_gate(
-            inference=self.inference,
-            target=validated_url,
-            kind="url",
-            private_terms=private_terms,
-            private_context_hint=private_context_hint,
-            public_threshold=self.public_threshold,
-            private_threshold=self.private_threshold,
-        )
-        if not privacy.allowed:
-            event = await self._record_audit(
-                WebAuditEvent(
-                    action="web_fetch",
-                    outcome="blocked",
-                    category=privacy.category,
-                    reason=privacy.reason,
-                    target_summary=_summarize_target_for_audit(
-                        validated_url, kind="url", safe_to_display=False
-                    ),
-                    weight_variant="base",
-                    model_id=base_check.model_id,
-                    hot_swap_required=base_check.hot_swap_required,
-                    decision_scores=privacy.decision_scores,
-                )
-            )
-            raise WebAccessBlockedError(
-                privacy.reason,
-                status=403,
-                code="privacy_blocked",
-                category=privacy.category,
-                audit_event=event,
-            )
+        validated_url = validate_http_url(url)
 
         client, owns_client = self._scoped_http_client()
         current_url = validated_url
-        audit_target_url = validated_url
-        current_host = (urlsplit(current_url).hostname or "").lower()
         try:
             for hop in range(self.max_redirects + 1):
                 try:
@@ -2103,45 +859,13 @@ class WebSearchService:
                                     "web_fetch_error",
                                 )
                             if hop >= self.max_redirects:
-                                raise WebAccessBlockedError(
+                                raise ServiceError(
                                     "Stopped following too many redirects on that web page.",
-                                    status=403,
-                                    code="ssrf_blocked",
-                                    category="ssrf_blocked",
+                                    502,
+                                    "too_many_redirects",
                                 )
                             next_url = urljoin(current_url, location.strip())
-                            audit_target_url = next_url
-                            next_validated, _next_ips = await validate_public_url(
-                                next_url, resolve_host=self._resolve_host
-                            )
-                            next_host = (
-                                urlsplit(next_validated).hostname or ""
-                            ).lower()
-                            if next_host != current_host:
-                                redirect_privacy = await check_web_privacy_gate(
-                                    inference=self.inference,
-                                    target=next_validated,
-                                    kind="url",
-                                    private_terms=private_terms,
-                                    private_context_hint=private_context_hint,
-                                    public_threshold=self.public_threshold,
-                                    private_threshold=self.private_threshold,
-                                )
-                            else:
-                                redirect_privacy = deterministic_privacy_check(
-                                    next_validated,
-                                    kind="url",
-                                    private_terms=private_terms,
-                                )
-                            if not redirect_privacy.allowed:
-                                raise WebAccessBlockedError(
-                                    redirect_privacy.reason,
-                                    status=403,
-                                    code="privacy_blocked",
-                                    category=redirect_privacy.category,
-                                )
-                            current_url = next_validated
-                            current_host = next_host
+                            current_url = validate_http_url(next_url)
                             continue
 
                         if not response.is_success:
@@ -2180,21 +904,6 @@ class WebSearchService:
                                 else normalized
                             )
                         truncated = bytes_truncated or text_truncated
-                        audit_event = await self._record_audit(
-                            WebAuditEvent(
-                                action="web_fetch",
-                                outcome="allowed",
-                                category="ok",
-                                reason="Fetched public page on standard weights after SSRF and privacy checks.",
-                                target_summary=_summarize_target_for_audit(
-                                    current_url, kind="url", safe_to_display=True
-                                ),
-                                weight_variant="base",
-                                model_id=base_check.model_id,
-                                hot_swap_required=base_check.hot_swap_required,
-                                decision_scores=privacy.decision_scores,
-                            )
-                        )
                         return WebFetchOutput(
                             url=validated_url,
                             final_url=current_url,
@@ -2202,10 +911,6 @@ class WebSearchService:
                             content_type=media_type,
                             content=content,
                             truncated=truncated,
-                            model_id=base_check.model_id,
-                            weight_variant="base",
-                            hot_swap_used=base_check.hot_swap_required,
-                            audit=audit_event,
                         )
                 except httpx.TimeoutException as error:
                     raise ServiceError(
@@ -2219,46 +924,6 @@ class WebSearchService:
                         503,
                         "web_fetch_unavailable",
                     ) from error
-        except WebAccessBlockedError as error:
-            event = await self._record_audit(
-                WebAuditEvent(
-                    action="web_fetch",
-                    outcome="blocked",
-                    category=error.category,
-                    reason=str(error),
-                    target_summary=_summarize_target_for_audit(
-                        audit_target_url, kind="url", safe_to_display=False
-                    ),
-                    weight_variant="base",
-                    model_id=base_check.model_id,
-                    hot_swap_required=base_check.hot_swap_required,
-                    decision_scores=privacy.decision_scores,
-                )
-            )
-            raise WebAccessBlockedError(
-                str(error),
-                status=error.status,
-                code=error.code,
-                category=error.category,
-                audit_event=event,
-            ) from error
-        except ServiceError as error:
-            await self._record_audit(
-                WebAuditEvent(
-                    action="web_fetch",
-                    outcome="error",
-                    category="network_error",
-                    reason=str(error),
-                    target_summary=_summarize_target_for_audit(
-                        current_url, kind="url", safe_to_display=True
-                    ),
-                    weight_variant="base",
-                    model_id=base_check.model_id,
-                    hot_swap_required=base_check.hot_swap_required,
-                    decision_scores=privacy.decision_scores,
-                )
-            )
-            raise
         finally:
             if owns_client:
                 await client.aclose()
@@ -2268,47 +933,25 @@ class WebSearchService:
     async def search_as_tool_result(
         self,
         args: WebSearchArguments,
-        *,
-        private_terms: Sequence[str] = (),
-        private_context_hint: str | None = None,
-        sanitize_on_block: bool = False,
-        catalog: HikariModels | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute a search and return a compact JSON-serializable tool payload."""
         output = await self.web_search(
             args.query,
             max_results=args.max_results,
-            private_terms=private_terms,
-            private_context_hint=private_context_hint,
-            sanitize_on_block=sanitize_on_block,
-            catalog=catalog,
-            weight_variant=WEB_WEIGHT_VARIANT,
-            task_class=WEB_TASK_CLASS,
         )
         return {
             "query": output.query,
-            "sanitized": output.sanitized,
-            "weight_variant": output.weight_variant,
             "results": [item.model_dump() for item in output.results],
         }
 
     async def fetch_as_tool_result(
         self,
         args: WebFetchArguments,
-        *,
-        private_terms: Sequence[str] = (),
-        private_context_hint: str | None = None,
-        catalog: HikariModels | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Fetch a public page and return a compact JSON-serializable tool payload."""
+        """Fetch a web page and return a compact JSON-serializable tool payload."""
         output = await self.web_fetch(
             args.url,
             max_chars=args.max_chars,
-            private_terms=private_terms,
-            private_context_hint=private_context_hint,
-            catalog=catalog,
-            weight_variant=WEB_WEIGHT_VARIANT,
-            task_class=WEB_TASK_CLASS,
         )
         return {
             "url": output.url,
@@ -2317,7 +960,6 @@ class WebSearchService:
             "content_type": output.content_type,
             "content": output.content,
             "truncated": output.truncated,
-            "weight_variant": output.weight_variant,
         }
 
 
@@ -2328,78 +970,38 @@ async def web_search(
     query: str,
     *,
     max_results: int = DEFAULT_MAX_RESULTS,
-    inference: AgentInference,
-    services: LocalServices | None = None,
     http_client: httpx.AsyncClient | None = None,
-    resolve_host: HostResolver | None = None,
     rate_limiter: AsyncRateLimiter | None = None,
-    private_terms: Sequence[str] = (),
-    private_context_hint: str | None = None,
-    sanitize_on_block: bool = False,
-    sanitizer: QuerySanitizer | None = None,
-    audit_sink: AuditSink | None = None,
-    catalog: HikariModels | dict[str, Any] | None = None,
-    weight_variant: WeightVariant | None = None,
-    task_class: TaskClass | None = None,
 ) -> WebSearchOutput:
-    """One-shot zero-config DuckDuckGo search with base-only and privacy gating."""
+    """One-shot zero-config DuckDuckGo search."""
     service = WebSearchService(
-        inference=inference,
-        services=services,
         http_client=http_client,
-        resolve_host=resolve_host,
         rate_limiter=rate_limiter or AsyncRateLimiter(0.0),
-        audit_sink=audit_sink,
     )
     return await service.web_search(
         query,
         max_results=max_results,
-        private_terms=private_terms,
-        private_context_hint=private_context_hint,
-        sanitize_on_block=sanitize_on_block,
-        sanitizer=sanitizer,
-        catalog=catalog,
-        weight_variant=weight_variant,
-        task_class=task_class,
     )
 
 
 async def web_fetch(
     url: str,
     *,
-    inference: AgentInference,
-    services: LocalServices | None = None,
     http_client: httpx.AsyncClient | None = None,
-    resolve_host: HostResolver | None = None,
     max_chars: int = DEFAULT_MAX_TEXT_CHARS,
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
-    private_terms: Sequence[str] = (),
-    private_context_hint: str | None = None,
-    audit_sink: AuditSink | None = None,
-    catalog: HikariModels | dict[str, Any] | None = None,
-    weight_variant: WeightVariant | None = None,
-    task_class: TaskClass | None = None,
 ) -> WebFetchOutput:
-    """One-shot public web page fetch with SSRF, base-only, and privacy gating."""
+    """One-shot HTTP(S) web page fetch."""
     service = WebSearchService(
-        inference=inference,
-        services=services,
         http_client=http_client,
-        resolve_host=resolve_host,
         max_response_bytes=max_response_bytes,
         max_text_chars=max_chars,
         max_redirects=max_redirects,
-        audit_sink=audit_sink,
     )
     return await service.web_fetch(
         url,
         max_chars=max_chars,
-        private_terms=private_terms,
-        private_context_hint=private_context_hint,
-        catalog=catalog,
-        weight_variant=weight_variant,
-        task_class=task_class,
     )
 
 
@@ -2408,10 +1010,7 @@ class WebSearchArguments(Arguments):
         min_length=1,
         max_length=MAX_QUERY_CHARS,
         pattern=r"\S",
-        description=(
-            "General public topic query to search on DuckDuckGo. Must contain "
-            "zero private personal data, names, emails, local paths, or secrets."
-        ),
+        description="Search query to run on DuckDuckGo.",
     )
     max_results: int = Field(
         default=DEFAULT_MAX_RESULTS,
@@ -2435,10 +1034,7 @@ class WebFetchArguments(Arguments):
         min_length=1,
         max_length=MAX_URL_CHARS,
         pattern=r"\S",
-        description=(
-            "Public http or https web page URL to read. Private or local "
-            "network addresses and URLs with personal data or secrets are blocked."
-        ),
+        description="HTTP or HTTPS web page URL to read.",
     )
     max_chars: int = Field(
         default=DEFAULT_MAX_TEXT_CHARS,
@@ -2472,13 +1068,9 @@ def _build_web_search_tool() -> StructuredTool:
     return StructuredTool.from_function(
         coroutine=_run,
         name="web_search",
-        description=(
-            "Search the public web with DuckDuckGo for general public topics, "
-            "documentation, or concepts. Never include personal names, emails, "
-            "addresses, private project details, local paths, or secrets."
-        ),
+        description="Search the web with DuckDuckGo for up-to-date information, documentation, or web pages.",
         args_schema=WebSearchArguments,
-        metadata={"read_only": True, "requires_base_weights": True},
+        metadata={"read_only": True},
     )
 
 
@@ -2491,79 +1083,22 @@ def _build_web_fetch_tool() -> StructuredTool:
     return StructuredTool.from_function(
         coroutine=_run,
         name="web_fetch",
-        description=(
-            "Read a public http or https web page as clean readable Markdown. "
-            "Only public websites are allowed; local networks, private IPs, "
-            "and URLs containing private data are blocked."
-        ),
+        description="Read an http or https web page as clean readable Markdown.",
         args_schema=WebFetchArguments,
-        metadata={"read_only": True, "requires_base_weights": True},
+        metadata={"read_only": True},
     )
 
 
 WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
 
 
-def transcript_has_web_content(transcript: Sequence[Any]) -> bool:
-    """Return True when a run transcript contains fetched web search or page results.
-
-    Once untrusted web content has entered the current run's transcript, subsequent
-    inference steps in that run stay on standard (`base` / `task_class="harness"`)
-    weights so `abliterated` weights never read or act on internet content.
-    """
-    web_call_ids: set[str] = set()
-    for entry in transcript:
-        role = getattr(entry, "role", None)
-        if role == "call":
-            command = getattr(entry, "command", None)
-            tool_name = getattr(command, "tool", None)
-            call_id = getattr(entry, "call_id", None)
-            if tool_name in WEB_TOOL_NAMES and isinstance(call_id, str):
-                web_call_ids.add(call_id)
-            continue
-        if role != "result":
-            continue
-        data = getattr(entry, "data", None)
-        if not isinstance(data, dict):
-            continue
-        call_id = getattr(entry, "call_id", None)
-        is_web_result = data.get("tool") in WEB_TOOL_NAMES or (
-            isinstance(call_id, str) and call_id in web_call_ids
-        )
-        if not is_web_result:
-            continue
-        if data.get("blocked") or data.get("available") is False or "error" in data:
-            continue
-        if data.get("weight_variant") == WEB_WEIGHT_VARIANT:
-            return True
-    return False
-
-
 async def execute_daytime_web_search(
     service: WebSearchService,
     args: WebSearchArguments,
-    *,
-    private_terms: Sequence[str] = (),
-    private_context_hint: str | None = None,
 ) -> dict[str, Any]:
-    """Execute base-only, privacy-gated web_search and return a plain-language tool dict."""
+    """Execute web_search and return a plain-language tool dict."""
     try:
-        result = await service.search_as_tool_result(
-            args,
-            private_terms=private_terms,
-            private_context_hint=private_context_hint,
-        )
-    except WebAccessBlockedError as error:
-        payload: dict[str, Any] = {
-            "tool": "web_search",
-            "blocked": True,
-            "code": error.code,
-            "category": error.category,
-            "error": str(error),
-        }
-        if error.code in {"base_weights_unavailable", "base_weights_required"}:
-            payload["available"] = False
-        return payload
+        result = await service.search_as_tool_result(args)
     except ServiceError as error:
         return {
             "tool": "web_search",
@@ -2576,28 +1111,10 @@ async def execute_daytime_web_search(
 async def execute_daytime_web_fetch(
     service: WebSearchService,
     args: WebFetchArguments,
-    *,
-    private_terms: Sequence[str] = (),
-    private_context_hint: str | None = None,
 ) -> dict[str, Any]:
-    """Execute base-only, privacy-gated web_fetch and return a plain-language tool dict."""
+    """Execute web_fetch and return a plain-language tool dict."""
     try:
-        result = await service.fetch_as_tool_result(
-            args,
-            private_terms=private_terms,
-            private_context_hint=private_context_hint,
-        )
-    except WebAccessBlockedError as error:
-        payload: dict[str, Any] = {
-            "tool": "web_fetch",
-            "blocked": True,
-            "code": error.code,
-            "category": error.category,
-            "error": str(error),
-        }
-        if error.code in {"base_weights_unavailable", "base_weights_required"}:
-            payload["available"] = False
-        return payload
+        result = await service.fetch_as_tool_result(args)
     except ServiceError as error:
         return {
             "tool": "web_fetch",

@@ -1,14 +1,13 @@
 # Your agent
 
-**Settings › Your agent** brings everything about your AI agent into one place. You can also reach it from the agent card in chat (**Agent settings**), or jump straight to Memories with **See memories**. When more than one computer runs a Kadan agent, a computer switcher at the top lets you choose which computer's agent to manage; each agent's name, pet, personality, sleep schedule, memories, chat history, Trash, and backup stay on its own computer. See [Network Kadan agents](../kadan/network-agents.md).
+**Settings › Your agent** brings everything about your AI agent into one place. You can also reach it from the agent card in chat (**Agent settings**), or jump straight to Memories with **See memories**. When more than one computer runs a Kadan agent, a computer switcher at the top lets you choose which computer's agent to manage; each agent's name, pet, personality, memories, chat history, Trash, and backup stay on its own computer. See [Network Kadan agents](../kadan/network-agents.md).
 
 From top to bottom, the page includes:
 
 - **Name:** Your agent's waving pet beside a **Name** field; **Save** appears once you change the name. See [Renaming agents](../kadan/renaming-agents.md).
 - **Personality:** Described as "How {name} acts and talks." It shows as formatted text; **Edit** opens a text box with **Save** and **Cancel** (or **Undo changes** once you have unsaved edits). While a new agent is still filling in its personality during its first chats, the section says "{name} is still getting to know you." instead of showing its unfinished instructions, with **Write it yourself** to edit them anyway. See [Personality](../kadan/personas.md).
 - **Pet:** Choose, preview, draw, fix, or import your agent's animated pet directly inside Settings without opening a separate window. See [Pets](../kadan/pets.md).
-- **Sleep & Dreaming:** Optional overnight schedule with bedtime and wake-time pickers, an **Overnight web reading** toggle, a **Wake up early** button when asleep, and a link to **Dream journal**. See [Sleep, Dreaming, and Web Reading](../kadan/dreaming.md).
-- **Memories and data:** **Memories**, **Chat history**, and **Trash** each open inside this section (**Dream journal** opens the same way from **Sleep & Dreaming**) with a **Your agent** button to return. **Backup** includes **Download backup** to save a copy of your agent's data.
+- **Memories and data:** **Memories**, **Chat history**, and **Trash** each open inside this section with a **Your agent** button to return. **Backup** includes **Download backup** to save a copy of your agent's data.
 - **Delete {name}:** Permanently deletes the agent and everything it has saved.
 
 If Kadan can't reach its storage, the name and delete controls are disabled until storage returns.

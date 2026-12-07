@@ -16,7 +16,6 @@ from PIL import Image
 from kadan.api.config import ServiceError
 from kadan.api.pydantic_models.agent_runs import RunMessage
 from kadan.api.pydantic_models.resources import Message, Resource
-from kadan.api.services import LocalServices
 from kadan.runner.agent_runs import (
     CHAT_DRY_MULTIPLIER,
     CHAT_REASONING_EFFORT,
@@ -171,40 +170,6 @@ def test_load_transcript_image_attachments_filters_verifies_caps_and_caches():
                 m for m in projected if m.type == "ai" and m.content == "reply"
             )
             assert isinstance(ai_reply.content, str)
-
-    asyncio.run(scenario())
-
-
-def test_qwen4_inference_status_never_enables_abliterated_companion():
-    async def scenario():
-        services = object.__new__(LocalServices)
-
-        async def fake_json_request(service, method, path, **kwargs):
-            return {
-                "selected_model_id": "qwen4-35b-q4-engram-q4",
-                "models": [
-                    {
-                        "id": "qwen4-35b-q4-engram-q4",
-                        "kind": "llm",
-                        "status": "complete",
-                        "inference_available": True,
-                        "context_limit": 65536,
-                    },
-                    {
-                        "id": "inkling-2-mini-abliterated-iq4-nl",
-                        "kind": "llm",
-                        "status": "complete",
-                        "inference_available": True,
-                        "context_limit": 65536,
-                    },
-                ],
-            }
-
-        services.json_request = fake_json_request  # type: ignore[method-assign]
-        status = await services.inference_status()
-        assert status.state == "ready"
-        assert status.model_id == "qwen4-35b-q4-engram-q4"
-        assert status.abliterated_available is False
 
     asyncio.run(scenario())
 

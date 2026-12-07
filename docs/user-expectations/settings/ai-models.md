@@ -32,13 +32,11 @@ If a download stops before finishing, the row shows **Didn't finish** with **Try
 
 Collapsed by default, **More options** lets you adjust the **Chat & thinking** model:
 
-- **Chat AI model:** Choose **Inkling 2 Mini** (default — fast everyday model with overnight learning and custom filter options) or **Qwen 4 35B** (larger reasoning and vision model for deeper answers). Only one chat AI model is active at a time.
+- **Chat AI model:** Choose **Inkling 2 Mini** (default — fast everyday model for chat, vision, and local Work tasks) or **Qwen 4 35B** (larger reasoning and vision model for deeper answers). Only one chat AI model is active at a time.
 - When **Inkling 2 Mini** is selected:
   - **Chat AI model size:** **Smaller** replies faster and uses less memory and disk space; **Higher quality** gives better replies and uses more memory and disk space.
-  - **Content filter:** **Standard** may decline some requests; **Unfiltered** replies more freely, and you are responsible for how it is used.
 - When **Qwen 4 35B** is selected:
   - **Size & quality:** **Compact** fits 8 GB graphics cards and uses the least memory; **Standard** balances speed and quality for most computers; **Higher quality** gives the best detail and uses more memory and disk space.
   - **Built-in knowledge:** **Balanced** uses a smaller built-in facts table (separate from Kadan Memories) that takes less disk space and system RAM; **Higher accuracy** improves built-in facts accuracy and uses more disk space and system RAM.
-  - Inkling-only features (**Content filter** here and overnight **Deep Dreaming** adaptation controls under **Your agent**) are hidden while **Qwen 4 35B** is active. **Light Dreaming** schedules and the **Dream journal** remain available.
 
 Changing options may require downloading missing files. Shared files already on your computer are reused automatically, so the ability row shows only the remaining size to download. Earlier downloads stay on disk. See [Model settings and downloads](../hikari/model-settings.md) for storage and verification details.

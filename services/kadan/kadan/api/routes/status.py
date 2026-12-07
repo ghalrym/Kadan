@@ -30,8 +30,6 @@ class InferenceState(BaseModel):
     ) = None
     # Active language inference stage from Hikari model-lifecycle; null when idle or unknown.
     inference_stage: InferenceStage | None = None
-    # True when a same-precision abliterated Inkling checkpoint is downloaded for hot-swap.
-    abliterated_available: bool = False
 
 
 class Status(BaseModel):

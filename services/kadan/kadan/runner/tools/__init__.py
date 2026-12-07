@@ -9,7 +9,6 @@ from . import (
     memory,
     persona,
     routines,
-    sleep,
     time,
     updates,
     web,
@@ -17,8 +16,6 @@ from . import (
     workspace,
 )
 
-SLEEP_TOOLS: list[StructuredTool] = sleep.TOOLS
-SLEEP_TOOLS_BY_NAME = {tool.name: tool for tool in SLEEP_TOOLS}
 TIME_TOOLS: list[StructuredTool] = time.TOOLS
 TIME_TOOLS_BY_NAME = {tool.name: tool for tool in TIME_TOOLS}
 WEB_TOOLS: list[StructuredTool] = web.TOOLS
@@ -30,7 +27,6 @@ CONVERSATION_TOOLS: list[StructuredTool] = [
     *updates.TOOLS,
     *work.TOOLS,
     *routines.SHARED_TOOLS,
-    *SLEEP_TOOLS,
     *TIME_TOOLS,
     *WEB_TOOLS,
 ]

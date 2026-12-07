@@ -13,9 +13,8 @@ import { useAgentPet } from "./PetContext";
 import { agentPath, api, resolveKadanApiUrl } from "./api";
 import { isRetryable, retryable } from "./problem";
 import type { PetState } from "./pet";
-import type { AgentRun, Asset, DreamStage, ImageJob, Message, PetExpressionState, PluginJob, Resource, RunSnapshot, SleepPhase, Status } from "./types";
-import { activeRun, cancellableImage, cancellablePluginJob, currentResponseOutcome, imageStatus, isImageAsset, latestConversation, messageReceipt, pluginJobStatus, readinessStatus, REPLY_STOPPED, replyStatus, sleepStatus, visibleImageJobs, visiblePluginJobs } from "./agentRuns";
-import { sleepPresenceLabel, wakeAgentEarly, wakeReactionForTransition } from "./dreaming";
+import type { AgentRun, Asset, ImageJob, Message, PetExpressionState, PluginJob, Resource, RunSnapshot, Status } from "./types";
+import { activeRun, cancellableImage, cancellablePluginJob, currentResponseOutcome, imageStatus, isImageAsset, latestConversation, messageReceipt, pluginJobStatus, readinessStatus, REPLY_STOPPED, replyStatus, visibleImageJobs, visiblePluginJobs } from "./agentRuns";
 import ChatStatusLine from "./ChatStatusLine";
 import { randomUuid } from "./uuid";
 import { ChatAttachments } from "./attachments";
@@ -189,16 +188,9 @@ export default function Chat({
   const ready = readiness(status);
   const [dictating, setDictating] = useState(false);
   const [snapshotHeartbeatPulsing, setSnapshotHeartbeatPulsing] = useState<boolean | null>(null);
-  const [sleepPhase, setSleepPhase] = useState<SleepPhase>("awake");
-  const [wakeAtLocal, setWakeAtLocal] = useState<string | null>(null);
-  const [dreamingStage, setDreamingStage] = useState<DreamStage | null>(null);
-  const [wakingEarly, setWakingEarly] = useState(false);
-  const previousSleepPhase = useRef<SleepPhase>("awake");
-  const earlyWakeRequested = useRef(false);
   // Hikari loads the model on demand; the first reply waits for it without a deadline.
   const modelLoading = generating && status?.hikari.state === "ready" && status.hikari.model_state === "loading";
-  const progress = replyStatus(agentName, runs, status?.hikari, sleepPhase);
-  const sleepingStatus = sleepStatus(agentName, sleepPhase, wakeAtLocal);
+  const progress = replyStatus(agentName, runs, status?.hikari);
   const typing = runs.some((run) => run.status === "running") && !modelLoading;
   const conversationRuns = runs.filter((run) => run.conversation_id === chain.id);
   const streamingRun = [...conversationRuns]
@@ -215,7 +207,7 @@ export default function Chat({
       statusLoaded: Boolean(status),
       modelLoading,
       typing,
-      generating: sleepPhase === "sleeping" ? typing : generating,
+      generating,
       imagePending,
       chatReady: ready.chat,
       hasDraft: Boolean(draft.trim()),
@@ -226,13 +218,9 @@ export default function Chat({
       conversationId: chain.id,
       heartbeatPulsing: effectiveHeartbeatPulsing,
       activeRun: generating,
-      sleepPhase,
-      dreamingStage,
     },
     petSheet,
   );
-  const reactRef = useRef(react);
-  reactRef.current = react;
   const items = outgoing ? [...saved, outgoing] : saved;
   const previousItems = useRef({ scope, count: items.length });
   const discardedMessage = useUndoDiscard<{ earlier: boolean; message: PendingMessage }>(({ earlier, message }) => {
@@ -347,20 +335,6 @@ export default function Chat({
           if (typeof snapshot.unread_failed_routine_runs === "number") {
             callbacks.current.onUnreadFailedRoutineRuns?.(snapshot.unread_failed_routine_runs);
           }
-          const nextPhase: SleepPhase = snapshot.sleep_phase ?? "awake";
-          const wakeReaction = wakeReactionForTransition(
-            previousSleepPhase.current,
-            nextPhase,
-            earlyWakeRequested.current,
-          );
-          if (wakeReaction) {
-            reactRef.current(wakeReaction, 1);
-            earlyWakeRequested.current = false;
-          }
-          previousSleepPhase.current = nextPhase;
-          setSleepPhase(nextPhase);
-          setWakeAtLocal(snapshot.wake_at_local ?? null);
-          setDreamingStage(snapshot.dreaming_stage ?? null);
           setPollError("");
           active =
             sendLock.current ||
@@ -621,29 +595,6 @@ export default function Chat({
     } catch (e) { setError(retryable(e, () => void cancelPluginJob(job))); }
     finally { setStopping(false); mutation.current++; }
   }
-  async function handleWakeEarly() {
-    if (wakingEarly) return;
-    setWakingEarly(true);
-    earlyWakeRequested.current = true;
-    try {
-      const result = await wakeAgentEarly(agentKey);
-      const nextPhase = result.status.phase;
-      previousSleepPhase.current = nextPhase;
-      setSleepPhase(nextPhase);
-      setWakeAtLocal(result.status.next_wake_local ?? null);
-      setDreamingStage(result.status.active_stage ?? null);
-      if (nextPhase === "awake") {
-        react("startled", 1);
-        earlyWakeRequested.current = false;
-      }
-      setError("");
-    } catch (e) {
-      earlyWakeRequested.current = false;
-      setError(retryable(e, () => void handleWakeEarly()));
-    } finally {
-      setWakingEarly(false);
-    }
-  }
   const outcome = !sending && currentResponseOutcome(chain, conversationRuns);
   const pluginJob = visiblePluginJobs(chain, pluginJobs).at(-1);
   const pluginStatus = pluginJob && pluginJobStatus(pluginJob);
@@ -654,10 +605,9 @@ export default function Chat({
     setDraft(text);
     composerField.current?.focus();
   }
-  const statusLine = readinessStatus(agentName, status) ?? progress ?? sleepingStatus ?? pluginStatus ?? pictureStatus ?? (outcome ? REPLY_STOPPED : null);
+  const statusLine = readinessStatus(agentName, status) ?? progress ?? pluginStatus ?? pictureStatus ?? (outcome ? REPLY_STOPPED : null);
   const empty = items.length === 0 && !streamingDraft;
-  const working = modelLoading || typing || (sleepPhase !== "sleeping" && generating) || imagePending;
-  const sleepPresence = sleepPresenceLabel(sleepPhase, wakeAtLocal, dreamingStage);
+  const working = modelLoading || typing || generating || imagePending;
   const downloadingChat =
     status?.hikari?.state === "model_required" &&
     status.hikari.download_state === "downloading";
@@ -668,14 +618,13 @@ export default function Chat({
     status.hikari.total_bytes > 0
       ? Math.min(100, Math.round((status.hikari.downloaded_bytes / status.hikari.total_bytes) * 100))
       : null;
-  const presenceText = sleepPresence
-    ?? (downloadingChat
-      ? downloadPct !== null
-        ? `Getting ready · ${downloadPct}%`
-        : "Getting ready…"
-      : working && statusLine
-        ? statusLine.text
-        : activeLabel(saved));
+  const presenceText = downloadingChat
+    ? downloadPct !== null
+      ? `Getting ready · ${downloadPct}%`
+      : "Getting ready…"
+    : working && statusLine
+      ? statusLine.text
+      : activeLabel(saved);
   const agentCard = card && (
     <AgentCard
       agentName={agentName}
@@ -690,10 +639,6 @@ export default function Chat({
       onSeeMemories={() => {
         setCard(false);
         onOpenSettings("your-agent", "memories");
-      }}
-      onSeeDreamJournal={() => {
-        setCard(false);
-        onOpenSettings("your-agent", "dream-journal");
       }}
       onEditPet={() => {
         setCard(false);
@@ -903,11 +848,7 @@ export default function Chat({
         blocked={blocked}
         status={status}
         statusLine={<ChatStatusLine status={statusLine} onFix={onOpenSettings}
-          action={statusLine === sleepingStatus ? (
-            <button type="button" disabled={wakingEarly} onClick={() => void handleWakeEarly()}>
-              {wakingEarly ? "Waking up…" : "Wake up early"}
-            </button>
-          ) : statusLine === pluginStatus && pluginJob && cancellablePluginJob(pluginJob) ? (
+          action={statusLine === pluginStatus && pluginJob && cancellablePluginJob(pluginJob) ? (
             <button type="button" disabled={stopping} onClick={() => void cancelPluginJob(pluginJob)}>
               {pluginJob.job_kind === "image" ? "Stop picture" : `Stop ${pluginJob.label || pluginJob.job_kind}`}
             </button>

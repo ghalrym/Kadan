@@ -1,144 +1,6 @@
 {
   "components": {
     "schemas": {
-      "AdapterTrainingJobList": {
-        "properties": {
-          "jobs": {
-            "items": {
-              "$ref": "#/components/schemas/AdapterTrainingJobStatus"
-            },
-            "title": "Jobs",
-            "type": "array"
-          }
-        },
-        "required": [
-          "jobs"
-        ],
-        "title": "AdapterTrainingJobList",
-        "type": "object"
-      },
-      "AdapterTrainingJobStatus": {
-        "properties": {
-          "adapter_id": {
-            "default": "",
-            "title": "Adapter Id",
-            "type": "string"
-          },
-          "adapter_kind": {
-            "enum": [
-              "lora",
-              "residual_ffn",
-              "bundle"
-            ],
-            "title": "Adapter Kind",
-            "type": "string"
-          },
-          "domain": {
-            "enum": [
-              "cognitive",
-              "chat",
-              "harness"
-            ],
-            "title": "Domain",
-            "type": "string"
-          },
-          "error": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Error"
-          },
-          "job_id": {
-            "title": "Job Id",
-            "type": "string"
-          },
-          "max_steps": {
-            "default": 0,
-            "title": "Max Steps",
-            "type": "integer"
-          },
-          "mean_loss": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mean Loss"
-          },
-          "staging_adapter_path": {
-            "default": "",
-            "title": "Staging Adapter Path",
-            "type": "string"
-          },
-          "staging_checkpoint_path": {
-            "default": "",
-            "title": "Staging Checkpoint Path",
-            "type": "string"
-          },
-          "started_at": {
-            "format": "date-time",
-            "title": "Started At",
-            "type": "string"
-          },
-          "status": {
-            "enum": [
-              "queued",
-              "running",
-              "completed",
-              "paused",
-              "preempted",
-              "cancelled",
-              "failed"
-            ],
-            "title": "Status",
-            "type": "string"
-          },
-          "step": {
-            "default": 0,
-            "title": "Step",
-            "type": "integer"
-          },
-          "steps_completed_in_slice": {
-            "default": 0,
-            "title": "Steps Completed In Slice",
-            "type": "integer"
-          },
-          "updated_at": {
-            "format": "date-time",
-            "title": "Updated At",
-            "type": "string"
-          },
-          "vram_required_bytes": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Vram Required Bytes"
-          }
-        },
-        "required": [
-          "job_id",
-          "domain",
-          "adapter_kind",
-          "status",
-          "started_at",
-          "updated_at"
-        ],
-        "title": "AdapterTrainingJobStatus",
-        "type": "object"
-      },
       "AssistantMessage": {
         "properties": {
           "content": {
@@ -1082,47 +944,6 @@
       "CompletionRequest": {
         "additionalProperties": false,
         "properties": {
-          "adapter_slot": {
-            "anyOf": [
-              {
-                "enum": [
-                  "off",
-                  "active",
-                  "candidate"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional GPU adapter slot mode ('off', 'active', 'candidate').",
-            "title": "Adapter Slot"
-          },
-          "cognitive_adapter_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cognitive Adapter Id"
-          },
-          "cognitive_adapter_path": {
-            "anyOf": [
-              {
-                "maxLength": 1024,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cognitive Adapter Path"
-          },
           "conversation_id": {
             "anyOf": [
               {
@@ -1136,45 +957,6 @@
             ],
             "description": "Client-owned opaque conversation ID; omitted IDs never retain prefix state.",
             "title": "Conversation Id"
-          },
-          "domain_adapter_domain": {
-            "anyOf": [
-              {
-                "enum": [
-                  "chat",
-                  "harness"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain Adapter Domain"
-          },
-          "domain_adapter_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain Adapter Id"
-          },
-          "domain_adapter_path": {
-            "anyOf": [
-              {
-                "maxLength": 1024,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain Adapter Path"
           },
           "dry_allowed_length": {
             "anyOf": [
@@ -1279,8 +1061,6 @@
                 "enum": [
                   "inkling-2-mini-iq4-nl",
                   "inkling-2-mini-q8-0",
-                  "inkling-2-mini-abliterated-iq4-nl",
-                  "inkling-2-mini-abliterated-q8-0",
                   "qwen4-35b-q2-engram-q4",
                   "qwen4-35b-q2-engram-q8",
                   "qwen4-35b-q4-engram-q4",
@@ -1392,24 +1172,6 @@
             "title": "Stream",
             "type": "boolean"
           },
-          "task_class": {
-            "anyOf": [
-              {
-                "enum": [
-                  "persona_chat",
-                  "harness",
-                  "web_search",
-                  "judge_eval"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional adapter routing class ('persona_chat', 'harness', 'web_search', 'judge_eval').",
-            "title": "Task Class"
-          },
           "temperature": {
             "anyOf": [
               {
@@ -1465,28 +1227,6 @@
             ],
             "description": "Nucleus sampling cumulative probability cutoff in (0, 1].",
             "title": "Top P"
-          },
-          "web_search_mode": {
-            "default": false,
-            "description": "When true, forces clean 'base' weights with all adapters bypassed.",
-            "title": "Web Search Mode",
-            "type": "boolean"
-          },
-          "weight_variant": {
-            "anyOf": [
-              {
-                "enum": [
-                  "base",
-                  "abliterated"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional local Inkling 2 Mini weight variant ('base' or 'abliterated') hot-swapped in place without reloading the language worker; omitted uses the configured default.",
-            "title": "Weight Variant"
           }
         },
         "required": [
@@ -1640,85 +1380,6 @@
       "DecisionRequest": {
         "additionalProperties": false,
         "properties": {
-          "adapter_slot": {
-            "anyOf": [
-              {
-                "enum": [
-                  "off",
-                  "active",
-                  "candidate"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Adapter Slot"
-          },
-          "cognitive_adapter_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cognitive Adapter Id"
-          },
-          "cognitive_adapter_path": {
-            "anyOf": [
-              {
-                "maxLength": 1024,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cognitive Adapter Path"
-          },
-          "domain_adapter_domain": {
-            "anyOf": [
-              {
-                "enum": [
-                  "chat",
-                  "harness"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain Adapter Domain"
-          },
-          "domain_adapter_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain Adapter Id"
-          },
-          "domain_adapter_path": {
-            "anyOf": [
-              {
-                "maxLength": 1024,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain Adapter Path"
-          },
           "questions": {
             "items": {
               "discriminator": {
@@ -1751,44 +1412,6 @@
             "minLength": 1,
             "title": "State",
             "type": "string"
-          },
-          "task_class": {
-            "anyOf": [
-              {
-                "enum": [
-                  "persona_chat",
-                  "harness",
-                  "web_search",
-                  "judge_eval"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Task Class"
-          },
-          "web_search_mode": {
-            "default": false,
-            "title": "Web Search Mode",
-            "type": "boolean"
-          },
-          "weight_variant": {
-            "anyOf": [
-              {
-                "enum": [
-                  "base",
-                  "abliterated"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional local Inkling 2 Mini weight variant ('base' or 'abliterated') hot-swapped in place without reloading the language worker.",
-            "title": "Weight Variant"
           }
         },
         "required": [
@@ -1894,71 +1517,6 @@
           }
         },
         "title": "HTTPValidationError",
-        "type": "object"
-      },
-      "HardwareSuitabilityResponse": {
-        "properties": {
-          "deep_dreaming_supported": {
-            "title": "Deep Dreaming Supported",
-            "type": "boolean"
-          },
-          "detected_vram_bytes": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Detected Vram Bytes"
-          },
-          "estimated_training_vram_bytes": {
-            "minimum": 0.0,
-            "title": "Estimated Training Vram Bytes",
-            "type": "integer"
-          },
-          "plain_language_summary": {
-            "title": "Plain Language Summary",
-            "type": "string"
-          },
-          "recommended_cognitive_rank": {
-            "maximum": 64.0,
-            "minimum": 0.0,
-            "title": "Recommended Cognitive Rank",
-            "type": "integer"
-          },
-          "recommended_domain_rank": {
-            "maximum": 64.0,
-            "minimum": 0.0,
-            "title": "Recommended Domain Rank",
-            "type": "integer"
-          },
-          "recommended_max_seq_len": {
-            "minimum": 0.0,
-            "title": "Recommended Max Seq Len",
-            "type": "integer"
-          },
-          "recommended_residual_ffn_dim": {
-            "enum": [
-              0,
-              128,
-              256
-            ],
-            "title": "Recommended Residual Ffn Dim",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "deep_dreaming_supported",
-          "recommended_residual_ffn_dim",
-          "recommended_cognitive_rank",
-          "recommended_domain_rank",
-          "recommended_max_seq_len",
-          "estimated_training_vram_bytes",
-          "plain_language_summary"
-        ],
-        "title": "HardwareSuitabilityResponse",
         "type": "object"
       },
       "HealthResponse": {
@@ -2346,8 +1904,6 @@
             "enum": [
               "inkling-2-mini-iq4-nl",
               "inkling-2-mini-q8-0",
-              "inkling-2-mini-abliterated-iq4-nl",
-              "inkling-2-mini-abliterated-q8-0",
               "qwen4-35b-q2-engram-q4",
               "qwen4-35b-q2-engram-q8",
               "qwen4-35b-q4-engram-q4",
@@ -2369,8 +1925,6 @@
             "enum": [
               "inkling-2-mini-iq4-nl",
               "inkling-2-mini-q8-0",
-              "inkling-2-mini-abliterated-iq4-nl",
-              "inkling-2-mini-abliterated-q8-0",
               "qwen4-35b-q2-engram-q4",
               "qwen4-35b-q2-engram-q8",
               "qwen4-35b-q4-engram-q4",
@@ -2811,8 +2365,6 @@
                 "enum": [
                   "inkling-2-mini-iq4-nl",
                   "inkling-2-mini-q8-0",
-                  "inkling-2-mini-abliterated-iq4-nl",
-                  "inkling-2-mini-abliterated-q8-0",
                   "qwen4-35b-q2-engram-q4",
                   "qwen4-35b-q2-engram-q8",
                   "qwen4-35b-q4-engram-q4",
@@ -3160,8 +2712,6 @@
                 "enum": [
                   "inkling-2-mini-iq4-nl",
                   "inkling-2-mini-q8-0",
-                  "inkling-2-mini-abliterated-iq4-nl",
-                  "inkling-2-mini-abliterated-q8-0",
                   "qwen4-35b-q2-engram-q4",
                   "qwen4-35b-q2-engram-q8",
                   "qwen4-35b-q4-engram-q4",
@@ -3331,328 +2881,6 @@
           "detail"
         ],
         "title": "SpeechUnavailable",
-        "type": "object"
-      },
-      "TrainAdapterExampleTask": {
-        "additionalProperties": false,
-        "properties": {
-          "advantage_weight": {
-            "default": 1.0,
-            "maximum": 10.0,
-            "minimum": 0.0,
-            "title": "Advantage Weight",
-            "type": "number"
-          },
-          "assistant_mask": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Assistant Mask"
-          },
-          "messages": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/ChatMessage-Input"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Messages"
-          },
-          "tokens": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Tokens"
-          }
-        },
-        "title": "TrainAdapterExampleTask",
-        "type": "object"
-      },
-      "TrainAdapterTask": {
-        "additionalProperties": false,
-        "properties": {
-          "adapter_id": {
-            "default": "",
-            "title": "Adapter Id",
-            "type": "string"
-          },
-          "adapter_kind": {
-            "default": "lora",
-            "enum": [
-              "lora",
-              "residual_ffn",
-              "bundle"
-            ],
-            "title": "Adapter Kind",
-            "type": "string"
-          },
-          "domain": {
-            "default": "cognitive",
-            "enum": [
-              "cognitive",
-              "chat",
-              "harness"
-            ],
-            "title": "Domain",
-            "type": "string"
-          },
-          "examples": {
-            "items": {
-              "$ref": "#/components/schemas/TrainAdapterExampleTask"
-            },
-            "minItems": 1,
-            "title": "Examples",
-            "type": "array"
-          },
-          "feature": {
-            "const": "train_adapter",
-            "default": "train_adapter",
-            "title": "Feature",
-            "type": "string"
-          },
-          "ffn_scale": {
-            "default": 1.0,
-            "exclusiveMinimum": 0.0,
-            "maximum": 4.0,
-            "title": "Ffn Scale",
-            "type": "number"
-          },
-          "frozen_cognitive_adapter_path": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Frozen Cognitive Adapter Path"
-          },
-          "grad_accum_steps": {
-            "default": 4,
-            "maximum": 256.0,
-            "minimum": 1.0,
-            "title": "Grad Accum Steps",
-            "type": "integer"
-          },
-          "kl_beta": {
-            "default": 0.0,
-            "maximum": 10.0,
-            "minimum": 0.0,
-            "title": "Kl Beta",
-            "type": "number"
-          },
-          "learning_rate": {
-            "default": 0.0002,
-            "exclusiveMinimum": 0.0,
-            "maximum": 0.1,
-            "title": "Learning Rate",
-            "type": "number"
-          },
-          "loop_grad_clip_norm": {
-            "default": 0.5,
-            "exclusiveMinimum": 0.0,
-            "maximum": 100.0,
-            "title": "Loop Grad Clip Norm",
-            "type": "number"
-          },
-          "loop_residual_scale": {
-            "default": 0.5,
-            "exclusiveMinimum": 0.0,
-            "maximum": 1.0,
-            "title": "Loop Residual Scale",
-            "type": "number"
-          },
-          "lora_alpha": {
-            "default": 32.0,
-            "exclusiveMinimum": 0.0,
-            "maximum": 1024.0,
-            "title": "Lora Alpha",
-            "type": "number"
-          },
-          "lora_rank": {
-            "default": 16,
-            "maximum": 64.0,
-            "minimum": 0.0,
-            "title": "Lora Rank",
-            "type": "integer"
-          },
-          "max_grad_norm": {
-            "default": 1.0,
-            "exclusiveMinimum": 0.0,
-            "maximum": 100.0,
-            "title": "Max Grad Norm",
-            "type": "number"
-          },
-          "max_seq_len": {
-            "default": 2048,
-            "maximum": 32768.0,
-            "minimum": 32.0,
-            "title": "Max Seq Len",
-            "type": "integer"
-          },
-          "max_steps": {
-            "default": 100,
-            "maximum": 100000.0,
-            "minimum": 1.0,
-            "title": "Max Steps",
-            "type": "integer"
-          },
-          "max_steps_this_slice": {
-            "default": 25,
-            "maximum": 100000.0,
-            "minimum": 1.0,
-            "title": "Max Steps This Slice",
-            "type": "integer"
-          },
-          "min_learning_rate": {
-            "default": 2e-05,
-            "maximum": 0.1,
-            "minimum": 0.0,
-            "title": "Min Learning Rate",
-            "type": "number"
-          },
-          "model": {
-            "anyOf": [
-              {
-                "enum": [
-                  "inkling-2-mini-iq4-nl",
-                  "inkling-2-mini-q8-0",
-                  "inkling-2-mini-abliterated-iq4-nl",
-                  "inkling-2-mini-abliterated-q8-0",
-                  "qwen4-35b-q2-engram-q4",
-                  "qwen4-35b-q2-engram-q8",
-                  "qwen4-35b-q4-engram-q4",
-                  "qwen4-35b-q4-engram-q8",
-                  "qwen4-35b-q8-engram-q4",
-                  "qwen4-35b-q8-engram-q8"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model"
-          },
-          "model_id": {
-            "anyOf": [
-              {
-                "enum": [
-                  "inkling-2-mini-iq4-nl",
-                  "inkling-2-mini-q8-0",
-                  "inkling-2-mini-abliterated-iq4-nl",
-                  "inkling-2-mini-abliterated-q8-0",
-                  "qwen4-35b-q2-engram-q4",
-                  "qwen4-35b-q2-engram-q8",
-                  "qwen4-35b-q4-engram-q4",
-                  "qwen4-35b-q4-engram-q8",
-                  "qwen4-35b-q8-engram-q4",
-                  "qwen4-35b-q8-engram-q8"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model Id"
-          },
-          "priority": {
-            "default": "background",
-            "enum": [
-              "interactive",
-              "background"
-            ],
-            "title": "Priority",
-            "type": "string"
-          },
-          "residual_ffn_dim": {
-            "default": 0,
-            "enum": [
-              0,
-              128,
-              256
-            ],
-            "title": "Residual Ffn Dim",
-            "type": "integer"
-          },
-          "resume": {
-            "default": false,
-            "title": "Resume",
-            "type": "boolean"
-          },
-          "seed": {
-            "default": 42,
-            "minimum": 0.0,
-            "title": "Seed",
-            "type": "integer"
-          },
-          "staging_adapter_path": {
-            "default": "",
-            "title": "Staging Adapter Path",
-            "type": "string"
-          },
-          "staging_checkpoint_path": {
-            "default": "",
-            "title": "Staging Checkpoint Path",
-            "type": "string"
-          },
-          "warmup_steps": {
-            "default": 10,
-            "maximum": 10000.0,
-            "minimum": 0.0,
-            "title": "Warmup Steps",
-            "type": "integer"
-          },
-          "weight_decay": {
-            "default": 0.01,
-            "maximum": 1.0,
-            "minimum": 0.0,
-            "title": "Weight Decay",
-            "type": "number"
-          },
-          "weight_variant": {
-            "anyOf": [
-              {
-                "enum": [
-                  "base",
-                  "abliterated"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Weight Variant"
-          }
-        },
-        "required": [
-          "examples"
-        ],
-        "title": "TrainAdapterTask",
         "type": "object"
       },
       "TranscriptionRequest": {
@@ -4120,176 +3348,6 @@
         "summary": "Unload Selected Model",
         "tags": [
           "Model lifecycle"
-        ]
-      }
-    },
-    "/v1/adapters/suitability": {
-      "get": {
-        "description": "Report Deep Dreaming hardware suitability and recommended adapter sizing.",
-        "operationId": "getAdapterHardwareSuitability",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HardwareSuitabilityResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Get Adapter Hardware Suitability",
-        "tags": [
-          "Adapters"
-        ]
-      }
-    },
-    "/v1/adapters/train": {
-      "get": {
-        "description": "List active and recent staged adapter training jobs.",
-        "operationId": "listAdapterTrainingJobs",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AdapterTrainingJobList"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "List Adapter Training Jobs",
-        "tags": [
-          "Adapters"
-        ]
-      },
-      "post": {
-        "description": "Start or resume a single-adapter staged training job via WorkerHub.",
-        "operationId": "startAdapterTrainingJob",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TrainAdapterTask"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AdapterTrainingJobStatus"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Start Adapter Training Job",
-        "tags": [
-          "Adapters"
-        ]
-      }
-    },
-    "/v1/adapters/train/{job_id}": {
-      "get": {
-        "description": "Read the latest status of a staged adapter training job.",
-        "operationId": "getAdapterTrainingJob",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "job_id",
-            "required": true,
-            "schema": {
-              "title": "Job Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AdapterTrainingJobStatus"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Get Adapter Training Job",
-        "tags": [
-          "Adapters"
-        ]
-      }
-    },
-    "/v1/adapters/train/{job_id}/cancel": {
-      "post": {
-        "description": "Preempt and cancel an active staged adapter training job immediately.",
-        "operationId": "cancelAdapterTrainingJob",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "job_id",
-            "required": true,
-            "schema": {
-              "title": "Job Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AdapterTrainingJobStatus"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Cancel Adapter Training Job",
-        "tags": [
-          "Adapters"
         ]
       }
     },

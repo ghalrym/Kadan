@@ -86,11 +86,6 @@ function chat(chain, storageValues = {}) {
     "./PetContext": { useAgentPet: () => null },
     "./api": { agentPath: key => `/agents/${key}`, api: () => new Promise(resolve => { resolveSnapshot = resolve; }) },
     "./agentRuns": agentRuns,
-    "./dreaming": {
-      sleepPresenceLabel: () => null,
-      wakeAgentEarly: async () => ({ woken: true, interrupted_run_id: null, status: { phase: "awake" } }),
-      wakeReactionForTransition: () => null,
-    },
     "./routines": { resolveChatPetRestingMood: () => "idle" },
     "./uuid": { randomUuid: () => "outgoing" },
     "./outbox": outbox,

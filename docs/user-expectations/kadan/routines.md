@@ -74,7 +74,6 @@ Kadan keeps a separate record for each routine run outside your main chat:
   - *Repeating routines* never pile up missed runs. If Kadan wakes within a short window (up to two hours, or half the interval for shorter schedules), the routine runs once and knows it is late; otherwise it skips ahead to the next scheduled time.
 - **No overlapping runs:** If a repeating routine is still running when its next run comes due, Kadan skips that occurrence and waits for the next one.
 - **Chat comes first:** Background routine work yields to your live chat so replies stay responsive.
-- **Sleep coexistence:** Scheduled routines still run on time while your agent is asleep, pausing overnight dreaming briefly until the routine finishes. Automatic check-ins pause while your agent is asleep. See [Sleep, Dreaming, and Web Reading](dreaming.md).
 - **Stopping a run:** Open an active run under **Running** and choose **Stop** to cancel remaining work without undoing actions already completed (such as messages already sent or changes already made).
 - **Failures:** If a routine or check-in fails, Kadan marks it **Failed** in **Past runs**, puts a red dot on the **Routines** tab until you inspect it, and posts a brief plain-language heads-up in your main chat. Opening the run shows "This run didn't finish." with the reason under **Details** and clears the dot; you can also ask your agent in chat what happened.
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activeRun, cancellableImage, currentResponseOutcome, imageStatus, isImageAsset, latestConversation, messageReceipt, readinessStatus, replyStatus, sleepStatus, CHAT_FIX_LABEL, CHAT_FIX_SECTION, visibleImageJobs } from "./agentRuns.ts";
+import { activeRun, cancellableImage, currentResponseOutcome, imageStatus, isImageAsset, latestConversation, messageReceipt, readinessStatus, replyStatus, CHAT_FIX_LABEL, CHAT_FIX_SECTION, visibleImageJobs } from "./agentRuns.ts";
 
 test("failed responses are never shown as chat outcomes; stopped responses remain historical after newer work", () => {
   const conversation = { id: "chat", messages: [] };
@@ -258,24 +258,6 @@ test("late and duplicate polls cannot replace newer confirmed messages", () => {
   assert.equal(latestConversation(saved, { ...saved, id: "other", version: 8 }), saved);
   const next = { ...saved, version: 5, messages: [...saved.messages, { id: "image" }] };
   assert.equal(latestConversation(saved, next), next);
-});
-
-test("sleeping banner replaces queued reply status until wake-up while letting active replies show", () => {
-  assert.equal(sleepStatus("Dot", "awake", "7:00 AM"), null);
-  assert.equal(sleepStatus("Dot", "drowsy", "7:00 AM"), null);
-  const banner = sleepStatus("Dot", "sleeping", "7:00 AM");
-  assert.deepEqual(banner, {
-    text: "Dot is sleeping until 7:00 AM — messages will be read when they wake up. Scheduled routines still run.",
-    tone: "sleep",
-  });
-  assert.equal(
-    sleepStatus("Dot", "sleeping", null).text,
-    "Dot is sleeping — messages will be read when they wake up. Scheduled routines still run.",
-  );
-  // Queued overnight messages defer to the sleeping banner instead of showing "getting ready…".
-  assert.equal(replyStatus("Dot", [{ status: "queued" }], undefined, "sleeping"), null);
-  // A run that is actively running still reports replying.
-  assert.equal(text(replyStatus("Dot", [{ status: "running" }], undefined, "sleeping")), "Dot is replying…");
 });
 
 test("a downloading chat model carries its real progress into the chat status", () => {

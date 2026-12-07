@@ -8,11 +8,7 @@ from api.pydantic_models.inference_task import (
     is_inkling_model,
     is_qwen4_model,
     llm_model_family,
-    llm_supports_abliterated,
-    llm_supports_adapters,
     normalize_reasoning_effort,
-    resolve_inkling_variant_model,
-    same_inkling_precision_family,
 )
 
 
@@ -79,64 +75,7 @@ class InferenceTaskTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValidationError):
                 InferenceTask.model_validate(value)
 
-    def test_weight_variant_round_trips_and_resolves_precision_family(self):
-        chat_task = InferenceTask(
-            operation="completion",
-            input={
-                "feature": "llm",
-                "messages": [{"role": "user", "text": "Hello"}],
-                "weight_variant": "base",
-            },
-        )
-        restored = InferenceTask.model_validate_json(chat_task.model_dump_json())
-        self.assertEqual(restored.input.weight_variant, "base")
-
-        dec_task = InferenceTask(
-            input={
-                "feature": "decisions",
-                "state": "Example",
-                "questions": [],
-                "weight_variant": "abliterated",
-            }
-        )
-        self.assertEqual(
-            InferenceTask.model_validate_json(
-                dec_task.model_dump_json()
-            ).input.weight_variant,
-            "abliterated",
-        )
-
-        with self.assertRaises(ValidationError):
-            InferenceTask(
-                operation="completion",
-                input={
-                    "feature": "llm",
-                    "messages": [{"role": "user", "text": "Hello"}],
-                    "model": "inkling-2-mini-abliterated-iq4-nl",
-                    "weight_variant": "base",
-                },
-            )
-
-        self.assertEqual(
-            resolve_inkling_variant_model("inkling-2-mini-abliterated-iq4-nl", "base"),
-            "inkling-2-mini-iq4-nl",
-        )
-        self.assertEqual(
-            resolve_inkling_variant_model("inkling-2-mini-q8-0", "abliterated"),
-            "inkling-2-mini-abliterated-q8-0",
-        )
-        self.assertTrue(
-            same_inkling_precision_family(
-                "inkling-2-mini-iq4-nl", "inkling-2-mini-abliterated-iq4-nl"
-            )
-        )
-        self.assertFalse(
-            same_inkling_precision_family(
-                "inkling-2-mini-iq4-nl", "inkling-2-mini-q8-0"
-            )
-        )
-
-    def test_qwen4_models_capabilities_effort_clamping_and_gating(self):
+    def test_qwen4_models_capabilities_and_effort_clamping(self):
         expected = {
             "qwen4-35b-q2-engram-q4",
             "qwen4-35b-q2-engram-q8",
@@ -150,10 +89,6 @@ class InferenceTaskTests(unittest.TestCase):
             self.assertTrue(is_qwen4_model(model_id))
             self.assertFalse(is_inkling_model(model_id))
             self.assertEqual(llm_model_family(model_id), "qwen4-35b")
-            self.assertFalse(llm_supports_adapters(model_id))
-            self.assertFalse(llm_supports_abliterated(model_id))
-            with self.assertRaises(ValueError):
-                resolve_inkling_variant_model(model_id, "abliterated")
             selection = InferenceTask(
                 operation="configure",
                 input={"feature": "llm_selection", "model_id": model_id},
@@ -161,8 +96,6 @@ class InferenceTaskTests(unittest.TestCase):
             self.assertEqual(selection.input.model_id, model_id)
 
         self.assertEqual(llm_model_family("inkling-2-mini-iq4-nl"), "inkling-2-mini")
-        self.assertTrue(llm_supports_adapters("inkling-2-mini-iq4-nl"))
-        self.assertTrue(llm_supports_abliterated("inkling-2-mini-iq4-nl"))
 
         # Reasoning effort clamping for Qwen 4 vs unchanged for Inkling
         for raw, clamped in (
@@ -191,34 +124,38 @@ class InferenceTaskTests(unittest.TestCase):
             )
             self.assertEqual(chat.input.reasoning_effort, clamped)
 
-        # Inkling-only features rejected on explicit Qwen 4 tasks
-        with self.assertRaises(ValidationError):
-            InferenceTask(
-                operation="completion",
-                input={
+        # Removed abliterated model IDs and adapter/variant fields are rejected
+        for removed in (
+            {
+                "operation": "configure",
+                "input": {
+                    "feature": "llm_selection",
+                    "model_id": "inkling-2-mini-abliterated-iq4-nl",
+                },
+            },
+            {
+                "operation": "completion",
+                "input": {
                     "feature": "llm",
-                    "model": "qwen4-35b-q4-engram-q8",
                     "messages": [{"role": "user", "text": "Hello"}],
                     "weight_variant": "abliterated",
                 },
-            )
-        with self.assertRaises(ValidationError):
-            InferenceTask(
-                operation="completion",
-                input={
+            },
+            {
+                "operation": "completion",
+                "input": {
                     "feature": "llm",
-                    "model": "qwen4-35b-q4-engram-q8",
                     "messages": [{"role": "user", "text": "Hello"}],
                     "adapter_slot": "active",
-                    "cognitive_adapter_id": "cog-1",
                 },
-            )
-        with self.assertRaises(ValidationError):
-            InferenceTask(
-                operation="generate",
-                input={
+            },
+            {
+                "operation": "generate",
+                "input": {
                     "feature": "train_adapter",
-                    "model": "qwen4-35b-q4-engram-q8",
                     "examples": [{"tokens": [1, 2], "assistant_mask": [0, 1]}],
                 },
-            )
+            },
+        ):
+            with self.subTest(removed=removed), self.assertRaises(ValidationError):
+                InferenceTask.model_validate(removed)

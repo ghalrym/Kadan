@@ -23,11 +23,6 @@ runInNewContext(
   },
 );
 
-const dreamingSource = ts.transpileModule(
-  readFileSync(new URL("./dreaming.ts", import.meta.url), "utf8"),
-  { compilerOptions: { module: ts.ModuleKind.CommonJS } },
-).outputText;
-
 const source = ts.transpileModule(
   readFileSync(new URL("./Chat.tsx", import.meta.url), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } },
@@ -95,32 +90,6 @@ async function chat(initialRuns, initialConversation = chain, storedPending = nu
         return { runs: snapshotRuns, images: [], conversation: selectedChain, ...(snapshotAgentName ? { agent_name: snapshotAgentName } : {}), ...snapshotExtra };
       }
       if (path === `/agents/guide/conversations/${selectedChain.id}/notes`) return sendResponse;
-      if (path === "/agents/guide/dreaming/wake") {
-        return {
-          woken: true,
-          interrupted_run_id: null,
-          status: {
-            agent_key: "guide",
-            enabled: true,
-            phase: "awake",
-            active_stage: null,
-            active_run_id: null,
-            active_run_status: null,
-            timezone: "UTC",
-            next_bedtime_at: null,
-            next_bedtime_local: null,
-            next_wake_at: null,
-            next_wake_local: null,
-            sleep_window_start: null,
-            sleep_window_end: null,
-            minutes_until_bedtime: null,
-            queued_message_count: 0,
-            deferred: false,
-            woken_early: true,
-            web_curiosity_enabled: true,
-          },
-        };
-      }
       if (path.endsWith("/cancel")) {
         const id = path.split("/").at(-2);
         return { ...snapshotRuns.find(item => item.id === id), status: "cancelled" };
@@ -128,15 +97,6 @@ async function chat(initialRuns, initialConversation = chain, storedPending = nu
       assert.fail(`Unexpected API call: ${path}`);
     },
   };
-  const dreamingExports = {};
-  runInNewContext(dreamingSource, {
-    exports: dreamingExports,
-    URLSearchParams,
-    require: name => {
-      if (name === "./api") return apiModule;
-      throw new Error(`Unexpected dreaming import ${name}`);
-    },
-  });
   const modules = {
     react,
     "react/jsx-runtime": { jsx, jsxs: jsx },
@@ -153,7 +113,6 @@ async function chat(initialRuns, initialConversation = chain, storedPending = nu
     "./PetContext": { useAgentPet: () => null },
     "./presence": { activeLabel: () => "Not active yet" },
     "./agentRuns": agentRuns,
-    "./dreaming": dreamingExports,
     "./routines": routinesExports,
     "./outbox": outbox,
     "./attachments": { ChatAttachments: class { constructor() { return attachments; } } },
@@ -729,40 +688,4 @@ test("a picture in progress shows in the one status line with Stop picture", asy
   await view.poll([], chain, null, { images: [{ id: "img", conversation_id: chain.id, status: "running", created_at: "2026-10-23T10:00:00Z" }] });
   assert.deepEqual(view.notices(), ["Making your picture…"]);
   assert.equal(view.statusLine().action.props.children, "Stop picture");
-});
-
-test("sleeping chat shows warm banner, keeps pet asleep/dreaming during queued messages, and wakes early with startled reaction", async () => {
-  const view = await chat([]);
-  await view.poll([run("queued-night", "queued")], chain, null, {
-    sleep_phase: "sleeping",
-    wake_at_local: "7:00 AM",
-    dreaming_stage: "web_research",
-  });
-  assert.deepEqual(view.notices(), [
-    "Guide is sleeping until 7:00 AM — messages will be read when they wake up. Scheduled routines still run.",
-  ]);
-  assert.equal(view.statusLine().status.tone, "sleep");
-  assert.equal(view.statusLine().action.props.children, "Wake up early");
-  assert.equal(view.petMood(), "reading");
-
-  // Clicking Wake up early posts to /dreaming/wake, clears the sleeping banner, and startles the pet.
-  await view.statusLine().action.props.onClick();
-  await settle();
-  view.render();
-  assert.ok(view.requests.some(req => req.path === "/agents/guide/dreaming/wake" && req.method === "POST"));
-  assert.ok(view.reactions.includes("startled"));
-  assert.equal(view.statusLine().status?.tone === "sleep", false);
-});
-
-test("drowsy phase drives drowsy pet state and scheduled wake-up plays stretching reaction", async () => {
-  const view = await chat([]);
-  await view.poll([], chain, null, { sleep_phase: "drowsy", wake_at_local: "7:00 AM", dreaming_stage: null });
-  assert.equal(view.petMood(), "drowsy");
-
-  await view.poll([], chain, null, { sleep_phase: "sleeping", wake_at_local: "7:00 AM", dreaming_stage: null });
-  assert.equal(view.petMood(), "sleeping");
-
-  await view.poll([], chain, null, { sleep_phase: "awake", wake_at_local: null, dreaming_stage: null });
-  assert.ok(view.reactions.includes("stretching"));
-  assert.equal(view.petMood(), "idle");
 });
