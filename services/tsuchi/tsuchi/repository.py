@@ -46,6 +46,19 @@ from .models import (
     AssetMetadata,
     BuiltinPluginState,
     BuiltinPluginStateInput,
+    ChatGptImportCategoryProgress,
+    ChatGptImportJob,
+    ChatGptImportJobCreate,
+    ChatGptImportJobStatus,
+    ChatGptImportJobUpdate,
+    ChatGptImportLedgerBulkUpsertRequest,
+    ChatGptImportLedgerBulkUpsertResponse,
+    ChatGptImportLedgerEntry,
+    ChatGptImportLedgerKey,
+    ChatGptImportLedgerLookupRequest,
+    ChatGptImportLedgerLookupResponse,
+    ChatGptImportProgress,
+    ChatGptImportSummary,
     ConversationCompactionUpdate,
     ConversationMemoryStateUpdate,
     ConversationTaskPage,
@@ -664,6 +677,42 @@ class Repository:
                 );
                 CREATE INDEX IF NOT EXISTS network_agent_queued_messages_pending
                     ON network_agent_queued_messages(machine_id, status, sent_at, id);
+                CREATE TABLE IF NOT EXISTS chatgpt_import_jobs (
+                    id TEXT PRIMARY KEY,
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed')),
+                    selected_categories_json TEXT NOT NULL,
+                    selected_dot_room_id TEXT,
+                    staged_zip_path TEXT,
+                    source_filename TEXT,
+                    progress_json TEXT NOT NULL,
+                    checkpoint_json TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    error TEXT,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS chatgpt_import_jobs_agent_created
+                    ON chatgpt_import_jobs(agent_key, created_at DESC, id);
+                CREATE INDEX IF NOT EXISTS chatgpt_import_jobs_status
+                    ON chatgpt_import_jobs(status, updated_at);
+                CREATE TABLE IF NOT EXISTS chatgpt_import_ledger (
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    source_type TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    kadan_id TEXT NOT NULL,
+                    source_updated_at TEXT,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (agent_key, source_type, source_id)
+                );
+                CREATE INDEX IF NOT EXISTS chatgpt_import_ledger_kadan
+                    ON chatgpt_import_ledger(agent_key, kadan_id);
+                CREATE INDEX IF NOT EXISTS chatgpt_import_ledger_type_updated
+                    ON chatgpt_import_ledger(agent_key, source_type, updated_at DESC);
             """)
             # Serialize migrations for existing storage volumes.
             db.execute("BEGIN IMMEDIATE")
@@ -2012,6 +2061,8 @@ class Repository:
             db.execute("DELETE FROM agent_routine_runs WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agent_routines WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agent_heartbeat_state WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM chatgpt_import_jobs WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM chatgpt_import_ledger WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM pet_jobs WHERE agent_key = ?", (key,))
             db.execute(
                 "DELETE FROM t3_thread_watches WHERE json_extract(data, '$.origin_agent_key') = ?",
@@ -10343,3 +10394,497 @@ class Repository:
                 ),
             )
             return updated
+
+    # ── ChatGPT Import Jobs & Source-ID Idempotency Ledger ────────────────────
+
+    @staticmethod
+    def _chatgpt_import_job_from_row(row: sqlite3.Row) -> ChatGptImportJob:
+        return ChatGptImportJob(
+            id=UUID(row["id"]),
+            agent_key=row["agent_key"],
+            status=row["status"],
+            selected_categories=json.loads(row["selected_categories_json"]),
+            selected_dot_room_id=row["selected_dot_room_id"],
+            staged_zip_path=row["staged_zip_path"],
+            source_filename=row["source_filename"],
+            progress=ChatGptImportProgress.model_validate_json(row["progress_json"]),
+            checkpoint=json.loads(row["checkpoint_json"]),
+            summary=ChatGptImportSummary.model_validate_json(row["summary_json"]),
+            error=row["error"],
+            version=row["version"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+            completed_at=(
+                datetime.fromisoformat(row["completed_at"])
+                if row["completed_at"]
+                else None
+            ),
+        )
+
+    @classmethod
+    def _chatgpt_import_job(
+        cls, db: sqlite3.Connection, key: str, job_id: UUID
+    ) -> ChatGptImportJob:
+        row = db.execute(
+            "SELECT * FROM chatgpt_import_jobs WHERE agent_key = ? AND id = ?",
+            (key, str(job_id)),
+        ).fetchone()
+        if row is None:
+            raise StorageError("ChatGPT import job not found", 404)
+        return cls._chatgpt_import_job_from_row(row)
+
+    @staticmethod
+    def _require_no_other_active_chatgpt_import(
+        db: sqlite3.Connection, key: str, job_id: UUID
+    ) -> None:
+        if db.execute(
+            """SELECT 1 FROM chatgpt_import_jobs
+            WHERE agent_key = ? AND id != ? AND status IN ('queued', 'running')
+            LIMIT 1""",
+            (key, str(job_id)),
+        ).fetchone():
+            raise StorageError(
+                "Another ChatGPT import is already in progress for this agent. "
+                "Wait for it to finish first.",
+                409,
+            )
+
+    @traced("kadan.storage.create_chatgpt_import_job")
+    def create_chatgpt_import_job(
+        self, key: str, value: ChatGptImportJobCreate
+    ) -> ChatGptImportJob:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            job_id = value.id or uuid4()
+            existing_row = db.execute(
+                "SELECT * FROM chatgpt_import_jobs WHERE id = ?", (str(job_id),)
+            ).fetchone()
+            if existing_row is not None:
+                existing = self._chatgpt_import_job_from_row(existing_row)
+                if (
+                    existing.agent_key == key
+                    and existing.selected_categories == value.selected_categories
+                    and existing.selected_dot_room_id == value.selected_dot_room_id
+                    and existing.staged_zip_path == value.staged_zip_path
+                    and existing.source_filename == value.source_filename
+                ):
+                    return existing
+                raise StorageError("This ChatGPT import job ID is already in use", 409)
+            self._require_no_other_active_chatgpt_import(db, key, job_id)
+            now = utc_now()
+            progress = value.progress or ChatGptImportProgress(
+                phase="queued",
+                categories={
+                    category: ChatGptImportCategoryProgress(status="pending")
+                    for category in value.selected_categories
+                },
+            )
+            job = ChatGptImportJob(
+                id=job_id,
+                agent_key=key,
+                status="queued",
+                selected_categories=value.selected_categories,
+                selected_dot_room_id=value.selected_dot_room_id,
+                staged_zip_path=value.staged_zip_path,
+                source_filename=value.source_filename,
+                progress=progress,
+                checkpoint=value.checkpoint,
+                summary=ChatGptImportSummary(),
+                error=None,
+                version=1,
+                created_at=now,
+                updated_at=now,
+                completed_at=None,
+            )
+            db.execute(
+                """INSERT INTO chatgpt_import_jobs (
+                    id, agent_key, status, selected_categories_json,
+                    selected_dot_room_id, staged_zip_path, source_filename,
+                    progress_json, checkpoint_json, summary_json, error,
+                    version, created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(job.id),
+                    job.agent_key,
+                    job.status,
+                    json.dumps(job.selected_categories),
+                    job.selected_dot_room_id,
+                    job.staged_zip_path,
+                    job.source_filename,
+                    job.progress.model_dump_json(),
+                    json.dumps(job.checkpoint, ensure_ascii=False),
+                    job.summary.model_dump_json(),
+                    job.error,
+                    job.version,
+                    iso_utc(job.created_at),
+                    iso_utc(job.updated_at),
+                    None,
+                ),
+            )
+            return job
+
+    def get_chatgpt_import_job(self, key: str, job_id: UUID) -> ChatGptImportJob:
+        with self.connect() as db:
+            self._agent(db, key)
+            return self._chatgpt_import_job(db, key, job_id)
+
+    def list_chatgpt_import_jobs(
+        self,
+        key: str,
+        *,
+        status: ChatGptImportJobStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ChatGptImportJob]:
+        with self.connect() as db:
+            self._agent(db, key)
+            if status is None:
+                rows = db.execute(
+                    """SELECT * FROM chatgpt_import_jobs
+                    WHERE agent_key = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ? OFFSET ?""",
+                    (key, limit, offset),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT * FROM chatgpt_import_jobs
+                    WHERE agent_key = ? AND status = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ? OFFSET ?""",
+                    (key, status, limit, offset),
+                ).fetchall()
+            return [self._chatgpt_import_job_from_row(row) for row in rows]
+
+    def active_chatgpt_import_jobs(self) -> list[ChatGptImportJob]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM chatgpt_import_jobs
+                WHERE status IN ('queued', 'running')
+                ORDER BY created_at ASC, id ASC"""
+            ).fetchall()
+            return [self._chatgpt_import_job_from_row(row) for row in rows]
+
+    @traced("kadan.storage.update_chatgpt_import_job")
+    def update_chatgpt_import_job(
+        self, key: str, job_id: UUID, value: ChatGptImportJobUpdate
+    ) -> ChatGptImportJob:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            current = self._chatgpt_import_job(db, key, job_id)
+            if value.expected_version is not None:
+                self._check_version(current, value.expected_version)
+            if current.status == "completed":
+                raise StorageError(
+                    "Completed ChatGPT import jobs cannot be modified", 409
+                )
+            next_status = value.status or current.status
+            if current.status == "failed" and next_status in {"queued", "running"}:
+                self._require_no_other_active_chatgpt_import(db, key, job_id)
+            now = utc_now()
+            if next_status in {"completed", "failed"}:
+                completed_at = value.completed_at or current.completed_at or now
+            else:
+                completed_at = None
+
+            if value.clear_selected_dot_room_id:
+                selected_dot_room_id = None
+            elif value.selected_dot_room_id is not None:
+                selected_dot_room_id = value.selected_dot_room_id
+            else:
+                selected_dot_room_id = current.selected_dot_room_id
+
+            if value.clear_staged_zip_path:
+                staged_zip_path = None
+            elif value.staged_zip_path is not None:
+                staged_zip_path = value.staged_zip_path
+            else:
+                staged_zip_path = current.staged_zip_path
+
+            if value.clear_error:
+                error = None
+            elif value.error is not None:
+                error = value.error
+            elif current.status == "failed" and next_status in {"queued", "running"}:
+                error = None
+            else:
+                error = current.error
+
+            updated = current.model_copy(
+                update={
+                    "status": next_status,
+                    "selected_dot_room_id": selected_dot_room_id,
+                    "staged_zip_path": staged_zip_path,
+                    "progress": (
+                        value.progress
+                        if value.progress is not None
+                        else current.progress
+                    ),
+                    "checkpoint": (
+                        value.checkpoint
+                        if value.checkpoint is not None
+                        else current.checkpoint
+                    ),
+                    "summary": (
+                        value.summary if value.summary is not None else current.summary
+                    ),
+                    "error": error,
+                    "version": current.version + 1,
+                    "updated_at": now,
+                    "completed_at": completed_at,
+                }
+            )
+            db.execute(
+                """UPDATE chatgpt_import_jobs
+                SET status = ?,
+                    selected_dot_room_id = ?,
+                    staged_zip_path = ?,
+                    progress_json = ?,
+                    checkpoint_json = ?,
+                    summary_json = ?,
+                    error = ?,
+                    version = ?,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE agent_key = ? AND id = ?""",
+                (
+                    updated.status,
+                    updated.selected_dot_room_id,
+                    updated.staged_zip_path,
+                    updated.progress.model_dump_json(),
+                    json.dumps(updated.checkpoint, ensure_ascii=False),
+                    updated.summary.model_dump_json(),
+                    updated.error,
+                    updated.version,
+                    iso_utc(updated.updated_at),
+                    iso_utc(updated.completed_at) if updated.completed_at else None,
+                    key,
+                    str(job_id),
+                ),
+            )
+            return updated
+
+    @staticmethod
+    def _chatgpt_import_ledger_entry_from_row(
+        row: sqlite3.Row,
+    ) -> ChatGptImportLedgerEntry:
+        return ChatGptImportLedgerEntry(
+            agent_key=row["agent_key"],
+            source_type=row["source_type"],
+            source_id=row["source_id"],
+            kadan_id=row["kadan_id"],
+            source_updated_at=(
+                datetime.fromisoformat(row["source_updated_at"])
+                if row["source_updated_at"]
+                else None
+            ),
+            metadata=json.loads(row["metadata_json"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    @classmethod
+    def _fetch_chatgpt_ledger_map(
+        cls,
+        db: sqlite3.Connection,
+        key: str,
+        keys: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], ChatGptImportLedgerEntry]:
+        by_type: dict[str, list[str]] = {}
+        for source_type, source_id in keys:
+            by_type.setdefault(source_type, []).append(source_id)
+        found: dict[tuple[str, str], ChatGptImportLedgerEntry] = {}
+        chunk_size = 400
+        for source_type, source_ids in by_type.items():
+            for start in range(0, len(source_ids), chunk_size):
+                batch = source_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in batch)
+                rows = db.execute(
+                    f"""SELECT agent_key, source_type, source_id, kadan_id,
+                               source_updated_at, metadata_json, created_at, updated_at
+                        FROM chatgpt_import_ledger
+                        WHERE agent_key = ? AND source_type = ?
+                          AND source_id IN ({placeholders})""",
+                    (key, source_type, *batch),
+                ).fetchall()
+                for row in rows:
+                    entry = cls._chatgpt_import_ledger_entry_from_row(row)
+                    found[(entry.source_type, entry.source_id)] = entry
+        return found
+
+    def list_chatgpt_import_ledger(
+        self,
+        key: str,
+        *,
+        source_type: str | None = None,
+        source_id: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[ChatGptImportLedgerEntry]:
+        with self.connect() as db:
+            self._agent(db, key)
+            clauses = ["agent_key = ?"]
+            params: list[object] = [key]
+            if source_type is not None:
+                clauses.append("source_type = ?")
+                params.append(source_type)
+            if source_id is not None:
+                clauses.append("source_id = ?")
+                params.append(source_id)
+            params.extend([limit, offset])
+            rows = db.execute(
+                f"""SELECT agent_key, source_type, source_id, kadan_id,
+                           source_updated_at, metadata_json, created_at, updated_at
+                    FROM chatgpt_import_ledger
+                    WHERE {" AND ".join(clauses)}
+                    ORDER BY source_type ASC, source_id ASC
+                    LIMIT ? OFFSET ?""",
+                params,
+            ).fetchall()
+            return [self._chatgpt_import_ledger_entry_from_row(row) for row in rows]
+
+    @traced("kadan.storage.lookup_chatgpt_import_ledger")
+    def lookup_chatgpt_import_ledger(
+        self, key: str, value: ChatGptImportLedgerLookupRequest
+    ) -> ChatGptImportLedgerLookupResponse:
+        ordered_keys: list[ChatGptImportLedgerKey] = []
+        seen: set[tuple[str, str]] = set()
+        for item in value.items:
+            pair = (item.source_type, item.source_id)
+            if pair not in seen:
+                seen.add(pair)
+                ordered_keys.append(item)
+        if value.source_type is not None:
+            for source_id in value.source_ids:
+                pair = (value.source_type, source_id)
+                if pair not in seen:
+                    seen.add(pair)
+                    ordered_keys.append(
+                        ChatGptImportLedgerKey(
+                            source_type=value.source_type, source_id=source_id
+                        )
+                    )
+        with self.connect() as db:
+            self._agent(db, key)
+            if not ordered_keys:
+                return ChatGptImportLedgerLookupResponse()
+            found = self._fetch_chatgpt_ledger_map(
+                db,
+                key,
+                [(item.source_type, item.source_id) for item in ordered_keys],
+            )
+            entries: list[ChatGptImportLedgerEntry] = []
+            missing: list[ChatGptImportLedgerKey] = []
+            for item in ordered_keys:
+                existing = found.get((item.source_type, item.source_id))
+                if existing is not None:
+                    entries.append(existing)
+                else:
+                    missing.append(item)
+            return ChatGptImportLedgerLookupResponse(entries=entries, missing=missing)
+
+    @traced("kadan.storage.upsert_chatgpt_import_ledger")
+    def upsert_chatgpt_import_ledger(
+        self, key: str, value: ChatGptImportLedgerBulkUpsertRequest
+    ) -> ChatGptImportLedgerBulkUpsertResponse:
+        deduped: dict[tuple[str, str], object] = {}
+        for item in value.entries:
+            deduped[(item.source_type, item.source_id)] = item
+        ordered_items = list(deduped.values())
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            existing_map = self._fetch_chatgpt_ledger_map(db, key, list(deduped.keys()))
+            now = utc_now()
+            now_iso = iso_utc(now)
+            rows_to_write: list[
+                tuple[str, str, str, str, str | None, str, str, str]
+            ] = []
+            result_entries: list[ChatGptImportLedgerEntry] = []
+            inserted = 0
+            updated = 0
+            for item in ordered_items:
+                pair = (item.source_type, item.source_id)
+                existing = existing_map.get(pair)
+                source_updated_iso = (
+                    iso_utc(item.source_updated_at)
+                    if item.source_updated_at is not None
+                    else None
+                )
+                metadata_str = json.dumps(
+                    item.metadata,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                if existing is not None:
+                    existing_source_updated_iso = (
+                        iso_utc(existing.source_updated_at)
+                        if existing.source_updated_at is not None
+                        else None
+                    )
+                    existing_metadata_str = json.dumps(
+                        existing.metadata,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
+                    if (
+                        existing.kadan_id == item.kadan_id
+                        and existing_source_updated_iso == source_updated_iso
+                        and existing_metadata_str == metadata_str
+                    ):
+                        result_entries.append(existing)
+                        continue
+                    updated += 1
+                    created_at = existing.created_at
+                    created_iso = iso_utc(created_at)
+                else:
+                    inserted += 1
+                    created_at = now
+                    created_iso = now_iso
+                rows_to_write.append(
+                    (
+                        key,
+                        item.source_type,
+                        item.source_id,
+                        item.kadan_id,
+                        source_updated_iso,
+                        metadata_str,
+                        created_iso,
+                        now_iso,
+                    )
+                )
+                result_entries.append(
+                    ChatGptImportLedgerEntry(
+                        agent_key=key,
+                        source_type=item.source_type,
+                        source_id=item.source_id,
+                        kadan_id=item.kadan_id,
+                        source_updated_at=(
+                            datetime.fromisoformat(source_updated_iso)
+                            if source_updated_iso is not None
+                            else None
+                        ),
+                        metadata=item.metadata,
+                        created_at=created_at,
+                        updated_at=now,
+                    )
+                )
+            if rows_to_write:
+                db.executemany(
+                    """INSERT INTO chatgpt_import_ledger (
+                        agent_key, source_type, source_id, kadan_id,
+                        source_updated_at, metadata_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(agent_key, source_type, source_id) DO UPDATE SET
+                        kadan_id = excluded.kadan_id,
+                        source_updated_at = excluded.source_updated_at,
+                        metadata_json = excluded.metadata_json,
+                        updated_at = excluded.updated_at""",
+                    rows_to_write,
+                )
+            return ChatGptImportLedgerBulkUpsertResponse(
+                entries=result_entries,
+                inserted=inserted,
+                updated=updated,
+            )

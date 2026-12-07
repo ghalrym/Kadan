@@ -83,7 +83,7 @@ def inline_media(asset: Asset) -> bool:
 
 
 class FileStorage:
-    def __init__(self, repository: Repository, max_upload_bytes: int):
+    def __init__(self, repository: Repository, max_upload_bytes: int | None = None):
         self.repository = repository
         self.max_upload_bytes = max_upload_bytes
         self.blob_dir = repository.data_dir / "files"
@@ -221,9 +221,17 @@ class FileStorage:
             with os.fdopen(descriptor, "wb") as output:
                 while chunk := source.read(1024 * 1024):
                     size += len(chunk)
-                    if size > self.max_upload_bytes:
+                    if (
+                        self.max_upload_bytes is not None
+                        and size > self.max_upload_bytes
+                    ):
+                        limit = (
+                            f"{self.max_upload_bytes // (1024 * 1024)} MiB"
+                            if self.max_upload_bytes >= 1024 * 1024
+                            else f"{self.max_upload_bytes} byte"
+                        )
                         raise StorageError(
-                            f"Upload exceeds the {self.max_upload_bytes // (1024 * 1024)} MiB limit",
+                            f"Upload exceeds the {limit} limit",
                             413,
                         )
                     digest.update(chunk)

@@ -30,6 +30,16 @@ from .models import (
     BuiltinPluginSlug,
     BuiltinPluginState,
     BuiltinPluginStateInput,
+    ChatGptImportJob,
+    ChatGptImportJobCreate,
+    ChatGptImportJobStatus,
+    ChatGptImportJobUpdate,
+    ChatGptImportLedgerBulkUpsertRequest,
+    ChatGptImportLedgerBulkUpsertResponse,
+    ChatGptImportLedgerEntry,
+    ChatGptImportLedgerLookupRequest,
+    ChatGptImportLedgerLookupResponse,
+    ChatGptImportSourceType,
     ChatResultInput,
     ConversationCompactionUpdate,
     ConversationMemoryStateUpdate,
@@ -1962,5 +1972,83 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         value: NetworkAgentQueuedMessageAck,
     ):
         return repository.ack_network_agent_queued_message(machine_id, queued_id, value)
+
+    # ── ChatGPT Import Jobs & Source-ID Idempotency Ledger ────────────────────
+
+    @router.get("/chatgpt-imports/active", response_model=list[ChatGptImportJob])
+    def active_chatgpt_import_jobs():
+        return repository.active_chatgpt_import_jobs()
+
+    @router.get("/agents/{key}/chatgpt-imports", response_model=list[ChatGptImportJob])
+    def list_chatgpt_import_jobs(
+        key: AgentKey,
+        status: ChatGptImportJobStatus | None = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ):
+        return repository.list_chatgpt_import_jobs(
+            key, status=status, limit=limit, offset=offset
+        )
+
+    @router.post(
+        "/agents/{key}/chatgpt-imports",
+        response_model=ChatGptImportJob,
+        status_code=201,
+    )
+    def create_chatgpt_import_job(key: AgentKey, value: ChatGptImportJobCreate):
+        return repository.create_chatgpt_import_job(key, value)
+
+    @router.get(
+        "/agents/{key}/chatgpt-imports/ledger",
+        response_model=list[ChatGptImportLedgerEntry],
+    )
+    def list_chatgpt_import_ledger(
+        key: AgentKey,
+        source_type: ChatGptImportSourceType | None = None,
+        source_id: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=5000)] = 200,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ):
+        return repository.list_chatgpt_import_ledger(
+            key,
+            source_type=source_type,
+            source_id=source_id,
+            limit=limit,
+            offset=offset,
+        )
+
+    @router.post(
+        "/agents/{key}/chatgpt-imports/ledger/lookup",
+        response_model=ChatGptImportLedgerLookupResponse,
+    )
+    def lookup_chatgpt_import_ledger(
+        key: AgentKey, value: ChatGptImportLedgerLookupRequest
+    ):
+        return repository.lookup_chatgpt_import_ledger(key, value)
+
+    @router.put(
+        "/agents/{key}/chatgpt-imports/ledger",
+        response_model=ChatGptImportLedgerBulkUpsertResponse,
+    )
+    def upsert_chatgpt_import_ledger(
+        key: AgentKey, value: ChatGptImportLedgerBulkUpsertRequest
+    ):
+        return repository.upsert_chatgpt_import_ledger(key, value)
+
+    @router.get(
+        "/agents/{key}/chatgpt-imports/{job_id}",
+        response_model=ChatGptImportJob,
+    )
+    def get_chatgpt_import_job(key: AgentKey, job_id: UUID):
+        return repository.get_chatgpt_import_job(key, job_id)
+
+    @router.put(
+        "/agents/{key}/chatgpt-imports/{job_id}",
+        response_model=ChatGptImportJob,
+    )
+    def update_chatgpt_import_job(
+        key: AgentKey, job_id: UUID, value: ChatGptImportJobUpdate
+    ):
+        return repository.update_chatgpt_import_job(key, job_id, value)
 
     return router

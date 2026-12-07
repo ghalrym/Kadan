@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,7 +10,14 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Path("data")
-    max_upload_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
+    max_upload_bytes: int | None = Field(default=None, gt=0)
+
+    @field_validator("max_upload_bytes", mode="before")
+    @classmethod
+    def _empty_upload_limit_is_unlimited(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
 
 class StorageError(Exception):
