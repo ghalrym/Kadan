@@ -1453,7 +1453,7 @@ async def _main_async() -> None:
         level=os.environ.get("KADAN_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
-    settings = Settings.from_env()
+    settings = Settings()
     hikari_url = os.environ.get("HIKARI_API_URL", "").strip() or settings.hikari_url
     worker_token = os.environ.get("HIKARI_WORKER_TOKEN", "").strip()
     async with httpx.AsyncClient() as http_client:

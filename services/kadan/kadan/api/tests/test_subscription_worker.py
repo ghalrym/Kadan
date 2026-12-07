@@ -29,8 +29,10 @@ from kadan.work.contract import (
 from kadan.work.inkling_adapter import KadanHarnessAdapter
 from kadan.work.subscription_worker import (
     DynamicToolMcpBridge,
+    SubscriptionWorkerClient,
     SubscriptionWorkerEngine,
     SubscriptionWorkerError,
+    _main_async,
 )
 
 
@@ -756,3 +758,29 @@ async def test_services_inference_and_decisions_status_and_inkling_work_guard():
         assert avail.installed is False
         assert avail.auth.status == "not_connected"
         assert "subscription" in avail.auth.message.lower()
+
+
+@pytest.mark.anyio
+async def test_subscription_worker_main_async_reads_env_settings(monkeypatch):
+    captured: dict[str, Any] = {}
+
+    async def fake_run_forever(self: SubscriptionWorkerClient) -> None:
+        captured["hikari_url"] = self.hikari_url
+        captured["worker_token"] = self.worker_token
+        captured["tsuchi_url"] = self.engine.services.settings.tsuchi_url
+        captured["local_auth_token"] = self.engine.services.settings.local_auth_token
+
+    monkeypatch.setenv("HIKARI_API_URL", "http://127.0.0.1:8000/hikari")
+    monkeypatch.setenv("HIKARI_WORKER_TOKEN", "test-worker-token")
+    monkeypatch.setenv("KADAN_TSUCHI_URL", "http://127.0.0.1:8000/tsuchi")
+    monkeypatch.setenv("KADAN_LOCAL_AUTH_TOKEN", "test-local-token")
+    monkeypatch.setattr(SubscriptionWorkerClient, "run_forever", fake_run_forever)
+
+    await _main_async()
+
+    assert captured == {
+        "hikari_url": "http://127.0.0.1:8000/hikari",
+        "worker_token": "test-worker-token",
+        "tsuchi_url": "http://127.0.0.1:8000/tsuchi",
+        "local_auth_token": "test-local-token",
+    }
