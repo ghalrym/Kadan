@@ -175,6 +175,8 @@ test("validateChatGptExportZip rejects multiple files, non-zip extensions, empty
 test("CHATGPT_IMPORT_CATEGORIES lists all five expected import options in order", () => {
   assert.deepEqual(
     CHATGPT_IMPORT_CATEGORIES.map((c) => c.label),
-    ["Dot Chat", "Regular Chat", "Spaces / Pages", "Images & library files", "Sites"],
+    ["Dot Chat", "Regular Chat", "Space", "Images & library files", "Sites"],
   );
+  const spaceCategory = CHATGPT_IMPORT_CATEGORIES.find((c) => c.id === "spaces_pages");
+  assert.match(spaceCategory.description, /spaces, pages, and slide decks.*Kadan Space/i);
 });

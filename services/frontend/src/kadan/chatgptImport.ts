@@ -28,8 +28,8 @@ export const CHATGPT_IMPORT_CATEGORIES: readonly ChatGptImportCategoryMeta[] = [
   },
   {
     id: "spaces_pages",
-    label: "Spaces / Pages",
-    description: "Your ChatGPT Spaces and pages, brought into Kadan Space.",
+    label: "Space",
+    description: "Brings your ChatGPT spaces, pages, and slide decks directly into Kadan Space.",
   },
   {
     id: "images_library",

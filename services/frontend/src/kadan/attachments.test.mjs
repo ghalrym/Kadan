@@ -12,7 +12,7 @@ const loader = registerHooks({ load(target, context, next) {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText };
 } });
-const { ATTACH_TITLE, attachmentSize, ChatAttachments, MAX_ATTACHMENT_BYTES } = await import(url);
+const { ATTACH_TITLE, attachmentSize, ChatAttachments } = await import(url);
 loader.deregister();
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const file = (name = "report.txt", content = "abc") => new File([content], name);
@@ -144,14 +144,21 @@ test("stopping ignores late callbacks and drafts stay scoped to agent and conver
   assert.deepEqual(first.manager.ids(), ["file-1"]);
 });
 
-test("selection count and aggregate byte limits reject the entire addition", () => {
-  const { manager, requests } = setup();
+test("selection count limit rejects the entire addition while large files over 100 MB are allowed", () => {
+  const { manager, requests, saved } = setup();
   assert.throws(() => manager.add(Array.from({ length: 11 }, () => file())), /10 files/);
-  assert.throws(() => manager.add([{ name: "large", size: MAX_ATTACHMENT_BYTES + 1 }]), /100 MB/);
-  manager.add([file()]);
-  assert.throws(() => manager.add([{ name: "large", size: MAX_ATTACHMENT_BYTES }]), /100 MB/);
+  const largeSize = 250 * 1024 * 1024;
+  manager.add([{ name: "archive.zip", size: largeSize }]);
   assert.equal(manager.entries.length, 1);
+  assert.equal(manager.entries[0].size, largeSize);
   assert.equal(requests.length, 1);
+  assert.throws(() => manager.add(Array.from({ length: 10 }, () => file())), /10 files/);
+  assert.equal(manager.entries.length, 1);
+  // Reloading keeps large saved drafts without enforcing a 100 MB cap.
+  manager.stop();
+  const reloaded = setup(saved);
+  assert.equal(reloaded.manager.entries.length, 1);
+  assert.equal(reloaded.manager.entries[0].size, largeSize);
 });
 
 test("restoring an edited message puts its uploaded files back as ready without uploading again", () => {
@@ -164,8 +171,9 @@ test("restoring an edited message puts its uploaded files back as ready without 
   assert.equal(requests.length, 0);
   assert.ok(saved.get("kadan.attachments.agent.chat").includes("kept"));
   assert.throws(() => manager.restore(Array.from({ length: 10 }, (_, i) => ({ id: `f${i}`, name: "a", size: 1 }))), /up to 10 files/);
-  assert.throws(() => manager.restore([{ id: "big", name: "big", size: MAX_ATTACHMENT_BYTES }]), /100 MB/);
-  assert.deepEqual(manager.ids(), ["kept"]);
+  const largeSize = 250 * 1024 * 1024;
+  manager.restore([{ id: "big", name: "big.zip", size: largeSize }]);
+  assert.deepEqual(manager.ids(), ["kept", "big"]);
 });
 
 test("sizes read in MB, never bytes, and the limit matches the attach tooltip", () => {
@@ -173,6 +181,6 @@ test("sizes read in MB, never bytes, and the limit matches the attach tooltip", 
   assert.equal(attachmentSize(2048), "Under 0.1 MB");
   assert.equal(attachmentSize(1.5 * 1024 * 1024), "1.5 MB");
   assert.equal(attachmentSize(42.4 * 1024 * 1024), "42 MB");
-  assert.equal(attachmentSize(MAX_ATTACHMENT_BYTES), "100 MB");
-  assert.equal(ATTACH_TITLE, "Attach files · up to 10 files, 100 MB total");
+  assert.equal(attachmentSize(250 * 1024 * 1024), "250 MB");
+  assert.equal(ATTACH_TITLE, "Attach files · up to 10 files");
 });

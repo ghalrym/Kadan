@@ -14,7 +14,7 @@ const modules = {
   "./AttachmentPicker": "export default function AttachmentPicker() {}",
   "./ChatComposer": "export default function ChatComposer() {}",
   "./ProblemMessage": "export default function ProblemMessage() {}",
-  "./attachments": 'export const ATTACH_TITLE = "Attach files · up to 10 files, 100 MB";',
+  "./attachments": 'export const ATTACH_TITLE = "Attach files · up to 10 files";',
 };
 const composerUrl = new URL("./Composer.tsx", import.meta.url).href;
 const loader = registerHooks({
@@ -107,7 +107,7 @@ test("chosen files go to the draft and a refused file shows a problem", () => {
   const added = [];
   const props = compose({ attachments: { ready: true, entries: [], add: files => added.push(files) } });
   assert.equal(props.attach.label, "Attach files");
-  assert.equal(props.attach.title, "Attach files · up to 10 files, 100 MB");
+  assert.equal(props.attach.title, "Attach files · up to 10 files");
   assert.equal(props.attach.disabled, false);
   const file = new File(["test"], "notes.txt");
   props.attach.onFiles([file]);

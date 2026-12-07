@@ -101,10 +101,16 @@ test("ChatGptImportDialog shows the 5 checkboxes after choosing a .zip and passe
       "ChatGPT Data Export.zip",
       "Dot Chat",
       "Regular Chat",
-      "Spaces / Pages",
+      "Space",
       "Images & library files",
       "Sites",
     ],
+  );
+  assert.ok(
+    view.elements().some(
+      node => node.props?.className === "field-hint"
+        && /spaces, pages, and slide decks.*Kadan Space/i.test(view.text(node)),
+    ),
   );
   // Uncheck Sites (index 4) before submitting.
   checkboxes[4].props.onChange();
