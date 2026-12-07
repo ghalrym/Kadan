@@ -1,4 +1,5 @@
 import base64
+import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -326,3 +327,181 @@ def test_work_machine_offline_and_delete_cascade_to_network_agent(tmp_path):
         ).json()
         garage_p = next(p for p in participants if p["machine_id"] == machine_id)
         assert garage_p["enabled"] is False
+
+
+def test_host_participant_creation_never_duplicates_and_reconciles_orphans(tmp_path):
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        host_id = str(uuid4())
+        client.get("/api/group-chat/rooms/default")
+
+        # Register host network agent -> creates canonical machine-bound participant
+        host_resp = client.put(
+            f"/api/network-agents/{host_id}",
+            json={
+                "computer_name": "Home Server",
+                "role": "host",
+                "agent_enabled": True,
+                "display_name": "Mi",
+                "online": True,
+                "model_readiness": "ready",
+            },
+        )
+        assert host_resp.status_code == 200
+        host_pid = host_resp.json()["group_chat_participant_id"]
+
+        # Calling POST /participants without machine_id (e.g. ensure_kadan_participant fallback)
+        # reuses the host's participant instead of inserting a duplicate machine_id=None row.
+        dup_attempt = client.post(
+            f"/api/group-chat/rooms/{DEFAULT_GROUP_CHAT_ROOM_ID}/participants",
+            json={
+                "display_name": "Mi",
+                "kind": "kadan_agent",
+                "agent_key": "kadan",
+                "description": "Built-in Kadan agent",
+            },
+        )
+        assert dup_attempt.status_code == 201
+        assert dup_attempt.json()["id"] == host_pid
+        assert dup_attempt.json()["machine_id"] == host_id
+
+        participants = client.get(
+            f"/api/group-chat/rooms/{DEFAULT_GROUP_CHAT_ROOM_ID}/participants"
+        ).json()
+        assert [p["id"] for p in participants if p["kind"] == "kadan_agent"] == [
+            host_pid
+        ]
+
+        # When host agent is disabled, a machine_id=None ensure call does not re-enable it.
+        client.put(
+            f"/api/network-agents/{host_id}",
+            json={
+                "computer_name": "Home Server",
+                "role": "host",
+                "agent_enabled": False,
+                "display_name": "Mi",
+                "online": True,
+                "model_readiness": "stopped",
+            },
+        )
+        disabled_check = client.post(
+            f"/api/group-chat/rooms/{DEFAULT_GROUP_CHAT_ROOM_ID}/participants",
+            json={
+                "display_name": "Mi",
+                "kind": "kadan_agent",
+                "agent_key": "kadan",
+            },
+        )
+        assert disabled_check.status_code == 201
+        assert disabled_check.json()["id"] == host_pid
+        assert disabled_check.json()["enabled"] is False
+
+        # Re-enable host and inject two legacy orphan rows directly into SQLite:
+        # one unreferenced (should be deleted) and one referenced by a message (should be disabled).
+        orphan_unused = str(uuid4())
+        orphan_referenced = str(uuid4())
+        repo = app.state.repository
+        now_iso = datetime.now(UTC).isoformat()
+        with repo.connect(write=True) as db:
+            for pid, handle in (
+                (orphan_unused, "mi-2"),
+                (orphan_referenced, "mi-3"),
+            ):
+                data = {
+                    "id": pid,
+                    "room_id": str(DEFAULT_GROUP_CHAT_ROOM_ID),
+                    "handle": handle,
+                    "display_name": "Mi",
+                    "kind": "kadan_agent",
+                    "agent_key": "kadan",
+                    "machine_id": None,
+                    "description": "Built-in Kadan agent",
+                    "enabled": True,
+                    "revoked_at": None,
+                    "last_seen_at": None,
+                    "cursor_seq": 0,
+                    "version": 1,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+                db.execute(
+                    """INSERT INTO group_chat_participants
+                    (id, room_id, handle, kind, token_hash, updated_at, data)
+                    VALUES (?, ?, ?, 'kadan_agent', NULL, ?, ?)""",
+                    (
+                        pid,
+                        str(DEFAULT_GROUP_CHAT_ROOM_ID),
+                        handle,
+                        now_iso,
+                        json.dumps(data),
+                    ),
+                )
+
+        # Post a message referencing orphan_referenced so history must be preserved.
+        msg_resp = client.post(
+            f"/api/group-chat/rooms/{DEFAULT_GROUP_CHAT_ROOM_ID}/messages",
+            json={
+                "sender_kind": "user",
+                "sender_name": "Andrew",
+                "content": "hi @mi-3",
+                "handoff_to_participant_ids": [orphan_referenced],
+            },
+        )
+        assert msg_resp.status_code == 201
+
+        # Host heartbeat reconciles duplicates automatically.
+        sync_resp = client.put(
+            f"/api/network-agents/{host_id}",
+            json={
+                "computer_name": "Home Server",
+                "role": "host",
+                "agent_enabled": True,
+                "display_name": "Mi",
+                "online": True,
+                "model_readiness": "ready",
+            },
+        )
+        assert sync_resp.status_code == 200
+
+        after = client.get(
+            f"/api/group-chat/rooms/{DEFAULT_GROUP_CHAT_ROOM_ID}/participants"
+        ).json()
+        by_id = {p["id"]: p for p in after}
+        assert host_pid in by_id
+        assert by_id[host_pid]["enabled"] is True
+        assert orphan_unused not in by_id
+        assert orphan_referenced in by_id
+        assert by_id[orphan_referenced]["enabled"] is False
+
+
+def test_host_participant_with_machine_id_adopts_legacy_unbound_row(tmp_path):
+    with TestClient(_make_app(tmp_path)) as client:
+        host_id = str(uuid4())
+        client.get("/api/group-chat/rooms/default")
+        legacy = client.post(
+            f"/api/group-chat/rooms/{DEFAULT_GROUP_CHAT_ROOM_ID}/participants",
+            json={
+                "display_name": "Mi",
+                "kind": "kadan_agent",
+                "agent_key": "kadan",
+            },
+        )
+        assert legacy.status_code == 201
+        legacy_id = legacy.json()["id"]
+
+        adopted = client.post(
+            f"/api/group-chat/rooms/{DEFAULT_GROUP_CHAT_ROOM_ID}/participants",
+            json={
+                "display_name": "Mi",
+                "kind": "kadan_agent",
+                "agent_key": "kadan",
+                "machine_id": host_id,
+            },
+        )
+        assert adopted.status_code == 201
+        assert adopted.json()["id"] == legacy_id
+        assert adopted.json()["machine_id"] == host_id
+        participants = client.get(
+            f"/api/group-chat/rooms/{DEFAULT_GROUP_CHAT_ROOM_ID}/participants"
+        ).json()
+        assert len([p for p in participants if p["kind"] == "kadan_agent"]) == 1

@@ -265,3 +265,60 @@ async def test_network_agents_api_end_to_end_with_tsuchi(tmp_path):
             assert [p["machine_id"] for p in kadan_gc] == [laptop_id]
 
         await tsuchi_client.aclose()
+
+
+@pytest.mark.anyio
+async def test_ensure_kadan_participant_does_not_duplicate_when_host_lookup_fails(
+    tmp_path, monkeypatch
+):
+    tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path))
+    async with tsuchi_app.router.lifespan_context(tsuchi_app):
+        tsuchi_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=tsuchi_app),
+            base_url="http://tsuchi.test",
+        )
+        host_id = str(uuid4())
+        settings = Settings(
+            tsuchi_url="http://tsuchi.test",
+            hikari_url="http://hikari.test",
+            machine_id=host_id,
+            machine_role="host",
+        )
+        services = LocalServices(tsuchi_client, settings)
+        kadan_app = create_kadan_app(settings)
+        kadan_app.state.services = services
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=kadan_app),
+            base_url="http://127.0.0.1:8000",
+        ) as api:
+            r_host = await api.put(
+                f"/api/network/agents/{host_id}/link/heartbeat",
+                json={
+                    "computer_name": "Home Server",
+                    "role": "host",
+                    "agent_enabled": True,
+                    "display_name": "Mi",
+                    "online": True,
+                    "model_readiness": "ready",
+                },
+            )
+            assert r_host.status_code == 200
+            host_pid = r_host.json()["group_chat_participant_id"]
+
+            # Simulate transient find_host_agent() returning None
+            async def _none():
+                return None
+
+            monkeypatch.setattr(services.network_agents, "find_host_agent", _none)
+            room = await services.group_chat.default_room()
+            ensured = await services.group_chat.ensure_kadan_participant(room.id)
+            assert ensured is not None
+            assert str(ensured.id) == host_pid
+            assert str(ensured.machine_id) == host_id
+
+            snap = (await api.get("/api/group-chat")).json()
+            kadan_gc = [p for p in snap["participants"] if p["kind"] == "kadan_agent"]
+            assert [p["id"] for p in kadan_gc] == [host_pid]
+
+        await tsuchi_client.aclose()

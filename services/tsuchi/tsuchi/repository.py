@@ -4351,52 +4351,93 @@ class Repository:
         with self.connect(write=True) as db:
             self._group_chat_room(db, room_id)
             now = utc_now()
+            target_machine_id = value.machine_id
+            effective_enabled = value.enabled
             if value.kind == "kadan_agent":
+                host_agent = (
+                    self._find_host_network_agent_tx(db)
+                    if value.agent_key in (None, "kadan")
+                    else None
+                )
+                if target_machine_id is None and host_agent is not None:
+                    target_machine_id = host_agent.machine_id
+                    effective_enabled = host_agent.agent_enabled
+                is_host_target = (
+                    host_agent is not None
+                    and target_machine_id == host_agent.machine_id
+                ) or (
+                    host_agent is None
+                    and target_machine_id is not None
+                    and value.agent_key in (None, "kadan")
+                    and not self._is_remote_network_agent_tx(db, target_machine_id)
+                )
                 existing_rows = db.execute(
                     "SELECT data FROM group_chat_participants WHERE room_id = ? AND kind = 'kadan_agent'",
                     (str(room_id),),
                 ).fetchall()
-                for row in existing_rows:
-                    existing = GroupChatParticipant.model_validate_json(row[0])
-                    if existing.revoked_at is not None:
-                        continue
-                    matched = (
-                        existing.machine_id == value.machine_id
-                        if value.machine_id is not None
-                        else (
-                            existing.machine_id is None
-                            and existing.agent_key == value.agent_key
-                        )
-                    )
-                    if matched:
+                kadan_participants = [
+                    GroupChatParticipant.model_validate_json(row[0])
+                    for row in existing_rows
+                ]
+                matched: GroupChatParticipant | None = None
+                if target_machine_id is not None:
+                    for existing in kadan_participants:
                         if (
-                            existing.display_name != value.display_name
-                            or existing.enabled != value.enabled
-                            or (
-                                value.description
-                                and existing.description != value.description
-                            )
+                            existing.revoked_at is None
+                            and existing.machine_id == target_machine_id
                         ):
-                            updated = existing.model_copy(
-                                update={
-                                    "display_name": value.display_name,
-                                    "description": value.description
-                                    or existing.description,
-                                    "enabled": value.enabled,
-                                    "version": existing.version + 1,
-                                    "updated_at": now,
-                                }
-                            )
-                            db.execute(
-                                "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
-                                (
-                                    now.isoformat(),
-                                    updated.model_dump_json(),
-                                    str(updated.id),
-                                ),
-                            )
-                            return updated
-                        return existing
+                            matched = existing
+                            break
+                if matched is None and (target_machine_id is None or is_host_target):
+                    for existing in kadan_participants:
+                        if (
+                            existing.revoked_at is None
+                            and existing.machine_id is None
+                            and existing.agent_key == value.agent_key
+                        ):
+                            matched = existing
+                            break
+                if matched is not None:
+                    next_machine_id = matched.machine_id or target_machine_id
+                    if (
+                        matched.machine_id != next_machine_id
+                        or matched.display_name != value.display_name
+                        or matched.enabled != effective_enabled
+                        or (
+                            value.description
+                            and matched.description != value.description
+                        )
+                    ):
+                        updated = matched.model_copy(
+                            update={
+                                "machine_id": next_machine_id,
+                                "display_name": value.display_name,
+                                "description": value.description or matched.description,
+                                "enabled": effective_enabled,
+                                "version": matched.version + 1,
+                                "updated_at": now,
+                            }
+                        )
+                        db.execute(
+                            "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
+                            (
+                                now.isoformat(),
+                                updated.model_dump_json(),
+                                str(updated.id),
+                            ),
+                        )
+                        matched = updated
+                    if target_machine_id is not None:
+                        self._reconcile_duplicate_kadan_participants_tx(
+                            db,
+                            room_id,
+                            canonical_id=matched.id,
+                            machine_id=target_machine_id,
+                            is_host=is_host_target,
+                            agent_key=matched.agent_key or value.agent_key,
+                            now=now,
+                        )
+                    return matched
 
             if (
                 value.token_hash is not None
@@ -4426,9 +4467,9 @@ class Repository:
                 display_name=value.display_name,
                 kind=value.kind,
                 agent_key=value.agent_key,
-                machine_id=value.machine_id,
+                machine_id=target_machine_id,
                 description=value.description,
-                enabled=value.enabled,
+                enabled=effective_enabled,
                 revoked_at=None,
                 last_seen_at=None,
                 cursor_seq=0,
@@ -10469,6 +10510,98 @@ class Repository:
             queued_count=queued_count,
         )
 
+    @staticmethod
+    def _find_host_network_agent_tx(db: sqlite3.Connection) -> NetworkAgent | None:
+        rows = db.execute("SELECT data FROM network_agents").fetchall()
+        for row in rows:
+            candidate = NetworkAgent.model_validate_json(row[0])
+            if candidate.role == "host":
+                return candidate
+        return None
+
+    @staticmethod
+    def _is_remote_network_agent_tx(db: sqlite3.Connection, machine_id: UUID) -> bool:
+        row = db.execute(
+            "SELECT data FROM network_agents WHERE machine_id = ?",
+            (str(machine_id),),
+        ).fetchone()
+        if row is None:
+            return False
+        return NetworkAgent.model_validate_json(row[0]).role == "remote"
+
+    @staticmethod
+    def _participant_has_references_tx(
+        db: sqlite3.Connection, participant_id: UUID
+    ) -> bool:
+        pid = str(participant_id)
+        for table in (
+            "group_chat_event_subscriptions",
+            "group_chat_webhook_deliveries",
+            "group_chat_oauth_codes",
+            "group_chat_oauth_tokens",
+        ):
+            if db.execute(
+                f"SELECT 1 FROM {table} WHERE participant_id = ? LIMIT 1",
+                (pid,),
+            ).fetchone():
+                return True
+        if db.execute(
+            "SELECT 1 FROM group_chat_messages WHERE sender_scope = ? OR data LIKE ? LIMIT 1",
+            (f"participant:{pid}", f"%{pid}%"),
+        ).fetchone():
+            return True
+        return (
+            db.execute(
+                "SELECT 1 FROM group_chat_rooms WHERE data LIKE ? LIMIT 1",
+                (f"%{pid}%",),
+            ).fetchone()
+            is not None
+        )
+
+    def _reconcile_duplicate_kadan_participants_tx(
+        self,
+        db: sqlite3.Connection,
+        room_id: UUID,
+        *,
+        canonical_id: UUID,
+        machine_id: UUID,
+        is_host: bool,
+        agent_key: str | None,
+        now: datetime,
+    ) -> None:
+        rows = db.execute(
+            "SELECT data FROM group_chat_participants WHERE room_id = ? AND kind = 'kadan_agent'",
+            (str(room_id),),
+        ).fetchall()
+        for row in rows:
+            candidate = GroupChatParticipant.model_validate_json(row[0])
+            if candidate.id == canonical_id or candidate.revoked_at is not None:
+                continue
+            is_duplicate = candidate.machine_id == machine_id or (
+                is_host
+                and candidate.machine_id is None
+                and (agent_key is None or candidate.agent_key == agent_key)
+            )
+            if not is_duplicate:
+                continue
+            if not self._participant_has_references_tx(db, candidate.id):
+                db.execute(
+                    "DELETE FROM group_chat_participants WHERE id = ?",
+                    (str(candidate.id),),
+                )
+            elif candidate.enabled:
+                disabled = candidate.model_copy(
+                    update={
+                        "enabled": False,
+                        "version": candidate.version + 1,
+                        "updated_at": now,
+                    }
+                )
+                db.execute(
+                    "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
+                    (now.isoformat(), disabled.model_dump_json(), str(disabled.id)),
+                )
+
     def _sync_network_agent_group_chat_participant_tx(
         self,
         db: sqlite3.Connection,
@@ -10523,16 +10656,27 @@ class Repository:
                     "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
                     (now.isoformat(), updated.model_dump_json(), str(updated.id)),
                 )
-                return updated.id
-            if agent.online:
-                touched = existing.model_copy(
-                    update={"last_seen_at": now, "updated_at": now}
-                )
-                db.execute(
-                    "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
-                    (now.isoformat(), touched.model_dump_json(), str(touched.id)),
-                )
-            return existing.id
+                canonical_id = updated.id
+            else:
+                if agent.online:
+                    touched = existing.model_copy(
+                        update={"last_seen_at": now, "updated_at": now}
+                    )
+                    db.execute(
+                        "UPDATE group_chat_participants SET updated_at = ?, data = ? WHERE id = ?",
+                        (now.isoformat(), touched.model_dump_json(), str(touched.id)),
+                    )
+                canonical_id = existing.id
+            self._reconcile_duplicate_kadan_participants_tx(
+                db,
+                room.id,
+                canonical_id=canonical_id,
+                machine_id=agent.machine_id,
+                is_host=agent.role == "host",
+                agent_key="kadan",
+                now=now,
+            )
+            return canonical_id
 
         if not agent.agent_enabled:
             return None
