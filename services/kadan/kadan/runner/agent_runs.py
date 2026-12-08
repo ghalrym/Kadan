@@ -100,6 +100,7 @@ from .tools import (
     MEMORY_TOOLS,
     PERSONA_TOOLS,
     ROUTINE_SHARED_TOOLS_BY_NAME,
+    SITES_TOOLS_BY_NAME,
     TOOLS_BY_NAME,
     WEB_TOOLS_BY_NAME,
 )
@@ -2403,6 +2404,7 @@ class AgentRuns(RunClient):
             excluded = {
                 "send_message",
                 *ROUTINE_SHARED_TOOLS_BY_NAME,
+                *SITES_TOOLS_BY_NAME,
                 *WEB_TOOLS_BY_NAME,
                 *GROUP_CHAT_TOOLS_BY_NAME,
             }

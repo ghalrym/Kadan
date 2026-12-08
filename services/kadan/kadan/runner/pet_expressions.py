@@ -64,6 +64,9 @@ READ_TOOLS = frozenset(
         "group_chat_read_messages",
         "web_search",
         "web_fetch",
+        "list_sites",
+        "get_site",
+        "read_site_state",
     }
 )
 WRITE_TOOLS = frozenset(
@@ -75,6 +78,12 @@ WRITE_TOOLS = frozenset(
         "rename_self",
         "create_workspace_document",
         "save_note",
+        "create_site",
+        "update_site",
+        "publish_site_directory",
+        "rollback_site",
+        "delete_site",
+        "write_site_state",
     }
 )
 
