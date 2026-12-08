@@ -143,37 +143,31 @@ jobs:
               sha = os.environ["GITHUB_SHA"]
               target = os.environ["CHECK_NAME"]
               deadline = time.monotonic() + 300.0
-              while True:
-                  runs_out = subprocess.check_output(
-                      [
-                          "gh",
-                          "api",
-                          "--paginate",
-                          "--slurp",
-                          f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}",
-                      ],
+
+              def gh_api(endpoint):
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      raise TimeoutError(f"Timed out waiting for {target}")
+                  out = subprocess.check_output(
+                      ["gh", "api", "--paginate", "--slurp", endpoint],
                       text=True,
+                      timeout=remaining,
                   )
+                  return json.loads(out)
+
+              while True:
                   runs = [
                       run
-                      for page in json.loads(runs_out)
+                      for page in gh_api(
+                          f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}"
+                      )
                       for run in page.get("workflow_runs", [])
                   ]
                   pending = False
                   for run in runs:
-                      jobs_out = subprocess.check_output(
-                          [
-                              "gh",
-                              "api",
-                              "--paginate",
-                              "--slurp",
-                              f"repos/{repo}/actions/runs/{run['id']}/jobs",
-                          ],
-                          text=True,
-                      )
                       matching = [
                           job
-                          for page in json.loads(jobs_out)
+                          for page in gh_api(f"repos/{repo}/actions/runs/{run['id']}/jobs")
                           for job in page.get("jobs", [])
                           if job.get("name") == target
                       ]

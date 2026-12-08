@@ -5,12 +5,14 @@ on:
       - master
     paths:
       - 'services/hikari/bin/*.py'
+      - '!services/hikari/bin/kadan.py'
       - 'services/hikari/bin/tests/**'
       - 'services/hikari/bin/requirements.txt'
       - '.github/workflows/hikari-bin.yml'
   pull_request:
     paths:
       - 'services/hikari/bin/*.py'
+      - '!services/hikari/bin/kadan.py'
       - 'services/hikari/bin/tests/**'
       - 'services/hikari/bin/requirements.txt'
       - '.github/workflows/hikari-bin.yml'

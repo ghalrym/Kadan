@@ -22,7 +22,6 @@ import pytest
 from fastapi import UploadFile
 from fastapi.testclient import TestClient
 
-from kadan.api import chatgpt_import as chatgpt_import_mod
 from kadan.api.chatgpt_import import (
     LEDGER_LIBRARY_DIRECTORY,
     LEDGER_LIBRARY_FILE,
@@ -1693,10 +1692,7 @@ def test_category_importers_monthly_reimport_idempotency_and_windows_paths(
     assert sum(o.failed for o in outcomes3.values()) == 0
 
 
-def test_chatgpt_import_client_chunks_large_ledger_requests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(chatgpt_import_mod, "LEDGER_BATCH_SIZE", 5)
+def test_chatgpt_import_client_chunks_large_ledger_requests(tmp_path: Path):
     calls: list[tuple[str, str, list[str]]] = []
 
     class StubServices:
@@ -1714,14 +1710,14 @@ def test_chatgpt_import_client_chunks_large_ledger_requests(
     client = ChatGptImportClient(StubServices())  # type: ignore[arg-type]
     keys = [
         ChatGptImportLedgerKey(source_type=LEDGER_LIBRARY_FILE, source_id=f"f-{i}")
-        for i in range(12)
+        for i in range(4001)
     ]
     resp = asyncio.run(client.lookup_ledger("kadan", items=keys))
     assert resp.missing == keys
     assert [batch for _, _, batch in calls] == [
-        [f"f-{i}" for i in range(0, 5)],
-        [f"f-{i}" for i in range(5, 10)],
-        [f"f-{i}" for i in range(10, 12)],
+        [f"f-{i}" for i in range(0, 2000)],
+        [f"f-{i}" for i in range(2000, 4000)],
+        ["f-4000"],
     ]
 
 

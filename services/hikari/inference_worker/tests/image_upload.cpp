@@ -101,7 +101,9 @@ void transport_bounds() {
     constexpr std::string_view kPrefix = "data:image/png;base64,";
     constexpr std::size_t kEncodedMaximum =
         4 * ((kDecodedMaximum + 2) / 3) + kPrefix.size();
-    std::string oversized(kPrefix);
+    std::string oversized;
+    oversized.reserve(kEncodedMaximum + 1);
+    oversized.append(kPrefix);
     oversized.append(kEncodedMaximum - kPrefix.size(), 'A');
     rejects([&] { prepare_image_upload(oversized); }, "PNG image exceeds 20 MiB");
     oversized.push_back('A');
