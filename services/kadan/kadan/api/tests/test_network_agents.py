@@ -61,7 +61,7 @@ async def test_network_agent_broker_relay_and_disconnect():
         )
 
     task = asyncio.create_task(responder())
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0)
     assert broker.has_listener(mid) is True
     reply = await broker.dispatch_relay(
         mid, "GET", "kadan/api/agents/kadan/space/items", timeout=2.0
@@ -74,7 +74,8 @@ async def test_network_agent_broker_relay_and_disconnect():
     inflight = asyncio.create_task(
         broker.dispatch_relay(mid, "GET", "hikari/v1/models", timeout=2.0)
     )
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0)
+    assert len(broker._pending) == 1
     broker.disconnect(mid, "Laptop went offline.")
     with pytest.raises(ServiceError) as exc:
         await inflight

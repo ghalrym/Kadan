@@ -351,10 +351,13 @@ async def test_run_command_bounded_head_tail_timeout_and_git_inspect(
 
     async def fake_subprocess(command, *, cwd, timeout_seconds, shell=False):
         if isinstance(command, str) and "HEAD_MARKER" in command:
+            assert shell is True
             return f"HEAD_MARKER\n{'x' * 2000}\nTAIL_MARKER\n", "", 0
         if isinstance(command, str) and "sleep" in command:
+            assert shell is True
             raise TimeoutError()
         if isinstance(command, list) and command[:1] == ["git"]:
+            assert shell is False
             if "status" in command:
                 return " M README.md\n", "", 0
             if "diff" in command:
@@ -401,25 +404,68 @@ async def test_run_command_bounded_head_tail_timeout_and_git_inspect(
 async def test_inkling_toolset_run_subprocess_enforces_timeout_and_cleans_up(
     tmp_path, monkeypatch
 ):
-    toolset = InklingToolset(tmp_path)
-    spawned: list[asyncio.subprocess.Process] = []
-    real_exec = asyncio.create_subprocess_exec
+    import os
+    import signal
 
-    async def capture_exec(*args, **kwargs):
-        proc = await real_exec(*args, **kwargs)
-        spawned.append(proc)
+    toolset = InklingToolset(tmp_path)
+    spawned: list[tuple[str, dict]] = []
+    signals_sent: list[tuple[int, int]] = []
+    active_during_run: list[int] = []
+
+    class _StalledShellProcess:
+        def __init__(self) -> None:
+            self.pid = 424242
+            self.returncode: int | None = None
+            self._exited = asyncio.Event()
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            active_during_run.append(len(toolset._active_procs))
+            await self._exited.wait()
+            return b"", b""
+
+        def terminate(self) -> None:
+            self.returncode = -signal.SIGTERM
+            self._exited.set()
+
+        def kill(self) -> None:
+            self.returncode = -signal.SIGKILL
+            self._exited.set()
+
+        async def wait(self) -> int:
+            await self._exited.wait()
+            assert self.returncode is not None
+            return self.returncode
+
+    proc = _StalledShellProcess()
+
+    async def fake_create_subprocess_shell(cmd: str, **kwargs):
+        spawned.append((cmd, kwargs))
         return proc
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_exec)
+    def fake_killpg(pid: int, sig: int) -> None:
+        signals_sent.append((pid, sig))
+        proc.terminate()
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_shell", fake_create_subprocess_shell
+    )
+    monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
+
     with pytest.raises(TimeoutError):
         await toolset._run_subprocess(
-            [sys.executable, "-c", "import time; time.sleep(5)"],
+            "sleep 5",
             cwd=tmp_path,
-            timeout_seconds=0.1,
-            shell=False,
+            timeout_seconds=0.02,
+            shell=True,
         )
+
     assert len(spawned) == 1
-    assert spawned[0].returncode is not None
+    assert spawned[0][0] == "sleep 5"
+    assert spawned[0][1]["cwd"] == str(tmp_path)
+    assert spawned[0][1]["start_new_session"] is True
+    assert active_during_run == [1]
+    assert signals_sent == [(proc.pid, signal.SIGTERM)]
+    assert proc.returncode == -signal.SIGTERM
     assert toolset._active_procs == set()
 
 

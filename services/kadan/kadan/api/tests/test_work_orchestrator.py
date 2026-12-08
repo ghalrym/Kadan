@@ -333,12 +333,12 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 )
                 # Complete parent's first turn.
                 await runner.reconcile_once()
-                for _ in range(40):
-                    if (
-                        await services.work.get_thread(parent.id)
-                    ).run_status == "completed":
-                        break
-                    await asyncio.sleep(0.05)
+                parent_active = runner._active[parent.id]
+                assert parent_active.task is not None
+                await asyncio.wait_for(parent_active.task, timeout=3.0)
+                assert (
+                    await services.work.get_thread(parent.id)
+                ).run_status == "completed"
 
                 orchestrator = WorkOrchestrator(services)
                 caller = OrchestratorCaller(
@@ -371,10 +371,9 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
 
                 # Reconcile so parent runs the question wakeup turn.
                 await runner.reconcile_once()
-                for _ in range(60):
-                    if any("Which file should I inspect?" in p for p in parent_prompts):
-                        break
-                    await asyncio.sleep(0.05)
+                parent_q_active = runner._active[parent.id]
+                assert parent_q_active.task is not None
+                await asyncio.wait_for(parent_q_active.task, timeout=3.0)
                 assert any("Which file should I inspect?" in p for p in parent_prompts)
 
                 # Parent answers the paused child via message_task.
@@ -430,12 +429,9 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 )
 
                 await runner.reconcile_once()
-                for _ in range(60):
-                    if any(
-                        "Subagent updates (2 completed):" in p for p in parent_prompts
-                    ):
-                        break
-                    await asyncio.sleep(0.05)
+                parent_done_active = runner._active[parent.id]
+                assert parent_done_active.task is not None
+                await asyncio.wait_for(parent_done_active.task, timeout=3.0)
 
                 wakeup_turns = [
                     p

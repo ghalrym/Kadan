@@ -216,19 +216,13 @@ void round_trip() {
     }
     check(swa_slots == 40 && full_slots == 8, "swa_full_partition");
 
-    // Stamp boundary + strided sentinel positions instead of scanning ~100M elements
-    // under unoptimized Debug+ASan.
     std::vector<std::size_t> sizes;
     std::size_t value = 0;
     buffers(state, [&](auto& buffer) {
         using Elem = std::decay_t<decltype(buffer)>::value_type;
         sizes.push_back(buffer.size());
         const auto fill_val = static_cast<Elem>(++value);
-        if (!buffer.empty()) {
-            buffer.front() = fill_val;
-            buffer[buffer.size() / 2] = fill_val;
-            buffer.back() = fill_val;
-        }
+        std::fill(buffer.begin(), buffer.end(), fill_val);
     });
     // Repeat on the same emptied instance, as checkpoint save/restore do.
     for (int round = 0; round < 2; ++round) {
@@ -240,13 +234,12 @@ void round_trip() {
             using Elem = std::decay_t<decltype(buffer)>::value_type;
             check(buffer.size() == sizes.at(index++), "state_buffer_size");
             const auto expected = static_cast<Elem>(index);
-            if (!buffer.empty()) {
-                check(
-                    buffer.front() == expected && buffer[buffer.size() / 2] == expected
-                        && buffer.back() == expected,
-                    "state_buffer_values"
-                );
-            }
+            check(
+                std::all_of(
+                    buffer.begin(), buffer.end(), [&](Elem v) { return v == expected; }
+                ),
+                "state_buffer_values"
+            );
         });
         check(index == sizes.size(), "state_buffer_count");
     }
@@ -1046,7 +1039,7 @@ void qwen4_mtp_speculative_verification_and_rollback() {
             const auto r = qwen4exp_ple_row_indices(spec, one, {}, &seq_hist);
             seq_rows.insert(seq_rows.end(), r.begin(), r.end());
         }
-        check(batch_rows == seq_rows, "qwen4_mtp_ple_batch_matches_sequential");
+        check(batch_rows == seq_rows, "qwen4_ple_batch_matches_sequential");
 
         // Replaying a shorter prefix [44, 55] from saved_hist before feeding 77
         // must match advancing sequentially through 44, 55, 77 (note: forward_mtp

@@ -200,6 +200,8 @@ jobs:
           cfg["version"] = ver
           if os.path.isdir("apps/kadan/src-tauri/resources/runtime"):
               cfg["bundle"]["resources"]["resources/runtime"] = "runtime"
+          if os.path.isfile("services/frontend/dist/index.html"):
+              cfg.setdefault("build", {})["beforeBuildCommand"] = ""
           json.dump(cfg, open(conf_path, "w"), indent=2)
           cargo_path = "apps/kadan/src-tauri/Cargo.toml"
           txt = open(cargo_path).read()

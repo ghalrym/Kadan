@@ -2431,6 +2431,18 @@ class LoadContextTests(HubTestCase):
         await self.hub._refresh_unified_capacity(discrete, discrete_worker)
         discrete_worker.control.assert_not_awaited()
 
+    def test_capacity_is_free_memory_at_connection_not_totals(self):
+        info = hello(
+            "llm",
+            ram_free=64,
+            gpus=(("GPU-0", 24), ("GPU-1", 12)),
+        )
+        computer = Computer(info["machine"])
+        worker = Worker(FakeSocket(), info, computer)
+        self.assertEqual(computer.ledger.capacity, [64 * GIB, 24 * GIB, 12 * GIB])
+        self.assertEqual(worker.devices, [1, 2])
+        self.assertNotIn("store", computer.ledger.workers)
+
 
 class RecommendedParallelSlotsTests(unittest.TestCase):
     def test_recommended_parallel_slots_scales_by_vram_and_model(self):

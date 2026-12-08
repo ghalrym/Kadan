@@ -111,11 +111,6 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(language.budget[0], 23 * GIB)
         self.assertEqual(picture.budget[0], 17 * GIB)
 
-    def test_capacity_is_free_memory_at_connection_not_totals(self):
-        machine = ledger(ram=64, vram=(24, 12))
-        self.assertEqual(machine.capacity, [64 * GIB, 24 * GIB, 12 * GIB])
-        self.assertNotIn("store", machine.workers)
-
     def test_budget_is_capped_at_preferred_and_placed_on_the_roomiest_device(self):
         machine = ledger(vram=(8, 20))
         machine.workers["image"].requirement = requirement(2, 6, 4, 10)
