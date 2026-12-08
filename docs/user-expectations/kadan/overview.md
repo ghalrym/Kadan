@@ -16,6 +16,7 @@ Saved work can continue after the browser closes. A queued message does not prom
 | [Your profile](profile.md) | Set the name and pet shown on your Group Chat messages. |
 | [Space](space.md) | Browse, create, organize and restore pages, slides, images and files. |
 | [Sites](sites.md) | Ask your agent to build and update private web pages and mini-apps, view them in Kadan or on your phone over Tailscale, sync interactive data, and roll back versions. |
+| [Import from ChatGPT](chatgpt-import.md) | Bring Dot Chat history, Regular Chats, Space pages and slide decks, library files, and Sites from a ChatGPT data export `.zip`, with monthly duplicate-free re-imports and full-corpus memory learning. |
 | [Reading chat](reading-chat.md) | Keep the current reading position or jump to the latest message. |
 | [Finding chat text](finding-chat-text.md) | Find literal text in the saved conversation. |
 | [Conversation history](conversation-history.md) | Let the agent search and read older delivered chat within explicit limits. |

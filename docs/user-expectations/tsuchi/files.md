@@ -1,6 +1,6 @@
 # Files
 
-Tsuchi stores the agent's files, including images, audio, video, PDFs and general files. Users upload, organize and download them in Kadan's [Space](../kadan/space.md) and attach them in chat. The default upload limit is 100 MiB per file; operators can change it.
+Tsuchi stores the agent's files, including images, audio, video, PDFs and general files. Users upload, organize and download them in Kadan's [Space](../kadan/space.md) and attach them in chat. By default there is no per-file upload size limit beyond available disk space; operators can configure a custom cap if needed.
 
 Choosing a local file does not upload it. A confirmed upload makes it available for linking to that agent's stored content. Upload and metadata failures must show an error. After an uncertain upload, check Space before uploading again to avoid duplicate records.
 

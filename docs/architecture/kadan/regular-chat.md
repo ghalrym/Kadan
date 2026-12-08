@@ -65,7 +65,7 @@ All routes require owner authentication (`require_owner_auth`) and use strict Py
 
 `RegularChatRunner` runs inside `RunnerServices` (`services/kadan/kadan/runner/service.py`) alongside live agent runs:
 
-1. **Claiming and preemption:** Long-polls `/api/regular-chat/turns/claim` (`CLAIM_WAIT_SECONDS = 5.0`) filtered to the runner's assigned `agent_keys`, running up to `MAX_CONCURRENT_REGULAR_CHAT_TURNS` (`4`) turns concurrently. Before starting inference, `_preempt_background_work()` immediately calls `preempt()` on `memory_queue`, `memory_dreamer`, and `heartbeat` so interactive turns take GPU priority.
+1. **Claiming and preemption:** Long-polls `/api/regular-chat/turns/claim` (`CLAIM_WAIT_SECONDS = 5.0`) filtered to the runner's assigned `agent_keys`, running up to `MAX_CONCURRENT_REGULAR_CHAT_TURNS` (`4`) turns concurrently. Before starting inference, `_preempt_background_work()` immediately calls `preempt()` on `memory_queue`, `memory_dreamer`, `heartbeat`, and `chatgpt_importer` so interactive turns take GPU priority.
 2. **Neutral prompt assembly (`build_regular_chat_prompt()`):**
    - Starts with `REGULAR_CHAT_SYSTEM_PROMPT` (neutral, clear, direct Markdown assistant).
    - Loads Tier 1 Working Profile + Tier 2 Episodic Timeline via `build_core_memories_snapshot(..., include_observations=True)` within `CORE_MEMORIES_MAX_CHARS + OBSERVATIONS_MAX_CHARS` (degrading cleanly if memory recall fails).

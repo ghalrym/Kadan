@@ -7,7 +7,7 @@ From top to bottom, the page includes:
 - **Name:** Your agent's waving pet beside a **Name** field; **Save** appears once you change the name. See [Renaming agents](../kadan/renaming-agents.md).
 - **Personality:** Described as "How {name} acts and talks." It shows as formatted text; **Edit** opens a text box with **Save** and **Cancel** (or **Undo changes** once you have unsaved edits). While a new agent is still filling in its personality during its first chats, the section says "{name} is still getting to know you." instead of showing its unfinished instructions, with **Write it yourself** to edit them anyway. See [Personality](../kadan/personas.md).
 - **Pet:** Choose, preview, draw, fix, or import your agent's animated pet directly inside Settings without opening a separate window. See [Pets](../kadan/pets.md).
-- **Memories and data:** **Memories**, **Chat history**, and **Trash** each open inside this section with a **Your agent** button to return. **Backup** includes **Download backup** to save a copy of your agent's data.
+- **Memories and data:** **Memories**, **Chat history**, and **Trash** each open inside this section with a **Your agent** button to return. **Backup** includes **Download backup** to save a copy of your agent's data, and **Import from ChatGPT** opens the ChatGPT `.zip` import flow (or **View progress** with a live status pill while an import is running).
 - **Delete {name}:** Permanently deletes the agent and everything it has saved.
 
 If Kadan can't reach its storage, the name and delete controls are disabled until storage returns.
@@ -41,6 +41,10 @@ Restoring an item can fail if something it depends on (such as its parent folder
 ## Backup
 
 Choose **Download backup** to save a copy of everything your agent has stored. Downloading a backup does not change anything in Kadan. See [Export](../tsuchi/export.md).
+
+## Import from ChatGPT
+
+Choose **Import from ChatGPT** to upload a ChatGPT data export `.zip`, choose which categories to bring in (**Dot Chat**, **Regular Chat**, **Space**, **Images & library files**, and **Sites**), and follow live progress in the background. While an import is running, this row displays a live status badge and **View progress** so you can check on it anytime. See [Import from ChatGPT](../kadan/chatgpt-import.md).
 
 ## Deleting the agent
 

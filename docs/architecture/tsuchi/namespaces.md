@@ -1,6 +1,6 @@
 # Agent namespaces
 
-Tsuchi scopes resources, revisions, search entries, assets, [regular chat threads](regular-chat.md) (with messages and FTS5 index), [sites](sites.md) (with version manifests and `site_state`), runs, image jobs, pet jobs, runner assignments and activity records to an agent namespace identified by `agents.key`. Global configuration tables (`mcp_servers`, `mcp_oauth_states` and `runners`) are shared across the installation and are not owned by any single agent.
+Tsuchi scopes resources, revisions, search entries, assets, [regular chat threads](regular-chat.md) (with messages and FTS5 index), [sites](sites.md) (with version manifests and `site_state`), [ChatGPT import jobs and ledger](chatgpt-import.md), runs, image jobs, pet jobs, runner assignments and activity records to an agent namespace identified by `agents.key`. Global configuration tables (`mcp_servers`, `mcp_oauth_states` and `runners`) are shared across the installation and are not owned by any single agent.
 
 ## Permanent deletion
 

@@ -22,7 +22,7 @@ Space updates automatically—checking for changes every few seconds while open 
 
 ## Creating and editing items
 
-Choose **New** to create a **New page**, create a **New folder**, or **Upload files** into the current folder (up to 100 MB per file). Each item's **"…"** menu offers **Open**, **Rename**, **Pin** / **Unpin**, **Move to…** (another folder or back to Your items), **Download** (for files and images), and **Move to Trash**. A folder cannot be moved into itself or any of its own subfolders.
+Choose **New** to create a **New page**, create a **New folder**, or **Upload files** into the current folder (no built-in per-file size limit; bounded only by available storage space, unless an operator sets a lower limit). Each item's **"…"** menu offers **Open**, **Rename**, **Pin** / **Unpin**, **Move to…** (another folder or back to Your items), **Download** (for files and images), and **Move to Trash**. A folder cannot be moved into itself or any of its own subfolders.
 
 - **Pages:** Open formatted for reading; choose **Edit** to change the title or text. Toolbar buttons offer **Bold**, **Heading**, **List**, and **Link**, while saving as plain Markdown text. Leaving with unsaved edits asks first. If the page changed elsewhere after you opened it, saving reports the conflict rather than overwriting those changes, keeping your unsaved text in the editor so you can copy it before reopening.
 - **Slides:** Open in a viewer showing "Slide 3 of 10" with previous and next controls.
