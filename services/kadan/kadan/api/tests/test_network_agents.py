@@ -28,9 +28,17 @@ def test_validate_relay_path_allowlist_and_traversal_blocking():
     )
     assert validate_relay_path("/hikari/v1/models") == "/hikari/v1/models"
     assert validate_relay_path("kadan/api/mcp/servers") == "/kadan/api/mcp/servers"
+    assert (
+        validate_relay_path("tsuchi/api/agents/kadan/resources")
+        == "/tsuchi/api/agents/kadan/resources"
+    )
 
     with pytest.raises(ServiceError) as exc:
         validate_relay_path("__kadan_desktop__/host/settings")
+    assert exc.value.status == 403
+
+    with pytest.raises(ServiceError) as exc:
+        validate_relay_path("tsuchi/api/owner-auth/login")
     assert exc.value.status == 403
 
     with pytest.raises(ServiceError) as exc:

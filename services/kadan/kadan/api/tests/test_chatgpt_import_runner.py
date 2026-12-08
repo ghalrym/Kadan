@@ -459,15 +459,24 @@ class FakeRunnerServices:
 
         if method == "PUT" and path == f"{conv_path}/memory-state":
             body = kwargs["json"]
-            cursor_raw = body.get("memory_extracted_through_message_id")
-            self.primary_conversation = self.primary_conversation.model_copy(
-                update={
-                    "memory_extracted_through_message_id": (
-                        UUID(cursor_raw) if cursor_raw else None
-                    ),
-                    "version": self.primary_conversation.version + 1,
-                }
-            )
+            updates: dict[str, Any] = {}
+            if "memory_extracted_through_message_id" in body:
+                cursor_raw = body.get("memory_extracted_through_message_id")
+                updates["memory_extracted_through_message_id"] = (
+                    UUID(cursor_raw) if cursor_raw else None
+                )
+            if "core_memories_snapshot" in body and not (
+                body.get("only_if_snapshot_unset")
+                and self.primary_conversation.core_memories_snapshot is not None
+            ):
+                updates["core_memories_snapshot"] = body["core_memories_snapshot"]
+                updates["core_memories_refreshed_at"] = (
+                    NOW if body["core_memories_snapshot"] is not None else None
+                )
+            if updates:
+                self.primary_conversation = self.primary_conversation.model_copy(
+                    update=updates
+                )
             return self.primary_conversation.model_dump(mode="json")
 
         # Memory v2 endpoints
@@ -3406,5 +3415,27 @@ def test_dot_replay_wave_batches_kv_extract_honors_gate_and_survives_502(
         )
         assert any(m.title == "FailRecon Fact" for m in backend.memories.values())
         assert any("Reconciliation fallback" in w for w in done.summary.warnings)
+
+    asyncio.run(scenario())
+
+
+def test_import_completion_clears_frozen_core_memories_snapshot(tmp_path: Path):
+    async def scenario():
+        backend = FakeRunnerServices(tmp_path)
+        backend.primary_conversation = backend.primary_conversation.model_copy(
+            update={
+                "core_memories_snapshot": "",
+                "core_memories_refreshed_at": NOW,
+            }
+        )
+
+        async def _all_conversations(_agent_key: str, _kind: Any) -> list[Any]:
+            return [backend.primary_conversation]
+
+        backend.conversations.all = _all_conversations
+        worker = ChatGptImportWorker(backend, inference=FakeInference())
+        await worker._clear_conversation_memory_snapshots(backend.agent_key)
+        assert backend.primary_conversation.core_memories_snapshot is None
+        assert backend.primary_conversation.core_memories_refreshed_at is None
 
     asyncio.run(scenario())

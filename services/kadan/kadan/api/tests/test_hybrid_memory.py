@@ -249,17 +249,16 @@ class HybridBoundary:
                 updates["memory_extracted_through_message_id"] = UUID(
                     body["memory_extracted_through_message_id"]
                 )
-            if "core_memories_snapshot" in body:
-                if not (
-                    body.get("only_if_snapshot_unset")
-                    and self.conversation.core_memories_snapshot is not None
-                ):
-                    updates["core_memories_snapshot"] = body["core_memories_snapshot"]
-                    updates["core_memories_refreshed_at"] = (
-                        datetime.fromisoformat(body["core_memories_refreshed_at"])
-                        if body.get("core_memories_refreshed_at")
-                        else datetime.now(UTC)
-                    )
+            if "core_memories_snapshot" in body and not (
+                body.get("only_if_snapshot_unset")
+                and self.conversation.core_memories_snapshot is not None
+            ):
+                updates["core_memories_snapshot"] = body["core_memories_snapshot"]
+                updates["core_memories_refreshed_at"] = (
+                    datetime.fromisoformat(body["core_memories_refreshed_at"])
+                    if body.get("core_memories_refreshed_at")
+                    else datetime.now(UTC)
+                )
             self.conversation = self.conversation.model_copy(update=updates)
             return self.conversation.model_dump(mode="json")
         if (
@@ -803,3 +802,36 @@ def test_memory_queue_defers_while_image_job_is_active(tmp_path):
     asyncio.run(check_routine_image())
     fake_inf.evaluate_decisions.assert_not_awaited()
     fake_inf.complete_text.assert_not_awaited()
+
+
+def test_blank_frozen_core_memories_snapshot_refreshes_once_memories_exist(tmp_path):
+    instructions = tmp_path / "AGENT.md"
+    instructions.write_text("Base instructions.")
+    base = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    m1 = Message(id=uuid4(), role="user", content="Hi!", created_at=base)
+    boundary = HybridBoundary(instructions, [m1], memories=[])
+    boundary.conversation = boundary.conversation.model_copy(
+        update={
+            "core_memories_snapshot": "",
+            "core_memories_refreshed_at": base,
+        }
+    )
+
+    # With no memories yet, blank snapshot skips redundant memory-state writes.
+    ctx1 = asyncio.run(
+        boundary.controller.context(boundary.make_run(m1.id), limit=20000)
+    )
+    assert "Core memories" not in ctx1[0].content
+    assert boundary.memory_state_requests == []
+
+    # Once memories exist (e.g. from background learning or ChatGPT import), the blank snapshot refreshes.
+    boundary.memories.append(make_memory("User Name", "Andrew", tags=["core"]))
+    ctx2 = asyncio.run(
+        boundary.controller.context(boundary.make_run(m1.id), limit=20000)
+    )
+    assert "**User Name**: Andrew" in ctx2[0].content
+    assert len(boundary.memory_state_requests) == 1
+    assert boundary.memory_state_requests[0]["only_if_snapshot_unset"] is False
+    assert "**User Name**: Andrew" in (
+        boundary.conversation.core_memories_snapshot or ""
+    )

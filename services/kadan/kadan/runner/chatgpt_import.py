@@ -2104,6 +2104,9 @@ class ChatGptImportWorker:
                 state["final_dream_done"] = True
                 await persist(status="running")
 
+            if total_learned > 0:
+                await self._clear_conversation_memory_snapshots(current_job.agent_key)
+
             final_summary = self._build_final_summary(current_job, state)
             progress.phase = "completed"
             progress.current_category = None
@@ -2904,6 +2907,11 @@ class ChatGptImportWorker:
 
         dot_prog.status = "completed"
         dot_prog.memory_processed = dot_prog.memory_total
+        if (
+            int(state["category_stats"].get("dot_chat", {}).get("memories_learned", 0))
+            > 0
+        ):
+            await self._clear_conversation_memory_snapshots(job.agent_key)
         await persist(status="running")
 
     @staticmethod
@@ -3007,6 +3015,38 @@ class ChatGptImportWorker:
                 "Skipped advancing primary memory cursor after Dot replay for agent=%s",
                 agent_key,
             )
+
+    async def _clear_conversation_memory_snapshots(self, agent_key: str) -> None:
+        """Clear frozen core-memory snapshots so newly imported memories load on the next turn."""
+        try:
+            conversations = await self.services.conversations.all(
+                agent_key, ResourceKind.CONVERSATION
+            )
+        except (ServiceError, AttributeError, KeyError, TypeError):
+            logger.debug(
+                "Skipped clearing conversation memory snapshots after import for agent=%s",
+                agent_key,
+            )
+            return
+        for conversation in conversations:
+            if conversation.core_memories_snapshot is None:
+                continue
+            try:
+                await persist_memory_state(
+                    self.services,
+                    agent_key=agent_key,
+                    conversation_id=conversation.id,
+                    core_memories_snapshot=None,
+                    only_if_snapshot_unset=False,
+                    set_snapshot=True,
+                    require_idle=False,
+                )
+            except (ServiceError, AssertionError, KeyError, TypeError):
+                logger.debug(
+                    "Could not clear core memories snapshot for agent=%s conversation=%s",
+                    agent_key,
+                    conversation.id,
+                )
 
     async def _evaluate_dot_slice_gate(
         self,

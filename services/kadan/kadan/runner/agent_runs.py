@@ -1440,32 +1440,39 @@ class AgentRuns(RunClient):
             )
             effective_core_snapshot = conversation.core_memories_snapshot
 
-        if effective_core_snapshot is None and hasattr(
+        snapshot_is_unset = effective_core_snapshot is None
+        snapshot_is_blank = (
+            effective_core_snapshot is not None and not effective_core_snapshot.strip()
+        )
+        if (snapshot_is_unset or snapshot_is_blank) and hasattr(
             self.services, "list_resource_kinds"
         ):
             built_snapshot, core_ids = await build_core_memories_snapshot(
                 self.services, run.agent_key
             )
-            effective_core_snapshot = built_snapshot
-            try:
-                persisted = await persist_memory_state(
-                    self.services,
-                    agent_key=run.agent_key,
-                    conversation_id=conversation.id,
-                    core_memories_snapshot=built_snapshot,
-                    core_memories_refreshed_at=datetime.now(UTC),
-                    only_if_snapshot_unset=True,
-                    set_snapshot=True,
-                )
-                if persisted is not None:
-                    conversation = persisted
-                    if conversation.core_memories_snapshot is not None:
-                        effective_core_snapshot = conversation.core_memories_snapshot
-            except ServiceError:
-                logger.debug(
-                    "Could not persist initial core memories snapshot for conversation=%s",
-                    conversation.id,
-                )
+            if snapshot_is_unset or built_snapshot.strip():
+                effective_core_snapshot = built_snapshot
+                try:
+                    persisted = await persist_memory_state(
+                        self.services,
+                        agent_key=run.agent_key,
+                        conversation_id=conversation.id,
+                        core_memories_snapshot=built_snapshot,
+                        core_memories_refreshed_at=datetime.now(UTC),
+                        only_if_snapshot_unset=snapshot_is_unset,
+                        set_snapshot=True,
+                    )
+                    if persisted is not None:
+                        conversation = persisted
+                        if conversation.core_memories_snapshot is not None:
+                            effective_core_snapshot = (
+                                conversation.core_memories_snapshot
+                            )
+                except ServiceError:
+                    logger.debug(
+                        "Could not persist initial core memories snapshot for conversation=%s",
+                        conversation.id,
+                    )
 
         trigger_msg = (
             next(

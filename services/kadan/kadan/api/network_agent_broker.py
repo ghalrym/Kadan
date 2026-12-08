@@ -22,6 +22,7 @@ ALLOWED_RELAY_PREFIXES = (
     "/kadan/api/status",
     "/kadan/api/runners",
     "/kadan/api/transcriptions",
+    "/tsuchi/api/agents",
     "/hikari/v1/models",
     "/hikari/v1/chat/completions",
     "/hikari/v1/settings",
