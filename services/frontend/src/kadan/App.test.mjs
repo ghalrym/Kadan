@@ -81,6 +81,30 @@ async function app(petResponses = [], agentResponses = [[agent]]) {
     "./GroupChat.tsx": { default: "GroupChat" },
     "./DirectChat": { default: "DirectChat" },
     "./Plugins": { default: "Plugins" },
+    "./RegularChatView": { default: "RegularChatView" },
+    "./regularChat": {
+      EMPTY_REGULAR_CHATS: { items: [], total: 0, hasMore: false, nextCursor: null },
+      REGULAR_CHAT_PAGE_SIZE: 30,
+      appendRegularChatsPage: (prev, page) => ({
+        items: [...prev.items, ...page.items],
+        total: page.total,
+        hasMore: page.has_more,
+        nextCursor: page.next_cursor,
+      }),
+      listRegularChats: async (_key, opts = {}) => {
+        requests.push({ regularChats: "list", ...opts });
+        return overrides.regularChatsPage ?? { items: [], total: 0, has_more: false, next_cursor: null };
+      },
+      renameRegularChat: async (_key, id, title) => {
+        requests.push({ regularChats: "rename", id, title });
+        return { id, title, version: 2, updated_at: "2026-12-07T00:00:00Z", created_at: "2026-12-07T00:00:00Z", last_message_at: null };
+      },
+      deleteRegularChat: async (_key, id) => {
+        requests.push({ regularChats: "delete", id });
+      },
+      upsertRegularChat: (items, thread) => [thread, ...items.filter(item => item.id !== thread.id)],
+      removeRegularChat: (items, id) => items.filter(item => item.id !== id),
+    },
     "./Sidebar": { default: "Sidebar" },
     "./SitesLibrary": { default: "SitesLibrary" },
     "./SpaceLibrary": { default: "SpaceLibrary" },
@@ -667,4 +691,54 @@ test("reconnecting while in a task loads the agent without kicking the user back
   }
   assert.equal(view.findAll(node => node.type === "Sidebar")[0].props.agent.key, "guide");
   assert.equal(view.findAll(node => node.type === "WorkThreadView")[0].props.threadId, "thr-local-1");
+});
+
+test("switching to Chats loads Regular Chats, opens RegularChat view, and promotes brand-new thread without remounting", async () => {
+  const existingThread = {
+    id: "rc-1",
+    agent_key: "guide",
+    conversation_scope: "regular_chat",
+    title: "Saved topic",
+    external_source: null,
+    external_id: null,
+    memory_cursor: null,
+    memory_cursor_seq: 0,
+    message_count: 2,
+    last_message_at: "2026-12-07T12:00:00Z",
+    version: 1,
+    created_at: "2026-12-07T11:00:00Z",
+    updated_at: "2026-12-07T12:00:00Z",
+  };
+  const view = await app({
+    regularChatsPage: { items: [existingThread], total: 1, has_more: false, next_cursor: null },
+  });
+  const sidebar = () => view.findAll(node => node.type === "Sidebar")[0];
+  sidebar().props.onSidebarModeChange("chats");
+  view.render();
+  await settle();
+  view.render();
+
+  assert.equal(view.requests.some(r => r.regularChats === "list"), true);
+  assert.deepEqual(sidebar().props.regularChats.map(c => c.id), ["rc-1"]);
+
+  // Clicking New chat opens RegularChatView with threadId = null.
+  sidebar().props.onNewRegularChat();
+  view.render();
+  const initialRegularChat = view.findAll(node => node.type === "RegularChatView")[0];
+  assert.ok(initialRegularChat);
+  assert.equal(initialRegularChat.props.threadId, null);
+
+  // Promoting the brand-new thread updates threadId and sidebar list cleanly.
+  const createdThread = { ...existingThread, id: "rc-2", title: "Fresh chat" };
+  initialRegularChat.props.onThreadCreated(createdThread);
+  view.render();
+  const promoted = view.findAll(node => node.type === "RegularChatView")[0];
+  assert.equal(promoted.props.threadId, "rc-2");
+  assert.deepEqual(sidebar().props.regularChats.map(c => c.id), ["rc-2", "rc-1"]);
+
+  // Deleting the open thread removes it and resets to a fresh brand-new chat.
+  await sidebar().props.onDeleteRegularChat(createdThread);
+  view.render();
+  assert.deepEqual(sidebar().props.regularChats.map(c => c.id), ["rc-1"]);
+  assert.equal(view.findAll(node => node.type === "RegularChatView")[0].props.threadId, null);
 });

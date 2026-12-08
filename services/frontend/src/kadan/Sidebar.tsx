@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlarmClockOff,
   AlertCircle,
+  Check,
   CheckCircle2,
   ChevronDown,
   Eye,
@@ -10,23 +11,32 @@ import {
   LayoutGrid,
   MoreHorizontal,
   PanelLeftClose,
+  Pencil,
   Plus,
   Puzzle,
   Repeat,
   RotateCcw,
   Search,
   Settings,
+  Trash2,
   Users,
   X,
   XCircle,
 } from "lucide-react";
 import type { AgentSettingsView } from "./agentSettings";
 import type { GroupChatSummary, NavPreviews } from "./community";
+import ConfirmDialog from "./ConfirmDialog";
 import { isParticipantActive, type GroupChatDirectChat } from "./groupChat";
 import Pet from "./Pet.tsx";
 import { NavTile } from "./NavTile";
 import { ParticipantAvatar } from "./PetAvatar";
 import type { UserProfile } from "./profile";
+import {
+  formatRegularChatTimestamp,
+  formatThreadSourceLabel,
+  sortRegularChatsDesc,
+  type RegularChatThread,
+} from "./regularChat";
 import { settingsAttention, type SettingsSectionId } from "./settings/sections";
 import { useAgentPet } from "./PetContext";
 import {
@@ -62,10 +72,11 @@ import {
   type WorkThread,
 } from "./work";
 
-export type SidebarMode = "agents" | "threads" | "routines";
+export type SidebarMode = "agents" | "chats" | "threads" | "routines";
 
 export type Page =
   | { name: "chat" }
+  | { name: "regular-chat"; threadId?: string | null }
   | { name: "network-chat"; machineId: string }
   | { name: "group-chat"; openDrawer?: boolean }
   | { name: "direct"; participantId: string }
@@ -193,6 +204,80 @@ function TaskRowMenu({ title, label, icon, onSelect }: {
   );
 }
 
+/** The "…" menu on a Regular Chat row, offering Rename and Delete. */
+function ChatRowMenu({
+  title,
+  onRename,
+  onDelete,
+}: {
+  title: string;
+  onRename: () => void;
+  onDelete: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => {
+      if (!box.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+  return (
+    <div className="work-row-menu" ref={box}>
+      <button
+        type="button"
+        className="icon work-row-more"
+        aria-label={`More options for ${title}`}
+        title={`More options for ${title}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={(event) => {
+          event.stopPropagation();
+          setOpen(!open);
+        }}
+      >
+        <MoreHorizontal size={15} />
+      </button>
+      {open && (
+        <div className="menu" role="menu">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onRename();
+            }}
+          >
+            <Pencil size={14} aria-hidden="true" />
+            Rename
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="danger"
+            onClick={() => {
+              setOpen(false);
+              onDelete();
+            }}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            Delete
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface Props {
   agent: Agent | null;
   profile: UserProfile;
@@ -242,6 +327,20 @@ interface Props {
   onOpenRoutine?: (routineId: string) => void;
   onOpenRoutineRun?: (runId: string) => void;
   onLoadMoreSettledRuns?: () => void;
+  regularChats?: RegularChatThread[];
+  /** False until chats have loaded once; the list then shows only `regularChatsProblem`, never "No chats yet". */
+  regularChatsLoaded?: boolean;
+  regularChatsLoading?: boolean;
+  regularChatsHasMore?: boolean;
+  loadingMoreRegularChats?: boolean;
+  regularChatsProblem?: unknown;
+  regularChatQuery?: string;
+  onRegularChatQueryChange?: (query: string) => void;
+  onOpenRegularChat?: (threadId: string) => void;
+  onNewRegularChat?: () => void;
+  onRenameRegularChat?: (thread: RegularChatThread, nextTitle: string) => Promise<void> | void;
+  onDeleteRegularChat?: (thread: RegularChatThread) => Promise<void> | void;
+  onLoadMoreRegularChats?: () => void;
   serverConnection?: {
     state: DesktopServerState;
     localAgentEnabled?: boolean;
@@ -282,13 +381,21 @@ export default function Sidebar(props: Props) {
   const [projects, setProjects] = useState<WorkProject[]>([]);
   const [localMode, setLocalMode] = useState<SidebarMode>("threads");
   const [routineShelves, setRoutineShelves] = useState<RoutineShelves>(() => readRoutineShelves());
+  const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
+  const [renameChatDraft, setRenameChatDraft] = useState("");
+  const [renameChatBusy, setRenameChatBusy] = useState(false);
+  const [renameChatError, setRenameChatError] = useState<unknown>("");
+  const [deletingChat, setDeletingChat] = useState<RegularChatThread | null>(null);
 
   const activeMode: SidebarMode = props.sidebarMode ?? localMode;
   const workThreads = props.workThreads ?? [];
+  const regularChats = sortRegularChatsDesc(props.regularChats ?? []);
   const routines = props.routines ?? [];
   const runningRoutineRuns = props.runningRoutineRuns ?? [];
   const settledRoutineRuns = props.settledRoutineRuns ?? [];
   const unreadFailedCount = props.unreadFailedRoutineRuns ?? 0;
+  const chatQuery = props.regularChatQuery ?? query;
+  const searchingChats = chatQuery.trim().length > 0;
 
   // Project names and badges are shown on each thread row; reload when a thread
   // points at a project we have not seen yet.
@@ -397,6 +504,7 @@ export default function Sidebar(props: Props) {
     (thread) => pendingRequestsFor(thread).length > 0 || defaultBucketIds.has(thread.id),
   ).length;
   const selectedWorkId = page.name === "work-thread" ? page.threadId : null;
+  const selectedRegularChatId = page.name === "regular-chat" ? (page.threadId ?? null) : null;
   const selectedRoutineId = page.name === "routine" ? page.routineId : null;
   const selectedRoutineRunId = page.name === "routine-run" ? page.runId : null;
 
@@ -435,6 +543,121 @@ export default function Sidebar(props: Props) {
       );
     }
     return mark("", workStatusLabel(thread.run_status), <span className="work-row-dot" aria-hidden="true" />);
+  }
+
+  async function submitChatRename(thread: RegularChatThread) {
+    const trimmed = renameChatDraft.trim();
+    if (!trimmed || renameChatBusy) return;
+    if (trimmed === thread.title) {
+      setRenamingChatId(null);
+      setRenameChatError("");
+      return;
+    }
+    setRenameChatBusy(true);
+    setRenameChatError("");
+    try {
+      await props.onRenameRegularChat?.(thread, trimmed);
+      setRenamingChatId(null);
+    } catch (error) {
+      setRenameChatError(error);
+    } finally {
+      setRenameChatBusy(false);
+    }
+  }
+
+  function renderRegularChatRow(thread: RegularChatThread) {
+    const selected = selectedRegularChatId === thread.id;
+    const isRenaming = renamingChatId === thread.id;
+    const activityAt = thread.last_message_at ?? thread.updated_at;
+    const stamp = formatRegularChatTimestamp(activityAt);
+    const sourceLabel = formatThreadSourceLabel(thread.external_source);
+    if (isRenaming) {
+      return (
+        <div
+          key={thread.id}
+          className={`chat-row work-thread-row regular-chat-row is-renaming ${selected ? "selected" : ""}`}
+        >
+          <form
+            className="regular-chat-row-rename"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitChatRename(thread);
+            }}
+          >
+            <input
+              type="text"
+              aria-label={`Rename ${thread.title}`}
+              value={renameChatDraft}
+              maxLength={120}
+              autoFocus
+              disabled={renameChatBusy}
+              onChange={(event) => setRenameChatDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setRenamingChatId(null);
+                  setRenameChatError("");
+                }
+              }}
+            />
+            <button
+              type="submit"
+              className="icon"
+              aria-label="Save title"
+              title="Save title"
+              disabled={renameChatBusy || !renameChatDraft.trim()}
+            >
+              <Check size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon"
+              aria-label="Cancel rename"
+              title="Cancel rename"
+              disabled={renameChatBusy}
+              onClick={() => {
+                setRenamingChatId(null);
+                setRenameChatError("");
+              }}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </form>
+        </div>
+      );
+    }
+    return (
+      <div
+        key={thread.id}
+        className={`chat-row work-thread-row regular-chat-row has-menu ${selected ? "selected" : ""}`}
+      >
+        <button
+          type="button"
+          className="chat-row-open"
+          aria-current={selected ? "page" : undefined}
+          onClick={() => props.onOpenRegularChat?.(thread.id)}
+        >
+          <span className="work-row-title">{thread.title}</span>
+          <span className="work-row-meta regular-chat-row-meta">
+            {stamp && (
+              <time className="work-row-time" dateTime={activityAt}>
+                {stamp}
+              </time>
+            )}
+            {sourceLabel && <span className="regular-chat-row-source">{sourceLabel}</span>}
+          </span>
+        </button>
+        <ChatRowMenu
+          title={thread.title}
+          onRename={() => {
+            setRenamingChatId(thread.id);
+            setRenameChatDraft(thread.title);
+            setRenameChatError("");
+          }}
+          onDelete={() => setDeletingChat(thread)}
+        />
+      </div>
+    );
   }
 
   function renderThreadRow(thread: WorkThread) {
@@ -764,7 +987,7 @@ export default function Sidebar(props: Props) {
       </nav>
 
       <div className="sidebar-mode-bar">
-        <div className="choice sidebar-mode-choice" role="tablist" aria-label="Agents, tasks, and routines">
+        <div className="choice sidebar-mode-choice" role="tablist" aria-label="Agents, chats, tasks, and routines">
           <button
             type="button"
             role="tab"
@@ -776,6 +999,15 @@ export default function Sidebar(props: Props) {
             {activeMode !== "agents" && (props.chatUnread || props.groupChatUnread || props.directUnread.size > 0) && (
               <span className="unread-dot" role="status" aria-label="New messages" />
             )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === "chats"}
+            className={activeMode === "chats" ? "selected" : ""}
+            onClick={() => selectMode("chats")}
+          >
+            <span>Chats</span>
           </button>
           <button
             type="button"
@@ -812,18 +1044,64 @@ export default function Sidebar(props: Props) {
             <Search size={15} aria-hidden="true" />
             <input
               type="search"
-              aria-label={activeMode === "routines" ? "Search routines" : "Search tasks"}
-              placeholder={activeMode === "routines" ? "Search routines" : "Search tasks"}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              aria-label={
+                activeMode === "chats"
+                  ? "Search chats"
+                  : activeMode === "routines"
+                    ? "Search routines"
+                    : "Search tasks"
+              }
+              placeholder={
+                activeMode === "chats"
+                  ? "Search chats"
+                  : activeMode === "routines"
+                    ? "Search routines"
+                    : "Search tasks"
+              }
+              value={activeMode === "chats" ? chatQuery : query}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (activeMode === "chats") {
+                  if (props.onRegularChatQueryChange) props.onRegularChatQueryChange(next);
+                  else setQuery(next);
+                } else {
+                  setQuery(next);
+                }
+              }}
             />
           </label>
           <Button
-            className={`sidebar-new-btn ${page.name === "work-new" ? "selected" : ""}`}
-            aria-label={activeMode === "routines" ? "New routine" : "New task"}
-            title={activeMode === "routines" ? "New routine" : "New task"}
-            disabled={activeMode === "routines" && !key}
-            onClick={() => props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work")}
+            className={`sidebar-new-btn ${
+              activeMode === "chats"
+                ? page.name === "regular-chat" && !page.threadId
+                  ? "selected"
+                  : ""
+                : page.name === "work-new"
+                  ? "selected"
+                  : ""
+            }`}
+            aria-label={
+              activeMode === "chats"
+                ? "New chat"
+                : activeMode === "routines"
+                  ? "New routine"
+                  : "New task"
+            }
+            title={
+              activeMode === "chats"
+                ? "New chat"
+                : activeMode === "routines"
+                  ? "New routine"
+                  : "New task"
+            }
+            disabled={(activeMode === "routines" || activeMode === "chats") && (!key || serverDisconnected)}
+            onClick={() => {
+              if (activeMode === "chats") {
+                props.onNewRegularChat?.();
+              } else {
+                props.onNewWorkThread?.(activeMode === "routines" ? "routine" : "work");
+              }
+            }}
           >
             <Plus size={15} aria-hidden="true" />
           </Button>
@@ -960,6 +1238,47 @@ export default function Sidebar(props: Props) {
             </button>
           </div>
         </nav>
+      ) : activeMode === "chats" ? (
+        <section className="panel-scroll work-sidebar regular-chats-sidebar" aria-label="Chats">
+          {serverDisconnected && !props.regularChatsLoaded ? (
+            <p className="panel-hint work-empty-hint">
+              Chats need Kadan to be connected.
+            </p>
+          ) : props.regularChatsLoading && !props.regularChatsLoaded ? (
+            <p className="panel-hint work-empty-hint" role="status">
+              Loading chats…
+            </p>
+          ) : props.regularChatsLoaded === false ? (
+            <ProblemMessage error={props.regularChatsProblem} onRetry={props.onRetry} />
+          ) : (
+            <>
+              <ProblemMessage error={renameChatError} onDismiss={() => setRenameChatError("")} />
+              {regularChats.length === 0 ? (
+                <p className="panel-hint work-empty-hint" role={props.regularChatsLoading ? "status" : undefined}>
+                  {props.regularChatsLoading
+                    ? "Searching chats…"
+                    : searchingChats
+                      ? "No chats found"
+                      : "No chats yet"}
+                </p>
+              ) : (
+                <div className="work-active regular-chats-list">
+                  {regularChats.map((thread) => renderRegularChatRow(thread))}
+                </div>
+              )}
+              {props.regularChatsHasMore && (
+                <button
+                  type="button"
+                  className="work-show-more"
+                  disabled={props.loadingMoreRegularChats}
+                  onClick={() => props.onLoadMoreRegularChats?.()}
+                >
+                  {props.loadingMoreRegularChats ? "Loading…" : "Show more chats"}
+                </button>
+              )}
+            </>
+          )}
+        </section>
       ) : activeMode === "threads" ? (
         <section className="panel-scroll work-sidebar" aria-label="Tasks">
           {props.tasksLoaded === false ? (
@@ -1095,6 +1414,18 @@ export default function Sidebar(props: Props) {
             </div>
           )}
         </div>
+      )}
+      {deletingChat && (
+        <ConfirmDialog
+          title={`Delete "${deletingChat.title}"?`}
+          message="This chat and all of its messages will be permanently deleted. This can't be undone."
+          confirm="Delete"
+          tone="danger"
+          onConfirm={async () => {
+            await props.onDeleteRegularChat?.(deletingChat);
+          }}
+          onClose={() => setDeletingChat(null)}
+        />
       )}
     </>
   );
