@@ -609,15 +609,23 @@ def test_heartbeat_does_not_cancel_recover_on_cancelling_job(monkeypatch):
         services, images, job = setup()
         services.job = job.model_copy(update={"status": "cancelling", "version": 2})
         cancel_calls = 0
+        heartbeat_ran = asyncio.Event()
         original_json_request = services.json_request
+        original_owned = images.owned
+
+        async def track_owned(current_job):
+            result = await original_owned(current_job)
+            heartbeat_ran.set()
+            return result
 
         async def slow_cancel(service, method, path, **kwargs):
             nonlocal cancel_calls
             if service == "Hikari" and path.endswith("/cancel"):
                 cancel_calls += 1
-                await asyncio.sleep(0.03)
+                await asyncio.wait_for(heartbeat_ran.wait(), timeout=0.5)
             return await original_json_request(service, method, path, **kwargs)
 
+        images.owned = track_owned
         services.json_request = slow_cancel
         await asyncio.wait_for(
             images.process(services.job, recovering=True), timeout=0.5

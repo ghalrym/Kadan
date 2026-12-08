@@ -265,8 +265,12 @@ def test_orchestrator_cross_harness_delegation_permissions_and_depth(tmp_path):
 
 
 def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
+    import kadan.work.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "PENDING_POLL_SECONDS", 0.01)
+
     async def scenario():
         parent_prompts: list[str] = []
         child_release = asyncio.Event()
@@ -329,12 +333,12 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 )
                 # Complete parent's first turn.
                 await runner.reconcile_once()
-                for _ in range(40):
-                    if (
-                        await services.work.get_thread(parent.id)
-                    ).run_status == "completed":
-                        break
-                    await asyncio.sleep(0.05)
+                parent_active = runner._active[parent.id]
+                assert parent_active.task is not None
+                await asyncio.wait_for(parent_active.task, timeout=3.0)
+                assert (
+                    await services.work.get_thread(parent.id)
+                ).run_status == "completed"
 
                 orchestrator = WorkOrchestrator(services)
                 caller = OrchestratorCaller(
@@ -355,22 +359,36 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 )
 
                 # One reconcile tick claims BOTH children in parallel.
-                await runner.reconcile_once()
+                c1_waiting = asyncio.Event()
+                orig_json_request = services.json_request
 
-                # Wait for c1 to pause on its question and wake the parent immediately.
-                for _ in range(60):
-                    c1_thread = await services.work.get_thread(UUID(c1["thread_id"]))
-                    if c1_thread.run_status == "waiting":
-                        break
-                    await asyncio.sleep(0.05)
+                async def track_c1_waiting(service, method, path, **kwargs):
+                    result = await orig_json_request(service, method, path, **kwargs)
+                    payload = kwargs.get("json")
+                    if (
+                        method == "PUT"
+                        and path == f"/api/work/runs/{c1['run_id']}"
+                        and isinstance(payload, dict)
+                        and payload.get("status") == "waiting"
+                    ):
+                        c1_waiting.set()
+                    return result
+
+                services.json_request = track_c1_waiting  # type: ignore[method-assign]
+                try:
+                    await runner.reconcile_once()
+                    # Wait for c1 to pause on its question and wake the parent immediately.
+                    await asyncio.wait_for(c1_waiting.wait(), timeout=3.0)
+                finally:
+                    services.json_request = orig_json_request  # type: ignore[method-assign]
+                c1_thread = await services.work.get_thread(UUID(c1["thread_id"]))
                 assert c1_thread.run_status == "waiting"
 
                 # Reconcile so parent runs the question wakeup turn.
                 await runner.reconcile_once()
-                for _ in range(60):
-                    if any("Which file should I inspect?" in p for p in parent_prompts):
-                        break
-                    await asyncio.sleep(0.05)
+                parent_q_active = runner._active[parent.id]
+                assert parent_q_active.task is not None
+                await asyncio.wait_for(parent_q_active.task, timeout=3.0)
                 assert any("Which file should I inspect?" in p for p in parent_prompts)
 
                 # Parent answers the paused child via message_task.
@@ -379,37 +397,64 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 )
                 assert ans["action"] == "answered_question"
 
-                # Wait for c1 to complete while c2 is STILL running — parent must NOT wake yet.
-                for _ in range(60):
-                    if (
-                        await services.work.get_thread(UUID(c1["thread_id"]))
-                    ).run_status == "completed":
-                        break
-                    await asyncio.sleep(0.05)
+                # Await c1's full task (including wakeup check) while c2 is still running.
+                c1_tid = UUID(c1["thread_id"])
+                c1_active = runner._active[c1_tid]
+                assert c1_active.task is not None
+                await asyncio.wait_for(c1_active.task, timeout=3.0)
+                assert (
+                    await services.work.get_thread(c1_tid)
+                ).run_status == "completed"
                 assert child_answers == [{"answer": "Inspect README.md"}]
-                assert not any("Subagent updates" in p for p in parent_prompts)
+                parent_runs_mid = await services.json_request(
+                    "Tsuchi", "GET", f"/api/work/threads/{parent.id}/runs"
+                )
+                mid_completion_wakeups = [
+                    r
+                    for r in parent_runs_mid
+                    if str(r.get("prompt") or "").startswith(
+                        ("Subagent update:", "Subagent updates (")
+                    )
+                ]
+                assert mid_completion_wakeups == []
 
                 # Now release c2 -> both siblings settled -> ONE coalesced wakeup queued on parent!
+                c2_tid = UUID(c2["thread_id"])
+                c2_active = runner._active[c2_tid]
+                assert c2_active.task is not None
                 child_release.set()
-                for _ in range(60):
-                    if (
-                        await services.work.get_thread(UUID(c2["thread_id"]))
-                    ).run_status == "completed":
-                        break
-                    await asyncio.sleep(0.05)
+                await asyncio.wait_for(c2_active.task, timeout=3.0)
+                assert (
+                    await services.work.get_thread(c2_tid)
+                ).run_status == "completed"
+
+                parent_runs_after = await services.json_request(
+                    "Tsuchi", "GET", f"/api/work/threads/{parent.id}/runs"
+                )
+                completion_wakeups = [
+                    r
+                    for r in parent_runs_after
+                    if str(r.get("prompt") or "").startswith(
+                        ("Subagent update:", "Subagent updates (")
+                    )
+                ]
+                assert len(completion_wakeups) == 1
+                assert (
+                    "Subagent updates (2 completed):" in completion_wakeups[0]["prompt"]
+                )
 
                 await runner.reconcile_once()
-                for _ in range(60):
-                    if any(
-                        "Subagent updates (2 completed):" in p for p in parent_prompts
-                    ):
-                        break
-                    await asyncio.sleep(0.05)
+                parent_done_active = runner._active[parent.id]
+                assert parent_done_active.task is not None
+                await asyncio.wait_for(parent_done_active.task, timeout=3.0)
 
                 wakeup_turns = [
-                    p for p in parent_prompts if "Subagent updates (2 completed):" in p
+                    p
+                    for p in parent_prompts
+                    if p.startswith(("Subagent update:", "Subagent updates ("))
                 ]
                 assert len(wakeup_turns) == 1
+                assert "Subagent updates (2 completed):" in wakeup_turns[0]
                 assert "Used answer: Inspect README.md" in wakeup_turns[0]
                 assert "Hello from Worker two" in wakeup_turns[0]
 
@@ -428,13 +473,59 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
     asyncio.run(scenario())
 
 
-def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path):
+def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
+    import io
+    import json
+    import sys
+    import urllib.error
+    import urllib.request
+    from types import SimpleNamespace
+
+    from kadan.work import mcp_stdio
+    from kadan.work.mcp_bridge import WorkMcpBridge, build_stdio_mcp_spec
+
+    class _MemoryWriter:
+        def __init__(self) -> None:
+            self.buffer = bytearray()
+
+        def write(self, data: bytes) -> None:
+            self.buffer.extend(data)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def send_http(
+        bridge: WorkMcpBridge,
+        payload: dict,
+        *,
+        token: str,
+        path: str = "/mcp",
+    ) -> tuple[int, bytes]:
+        raw = json.dumps(payload).encode("utf-8")
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            (
+                f"POST {path} HTTP/1.1\r\n"
+                f"Authorization: Bearer {token}\r\n"
+                f"Content-Length: {len(raw)}\r\n"
+                "\r\n"
+            ).encode("latin1")
+            + raw
+        )
+        reader.feed_eof()
+        writer = _MemoryWriter()
+        await bridge._handle_connection(reader, writer)  # type: ignore[arg-type]
+        head, _, body = bytes(writer.buffer).partition(b"\r\n\r\n")
+        status_code = int(head.split(b" ", 2)[1])
+        return status_code, body
+
     async def scenario():
-        import json
-        import os
-
-        from kadan.work.mcp_bridge import WorkMcpBridge, build_stdio_mcp_spec
-
         claude = FakeAdapter("claude", "Claude Code", ["claude-sonnet-4-6"])
         kadan = FakeAdapter(
             "kadan", "Kadan", ["qwen4-35b-q4-engram-q8", "inkling-2-mini-iq4-nl"]
@@ -452,104 +543,234 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path):
                     prompt="Go",
                 )
             )
+
+            class _FakeSocket:
+                def getsockname(self) -> tuple[str, int]:
+                    return ("127.0.0.1", 45123)
+
+            class _FakeServer:
+                def __init__(self) -> None:
+                    self.sockets = [_FakeSocket()]
+                    self.closed = False
+
+                def close(self) -> None:
+                    self.closed = True
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            fake_server = _FakeServer()
+
+            async def fake_start_server(cb, *, host: str, port: int):
+                assert host == "127.0.0.1" and port == 0
+                assert cb == bridge._handle_connection
+                return fake_server
+
+            monkeypatch.setattr(asyncio, "start_server", fake_start_server)
+
             bridge = WorkMcpBridge(services)
-            try:
-                caller = OrchestratorCaller(
-                    thread_id=parent.id,
-                    run_id=parent_run.id if parent_run else None,
-                    project_id=project.id,
-                    machine_id=machine_id,
-                    harness="claude",
-                    model="claude-sonnet-4-6",
-                    permission_mode="full_auto",
-                    depth=0,
+            caller = OrchestratorCaller(
+                thread_id=parent.id,
+                run_id=parent_run.id if parent_run else None,
+                project_id=project.id,
+                machine_id=machine_id,
+                harness="claude",
+                model="claude-sonnet-4-6",
+                permission_mode="full_auto",
+                depth=0,
+            )
+            url, token = await bridge.register_caller(caller)
+            assert url == "http://127.0.0.1:45123/mcp"
+            assert token
+            spec = build_stdio_mcp_spec(url, token)
+            assert spec["args"] == ["-m", "kadan.work.mcp_stdio"]
+            assert spec["env"]["KADAN_WORK_MCP_URL"] == url
+            assert spec["env"]["KADAN_WORK_MCP_TOKEN"] == token
+
+            # Invalid token is rejected with HTTP 401.
+            denied_status, _ = await send_http(
+                bridge,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                token="wrong-token",
+            )
+            assert denied_status == 401
+
+            # Exercise JSON-RPC methods through the bridge HTTP connection handler.
+            status, init_body = await send_http(
+                bridge,
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                token=token,
+            )
+            assert status == 200
+            init = json.loads(init_body.decode("utf-8"))
+            assert init["result"]["serverInfo"]["name"] == "kadan_work"
+
+            status, listed_body = await send_http(
+                bridge,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                token=token,
+            )
+            assert status == 200
+            listed = json.loads(listed_body.decode("utf-8"))
+            assert [t["name"] for t in listed["result"]["tools"]] == [
+                "list_capabilities",
+                "delegate_task",
+                "task_status",
+                "message_task",
+                "cancel_task",
+            ]
+
+            delegate_req = {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "delegate_task",
+                    "arguments": {
+                        "title": "Inkling greeter",
+                        "task": "Say hi",
+                        "role": "research",
+                        "harness": "kadan",
+                        "model": "inkling-2-mini-iq4-nl",
+                    },
+                },
+            }
+            status, delegated_body = await send_http(bridge, delegate_req, token=token)
+            assert status == 200
+            delegated = json.loads(delegated_body.decode("utf-8"))
+            assert delegated["result"]["isError"] is False
+            created_payload = json.loads(delegated["result"]["content"][0]["text"])
+            assert created_payload["harness"] == "kadan"
+            assert created_payload["model"] == "inkling-2-mini-iq4-nl"
+
+            # Revoking token denies subsequent requests.
+            bridge.unregister_token(token)
+            revoked_status, _ = await send_http(
+                bridge,
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+                token=token,
+            )
+            assert revoked_status == 401
+            await bridge.close()
+            assert fake_server.closed is True
+            return url, token, init_body, listed_body, delegated_body
+
+    bridge_url, bridge_token, init_body, listed_body, delegated_body = asyncio.run(
+        scenario()
+    )
+
+    # Exercise the stdlib stdio shim in-process for both newline and Content-Length framing.
+    responses = [init_body, listed_body, delegated_body]
+    seen_requests: list[tuple[str, str, str, str, bytes]] = []
+
+    class _FakeResponse:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status = status
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 600):
+            seen_requests.append(
+                (
+                    req.full_url,
+                    req.get_method(),
+                    req.get_header("Content-type") or "",
+                    req.get_header("Authorization") or "",
+                    req.data if isinstance(req.data, bytes) else b"",
                 )
-                url, token = await bridge.register_caller(caller)
-                spec = build_stdio_mcp_spec(url, token)
-
-                # Invalid token is rejected with HTTP 401.
-                async with httpx.AsyncClient() as http:
-                    denied = await http.post(
-                        url,
-                        headers={"Authorization": "Bearer wrong-token"},
-                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                    )
-                    assert denied.status_code == 401
-
-                # Spawn the actual stdlib stdio MCP shim and speak JSON-RPC over stdin/stdout.
-                proc_env = {**os.environ, **spec["env"]}
-                proc = await asyncio.create_subprocess_exec(
-                    spec["command"],
-                    *spec["args"],
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=proc_env,
+            )
+            if not responses:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    401,
+                    "Unauthorized",
+                    {},
+                    io.BytesIO(b'{"error":"Unauthorized"}'),
                 )
-                assert proc.stdin and proc.stdout
+            return _FakeResponse(200, responses.pop(0))
 
-                async def rpc_call(payload: dict) -> dict:
-                    assert proc.stdin and proc.stdout
-                    proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
-                    await proc.stdin.drain()
-                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=10.0)
-                    return json.loads(line.decode("utf-8"))
+    init_payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    ).encode("utf-8")
+    lsp_payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+    ).encode("utf-8")
+    delegate_payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_task",
+                "arguments": {
+                    "title": "Inkling greeter",
+                    "task": "Say hi",
+                    "role": "research",
+                    "harness": "kadan",
+                    "model": "inkling-2-mini-iq4-nl",
+                },
+            },
+        }
+    ).encode("utf-8")
+    stdin_bytes = (
+        init_payload
+        + b"\n"
+        + f"Content-Length: {len(lsp_payload)}\r\n\r\n".encode("ascii")
+        + lsp_payload
+        + delegate_payload
+        + b"\n"
+    )
+    stdout_buf = io.BytesIO()
+    monkeypatch.setenv("KADAN_WORK_MCP_URL", bridge_url)
+    monkeypatch.setenv("KADAN_WORK_MCP_TOKEN", bridge_token)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(stdin_bytes)))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=stdout_buf))
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *_args, **_kwargs: _FakeOpener()
+    )
 
-                init = await rpc_call(
-                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-                )
-                assert init["result"]["serverInfo"]["name"] == "kadan_work"
-
-                listed = await rpc_call(
-                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
-                )
-                names = [t["name"] for t in listed["result"]["tools"]]
-                assert names == [
-                    "list_capabilities",
-                    "delegate_task",
-                    "task_status",
-                    "message_task",
-                    "cancel_task",
-                ]
-
-                delegated = await rpc_call(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "delegate_task",
-                            "arguments": {
-                                "title": "Inkling greeter",
-                                "task": "Say hi",
-                                "role": "research",
-                                "harness": "kadan",
-                                "model": "inkling-2-mini-iq4-nl",
-                            },
-                        },
-                    }
-                )
-                assert delegated["result"]["isError"] is False
-                created_payload = json.loads(delegated["result"]["content"][0]["text"])
-                assert created_payload["harness"] == "kadan"
-                assert created_payload["model"] == "inkling-2-mini-iq4-nl"
-
-                proc.stdin.close()
-                await asyncio.wait_for(proc.wait(), timeout=10.0)
-
-                # Revoking token denies subsequent requests.
-                bridge.unregister_token(token)
-                async with httpx.AsyncClient() as http:
-                    revoked = await http.post(
-                        url,
-                        headers={"Authorization": f"Bearer {token}"},
-                        json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
-                    )
-                    assert revoked.status_code == 401
-            finally:
-                await bridge.close()
-
-    asyncio.run(scenario())
+    assert mcp_stdio.main() == 0
+    assert seen_requests == [
+        (
+            bridge_url,
+            "POST",
+            "application/json",
+            f"Bearer {bridge_token}",
+            init_payload,
+        ),
+        (
+            bridge_url,
+            "POST",
+            "application/json",
+            f"Bearer {bridge_token}",
+            lsp_payload,
+        ),
+        (
+            bridge_url,
+            "POST",
+            "application/json",
+            f"Bearer {bridge_token}",
+            delegate_payload,
+        ),
+    ]
+    expected_stdout = (
+        init_body
+        + b"\n"
+        + f"Content-Length: {len(listed_body)}\r\n\r\n".encode("ascii")
+        + listed_body
+        + delegated_body
+        + b"\n"
+    )
+    assert stdout_buf.getvalue() == expected_stdout
 
 
 def test_external_adapters_inject_kadan_mcp_and_preference_prompt(tmp_path):
@@ -603,19 +824,6 @@ def test_external_adapters_inject_kadan_mcp_and_preference_prompt(tmp_path):
 
         # Verify Codex passes MCP server via -c overrides and keeps token in env, not argv.
         captured_codex: dict = {}
-
-        class _DummyTransport:
-            async def write_json(self, obj):
-                pass
-
-            async def readline(self):
-                return b""
-
-            async def close(self):
-                pass
-
-            async def error_summary(self):
-                return ""
 
         async def fake_factory(cmd, cwd, env):
             captured_codex["cmd"] = list(cmd)

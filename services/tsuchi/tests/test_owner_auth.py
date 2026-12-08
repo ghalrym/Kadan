@@ -145,7 +145,10 @@ def test_owner_auth_password_lifecycle_and_routes(tmp_path):
         assert client.get("/api/owner-auth/status").json()["configured"] is False
 
 
-def test_owner_sessions_create_resolve_list_and_revoke(tmp_path):
+def test_owner_sessions_create_resolve_list_and_revoke(tmp_path, monkeypatch):
+    import tsuchi.repository as repo_mod
+
+    monkeypatch.setattr(repo_mod, "hash_password", lambda password: f"stub:{password}")
     app = create_app(Settings(data_dir=tmp_path))
     with TestClient(app) as client:
         expires = (datetime.now(UTC) + timedelta(days=30)).isoformat()
@@ -254,7 +257,10 @@ def test_owner_sessions_create_resolve_list_and_revoke(tmp_path):
         assert client.get("/api/owner-auth/sessions").json() == []
 
 
-def test_password_change_and_removal_revoke_work_device_tokens(tmp_path):
+def test_password_change_and_removal_revoke_work_device_tokens(tmp_path, monkeypatch):
+    import tsuchi.repository as repo_mod
+
+    monkeypatch.setattr(repo_mod, "hash_password", lambda password: f"stub:{password}")
     repository = Repository(tmp_path)
     repository.initialize()
     machine = repository.register_work_machine(
@@ -304,7 +310,10 @@ def test_password_change_and_removal_revoke_work_device_tokens(tmp_path):
     assert repository.get_work_machine(machine.id).status == "offline"
 
 
-def test_mobile_device_sessions_and_legacy_schema_upgrade(tmp_path):
+def test_mobile_device_sessions_and_legacy_schema_upgrade(tmp_path, monkeypatch):
+    import tsuchi.repository as repo_mod
+
+    monkeypatch.setattr(repo_mod, "hash_password", lambda password: f"stub:{password}")
     repository = Repository(tmp_path)
     repository.initialize()
 

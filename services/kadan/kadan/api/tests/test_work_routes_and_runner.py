@@ -132,7 +132,12 @@ class ScriptedHarnessAdapter(HarnessAdapter):
 
 
 @pytest.mark.anyio
-async def test_work_runner_pending_approval_and_event_driven_chat_wakeups(tmp_path):
+async def test_work_runner_pending_approval_and_event_driven_chat_wakeups(
+    tmp_path, monkeypatch
+):
+    import kadan.work.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "PENDING_POLL_SECONDS", 0.01)
     tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
     transport = httpx.ASGITransport(app=tsuchi_app)
     project_dir = tmp_path / "repo"
@@ -212,27 +217,40 @@ async def test_work_runner_pending_approval_and_event_driven_chat_wakeups(tmp_pa
         # Run WorkRunner reconciliation; it should claim the run, pause on approval,
         # and emit a `kind="work"` event-run into the originating conversation.
         runner = WorkRunner(services)
-        await runner.reconcile_once()
+        approval_waiting = asyncio.Event()
+        orig_json_request = services.json_request
 
-        # Wait until the pending approval and its chat wakeup are both persisted.
-        work_events: list[dict] = []
-        for _ in range(80):
-            detail = await services.work.get_thread_detail(UUID(first["thread_id"]))
-            agent_runs = await services.json_request(
-                "Tsuchi",
-                "GET",
-                f"/api/agents/kadan/resources/{convo['id']}/runs",
-            )
-            work_events = [
-                json.loads(r["trigger_event"]["content"])
-                for r in agent_runs
-                if r.get("trigger_event") and r["trigger_event"]["kind"] == "work"
-            ]
-            if detail.thread.run_status == "waiting" and any(
-                ev["event_type"] == "pending_approval" for ev in work_events
+        async def track_approval_ready(service, method, path, **kwargs):
+            result = await orig_json_request(service, method, path, **kwargs)
+            payload = kwargs.get("json")
+            if (
+                method == "PUT"
+                and path == f"/api/work/runs/{first['run_id']}"
+                and isinstance(payload, dict)
+                and payload.get("status") == "waiting"
             ):
-                break
-            await asyncio.sleep(0.05)
+                approval_waiting.set()
+            return result
+
+        services.json_request = track_approval_ready  # type: ignore[method-assign]
+        try:
+            await runner.reconcile_once()
+            # Wait until the pending approval and its chat wakeup are both persisted.
+            await asyncio.wait_for(approval_waiting.wait(), timeout=3.0)
+        finally:
+            services.json_request = orig_json_request  # type: ignore[method-assign]
+
+        detail = await services.work.get_thread_detail(UUID(first["thread_id"]))
+        agent_runs = await services.json_request(
+            "Tsuchi",
+            "GET",
+            f"/api/agents/kadan/resources/{convo['id']}/runs",
+        )
+        work_events = [
+            json.loads(r["trigger_event"]["content"])
+            for r in agent_runs
+            if r.get("trigger_event") and r["trigger_event"]["kind"] == "work"
+        ]
 
         assert detail.thread.run_status == "waiting"
         assert detail.thread.bucket == "default"
@@ -252,23 +270,21 @@ async def test_work_runner_pending_approval_and_event_driven_chat_wakeups(tmp_pa
         assert "error" not in resp
 
         # Wait for the run to complete and deliver the terminal chat wakeup.
-        settled: list[dict] = []
-        for _ in range(80):
-            detail = await services.work.get_thread_detail(UUID(first["thread_id"]))
-            agent_runs = await services.json_request(
-                "Tsuchi",
-                "GET",
-                f"/api/agents/kadan/resources/{convo['id']}/runs",
-            )
-            work_events = [
-                json.loads(r["trigger_event"]["content"])
-                for r in agent_runs
-                if r.get("trigger_event") and r["trigger_event"]["kind"] == "work"
-            ]
-            settled = [ev for ev in work_events if ev["event_type"] == "thread_settled"]
-            if detail.thread.run_status == "completed" and settled:
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(
+            runner._active[UUID(first["thread_id"])].task, timeout=3.0
+        )
+        detail = await services.work.get_thread_detail(UUID(first["thread_id"]))
+        agent_runs = await services.json_request(
+            "Tsuchi",
+            "GET",
+            f"/api/agents/kadan/resources/{convo['id']}/runs",
+        )
+        work_events = [
+            json.loads(r["trigger_event"]["content"])
+            for r in agent_runs
+            if r.get("trigger_event") and r["trigger_event"]["kind"] == "work"
+        ]
+        settled = [ev for ev in work_events if ev["event_type"] == "thread_settled"]
 
         assert detail.thread.run_status == "completed"
         assert detail.thread.harness_session_id == "scripted-sess-1"
@@ -454,7 +470,12 @@ class ReasoningHarnessAdapter(ScriptedHarnessAdapter):
 
 
 @pytest.mark.anyio
-async def test_work_runner_streams_reasoning_in_place_and_finalizes_on_answer(tmp_path):
+async def test_work_runner_streams_reasoning_in_place_and_finalizes_on_answer(
+    tmp_path, monkeypatch
+):
+    import kadan.work.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "REASONING_FLUSH_INTERVAL_SECONDS", 0.02)
     tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
     transport = httpx.ASGITransport(app=tsuchi_app)
     project_dir = tmp_path / "repo"
@@ -484,29 +505,43 @@ async def test_work_runner_streams_reasoning_in_place_and_finalizes_on_answer(tm
         )
 
         runner = WorkRunner(services)
-        await runner.reconcile_once()
+        reasoning_ready = asyncio.Event()
+        orig_json_request = services.json_request
 
-        # Even before 240 chars accumulate, reasoning should flush live into a single streaming row.
-        live_reasoning = []
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            live_reasoning = [
-                item for item in detail.activity if item.kind == "reasoning"
-            ]
-            if live_reasoning and "claude_adapter.py." in live_reasoning[0].text:
-                break
-            await asyncio.sleep(0.05)
+        async def track_live_reasoning(service, method, path, **kwargs):
+            result = await orig_json_request(service, method, path, **kwargs)
+            payload = kwargs.get("json")
+            if (
+                method == "POST"
+                and path == f"/api/work/threads/{thread.id}/activity"
+                and isinstance(payload, list)
+                and any(
+                    item.get("kind") == "reasoning"
+                    and "claude_adapter.py." in str(item.get("text") or "")
+                    for item in payload
+                )
+            ):
+                reasoning_ready.set()
+            return result
+
+        services.json_request = track_live_reasoning  # type: ignore[method-assign]
+        try:
+            await runner.reconcile_once()
+            # Even before 240 chars accumulate, reasoning should flush live into a single streaming row.
+            await asyncio.wait_for(reasoning_ready.wait(), timeout=3.0)
+        finally:
+            services.json_request = orig_json_request  # type: ignore[method-assign]
+
+        detail = await services.work.get_thread_detail(thread.id)
+        live_reasoning = [item for item in detail.activity if item.kind == "reasoning"]
 
         assert len(live_reasoning) == 1
         assert live_reasoning[0].text == "Inspecting claude_adapter.py."
         assert live_reasoning[0].data.get("streaming") is True
 
         release_finish.set()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
         final_reasoning = [item for item in detail.activity if item.kind == "reasoning"]
@@ -634,21 +669,38 @@ async def test_work_runner_streams_long_markdown_assistant_text_in_place_and_fin
         )
 
         runner = WorkRunner(services)
-        await runner.reconcile_once()
+        assistant_ready = asyncio.Event()
+        orig_json_request = services.json_request
 
-        live_assistant = []
-        for _ in range(120):
-            detail = await services.work.get_thread_detail(thread.id)
-            live_assistant = [
-                item for item in detail.activity if item.kind == "assistant_message"
-            ]
+        async def track_live_assistant(service, method, path, **kwargs):
+            result = await orig_json_request(service, method, path, **kwargs)
+            payload = kwargs.get("json")
             if (
-                live_assistant
-                and live_assistant[0].data.get("streaming") is True
-                and len(live_assistant[0].text) >= 240
+                method == "POST"
+                and path == f"/api/work/threads/{thread.id}/activity"
+                and isinstance(payload, list)
+                and any(
+                    item.get("kind") == "assistant_message"
+                    and isinstance(item.get("data"), dict)
+                    and item["data"].get("streaming") is True
+                    and len(str(item.get("text") or "")) >= 240
+                    for item in payload
+                )
             ):
-                break
-            await asyncio.sleep(0.05)
+                assistant_ready.set()
+            return result
+
+        services.json_request = track_live_assistant  # type: ignore[method-assign]
+        try:
+            await runner.reconcile_once()
+            await asyncio.wait_for(assistant_ready.wait(), timeout=3.0)
+        finally:
+            services.json_request = orig_json_request  # type: ignore[method-assign]
+
+        detail = await services.work.get_thread_detail(thread.id)
+        live_assistant = [
+            item for item in detail.activity if item.kind == "assistant_message"
+        ]
 
         assert len(live_assistant) == 1
         assert live_assistant[0].data.get("streaming") is True
@@ -657,11 +709,8 @@ async def test_work_runner_streams_long_markdown_assistant_text_in_place_and_fin
         assert full_text.startswith(live_text)
 
         release_finish.set()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
         final_assistant = [
@@ -757,11 +806,8 @@ async def test_work_runner_splits_assistant_messages_across_tool_calls(tmp_path)
 
         runner = WorkRunner(services)
         await runner.reconcile_once()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
 
@@ -861,11 +907,8 @@ async def test_work_runner_reconciles_streamed_text_delta_with_final_assistant_m
 
         runner = WorkRunner(services)
         await runner.reconcile_once()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
 
@@ -953,11 +996,8 @@ async def test_work_runner_finalizes_assistant_message_before_interleaved_reason
 
         runner = WorkRunner(services)
         await runner.reconcile_once()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
 
@@ -1044,11 +1084,8 @@ async def test_work_runner_flushes_partial_assistant_text_before_error_row(tmp_p
 
         runner = WorkRunner(services)
         await runner.reconcile_once()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "failed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "failed"
 
@@ -1067,86 +1104,101 @@ async def test_work_runner_flushes_partial_assistant_text_before_error_row(tmp_p
 
 
 @pytest.mark.anyio
-async def test_work_thread_detail_returns_latest_activity_tail_and_pages_earlier(
-    tmp_path,
-):
-    tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
-    transport = httpx.ASGITransport(app=tsuchi_app)
-    project_dir = tmp_path / "repo"
-    project_dir.mkdir()
+async def test_work_thread_detail_returns_latest_activity_tail_and_pages_earlier():
+    now = datetime.now(UTC).isoformat()
+    project_id = uuid4()
+    thread_id = uuid4()
+    all_rows = [
+        {
+            "id": f"ev-{i}",
+            "thread_id": str(thread_id),
+            "position": i,
+            "run_id": None,
+            "kind": "status",
+            "text": f"Event {i}",
+            "data": {},
+            "created_at": now,
+        }
+        for i in range(360)
+    ]
+    recorded_activity_params: list[dict[str, object]] = []
 
-    async with (
-        tsuchi_app.router.lifespan_context(tsuchi_app),
-        httpx.AsyncClient(transport=transport, base_url="http://tsuchi") as client,
-    ):
-        services = LocalServices(client, KadanSettings(tsuchi_url="http://tsuchi"))
-        services.work = WorkClient(
-            services, registry=HarnessRegistry([ScriptedHarnessAdapter()])
-        )
-        await register_work_host(services)
-        project = await services.work.create_project(
-            WorkProjectCreate(title="Repo", root_path=str(project_dir))
-        )
-        thread, _ = await services.work.create_thread(
-            WorkThreadCreate(
-                project_id=project.id,
-                title="Long Claude thread",
-                harness="codex",
-            )
-        )
-        await services.json_request(
-            "Tsuchi",
-            "POST",
-            f"/api/work/threads/{thread.id}/activity",
-            json=[
-                {"id": f"ev-{i}", "kind": "status", "text": f"Event {i}"}
-                for i in range(360)
-            ],
-        )
-
-        # Thread detail returns the latest 300 rows (60..359), never frozen at 0..299.
-        detail = await services.work.get_thread_detail(thread.id)
-        assert len(detail.activity) == 300
-        assert detail.activity[0].position == 60
-        assert detail.activity[-1].position == 359
-
-        # Earlier pages load items strictly before position 60.
-        earlier = await services.work.list_activity(
-            thread.id, before_position=60, limit=100
-        )
-        assert [item.position for item in earlier] == list(range(60))
-
-        # Backwards-compat fallback: simulate an older Tsuchi that ignores `tail` and
-        # `before_position` and always returns forward pages from position 0.
-        all_rows = [
-            {
-                "id": f"legacy-{i}",
-                "thread_id": str(thread.id),
-                "position": i,
-                "run_id": None,
-                "kind": "status",
-                "text": f"Legacy {i}",
-                "data": {},
-                "created_at": datetime.now(UTC).isoformat(),
-            }
-            for i in range(360)
-        ]
-
-        class LegacyTsuchiServices:
-            async def json_request(self, service, method, path, *, params=None, **kw):
-                assert service == "Tsuchi"
-                after = int((params or {}).get("after_position", -1))
-                limit = int((params or {}).get("limit", 200))
+    class ModernTsuchiServices:
+        async def json_request(self, service, method, path, *, params=None, **kw):
+            assert service == "Tsuchi"
+            assert method == "GET"
+            if path == f"/api/work/threads/{thread_id}":
+                return {
+                    "id": str(thread_id),
+                    "project_id": str(project_id),
+                    "title": "Long Claude thread",
+                    "harness": "codex",
+                    "version": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            if path == f"/api/work/projects/{project_id}":
+                return {
+                    "id": str(project_id),
+                    "title": "Repo",
+                    "root_path": "/tmp/repo",
+                    "version": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            if path == f"/api/work/threads/{thread_id}/runs":
+                return []
+            if path == "/api/work/threads":
+                return []
+            if path == f"/api/work/threads/{thread_id}/activity":
+                query = dict(params or {})
+                recorded_activity_params.append(query)
+                limit = int(query.get("limit", 200))
+                if query.get("before_position") is not None:
+                    before = int(query["before_position"])
+                    return [r for r in all_rows if r["position"] < before][-limit:]
+                if query.get("tail") in (True, "true"):
+                    return all_rows[-limit:]
+                after = int(query.get("after_position", -1))
                 return [r for r in all_rows if r["position"] > after][:limit]
+            raise AssertionError(f"Unexpected path {path}")
 
-        legacy_work = WorkClient(
-            LegacyTsuchiServices(),  # type: ignore[arg-type]
-            registry=HarnessRegistry([ScriptedHarnessAdapter()]),
-        )
-        legacy_tail = await legacy_work.list_activity(thread.id, tail=True, limit=100)
-        assert [item.position for item in legacy_tail] == list(range(260, 360))
+    work = WorkClient(
+        ModernTsuchiServices(),  # type: ignore[arg-type]
+        registry=HarnessRegistry([ScriptedHarnessAdapter()]),
+    )
 
-        legacy_before = await legacy_work.list_activity(
-            thread.id, before_position=260, limit=100
-        )
-        assert [item.position for item in legacy_before] == list(range(160, 260))
+    # Thread detail requests the latest 300 rows (60..359), never frozen at 0..299.
+    detail = await work.get_thread_detail(thread_id)
+    assert len(detail.activity) == 300
+    assert detail.activity[0].position == 60
+    assert detail.activity[-1].position == 359
+
+    # Earlier pages forward before_position and load items strictly before position 60.
+    earlier = await work.list_activity(thread_id, before_position=60, limit=100)
+    assert [item.position for item in earlier] == list(range(60))
+    assert recorded_activity_params == [
+        {"after_position": -1, "limit": 300, "tail": "true"},
+        {"after_position": -1, "limit": 100, "before_position": 60},
+    ]
+
+    # Backwards-compat fallback: simulate an older Tsuchi that ignores `tail` and
+    # `before_position` and always returns forward pages from position 0.
+    class LegacyTsuchiServices:
+        async def json_request(self, service, method, path, *, params=None, **kw):
+            assert service == "Tsuchi"
+            after = int((params or {}).get("after_position", -1))
+            limit = int((params or {}).get("limit", 200))
+            return [r for r in all_rows if r["position"] > after][:limit]
+
+    legacy_work = WorkClient(
+        LegacyTsuchiServices(),  # type: ignore[arg-type]
+        registry=HarnessRegistry([ScriptedHarnessAdapter()]),
+    )
+    legacy_tail = await legacy_work.list_activity(thread_id, tail=True, limit=100)
+    assert [item.position for item in legacy_tail] == list(range(260, 360))
+
+    legacy_before = await legacy_work.list_activity(
+        thread_id, before_position=260, limit=100
+    )
+    assert [item.position for item in legacy_before] == list(range(160, 260))

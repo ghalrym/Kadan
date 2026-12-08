@@ -82,11 +82,11 @@ def test_retry_reuses_the_exact_upload_identity_and_metadata():
 def test_default_upload_limit_is_unlimited_and_streams_over_100mb():
     assert asset_uploads.MAX_UPLOAD_BYTES is None
     chunk = b"x" * (1024 * 1024)
+    chunk_64k = b"x" * (64 * 1024)
     total_chunks = 101
     total_bytes = len(chunk) * total_chunks
-    expected_sha = hashlib.sha256()
-    for _ in range(total_chunks):
-        expected_sha.update(chunk)
+    # Precomputed hashlib.sha256(b"x" * (101 * 1024 * 1024)).hexdigest().
+    expected_sha = "9e606ca3da4e64afa7eebdeffa0ebc13a13b5c38b01b9e1eb38aee735404e09e"
 
     class LargeStream:
         def __init__(self) -> None:
@@ -98,12 +98,17 @@ def test_default_upload_limit_is_unlimited_and_streams_over_100mb():
             return position
 
         def read(self, size: int = -1) -> bytes:
+            assert 0 < size <= len(chunk)
             if self.offset >= total_bytes:
                 return b""
             remaining = total_bytes - self.offset
-            take = remaining if size < 0 else min(size, remaining)
+            take = min(size, remaining)
             self.offset += take
-            return b"x" * take
+            if take == len(chunk):
+                return chunk
+            if take == len(chunk_64k):
+                return chunk_64k
+            return chunk[:take]
 
         def close(self) -> None:
             self.closed = True
@@ -127,7 +132,7 @@ def test_default_upload_limit_is_unlimited_and_streams_over_100mb():
                 "media_type": "application/octet-stream",
                 "is_image": False,
                 "size_bytes": received,
-                "sha256": expected_sha.hexdigest(),
+                "sha256": expected_sha,
                 "version": 1,
                 "created_at": NOW,
                 "updated_at": NOW,
@@ -140,7 +145,7 @@ def test_default_upload_limit_is_unlimited_and_streams_over_100mb():
     result = asyncio.run(upload_asset(storage, "ember", asset_id, source, None))
     assert result.id == asset_id
     assert result.size_bytes == total_bytes
-    assert result.sha256 == expected_sha.hexdigest()
+    assert result.sha256 == expected_sha
     assert storage.calls == [
         ("Tsuchi", "POST", "/api/agents/ember/assets", total_bytes)
     ]

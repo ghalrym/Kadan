@@ -8,10 +8,12 @@ const jsx = (type, props) => ({ type, props });
 const ThisComputer = () => null;
 const Troubleshooting = () => null;
 
+const advancedSectionSource = ts.transpileModule(readFileSync(new URL("./AdvancedSection.tsx", import.meta.url), "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+
 function load() {
-  const source = ts.transpileModule(readFileSync(new URL("./AdvancedSection.tsx", import.meta.url), "utf8"), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
+  const source = advancedSectionSource;
   const modules = {
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "../../server/Activity": { default: "Activity" },

@@ -1,21 +1,48 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { createElement } from "react";
+import { runInNewContext } from "node:vm";
+import React, { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { readFileSync } from "node:fs";
+import ts from "typescript";
 
-const render = (text) => renderToStaticMarkup(createElement(ReactMarkdown, { remarkPlugins: [remarkGfm] }, text));
+function loadTs(relPath, mocks = {}) {
+  const exports = {};
+  const module = { exports };
+  const source = readFileSync(new URL(relPath, import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.React,
+      esModuleInterop: true,
+    },
+  });
+  runInNewContext(outputText, {
+    React,
+    exports,
+    module,
+    require: (id) => {
+      if (id in mocks) return mocks[id];
+      throw new Error(`Unexpected import: ${id}`);
+    },
+  });
+  return module.exports;
+}
 
-test("chat Markdown enables GitHub-style tables, task lists and strikethrough", () => {
-  const source = readFileSync(new URL("./Markdown.tsx", import.meta.url), "utf8");
-  assert.match(source, /import remarkGfm from "remark-gfm"/);
-  assert.match(source, /markdownPlugins/);
-  assert.match(source, /className="markdown-table"/);
+const mentionsMod = loadTs("./mentions.ts");
+const { default: Markdown } = loadTs("./Markdown.tsx", {
+  react: React,
+  "react-markdown": { __esModule: true, default: ReactMarkdown },
+  "remark-gfm": { __esModule: true, default: remarkGfm },
+  "./mentions": mentionsMod,
 });
 
-test("an agent reply with a table directly under its intro renders as a table", () => {
+const render = (text, mentions) =>
+  renderToStaticMarkup(createElement(Markdown, { mentions }, text));
+
+test("an agent reply with a table directly under its intro renders wrapped in markdown-table", () => {
   const html = render([
     "All nine sprite animations (rows are zero-based):",
     "| Animation | Atlas row | Frames / cycle |",
@@ -24,36 +51,30 @@ test("an agent reply with a table directly under its intro renders as a table", 
     "| `running-right` | 1 | 8 frames, 1,060ms |",
   ].join("\n"));
   assert.match(html, /<p>All nine sprite animations \(rows are zero-based\):<\/p>/);
-  assert.match(html, /<table>/);
+  assert.match(html, /<div class="markdown-table"><table>/);
   assert.match(html, /<th>Animation<\/th>/);
   assert.match(html, /<td><code>running-right<\/code><\/td>/);
   assert.doesNotMatch(html, /\|---/);
 });
 
-test("task lists, strikethrough and bare links render", () => {
-  const html = render("- [x] done\n- [ ] todo\n\n~~old~~ see https://example.com");
+test("task lists, strikethrough, external links, work links, and image placeholders render via Markdown", () => {
+  const html = render(
+    "- [x] done\n- [ ] todo\n\n~~old~~ see https://example.com and [thread](#work/123) ![diagram](https://img.test/a.png)",
+  );
   assert.match(html, /type="checkbox"/);
   assert.match(html, /<del>old<\/del>/);
-  assert.match(html, /<a href="https:\/\/example.com">/);
+  assert.match(html, /<a href="https:\/\/example\.com" target="_blank" rel="noreferrer">/);
+  assert.match(html, /<a href="#work\/123">thread<\/a>/);
+  assert.match(html, /<span class="field-hint">\[Image: diagram\]<\/span>/);
 });
 
-test("known @handles become highlighted mentions outside code, unknown ones stay plain", async () => {
-  const ts = (await import("typescript")).default;
-  const { runInNewContext } = await import("node:vm");
-  const exports = {};
-  runInNewContext(
-    ts.transpileModule(readFileSync(new URL("./mentions.ts", import.meta.url), "utf8"), {
-      compilerOptions: { module: ts.ModuleKind.CommonJS },
-    }).outputText,
-    { exports },
-  );
-  const html = renderToStaticMarkup(createElement(
-    ReactMarkdown,
-    { remarkPlugins: [remarkGfm, exports.remarkMentions(new Set(["dot", "kadan"]))] },
+test("known @handles become highlighted mentions outside code, unknown ones stay plain", () => {
+  const html = render(
     "Hey @Dot and @nobody, ask @kadan. Not `@dot` or [@dot](https://x.test) or me@dot.com",
-  ));
+    new Set(["dot", "kadan"]),
+  );
   assert.match(html, /Hey <span class="mention">@Dot<\/span> and @nobody, ask <span class="mention">@kadan<\/span>\./);
   assert.match(html, /<code>@dot<\/code>/);
-  assert.match(html, /<a href="https:\/\/x.test">@dot<\/a>/);
+  assert.match(html, /<a href="https:\/\/x\.test" target="_blank" rel="noreferrer">@dot<\/a>/);
   assert.doesNotMatch(html, /me<span/);
 });

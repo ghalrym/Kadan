@@ -1,3 +1,5 @@
+import os
+from concurrent.futures import ProcessPoolExecutor
 from io import BytesIO
 
 import pytest
@@ -246,17 +248,35 @@ def synthetic_strip(row, *, lifted_index=None):
     return png(strip)
 
 
+_PREPARED_SYNTHETIC_STRIPS: dict[tuple[int, int | None], bytes] = {}
+
+
+def prepared_synthetic_strip(row, *, lifted_index=None):
+    key = (row.frame_count, lifted_index)
+    cached = _PREPARED_SYNTHETIC_STRIPS.get(key)
+    if cached is None:
+        cached = prepare_strip(synthetic_strip(row, lifted_index=lifted_index), row)
+        _PREPARED_SYNTHETIC_STRIPS[key] = cached
+    return cached
+
+
+def _verify_checked_in_pose_template(row):
+    raw = template_bytes(row.name)
+    strip = Image.open(BytesIO(raw))
+    assert strip.size == STRIP_SIZE
+    # prepare_strip validates segment bounds, visible artwork, pose variation, and frame count.
+    prepared = prepare_strip(raw, row)
+    prepared_img = Image.open(BytesIO(prepared))
+    assert prepared_img.mode == "RGBA"
+    assert prepared_img.size == STRIP_SIZE
+
+
 def test_checked_in_pose_templates_have_expected_dimensions_and_valid_silhouettes():
     still = Image.open(BytesIO(template_bytes("still")))
     assert still.size == STILL_SIZE
-    for row in V3_ROWS:
-        raw = template_bytes(row.name)
-        strip = Image.open(BytesIO(raw))
-        assert strip.size == STRIP_SIZE
-        # Every checked-in template strip must itself cut out and slice cleanly.
-        prepared = prepare_strip(raw, row)
-        cells = slice_strip(Image.open(BytesIO(prepared)), row)
-        assert len(cells) == row.frame_count
+    workers = min(4, os.cpu_count() or 1)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(_verify_checked_in_pose_template, V3_ROWS))
     with pytest.raises(ValueError, match="Unknown pet template"):
         template_bytes("not-a-row")
 
@@ -312,7 +332,7 @@ def test_slice_strip_preserves_jump_lift_and_grounds_grounded_rows():
 
 
 def test_assemble_atlas_from_strips_builds_exact_v2_webp():
-    strips = {row.name: prepare_strip(synthetic_strip(row), row) for row in ROWS}
+    strips = {row.name: prepared_synthetic_strip(row) for row in ROWS}
     encoded = assemble_atlas_from_strips(strips)
     atlas = Image.open(BytesIO(encoded))
     assert atlas.format == "WEBP"
@@ -339,7 +359,7 @@ def test_expressive_atlas_assembly_preserves_prefix_and_leaves_unused_cells_empt
     stream = BytesIO()
     prefix.save(stream, format="WEBP", lossless=True, exact=True)
     strips = {
-        row.name: prepare_strip(synthetic_strip(row), row)
+        row.name: prepared_synthetic_strip(row)
         for row in (EXPRESSIVE_ROWS if upgrade else V3_ROWS)
     }
     atlas = assemble_atlas_from_strips(

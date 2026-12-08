@@ -1,8 +1,10 @@
 import io
 import sqlite3
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
+from pathlib import Path
 from threading import Barrier
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
@@ -84,7 +86,12 @@ def claim(repository, pet):
     )
 
 
-def ready_pet(repository, reference_mode="single_image", *, legacy_strips=False):
+_READY_PET_TEMPLATE_CACHE: dict[
+    tuple[str, bool], tuple[object, list[tuple], list[tuple]]
+] = {}
+
+
+def _build_ready_pet(repository, reference_mode="single_image", *, legacy_strips=False):
     pet = repository.create_pet("alpha", uuid4(), "Watercolor fox", reference_mode)
     if legacy_strips:
         # Save the shape written by older releases before reloading it from SQLite.
@@ -155,6 +162,51 @@ def ready_pet(repository, reference_mode="single_image", *, legacy_strips=False)
         pet.version,
         pet.owner_id,
     )
+
+
+def _ready_pet_template(reference_mode: str, legacy_strips: bool):
+    key = (reference_mode, legacy_strips)
+    cached = _READY_PET_TEMPLATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with tempfile.TemporaryDirectory() as tmp:
+        template_repo = Repository(Path(tmp))
+        template_repo.initialize()
+        template_repo.create_agent(AgentInput(key="alpha", name="Alpha"))
+        pet = _build_ready_pet(
+            template_repo, reference_mode, legacy_strips=legacy_strips
+        )
+        with template_repo.connect() as db:
+            asset_rows = db.execute(
+                "SELECT id, agent_key, deleted, is_image, updated_at, data FROM assets"
+            ).fetchall()
+            pet_rows = db.execute(
+                "SELECT id, agent_key, status, updated_at, data FROM pet_jobs"
+            ).fetchall()
+    cached = (pet.id, asset_rows, pet_rows)
+    _READY_PET_TEMPLATE_CACHE[key] = cached
+    return cached
+
+
+def ready_pet(repository, reference_mode="single_image", *, legacy_strips=False):
+    with repository.connect() as db:
+        has_rows = (
+            db.execute("SELECT 1 FROM pet_jobs LIMIT 1").fetchone() is not None
+            or db.execute("SELECT 1 FROM assets LIMIT 1").fetchone() is not None
+        )
+    if has_rows:
+        return _build_ready_pet(repository, reference_mode, legacy_strips=legacy_strips)
+    pet_id, asset_rows, pet_rows = _ready_pet_template(reference_mode, legacy_strips)
+    with repository.connect(write=True) as db:
+        db.executemany(
+            "INSERT INTO assets (id, agent_key, deleted, is_image, updated_at, data) VALUES (?, ?, ?, ?, ?, ?)",
+            asset_rows,
+        )
+        db.executemany(
+            "INSERT INTO pet_jobs (id, agent_key, status, updated_at, data) VALUES (?, ?, ?, ?, ?)",
+            pet_rows,
+        )
+    return repository.get_pet("alpha", pet_id)
 
 
 def test_existing_database_migrates_without_losing_agents(tmp_path):
@@ -367,7 +419,7 @@ def test_pet_exclusivity_preserves_exact_retries_and_existing_active_updates(
 def test_ready_pet_persists_and_exports_without_auto_activation(
     repository, reference_mode
 ):
-    pet = ready_pet(repository, reference_mode)
+    pet = _build_ready_pet(repository, reference_mode)
     assert repository.selected_pet("alpha") is None
     reloaded = Repository(repository.data_dir)
     assert reloaded.get_pet("alpha", pet.id) == pet
