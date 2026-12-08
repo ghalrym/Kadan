@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveKadanApiUrl, setAgentApiTarget } from "./api.ts";
+import { resolveKadanApiUrl, resolveTsuchiApiUrl, setAgentApiTarget } from "./api.ts";
 import {
   agentApiTargetForMachine,
   hikariBaseForMachine,
@@ -99,6 +99,15 @@ test("resolveKadanApiUrl scopes agent, Space, Routines, and Plugins paths while 
   assert.equal(resolveKadanApiUrl("/work/threads", { kind: "relay", machineId: STUDIO_ID }), "/kadan/api/work/threads");
   assert.equal(resolveKadanApiUrl("/network/agents", { kind: "local" }), "/kadan/api/network/agents");
   assert.equal(resolveKadanApiUrl("/profile", { kind: "relay", machineId: STUDIO_ID }), "/kadan/api/profile");
+
+  // Tsuchi agent paths follow the selected machine target cleanly
+  assert.equal(resolveTsuchiApiUrl("/agents/kadan/resources", { kind: "default" }), "/tsuchi/api/agents/kadan/resources");
+  assert.equal(resolveTsuchiApiUrl("/agents/kadan/resources", { kind: "local" }), "/__kadan_local__/tsuchi/api/agents/kadan/resources");
+  assert.equal(
+    resolveTsuchiApiUrl("/agents/kadan/resources", { kind: "relay", machineId: STUDIO_ID }),
+    `/kadan/api/network/agents/${STUDIO_ID}/relay/tsuchi/api/agents/kadan/resources`,
+  );
+  assert.equal(resolveTsuchiApiUrl("/owner-auth/status", { kind: "local" }), "/tsuchi/api/owner-auth/status");
   setAgentApiTarget({ kind: "default" });
 });
 

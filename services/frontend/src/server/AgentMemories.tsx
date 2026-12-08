@@ -304,24 +304,61 @@ function MemoryEditor({
   );
 }
 
+const MEMORY_PAGE_SIZE = 200;
+const MAX_MEMORY_PAGES = 50;
+
+async function loadAllMemories(
+  agentKey: string,
+  query: string,
+  signal: AbortSignal,
+): Promise<Resource[]> {
+  const base = `${kadanPath(agentKey)}/memories`;
+  const encodedQuery = encodeURIComponent(query.trim());
+  const rows: Resource[] = [];
+  const seen = new Set<string>();
+  for (let pageIndex = 0; pageIndex < MAX_MEMORY_PAGES; pageIndex += 1) {
+    const offset = pageIndex * MEMORY_PAGE_SIZE;
+    const url = `${base}?limit=${MEMORY_PAGE_SIZE}&offset=${offset}&include_superseded=true&q=${encodedQuery}`;
+    const page = await getJson<Resource[]>(url, signal);
+    let added = 0;
+    for (const item of page) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      rows.push(item);
+      added += 1;
+    }
+    if (page.length < MEMORY_PAGE_SIZE || added === 0) break;
+  }
+  return rows;
+}
+
 export default function AgentMemories({ agent }: { agent: Agent }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<MemoryFilter>("all");
   const [memories, setMemories] = useState<Resource[] | null>(null);
+  const [visibleState, setVisibleState] = useState<{ scope: string; limit: number }>({
+    scope: "",
+    limit: MEMORY_PAGE_SIZE,
+  });
   const [observations, setObservations] = useState<MemoryObservation[]>([]);
   const [error, setError] = useState<unknown>("");
   const [open, setOpen] = useState<Resource | null>(null);
   const [notice, setNotice] = useState("");
   const [refresh, setRefresh] = useState(0);
 
+  const listScope = `${agent.key}\0${filter}\0${query}`;
+  const visibleLimit =
+    visibleState.scope === listScope ? visibleState.limit : MEMORY_PAGE_SIZE;
+
   useEffect(() => {
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      const url = `${kadanPath(agent.key)}/memories?limit=200&include_superseded=true&q=${encodeURIComponent(query.trim())}`;
-      getJson<Resource[]>(url, controller.signal)
+      loadAllMemories(agent.key, query, controller.signal)
         .then((rows) => {
-          setMemories(rows);
-          setError("");
+          if (!controller.signal.aborted) {
+            setMemories(rows);
+            setError("");
+          }
         })
         .catch((failure) => !controller.signal.aborted && setError(failure));
     }, 200);
@@ -445,47 +482,67 @@ export default function AgentMemories({ agent }: { agent: Agent }) {
         </EmptyState>
       )}
       {visible && visible.length > 0 && (
-        <ul className="agent-list">
-          {visible.map((memory) => {
-            const meta = typeMeta(memory.memory_type);
-            const BadgeIcon = meta.Icon;
-            const always = isAlwaysRemembered(memory);
-            return (
-              <li key={memory.id}>
-                <button
-                  className={open?.id === memory.id ? "selected" : ""}
-                  onClick={() => setOpen(memory)}
-                >
-                  <div className="memory-row-head">
-                    <strong>{memory.title}</strong>
-                    <span className={`memory-badge tone-${meta.tone}`}>
-                      <BadgeIcon size={12} aria-hidden="true" />
-                      {meta.label}
-                    </span>
-                    {always && (
-                      <span className="memory-badge tone-always">
-                        <Pin size={11} aria-hidden="true" />
-                        Always remembered
+        <>
+          <ul className="agent-list">
+            {visible.slice(0, visibleLimit).map((memory) => {
+              const meta = typeMeta(memory.memory_type);
+              const BadgeIcon = meta.Icon;
+              const always = isAlwaysRemembered(memory);
+              return (
+                <li key={memory.id}>
+                  <button
+                    className={open?.id === memory.id ? "selected" : ""}
+                    onClick={() => setOpen(memory)}
+                  >
+                    <div className="memory-row-head">
+                      <strong>{memory.title}</strong>
+                      <span className={`memory-badge tone-${meta.tone}`}>
+                        <BadgeIcon size={12} aria-hidden="true" />
+                        {meta.label}
                       </span>
-                    )}
-                    {memory.valid_until && (
-                      <span className="memory-badge tone-history">
-                        <History size={11} aria-hidden="true" />
-                        Replaced
-                      </span>
-                    )}
-                  </div>
-                  <span>{memory.markdown.replace(/\s+/g, " ").slice(0, 160)}</span>
-                  <small>
-                    {memory.valid_until
-                      ? `Replaced ${formatWhen(memory.valid_until)}`
-                      : formatWhen(memory.updated_at)}
-                  </small>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+                      {always && (
+                        <span className="memory-badge tone-always">
+                          <Pin size={11} aria-hidden="true" />
+                          Always remembered
+                        </span>
+                      )}
+                      {memory.valid_until && (
+                        <span className="memory-badge tone-history">
+                          <History size={11} aria-hidden="true" />
+                          Replaced
+                        </span>
+                      )}
+                    </div>
+                    <span>{memory.markdown.replace(/\s+/g, " ").slice(0, 160)}</span>
+                    <small>
+                      {memory.valid_until
+                        ? `Replaced ${formatWhen(memory.valid_until)}`
+                        : formatWhen(memory.updated_at)}
+                    </small>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {visible.length > visibleLimit && (
+            <div className="agent-editor-actions">
+              <button
+                type="button"
+                className="button"
+                onClick={() =>
+                  setVisibleState((current) => ({
+                    scope: listScope,
+                    limit:
+                      (current.scope === listScope ? current.limit : MEMORY_PAGE_SIZE) +
+                      MEMORY_PAGE_SIZE,
+                  }))
+                }
+              >
+                Show more memories ({(visible.length - visibleLimit).toLocaleString("en-US")} remaining)
+              </button>
+            </div>
+          )}
+        </>
       )}
       {observations.length > 0 && (filter === "all" || filter === "history") && (
         <section className="page-card memory-timeline" aria-label="Recent timeline">

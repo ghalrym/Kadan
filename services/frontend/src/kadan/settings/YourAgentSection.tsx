@@ -56,14 +56,15 @@ export default function YourAgentSection({
   }, [requested, onViewShown]);
 
   const agentKey = settings?.agent?.key ?? "";
+  const scopeKey = settings?.petScopeKey ?? agentKey;
   const activeImportJob =
-    agentKey && activeImportState?.agentKey === agentKey ? activeImportState.job : null;
+    scopeKey && activeImportState?.agentKey === scopeKey ? activeImportState.job : null;
   useEffect(() => {
     if (!agentKey) return;
     let cancelled = false;
     void findActiveChatGptImportJob(agentKey)
       .then((active) => {
-        if (!cancelled) setActiveImportState({ agentKey, job: active });
+        if (!cancelled) setActiveImportState({ agentKey: scopeKey, job: active });
       })
       .catch(() => {
         // Ignore transient import status lookup errors so Settings stays responsive.
@@ -71,7 +72,7 @@ export default function YourAgentSection({
     return () => {
       cancelled = true;
     };
-  }, [agentKey, importingChatGpt]);
+  }, [agentKey, scopeKey, importingChatGpt]);
 
   if (!settings?.agent) {
     if (serverConnection.state !== "connected") {
@@ -106,9 +107,9 @@ export default function YourAgentSection({
           </button>
           <h3 className="agent-settings-view-title">{VIEW_TITLES[view]}</h3>
         </nav>
-        {view === "memories" ? <AgentMemories agent={agent} />
-          : view === "history" ? <AgentHistory agent={agent} />
-            : <AgentTrash agent={agent} />}
+        {view === "memories" ? <AgentMemories key={scopeKey} agent={agent} />
+          : view === "history" ? <AgentHistory key={scopeKey} agent={agent} />
+            : <AgentTrash key={scopeKey} agent={agent} />}
       </div>
     );
   }
@@ -117,7 +118,7 @@ export default function YourAgentSection({
     <div className="agent-settings">
       <AgentCard settings={settings} disabled={!ready} />
       <section className="page-card settings-card">
-        <PersonaEditor key={agent.key} agentKey={agent.key} agentName={agent.name} />
+        <PersonaEditor key={scopeKey} agentKey={agent.key} agentName={agent.name} />
       </section>
       <PetEditor
         inline

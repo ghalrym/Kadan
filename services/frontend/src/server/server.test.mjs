@@ -542,3 +542,28 @@ test("Kadan names where it runs in plain words", () => {
   assert.equal(settings.runLocationLabel({ mode: "connect", active_host: "http://10.0.0.2:8000" }), "Another computer");
   assert.equal(settings.runLocationLabel({ active_host: "http://10.0.0.2:8000" }), "This computer");
 });
+
+test("kadanPath and storagePath follow the active machine target for local and relayed agents", () => {
+  const kadanApi = load("../kadan/api.ts");
+  const serverApi = load("./api.ts", { "../kadan/api": kadanApi });
+
+  kadanApi.setAgentApiTarget({ kind: "default" });
+  assert.equal(serverApi.kadanPath("kadan"), "/kadan/api/agents/kadan");
+  assert.equal(serverApi.storagePath("kadan"), "/tsuchi/api/agents/kadan");
+
+  kadanApi.setAgentApiTarget({ kind: "local" });
+  assert.equal(serverApi.kadanPath("kadan"), "/__kadan_local__/kadan/api/agents/kadan");
+  assert.equal(serverApi.storagePath("kadan"), "/__kadan_local__/tsuchi/api/agents/kadan");
+
+  const remoteId = "33333333-3333-4333-8333-333333333333";
+  kadanApi.setAgentApiTarget({ kind: "relay", machineId: remoteId });
+  assert.equal(
+    serverApi.kadanPath("kadan"),
+    `/kadan/api/network/agents/${remoteId}/relay/kadan/api/agents/kadan`,
+  );
+  assert.equal(
+    serverApi.storagePath("kadan"),
+    `/kadan/api/network/agents/${remoteId}/relay/tsuchi/api/agents/kadan`,
+  );
+  kadanApi.setAgentApiTarget({ kind: "default" });
+});

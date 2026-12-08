@@ -53,6 +53,19 @@ export function resolveKadanApiUrl(
   return `/kadan/api/network/agents/${encodeURIComponent(target.machineId)}/relay/kadan/api${path}`;
 }
 
+export function resolveTsuchiApiUrl(
+  path: string,
+  target: AgentApiTarget = currentAgentApiTarget,
+): string {
+  if (!isMachineScopedPath(path) || target.kind === "default") {
+    return `/tsuchi/api${path}`;
+  }
+  if (target.kind === "local") {
+    return `/__kadan_local__/tsuchi/api${path}`;
+  }
+  return `/kadan/api/network/agents/${encodeURIComponent(target.machineId)}/relay/tsuchi/api${path}`;
+}
+
 export async function api<T>(
   path: string,
   body?: unknown,

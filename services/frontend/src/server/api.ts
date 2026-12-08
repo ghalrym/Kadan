@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError } from "../kadan/api";
+import { ApiError, resolveKadanApiUrl, resolveTsuchiApiUrl } from "../kadan/api";
 import type { Agent, Status } from "../kadan/types";
 
 /** Keep the status and the service's text; `ProblemMessage` turns them into a plain sentence. */
@@ -44,8 +44,10 @@ export async function sendJson<T>(path: string, method: string, body?: unknown):
   return response.json() as Promise<T>;
 }
 
-export const kadanPath = (key: string) => `/kadan/api/agents/${encodeURIComponent(key)}`;
-export const storagePath = (key: string) => `/tsuchi/api/agents/${encodeURIComponent(key)}`;
+export const kadanPath = (key: string) =>
+  resolveKadanApiUrl(`/agents/${encodeURIComponent(key)}`);
+export const storagePath = (key: string) =>
+  resolveTsuchiApiUrl(`/agents/${encodeURIComponent(key)}`);
 
 /** Read a URL now and then every `interval` ms; `reload` reads again at once. */
 export function usePoll<T>(path: string | null, interval = 5000) {
