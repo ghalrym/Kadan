@@ -3,6 +3,7 @@ import { agentPath, api } from "./api";
 import { sortDirectChats, type GroupChatDirectChat, type GroupChatParticipant, type GroupChatSnapshot } from "./groupChat";
 import { DEFAULT_PROFILE, type UserProfile } from "./profile";
 import type { McpServer } from "./integrations";
+import type { Site } from "./sites";
 import type { ConversationSummary } from "./types";
 
 const READ_KEY = "kadan:group-chat:read-seq";
@@ -161,12 +162,15 @@ export function useChatUnread(agentKey: string, chatId: string | null, shownCoun
 
 export interface NavPreviews {
   plugins: McpServer[];
+  sites?: Site[];
 }
 
-/** Installed plugins for the sidebar count and status dot, refreshed after leaving Plugins. */
+/** Installed plugins and published sites for sidebar counts, refreshed after leaving each view. */
 export function useNavPreviews(agentKey: string, pageName: string): NavPreviews {
   const [plugins, setPlugins] = useState<McpServer[]>([]);
+  const [sites, setSites] = useState<Site[]>([]);
   const onPlugins = pageName === "plugins";
+  const onSites = pageName === "sites";
   useEffect(() => {
     if (!agentKey || onPlugins) return;
     let alive = true;
@@ -175,7 +179,19 @@ export function useNavPreviews(agentKey: string, pageName: string): NavPreviews 
       .catch(() => {});
     return () => { alive = false; };
   }, [agentKey, onPlugins]);
-  return { plugins };
+  useEffect(() => {
+    if (!agentKey) {
+      setSites([]);
+      return;
+    }
+    if (onSites) return;
+    let alive = true;
+    api<Site[]>(`${agentPath(agentKey)}/sites`)
+      .then((list) => { if (alive) setSites(list); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [agentKey, onSites]);
+  return { plugins, sites };
 }
 
 const DIRECT_SEEN_KEY = "kadan:direct:seen:";

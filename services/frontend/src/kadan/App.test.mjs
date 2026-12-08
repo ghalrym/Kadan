@@ -82,6 +82,7 @@ async function app(petResponses = [], agentResponses = [[agent]]) {
     "./DirectChat": { default: "DirectChat" },
     "./Plugins": { default: "Plugins" },
     "./Sidebar": { default: "Sidebar" },
+    "./SitesLibrary": { default: "SitesLibrary" },
     "./SpaceLibrary": { default: "SpaceLibrary" },
     "./ConfirmDialog": { default: "ConfirmDialog" },
     "./ServerSettings": { default: "ServerSettings", runLocationLabel: (config) => config.mode === "connect" ? config.active_host : "This computer" },
@@ -232,6 +233,27 @@ test("the sidebar moves between chat and Plugins", async () => {
   view.render();
   assert.equal(count("Chat"), 1);
   assert.equal(count("Plugins"), 0);
+});
+
+test("Sites opens for the active agent and Ask agent to edit returns to chat with a pre-filled draft", async () => {
+  const view = await app();
+  const sidebar = () => view.findAll(node => node.type === "Sidebar")[0];
+  sidebar().props.onPage("sites");
+  view.render();
+  const sites = view.findAll(node => node.type === "SitesLibrary")[0];
+  assert.ok(sites);
+  assert.equal(sites.props.agentKey, agent.key);
+  assert.equal(sites.props.agentName, agent.name);
+
+  sites.props.onAskAgentToEdit('Please update my "Habits" site (/sites/habits/): ');
+  view.render();
+  const chat = view.findAll(node => node.type === "Chat")[0];
+  assert.ok(chat);
+  assert.equal(chat.props.draftRequest.text, 'Please update my "Habits" site (/sites/habits/): ');
+
+  chat.props.onDraftRequestConsumed();
+  view.render();
+  assert.equal(view.findAll(node => node.type === "Chat")[0].props.draftRequest, null);
 });
 
 test("chat hands the agent and the way to Settings › Your agent without listing a persona library", async () => {

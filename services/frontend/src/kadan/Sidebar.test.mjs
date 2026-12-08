@@ -137,7 +137,7 @@ test("sidebar opens chat from the Agents tab and Settings from the top nav, with
   const agentsNav = nodes.find(node => node.type === "nav" && node.props?.["aria-label"] === "Agents");
   assert.deepEqual(
     elements(viewsNav).filter(node => node.type === "button").map(textOf),
-    ["Space", "Plugins", "Settings"],
+    ["Space", "Sites", "Plugins", "Settings"],
   );
   assert.deepEqual(
     elements(agentsNav).filter(node => node.type === "button").map(textOf),
@@ -409,6 +409,42 @@ test("Space and Plugins rows each show one icon, with the plugin count and a tro
   const plugins = row(nodes, "Plugins");
   assert.ok(textOf(plugins).includes("4"));
   assert.ok(elements(plugins).some(node => node.props?.className === "unread-dot warn"));
+});
+
+test("Sites sidebar tile uses a distinct vibrant hue, shows the site count badge, and opens Sites", () => {
+  const pages = [];
+  const row = (nodes, label) =>
+    nodes.find(node => node.type === "button" && node.props?.className?.includes("rich-nav-link") && textOf(node).startsWith(label));
+  const tree = renderSidebar({
+    page: { name: "sites" },
+    onPage: name => pages.push(name),
+    navPreviews: {
+      plugins: [],
+      sites: [
+        { id: "site-1", slug: "habits", title: "Habit Tracker" },
+        { id: "site-2", slug: "budget", title: "Budget" },
+      ],
+    },
+  });
+  const nodes = elements(tree);
+  const spaceTile = elements(row(nodes, "Space")).find(node => node.type === "NavTile");
+  const sitesRow = row(nodes, "Sites");
+  const sitesTile = elements(sitesRow).find(node => node.type === "NavTile");
+  const pluginsTile = elements(row(nodes, "Plugins")).find(node => node.type === "NavTile");
+  const settingsTile = elements(row(nodes, "Settings")).find(node => node.type === "NavTile");
+
+  assert.ok(sitesRow);
+  assert.ok(sitesTile);
+  assert.equal(sitesRow.props["aria-current"], "page");
+  assert.ok(sitesRow.props.className.includes("selected"));
+  assert.equal(textOf(sitesRow), "Sites2");
+  assert.notEqual(sitesTile.props.hue, spaceTile.props.hue);
+  assert.notEqual(sitesTile.props.hue, pluginsTile.props.hue);
+  assert.notEqual(sitesTile.props.hue, settingsTile.props.hue);
+  assert.equal(sitesTile.props.children.type, "Globe");
+
+  sitesRow.props.onClick();
+  assert.deepEqual(pages, ["sites"]);
 });
 
 test("private chats with external agents appear in Agents, open on click and show unread dots", () => {
