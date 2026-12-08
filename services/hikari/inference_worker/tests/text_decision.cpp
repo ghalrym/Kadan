@@ -4,9 +4,13 @@
 #include "kadan/text_decision.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -266,6 +270,213 @@ void test_qwen35_prompt_rendering_and_literal_ranges() {
     assert(literal.find("<|im_end|>") != std::string::npos);
     assert(literal.find("Should wake?") != std::string::npos);
 }
+
+std::string utf8_codepoint(unsigned cp) {
+    if (cp < 0x80)
+        return std::string(1, static_cast<char>(cp));
+    if (cp < 0x800)
+        return std::string{
+            static_cast<char>(0xC0u | (cp >> 6)),
+            static_cast<char>(0x80u | (cp & 0x3Fu))
+        };
+    return std::string{
+        static_cast<char>(0xE0u | (cp >> 12)),
+        static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)),
+        static_cast<char>(0x80u | (cp & 0x3Fu))
+    };
+}
+
+struct SyntheticTokenizerDir {
+    std::filesystem::path dir;
+    std::filesystem::path path;
+
+    SyntheticTokenizerDir() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = std::filesystem::temp_directory_path()
+              / ("kadan-text-decision-unit-" + std::to_string(stamp));
+        std::filesystem::create_directories(dir);
+        path = dir / "tokenizer.json";
+
+        Json vocab = Json::object();
+        unsigned next = 256;
+        for (int byte = 0; byte < 256; ++byte) {
+            const unsigned cp = (byte >= 33 && byte <= 126)
+                                        || (byte >= 161 && byte <= 172) || byte >= 174
+                                    ? static_cast<unsigned>(byte)
+                                    : next++;
+            vocab[utf8_codepoint(cp)] = byte;
+        }
+        int next_id = 256;
+        for (const char* word : {"yes", "no", "Yes", "No", "YES", "NO"})
+            vocab[word] = next_id++;
+
+        Json added = Json::array();
+        int special_id = 1000;
+        for (const char* tok :
+             {"<|message_system|>",
+              "<|content_text|>",
+              "<|end_message|>",
+              "<|message_user|>",
+              "<|message_model|>",
+              "<|im_start|>",
+              "<|im_end|>",
+              "<think>",
+              "</think>"}) {
+            added.push_back(
+                {{"id", special_id++},
+                 {"content", tok},
+                 {"single_word", false},
+                 {"lstrip", false},
+                 {"rstrip", false},
+                 {"normalized", false},
+                 {"special", true}}
+            );
+        }
+
+        const Json metadata = {
+            {"normalizer", nullptr},
+            {"pre_tokenizer",
+             {{"type", "Sequence"},
+              {"pretokenizers",
+               Json::array(
+                   {{{"type", "Split"},
+                     {"behavior", "Isolated"},
+                     {"invert", false},
+                     {"pattern", {{"Regex", R"([A-Za-z]+|\s+|.)"}}}},
+                    {{"type", "ByteLevel"},
+                     {"add_prefix_space", false},
+                     {"use_regex", false}}}
+               )}}},
+            {"post_processor", {{"type", "ByteLevel"}}},
+            {"model",
+             {{"type", "BPE"},
+              {"dropout", nullptr},
+              {"unk_token", nullptr},
+              {"continuing_subword_prefix", nullptr},
+              {"end_of_word_suffix", nullptr},
+              {"byte_fallback", false},
+              {"ignore_merges", true},
+              {"vocab", vocab},
+              {"merges", Json::array()}}},
+            {"added_tokens", added}
+        };
+        std::ofstream(path) << metadata;
+    }
+
+    ~SyntheticTokenizerDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+void test_prepare_batched_decisions_and_effective_token_budget() {
+    SyntheticTokenizerDir synth;
+    auto resources =
+        std::make_shared<kadan::Resources>(kadan::Footprint{1024ULL * 1024 * 1024});
+    std::atomic_bool cancel{false};
+    Tokenizer tokenizer(resources, kadan::Workload::llm);
+    tokenizer.load(synth.path.string(), cancel);
+
+    // Build a shared state that encodes to >1,500 tokens in our synthetic byte-level
+    // tokenizer so naive summation across 64 questions would exceed 65,536 tokens,
+    // while shared-prefix-aware accounting stays well under 65,536.
+    std::string shared_state;
+    shared_state.reserve(3200);
+    for (int i = 0; i < 800; ++i)
+        shared_state += "x ";
+
+    auto make_questions = [](std::size_t count) {
+        std::vector<DecisionQuestion> qs;
+        qs.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            DecisionQuestion q;
+            q.key = "dot_" + std::to_string(i);
+            q.kind = DecisionQuestion::Kind::noul;
+            q.instructions = "Does item " + std::to_string(i) + " apply?";
+            qs.push_back(std::move(q));
+        }
+        return qs;
+    };
+
+    const auto qs64 = make_questions(64);
+    const auto inkling_prepared =
+        prepare_inkling_decisions(shared_state, qs64, tokenizer, 8192, 65536, cancel);
+    assert(inkling_prepared.size() == 64);
+    const std::size_t inkling_shared = shared_token_prefix_length(inkling_prepared);
+    assert(inkling_shared > 1500);
+    std::size_t inkling_naive_sum = 0;
+    std::size_t inkling_effective = inkling_shared;
+    for (const auto& item : inkling_prepared) {
+        inkling_naive_sum += item.tokens.size();
+        inkling_effective += item.tokens.size() - inkling_shared;
+    }
+    assert(inkling_naive_sum > 65536);
+    assert(inkling_effective <= 65536);
+
+    const auto qwen4_prepared =
+        prepare_qwen4_decisions(shared_state, qs64, tokenizer, 8192, 65536, cancel);
+    assert(qwen4_prepared.size() == 64);
+    const std::size_t qwen4_shared = shared_token_prefix_length(qwen4_prepared);
+    assert(qwen4_shared > 1500);
+    std::size_t qwen4_effective = qwen4_shared;
+    for (const auto& item : qwen4_prepared)
+        qwen4_effective += item.tokens.size() - qwen4_shared;
+    assert(qwen4_effective <= 65536);
+
+    // Verify exact boundary enforcement on effective_tokens: max_total_tokens ==
+    // effective succeeds, effective - 1 fails.
+    const auto exact_fit = prepare_inkling_decisions(
+        shared_state, qs64, tokenizer, 8192, inkling_effective, cancel
+    );
+    assert(exact_fit.size() == 64);
+    bool budget_rejected = false;
+    try {
+        (void)prepare_inkling_decisions(
+            shared_state, qs64, tokenizer, 8192, inkling_effective - 1, cancel
+        );
+    } catch (const std::runtime_error&) {
+        budget_rejected = true;
+    }
+    assert(budget_rejected);
+
+    // Single-question semantics: shared == 0, effective == tokens.size().
+    const auto qs1 = make_questions(1);
+    const auto single_prepared =
+        prepare_inkling_decisions(shared_state, qs1, tokenizer, 8192, 65536, cancel);
+    assert(single_prepared.size() == 1);
+    const std::size_t single_tokens = single_prepared[0].tokens.size();
+    bool single_budget_rejected = false;
+    try {
+        (void)prepare_inkling_decisions(
+            shared_state, qs1, tokenizer, 8192, single_tokens - 1, cancel
+        );
+    } catch (const std::runtime_error&) {
+        single_budget_rejected = true;
+    }
+    assert(single_budget_rejected);
+
+    // 65 questions must still be rejected for both Inkling and Qwen 4.
+    const auto qs65 = make_questions(65);
+    bool inkling_65_rejected = false;
+    try {
+        (void)prepare_inkling_decisions(
+            shared_state, qs65, tokenizer, 8192, 65536, cancel
+        );
+    } catch (const std::runtime_error&) {
+        inkling_65_rejected = true;
+    }
+    assert(inkling_65_rejected);
+
+    bool qwen4_65_rejected = false;
+    try {
+        (void)prepare_qwen4_decisions(
+            shared_state, qs65, tokenizer, 8192, 65536, cancel
+        );
+    } catch (const std::runtime_error&) {
+        qwen4_65_rejected = true;
+    }
+    assert(qwen4_65_rejected);
+}
 }  // namespace
 
 int main() {
@@ -275,6 +486,7 @@ int main() {
     test_qwen35_prompt_rendering_and_literal_ranges();
     test_logit_softmax_scoring();
     test_shared_prefix_and_pool_erase();
+    test_prepare_batched_decisions_and_effective_token_budget();
     std::cout << "Text decision units passed\n";
     return 0;
 }

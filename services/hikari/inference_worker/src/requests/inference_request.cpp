@@ -353,14 +353,15 @@ InferenceRequest parse_request(const Json& envelope) {
         input.state = body.at("state").get<std::string>();
         preparation_check(
             input.state.find_first_not_of(" \t\r\n") != std::string::npos
-                && input.state.size() <= 8000,
-            "Decision state must fit 8000 characters.",
+                && input.state.size() <= 24000,
+            "Decision state must fit 24000 characters.",
             422
         );
         preparation_check(
             body.contains("questions") && body.at("questions").is_array()
-                && body.at("questions").size() >= 1 && body.at("questions").size() <= 8,
-            "Decisions require one to eight questions.",
+                && body.at("questions").size() >= 1
+                && body.at("questions").size() <= 64,
+            "Decisions require 1 to 64 questions.",
             422
         );
         Json serialized_questions = Json::array();
@@ -484,8 +485,8 @@ InferenceRequest parse_request(const Json& envelope) {
         const std::string payload =
             Json{{"state", input.state}, {"questions", serialized_questions}}.dump();
         preparation_check(
-            payload.size() <= 16000,
-            "The decision request must fit 16000 characters.",
+            payload.size() <= 65536,
+            "The decision request must fit 65536 characters.",
             422
         );
         request.input = std::move(input);

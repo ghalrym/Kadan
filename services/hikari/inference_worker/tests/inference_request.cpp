@@ -293,6 +293,86 @@ int main() {
     assert(!std::get<DecisionRequest>(parsed_decision.input).model.has_value());
     assert(std::get<DecisionRequest>(parsed_decision.input).questions.size() == 1);
 
+    // Decisions batched bounds: up to 64 questions, 24,000-char state, 65,536-char
+    // serialized payload.
+    {
+        auto make_noul_questions = [](std::size_t count, std::size_t instr_len) {
+            Json arr = Json::array();
+            const std::string instr(instr_len, 'q');
+            for (std::size_t i = 0; i < count; ++i) {
+                arr.push_back(
+                    {{"key", "q" + std::to_string(i)},
+                     {"type", "Noul"},
+                     {"instructions", instr}}
+                );
+            }
+            return arr;
+        };
+
+        auto max_questions = envelope;
+        max_questions["input"] = {
+            {"feature", "decisions"},
+            {"state", "Shared state."},
+            {"questions", make_noul_questions(64, 16)}
+        };
+        const auto parsed_64 = parse_request(max_questions);
+        assert(std::get<DecisionRequest>(parsed_64.input).questions.size() == 64);
+
+        auto too_many_questions = max_questions;
+        too_many_questions["input"]["questions"] = make_noul_questions(65, 16);
+        bool rejected_65 = false;
+        try {
+            (void)parse_request(too_many_questions);
+        } catch (const RequestError& error) {
+            rejected_65 = error.status == 422;
+        }
+        assert(rejected_65);
+
+        auto max_state = envelope;
+        max_state["input"] = {
+            {"feature", "decisions"},
+            {"state", std::string(24000, 's')},
+            {"questions", make_noul_questions(1, 16)}
+        };
+        const auto parsed_state = parse_request(max_state);
+        assert(std::get<DecisionRequest>(parsed_state.input).state.size() == 24000);
+
+        auto oversized_state = max_state;
+        oversized_state["input"]["state"] = std::string(24001, 's');
+        bool rejected_state = false;
+        try {
+            (void)parse_request(oversized_state);
+        } catch (const RequestError& error) {
+            rejected_state = error.status == 422;
+        }
+        assert(rejected_state);
+
+        // Serialized payload > 16,000 and <= 65,536 chars is accepted; > 65,536 is
+        // rejected.
+        auto large_payload = envelope;
+        large_payload["input"] = {
+            {"feature", "decisions"},
+            {"state", std::string(24000, 's')},
+            {"questions", make_noul_questions(32, 800)}
+        };
+        const auto parsed_large = parse_request(large_payload);
+        assert(std::get<DecisionRequest>(parsed_large.input).questions.size() == 32);
+
+        auto oversized_payload = envelope;
+        oversized_payload["input"] = {
+            {"feature", "decisions"},
+            {"state", std::string(24000, 's')},
+            {"questions", make_noul_questions(64, 800)}
+        };
+        bool rejected_payload = false;
+        try {
+            (void)parse_request(oversized_payload);
+        } catch (const RequestError& error) {
+            rejected_payload = error.status == 422;
+        }
+        assert(rejected_payload);
+    }
+
     auto llm_sel = envelope;
     llm_sel["operation"] = "configure";
     llm_sel["input"] = {
