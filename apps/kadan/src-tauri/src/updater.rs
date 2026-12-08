@@ -57,11 +57,11 @@ struct GithubRelease {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct GithubAsset {
-    name: String,
-    browser_download_url: String,
+pub(crate) struct GithubAsset {
+    pub(crate) name: String,
+    pub(crate) browser_download_url: String,
     #[serde(default)]
-    size: Option<u64>,
+    pub(crate) size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -277,9 +277,9 @@ fn kill_process(pid: u32) {
 }
 
 async fn wait_for_exit(pid: u32, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
+    let deadline = tokio::time::Instant::now() + limit;
     while process_exists(pid) {
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1269,7 +1269,7 @@ mod tests {
         assert_eq!(read_record(&path), None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_sidecar_from_another_version_is_asked_to_finish_and_leave() {
         let client = reqwest::Client::new();
 
