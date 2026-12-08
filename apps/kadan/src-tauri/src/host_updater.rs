@@ -1,4 +1,6 @@
 use crate::supervisor::ServerSupervisor;
+use crate::updater::GithubAsset;
+pub use crate::updater::{is_newer_version, parse_version};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -64,14 +66,6 @@ struct GithubRelease {
     published_at: Option<String>,
     #[serde(default)]
     assets: Vec<GithubAsset>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct GithubAsset {
-    name: String,
-    browser_download_url: String,
-    #[serde(default)]
-    size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,47 +166,6 @@ fn now_epoch() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// Parse a release version such as "v0.1.20261126", "0.1.20261126-2", or "0.2.0"
-/// into comparable numeric parts `(major, minor, patch, revision)`.
-pub fn parse_version(raw: &str) -> Option<(u64, u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (core, suffix) = match trimmed.split_once('-') {
-        Some((c, s)) => (c, Some(s)),
-        None => (trimmed, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let revision = match suffix {
-        None => 0,
-        Some(s) => s
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse::<u64>()
-            .unwrap_or(0),
-    };
-    Some((major, minor, patch, revision))
-}
-
-pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_version(current), parse_version(latest)) {
-        (Some(cur), Some(lat)) => lat > cur,
-        _ => {
-            let c = current.trim().trim_start_matches(['v', 'V']);
-            let l = latest.trim().trim_start_matches(['v', 'V']);
-            !l.is_empty() && l != c
-        }
-    }
 }
 
 pub fn detect_install_kind() -> (InstallKind, Option<String>) {
