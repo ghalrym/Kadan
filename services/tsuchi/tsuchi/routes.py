@@ -124,6 +124,16 @@ from .models import (
     PluginWatchMode,
     PluginWatchStatus,
     PluginWatchUpdate,
+    RegularChatMemoryCursorUpdate,
+    RegularChatMessageBatchInput,
+    RegularChatMessageBatchResult,
+    RegularChatMessageInput,
+    RegularChatMessagesPage,
+    RegularChatMessageWriteResult,
+    RegularChatThread,
+    RegularChatThreadInput,
+    RegularChatThreadPage,
+    RegularChatThreadUpdate,
     RemoteAccessSettings,
     RemoteAccessSettingsUpdate,
     RequestReference,
@@ -2053,5 +2063,133 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         return repository.update_chatgpt_import_job(key, job_id, value)
 
     register_site_routes(router, repository, files)
+
+    # ── Regular Chat (isolated multi-thread chats) ───────────────────────────
+
+    @router.get(
+        "/agents/{key}/regular-chats",
+        response_model=RegularChatThreadPage,
+    )
+    def list_regular_chat_threads(
+        key: AgentKey,
+        q: str = "",
+        external_source: str | None = None,
+        external_id: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+        cursor: str | None = None,
+    ):
+        return repository.list_regular_chat_threads(
+            key,
+            query=q,
+            external_source=external_source,
+            external_id=external_id,
+            limit=limit,
+            offset=offset,
+            cursor=cursor,
+        )
+
+    @router.post(
+        "/agents/{key}/regular-chats",
+        response_model=RegularChatThread,
+        status_code=201,
+    )
+    def create_regular_chat_thread(
+        key: AgentKey, value: RegularChatThreadInput, response: Response
+    ):
+        result = repository.create_regular_chat_thread(key, value)
+        if not result.created:
+            response.status_code = 200
+        return result.thread
+
+    @router.get(
+        "/agents/{key}/regular-chats/{thread_id}",
+        response_model=RegularChatThread,
+    )
+    def get_regular_chat_thread(key: AgentKey, thread_id: UUID):
+        return repository.get_regular_chat_thread(key, thread_id)
+
+    @router.put(
+        "/agents/{key}/regular-chats/{thread_id}",
+        response_model=RegularChatThread,
+    )
+    def rename_regular_chat_thread(
+        key: AgentKey, thread_id: UUID, value: RegularChatThreadUpdate
+    ):
+        return repository.rename_regular_chat_thread(key, thread_id, value)
+
+    @router.delete("/agents/{key}/regular-chats/{thread_id}", status_code=204)
+    def delete_regular_chat_thread(
+        key: AgentKey,
+        thread_id: UUID,
+        expected_version: Annotated[int | None, Query(ge=1)] = None,
+    ):
+        repository.delete_regular_chat_thread(
+            key, thread_id, expected_version=expected_version
+        )
+
+    @router.get(
+        "/agents/{key}/regular-chats/{thread_id}/messages",
+        response_model=RegularChatMessagesPage,
+    )
+    def list_regular_chat_messages(
+        key: AgentKey,
+        thread_id: UUID,
+        after_seq: Annotated[int | None, Query(ge=0)] = None,
+        before_seq: Annotated[int | None, Query(ge=1)] = None,
+        offset: Annotated[int | None, Query(ge=0, le=1_000_000)] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ):
+        return repository.list_regular_chat_messages(
+            key,
+            thread_id,
+            after_seq=after_seq,
+            before_seq=before_seq,
+            offset=offset,
+            limit=limit,
+        )
+
+    @router.post(
+        "/agents/{key}/regular-chats/{thread_id}/messages",
+        response_model=RegularChatMessageWriteResult,
+        status_code=201,
+    )
+    def append_regular_chat_message(
+        key: AgentKey,
+        thread_id: UUID,
+        value: RegularChatMessageInput,
+        response: Response,
+    ):
+        result = repository.append_regular_chat_message(key, thread_id, value)
+        if not result.created:
+            response.status_code = 200
+        return result
+
+    @router.post(
+        "/agents/{key}/regular-chats/{thread_id}/messages/batch",
+        response_model=RegularChatMessageBatchResult,
+        status_code=201,
+    )
+    def append_regular_chat_messages_batch(
+        key: AgentKey,
+        thread_id: UUID,
+        value: RegularChatMessageBatchInput,
+        response: Response,
+    ):
+        result = repository.append_regular_chat_messages_batch(key, thread_id, value)
+        if result.created_count == 0:
+            response.status_code = 200
+        return result
+
+    @router.put(
+        "/agents/{key}/regular-chats/{thread_id}/memory-cursor",
+        response_model=RegularChatThread,
+    )
+    def update_regular_chat_memory_cursor(
+        key: AgentKey,
+        thread_id: UUID,
+        value: RegularChatMemoryCursorUpdate,
+    ):
+        return repository.update_regular_chat_memory_cursor(key, thread_id, value)
 
     return router

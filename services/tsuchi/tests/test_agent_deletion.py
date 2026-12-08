@@ -255,12 +255,25 @@ def _seed_agent(client: TestClient, key: str, name: str, worker_id: str) -> dict
     )
     assert pulse.status_code == 200
 
+    regular_chat = client.post(
+        f"/api/agents/{key}/regular-chats",
+        json={"title": f"{name} Regular Chat"},
+    )
+    assert regular_chat.status_code == 201
+    regular_chat_id = regular_chat.json()["id"]
+    rc_message = client.post(
+        f"/api/agents/{key}/regular-chats/{regular_chat_id}/messages",
+        json={"role": "user", "content": f"Regular question for {name}"},
+    )
+    assert rc_message.status_code == 201
+
     return {
         "asset_ids": [atlas_id, note_asset_id],
         "conversation_id": conversation_id,
         "run_id": run_id,
         "watch_id": watch.json()["id"],
         "routine_id": routine_id,
+        "regular_chat_id": regular_chat_id,
     }
 
 
@@ -339,6 +352,9 @@ def test_delete_agent_permanently_removes_all_agent_data_and_preserves_globals_a
             ("agent_routines", "agent_key"),
             ("agent_routine_runs", "agent_key"),
             ("agent_heartbeat_state", "agent_key"),
+            ("regular_chat_threads", "agent_key"),
+            ("regular_chat_messages", "agent_key"),
+            ("regular_chat_search", "agent_key"),
             ("image_jobs", "agent_key"),
             ("activity", "agent_key"),
         ]:
@@ -391,6 +407,11 @@ def test_delete_agent_permanently_removes_all_agent_data_and_preserves_globals_a
     assert [r["id"] for r in test_client.get("/api/agents/other/routines").json()] == [
         other["routine_id"]
     ]
+    assert [
+        t["id"]
+        for t in test_client.get("/api/agents/other/regular-chats").json()["items"]
+    ] == [other["regular_chat_id"]]
+    assert test_client.get("/api/agents/kadan/regular-chats").json()["items"] == []
     assert (
         test_client.get("/api/agents/other/heartbeat").json()["last_decision_reason"]
         == "quiet"
