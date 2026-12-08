@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from fastapi import UploadFile
 
+from kadan.api import asset_uploads
 from kadan.api.asset_uploads import upload_asset
 from kadan.api.config import ServiceError
 from kadan.api.routes.agents.assets import upload_asset as upload_route
@@ -76,6 +77,74 @@ def test_retry_reuses_the_exact_upload_identity_and_metadata():
         source.file.close()
     assert storage.calls[0][3]["data"] == storage.calls[1][3]["data"]
     assert storage.calls[0][-1] == storage.calls[1][-1]
+
+
+def test_default_upload_limit_is_unlimited_and_streams_over_100mb():
+    assert asset_uploads.MAX_UPLOAD_BYTES is None
+    chunk = b"x" * (1024 * 1024)
+    total_chunks = 101
+    total_bytes = len(chunk) * total_chunks
+    expected_sha = hashlib.sha256()
+    for _ in range(total_chunks):
+        expected_sha.update(chunk)
+
+    class LargeStream:
+        def __init__(self) -> None:
+            self.offset = 0
+            self.closed = False
+
+        def seek(self, position: int) -> int:
+            self.offset = position
+            return position
+
+        def read(self, size: int = -1) -> bytes:
+            if self.offset >= total_bytes:
+                return b""
+            remaining = total_bytes - self.offset
+            take = remaining if size < 0 else min(size, remaining)
+            self.offset += take
+            return b"x" * take
+
+        def close(self) -> None:
+            self.closed = True
+
+    class CountingStorage:
+        def __init__(self) -> None:
+            self.calls = []
+
+        async def json_request(self, service, method, path, **kwargs):
+            name, stream, media_type = kwargs["files"]["file"]
+            assert media_type == "application/octet-stream"
+            received = 0
+            while data := stream.read(1024 * 1024):
+                received += len(data)
+            self.calls.append((service, method, path, received))
+            return {
+                "id": kwargs["data"]["asset_id"],
+                "agent_key": "ember",
+                "title": kwargs["data"]["title"],
+                "filename": name,
+                "media_type": "application/octet-stream",
+                "is_image": False,
+                "size_bytes": received,
+                "sha256": expected_sha.hexdigest(),
+                "version": 1,
+                "created_at": NOW,
+                "updated_at": NOW,
+                "deleted_at": None,
+            }
+
+    storage = CountingStorage()
+    source = UploadFile(LargeStream(), filename="export.zip", size=total_bytes)
+    asset_id = uuid4()
+    result = asyncio.run(upload_asset(storage, "ember", asset_id, source, None))
+    assert result.id == asset_id
+    assert result.size_bytes == total_bytes
+    assert result.sha256 == expected_sha.hexdigest()
+    assert storage.calls == [
+        ("Tsuchi", "POST", "/api/agents/ember/assets", total_bytes)
+    ]
+    source.file.close()
 
 
 @pytest.mark.parametrize("reported_size", [None, 999999])
