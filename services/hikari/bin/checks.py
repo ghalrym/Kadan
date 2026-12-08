@@ -13,49 +13,6 @@ from bin.process import REPOSITORY, ROOT, run
 
 app = typer.Typer(no_args_is_help=True)
 
-INFERENCE_WORKER_UNIT_TARGETS = [
-    "platform-tests",
-    "inference-request-tests",
-    "text-prefix-tests",
-    "text-sampling-tests",
-    "text-state-tests",
-    "resource-tests",
-    "quantization-tests",
-    "checkpoint-tests",
-    "checkpoint-floats-tests",
-    "gguf-batch-partition-tests",
-    "projection-validation-tests",
-    "image-input-tests",
-    "image-reference-tests",
-    "image-schedule-tests",
-    "image-checkpoint-config-tests",
-    "image-upload-tests",
-    "image-edit-tests",
-    "image-aten-plan-tests",
-    "image-aten-performance-tests",
-    "image-batch-performance-tests",
-    "qwen3-asr-tests",
-    "image-weight-cache-tests",
-    "gguf-quantization-tests",
-    "gguf-checkpoint-tests",
-    "gguf-text-tests",
-    "worker-compute-tests",
-    "device-workspace-tests",
-    "device-weight-tests",
-    "packed-read-team-tests",
-    "device-weight-trace-tests",
-    "inference-owner-tests",
-    "cuda-telemetry-tests",
-    "inference-trace-tests",
-    "websocket-tests",
-    "worker-host-tests",
-    "preparation-tests",
-    "chat-load-tests",
-    "text-tokenizer-tests",
-    "text-decision-tests",
-    "inference-worker-text-tests",
-]
-
 CPP_SUFFIXES = {".cpp", ".hpp", ".h", ".cu", ".cuh"}
 
 # CPU components only; the ATen image runtime requires the CUDA build.
@@ -208,7 +165,7 @@ def inference_worker(
             "--build",
             build_dir,
             "--target",
-            *INFERENCE_WORKER_UNIT_TARGETS,
+            "kadan-unit-tests",
             "--parallel",
             jobs,
         ]

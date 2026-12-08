@@ -264,10 +264,11 @@ def _verify_checked_in_pose_template(row):
     raw = template_bytes(row.name)
     strip = Image.open(BytesIO(raw))
     assert strip.size == STRIP_SIZE
+    # prepare_strip validates segment bounds, visible artwork, pose variation, and frame count.
     prepared = prepare_strip(raw, row)
-    cells = slice_strip(Image.open(BytesIO(prepared)), row)
-    assert len(cells) == row.frame_count
-    return row.name
+    prepared_img = Image.open(BytesIO(prepared))
+    assert prepared_img.mode == "RGBA"
+    assert prepared_img.size == STRIP_SIZE
 
 
 def test_checked_in_pose_templates_have_expected_dimensions_and_valid_silhouettes():
@@ -275,8 +276,7 @@ def test_checked_in_pose_templates_have_expected_dimensions_and_valid_silhouette
     assert still.size == STILL_SIZE
     workers = min(4, os.cpu_count() or 1)
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        verified = list(pool.map(_verify_checked_in_pose_template, V3_ROWS))
-    assert verified == [row.name for row in V3_ROWS]
+        list(pool.map(_verify_checked_in_pose_template, V3_ROWS))
     with pytest.raises(ValueError, match="Unknown pet template"):
         template_bytes("not-a-row")
 

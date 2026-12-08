@@ -98,21 +98,23 @@ void u32_tensor() {
     Fixture f;
     const std::vector<std::uint8_t> payload{0x88, 0xc6, 0xfa, 0x88, 0xff, 0, 0, 0};
     f.write("{" + tensor("packed", "U32", "[1,2]", 0, 8) + "}", payload);
-    Shard shard(f.root_str.c_str(), "model.safetensors", budget());
-    const auto info = shard.tensor("packed");
-    check(
-        info.dtype == Dtype::u32 && info.bytes == 8 && info.rank == 2
-        && info.shape[0] == 1 && info.shape[1] == 2
-    );
-    std::array<std::uint8_t, 4> second{};
-    shard.read_tensor("packed", 4, second);
-    check((second == std::array<std::uint8_t, 4>{0xff, 0, 0, 0}));
-    const std::atomic_bool cancel{false};
-    std::array<float, 2> floats{};
-    fails(
-        [&] { shard.read_float_tensor("packed", 0, floats, cancel); },
-        "checkpoint_float_dtype"
-    );
+    {
+        Shard shard(f.root_str.c_str(), "model.safetensors", budget());
+        const auto info = shard.tensor("packed");
+        check(
+            info.dtype == Dtype::u32 && info.bytes == 8 && info.rank == 2
+            && info.shape[0] == 1 && info.shape[1] == 2
+        );
+        std::array<std::uint8_t, 4> second{};
+        shard.read_tensor("packed", 4, second);
+        check((second == std::array<std::uint8_t, 4>{0xff, 0, 0, 0}));
+        const std::atomic_bool cancel{false};
+        std::array<float, 2> floats{};
+        fails(
+            [&] { shard.read_float_tensor("packed", 0, floats, cancel); },
+            "checkpoint_float_dtype"
+        );
+    }
     f.write("{" + tensor("packed", "U32", "[2]", 0, 2) + "}", {0, 0});
     fails(
         [&] { Shard bad(f.root_str.c_str(), "model.safetensors", budget()); },
@@ -251,12 +253,14 @@ void half_metadata_limits() {
             "{" + tensor("bn.num_batches_tracked", "I64", "[]", 0, 8) + "}",
             {1, 0, 0, 0, 0, 0, 0, 0}
         );
-        Shard shard(i64_fixture.root_str.c_str(), "model.safetensors", admitted);
-        const auto info = shard.tensor("bn.num_batches_tracked");
-        check(info.dtype == Dtype::i64 && info.rank == 0 && info.bytes == 8);
-        WeightInventory inv;
-        inv.add(shard);
-        check(inv.stored_bytes == 8 && inv.raw_nonfloating_bytes == 8);
+        {
+            Shard shard(i64_fixture.root_str.c_str(), "model.safetensors", admitted);
+            const auto info = shard.tensor("bn.num_batches_tracked");
+            check(info.dtype == Dtype::i64 && info.rank == 0 && info.bytes == 8);
+            WeightInventory inv;
+            inv.add(shard);
+            check(inv.stored_bytes == 8 && inv.raw_nonfloating_bytes == 8);
+        }
         i64_fixture.write(
             "{" + tensor("bad_i64", "I64", "[]", 0, 4) + "}", {1, 0, 0, 0}
         );
@@ -373,9 +377,12 @@ void inventory_cases() {
     t.shape[0] = std::numeric_limits<std::uint64_t>::max();
     fails([&] { inventory.add(t); }, "weight_inventory_overflow");
     check(inventory.stored_bytes == 24);
+#ifndef _WIN32
+    // On Windows Shard opens with FILE_SHARE_READ, which denies external truncation.
     std::filesystem::resize_file(f.root / "model.safetensors", 8);
     fails([&] { inventory.add(shard); }, "checkpoint_changed");
     check(inventory.stored_bytes == 24);
+#endif
 }
 
 void cache_retirement() {
@@ -498,8 +505,12 @@ void cache_cases() {
         fails(
             [&] { shard.read_tensor("p.weight", 15, out); }, "checkpoint_cache_range"
         );
+#ifndef _WIN32
+        // On Windows Shard opens with FILE_SHARE_READ, which denies external
+        // truncation.
         std::filesystem::resize_file(f.root / "model.safetensors", 8);
         fails([&] { shard.read_tensor("p.weight", 0, out); }, "checkpoint_changed");
+#endif
     }
     cache.reset();
     check(resources->snapshot().used[0] == 0);

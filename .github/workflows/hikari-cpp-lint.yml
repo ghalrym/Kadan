@@ -5,6 +5,15 @@ on:
       - master
     paths:
       - 'services/hikari/inference_worker/**'
+      - '!services/hikari/inference_worker/src/cuda/*.cu'
+      - '!services/hikari/inference_worker/src/cuda/*_gpu.cuh'
+      - '!services/hikari/inference_worker/src/cuda/flux2_cuda.hpp'
+      - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
+      - '!services/hikari/inference_worker/src/metal/**'
+      - '!services/hikari/inference_worker/tests/metal_compute.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_win32.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_macos.cpp'
+      - '!services/hikari/inference_worker/tests/windows_file_io.cpp'
       - 'services/hikari/bin/cpp/**'
       - 'services/hikari/bin/CMakeLists.txt'
       - 'services/hikari/bin/checks.py'
@@ -16,6 +25,15 @@ on:
   pull_request:
     paths:
       - 'services/hikari/inference_worker/**'
+      - '!services/hikari/inference_worker/src/cuda/*.cu'
+      - '!services/hikari/inference_worker/src/cuda/*_gpu.cuh'
+      - '!services/hikari/inference_worker/src/cuda/flux2_cuda.hpp'
+      - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
+      - '!services/hikari/inference_worker/src/metal/**'
+      - '!services/hikari/inference_worker/tests/metal_compute.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_win32.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_macos.cpp'
+      - '!services/hikari/inference_worker/tests/windows_file_io.cpp'
       - 'services/hikari/bin/cpp/**'
       - 'services/hikari/bin/CMakeLists.txt'
       - 'services/hikari/bin/checks.py'

@@ -7,7 +7,6 @@ on:
       - 'services/hikari/inference_worker/**'
       - '!services/hikari/inference_worker/src/cuda/*.cu'
       - '!services/hikari/inference_worker/src/cuda/*_gpu.cuh'
-      - '!services/hikari/inference_worker/src/cuda/flux2_cuda.hpp'
       - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
       - '.github/workflows/hikari-worker.yml'
   pull_request:
@@ -15,7 +14,6 @@ on:
       - 'services/hikari/inference_worker/**'
       - '!services/hikari/inference_worker/src/cuda/*.cu'
       - '!services/hikari/inference_worker/src/cuda/*_gpu.cuh'
-      - '!services/hikari/inference_worker/src/cuda/flux2_cuda.hpp'
       - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
       - '.github/workflows/hikari-worker.yml'
   workflow_dispatch:

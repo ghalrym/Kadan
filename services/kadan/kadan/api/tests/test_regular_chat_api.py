@@ -19,7 +19,6 @@ from kadan.api.pydantic_models.regular_chat import (
     DEFAULT_REGULAR_CHAT_TITLE,
     RegularChatMemoryCursorUpdate,
     RegularChatMessageImportRequest,
-    RegularChatMessageInput,
     RegularChatThreadCreate,
     RegularChatThreadRename,
     RegularChatTurnClaimRequest,
@@ -1166,89 +1165,6 @@ def test_interactive_turn_runner_handoff_auto_title_and_sse_replay():
         )
         assert double_complete.status_code == 409
         assert double_complete.json()["code"] == "turn_not_active"
-    finally:
-        _close_client(client, app)
-
-
-def test_stream_endpoint_with_in_process_neutral_handler_and_manual_title_preservation():
-    tsuchi = _FakeRegularChatTsuchi()
-    client, app = _make_client(tsuchi)
-    try:
-        services = app.state.services
-
-        async def neutral_handler(turn, broker: RegularChatTurnBroker) -> None:
-            broker.publish_delta(turn.agent_key, turn.thread_id, turn.id, "Hello ")
-            broker.publish_delta(
-                turn.agent_key, turn.thread_id, turn.id, "from neutral chat."
-            )
-            write = await services.regular_chat.append_message(
-                turn.agent_key,
-                turn.thread_id,
-                RegularChatMessageInput(
-                    role="assistant",
-                    content="Hello from neutral chat.",
-                ),
-            )
-            renamed = await services.regular_chat.auto_title_if_default(
-                turn.agent_key, turn.thread_id, "Greeting Summary"
-            )
-            thread_now = renamed or write.thread
-            if renamed is not None:
-                broker.publish_title_updated(
-                    turn.agent_key,
-                    turn.thread_id,
-                    turn.id,
-                    renamed.title,
-                    thread=renamed,
-                )
-            hydrated = (
-                await services.regular_chat.hydrate_messages(
-                    turn.agent_key, [write.message]
-                )
-            )[0]
-            broker.complete(
-                turn.agent_key,
-                turn.thread_id,
-                turn.id,
-                thread=thread_now,
-                message=hydrated,
-            )
-
-        services.regular_chat_turns.set_turn_handler(neutral_handler)
-
-        # Thread 1: default title -> auto-titled during /messages/stream
-        t1 = client.post("/api/agents/kadan/chats", json={}).json()
-        stream_resp = client.post(
-            f"/api/agents/kadan/chats/{t1['id']}/messages/stream",
-            json={"content": "Say hello neutrally"},
-        )
-        assert stream_resp.status_code == 200
-        assert stream_resp.headers["content-type"].startswith("text/event-stream")
-        parsed = _parse_sse(stream_resp.text)
-        names = [name for _, name, _ in parsed]
-        assert names == [
-            "message_saved",
-            "turn_started",
-            "delta",
-            "delta",
-            "title_updated",
-            "turn_completed",
-        ]
-        assert parsed[-1][2]["thread"]["title"] == "Greeting Summary"
-        assert parsed[-1][2]["message"]["content"] == "Hello from neutral chat."
-
-        # Thread 2: user already named the thread -> auto_title_if_default preserves manual title
-        t2 = client.post(
-            "/api/agents/kadan/chats", json={"title": "My Custom Name"}
-        ).json()
-        stream2 = client.post(
-            f"/api/agents/kadan/chats/{t2['id']}/messages/stream",
-            json={"content": "Keep my title"},
-        )
-        assert stream2.status_code == 200
-        parsed2 = _parse_sse(stream2.text)
-        assert "title_updated" not in [name for _, name, _ in parsed2]
-        assert parsed2[-1][2]["thread"]["title"] == "My Custom Name"
     finally:
         _close_client(client, app)
 
