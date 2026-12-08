@@ -21,7 +21,7 @@ on:
 
 permissions:
   contents: write
-  checks: read
+  actions: read
 
 jobs:
   prepare-release:
@@ -129,6 +129,89 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Check if Desktop Rust CI already passed for this commit
+        id: rust-ci
+        shell: python
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_NAME: Desktop Rust (${{ matrix.os }})
+        run: |
+          import json, os, subprocess
+          passed = False
+          try:
+              repo = os.environ["GITHUB_REPOSITORY"]
+              sha = os.environ["GITHUB_SHA"]
+              target = os.environ["CHECK_NAME"]
+              runs_out = subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      "--slurp",
+                      f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}&status=completed",
+                  ],
+                  text=True,
+              )
+              run_ids = [
+                  run["id"]
+                  for page in json.loads(runs_out)
+                  for run in page.get("workflow_runs", [])
+              ]
+              for run_id in run_ids:
+                  jobs_out = subprocess.check_output(
+                      [
+                          "gh",
+                          "api",
+                          "--paginate",
+                          "--slurp",
+                          f"repos/{repo}/actions/runs/{run_id}/jobs",
+                      ],
+                      text=True,
+                  )
+                  if any(
+                      job.get("name") == target
+                      and job.get("status") == "completed"
+                      and job.get("conclusion") == "success"
+                      for page in json.loads(jobs_out)
+                      for job in page.get("jobs", [])
+                  ):
+                      passed = True
+                      break
+          except Exception as exc:
+              print(f"Could not query Desktop Rust workflow runs ({exc}); will run Rust tests.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"passed={'true' if passed else 'false'}\n")
+          if passed:
+              print(f"{os.environ['CHECK_NAME']} already passed via desktop-rust.yml for {os.environ['GITHUB_SHA']}; skipping duplicate cargo test.")
+
+      - name: Run Kadan Rust tests
+        if: matrix.platform != 'windows' && steps.rust-ci.outputs.passed != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p services/frontend/dist
+          printf '<!doctype html><title>Kadan test</title>\n' > services/frontend/dist/index.html
+          trap 'rm -rf services/frontend/dist' EXIT
+          (cd apps/kadan/src-tauri && cargo test)
+
+      - name: Run Kadan Rust tests (Windows)
+        if: matrix.platform == 'windows' && steps.rust-ci.outputs.passed != 'true'
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${{ github.workspace }}\apps\kadan\src-tauri\tests-comctl32.manifest
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path services\frontend\dist | Out-Null
+          Set-Content -Path services\frontend\dist\index.html -Value '<!doctype html><title>Kadan test</title>'
+          try {
+            Push-Location apps\kadan\src-tauri
+            cargo test --lib
+            if ($LASTEXITCODE) { throw 'Windows Kadan Rust unit tests failed.' }
+          } finally {
+            Pop-Location
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue services\frontend\dist
+          }
+
       - name: Install NVIDIA CUDA Toolkit (Linux)
         if: matrix.platform == 'linux'
         run: |
@@ -208,54 +291,6 @@ jobs:
           txt = open(cargo_path).read()
           txt = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', txt, count=1)
           open(cargo_path, "w").write(txt)
-
-      - name: Check if Desktop Rust CI already passed for this commit
-        id: rust-ci
-        shell: python
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHECK_NAME: Desktop Rust (${{ matrix.os }})
-        run: |
-          import json, os, subprocess
-          passed = False
-          try:
-              out = subprocess.check_output(
-                  [
-                      "gh",
-                      "api",
-                      "--paginate",
-                      "--slurp",
-                      f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{os.environ['GITHUB_SHA']}/check-runs",
-                  ],
-                  text=True,
-              )
-              pages = json.loads(out)
-              target = os.environ["CHECK_NAME"]
-              passed = any(
-                  run.get("name") == target
-                  and run.get("status") == "completed"
-                  and run.get("conclusion") == "success"
-                  for page in pages
-                  for run in page.get("check_runs", [])
-              )
-          except Exception as exc:
-              print(f"Could not query check runs ({exc}); will run Rust tests.")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"passed={'true' if passed else 'false'}\n")
-          if passed:
-              print(f"{os.environ['CHECK_NAME']} already passed for {os.environ['GITHUB_SHA']}; skipping duplicate cargo test.")
-
-      - name: Run Kadan Rust tests
-        if: matrix.platform != 'windows' && steps.rust-ci.outputs.passed != 'true'
-        working-directory: apps/kadan/src-tauri
-        run: cargo test
-
-      - name: Run Kadan Rust tests (Windows)
-        if: matrix.platform == 'windows' && steps.rust-ci.outputs.passed != 'true'
-        working-directory: apps/kadan/src-tauri
-        env:
-          RUSTFLAGS: -C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${{ github.workspace }}\apps\kadan\src-tauri\tests-comctl32.manifest
-        run: cargo test --lib
 
       - name: Bundle Kadan installer
         uses: tauri-apps/tauri-action@v0

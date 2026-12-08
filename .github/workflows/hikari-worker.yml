@@ -23,8 +23,14 @@ on:
       - '!services/hikari/inference_worker/src/inference/inference_image.cpp'
       - '!services/hikari/inference_worker/src/inference/inference_speech.cpp'
       - '!services/hikari/inference_worker/src/inference/inference_qwen3_asr.cpp'
+      - '!services/hikari/inference_worker/src/media/media_residency.cpp'
+      - '!services/hikari/inference_worker/src/media/media_session.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_vae.cpp'
+      - '!services/hikari/inference_worker/src/models/speech/tts_audio.cpp'
+      - '!services/hikari/inference_worker/src/models/speech/tts_generator.cpp'
+      - '!services/hikari/inference_worker/src/weights/weight_backing.cpp'
+      - '!services/hikari/inference_worker/src/worker/worker_runtime.cpp'
       - '!services/hikari/inference_worker/workers/**'
-      - '!services/hikari/inference_worker/packaging/**'
       - '.github/workflows/hikari-worker.yml'
   pull_request:
     paths:
@@ -47,8 +53,14 @@ on:
       - '!services/hikari/inference_worker/src/inference/inference_image.cpp'
       - '!services/hikari/inference_worker/src/inference/inference_speech.cpp'
       - '!services/hikari/inference_worker/src/inference/inference_qwen3_asr.cpp'
+      - '!services/hikari/inference_worker/src/media/media_residency.cpp'
+      - '!services/hikari/inference_worker/src/media/media_session.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_vae.cpp'
+      - '!services/hikari/inference_worker/src/models/speech/tts_audio.cpp'
+      - '!services/hikari/inference_worker/src/models/speech/tts_generator.cpp'
+      - '!services/hikari/inference_worker/src/weights/weight_backing.cpp'
+      - '!services/hikari/inference_worker/src/worker/worker_runtime.cpp'
       - '!services/hikari/inference_worker/workers/**'
-      - '!services/hikari/inference_worker/packaging/**'
       - '.github/workflows/hikari-worker.yml'
   workflow_dispatch:
 permissions:

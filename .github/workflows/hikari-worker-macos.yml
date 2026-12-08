@@ -10,11 +10,14 @@ on:
       - '!services/hikari/inference_worker/src/cuda/nvfp4_numeric.hpp'
       - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
       - '!services/hikari/inference_worker/src/models/image/image_aten_modulation.hpp'
+      - '!services/hikari/inference_worker/src/media/media_residency.cpp'
+      - '!services/hikari/inference_worker/src/media/media_session.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_vae.cpp'
+      - '!services/hikari/inference_worker/src/weights/weight_backing.cpp'
       - '!services/hikari/inference_worker/src/platform/platform_win32.cpp'
       - '!services/hikari/inference_worker/src/platform/platform_posix.cpp'
       - '!services/hikari/inference_worker/tests/windows_file_io.cpp'
       - '!services/hikari/inference_worker/tests/device_weight_trace.cpp'
-      - '!services/hikari/inference_worker/packaging/**'
       - '.github/workflows/hikari-worker-macos.yml'
   pull_request:
     paths:
@@ -24,11 +27,14 @@ on:
       - '!services/hikari/inference_worker/src/cuda/nvfp4_numeric.hpp'
       - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
       - '!services/hikari/inference_worker/src/models/image/image_aten_modulation.hpp'
+      - '!services/hikari/inference_worker/src/media/media_residency.cpp'
+      - '!services/hikari/inference_worker/src/media/media_session.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_vae.cpp'
+      - '!services/hikari/inference_worker/src/weights/weight_backing.cpp'
       - '!services/hikari/inference_worker/src/platform/platform_win32.cpp'
       - '!services/hikari/inference_worker/src/platform/platform_posix.cpp'
       - '!services/hikari/inference_worker/tests/windows_file_io.cpp'
       - '!services/hikari/inference_worker/tests/device_weight_trace.cpp'
-      - '!services/hikari/inference_worker/packaging/**'
       - '.github/workflows/hikari-worker-macos.yml'
   workflow_dispatch:
 permissions:

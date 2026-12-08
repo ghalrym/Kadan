@@ -1,9 +1,8 @@
 #include "kadan/gguf_checkpoint.hpp"
 
 #include <array>
+#include <atomic>
 #include <bit>
-#include <cerrno>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -12,9 +11,16 @@
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
-#include <unistd.h>
 #include <utility>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
+#include "kadan/platform.hpp"
+
+#ifndef _WIN32
 namespace {
 struct MetadataReads {
     std::uint64_t header_end = 0, requested_end = 0;
@@ -85,6 +91,7 @@ extern "C" ssize_t observed_pread(int fd, void* output, size_t count, off_t offs
     errno = saved_errno;
     return result;
 }
+#endif
 
 using namespace kadan::checkpoint;
 
@@ -110,7 +117,7 @@ using Bytes = std::vector<std::uint8_t>;
 
 void append(Bytes& b, std::uint64_t value, unsigned width) {
     for (unsigned i = 0; i < width; ++i)
-        b.push_back(value >> (8 * i));
+        b.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
 }
 
 void text(Bytes& b, std::string_view value) {
@@ -130,13 +137,11 @@ public:
     std::filesystem::path root;
 
     Fixture() {
-        std::array<char, 40> pattern{};
-        const std::string s = "/tmp/kadan-gguf-unit-XXXXXX";
-        std::copy(s.begin(), s.end(), pattern.begin());
-        const auto* p = mkdtemp(pattern.data());
-        if (!p)
-            throw std::runtime_error("mkdtemp");
-        root = p;
+        static std::atomic<std::uint64_t> counter{0};
+        root = std::filesystem::temp_directory_path()
+               / ("kadan-gguf-unit-" + std::to_string(kadan::platform::process_id())
+                  + "-" + std::to_string(++counter));
+        std::filesystem::create_directories(root);
     }
 
     ~Fixture() {
@@ -235,6 +240,13 @@ Bytes f32(std::initializer_list<float> values) {
     return b;
 }
 
+void write_bytes(const std::filesystem::path& path, const Bytes& bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    check(bool(output));
+}
+
+#ifndef _WIN32
 class ObserveMetadataReads {
 public:
     explicit ObserveMetadataReads(MetadataReads& reads) {
@@ -300,12 +312,6 @@ LargeMetadata large_metadata(bool has_tensor = true) {
     }
     check(data.size() % 65536 != 0);
     return fixture;
-}
-
-void write_bytes(const std::filesystem::path& path, const Bytes& bytes) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    check(bool(output));
 }
 
 void buffered_metadata_boundaries() {
@@ -405,6 +411,7 @@ void zero_tensor_metadata_buffering() {
     check(changed.triggered && !changed.mutation_error && !changed.crossed_header);
     check(changed.maximum_request <= 65536);
 }
+#endif
 
 void reader_rows() {
     Fixture f;
@@ -439,7 +446,7 @@ void reader_rows() {
          {"q8", 8, {256, 2, 2}, q8}}
     );
     const std::atomic_bool cancel{false};
-    GgufMetadata metadata(f.file(0), cancel);
+    GgufMetadata metadata(f.file(0).string(), cancel);
     check(
         metadata.tensor_count() == 0
         && metadata.string("general.architecture") == "muse-spark"
@@ -463,7 +470,7 @@ void reader_rows() {
     );
     fails([&] { metadata.integer("general.architecture"); }, "gguf_metadata_integer");
     fails([&] { metadata.string("missing"); }, "gguf_missing_metadata");
-    GgufCheckpoint checkpoint(f.root, cancel);
+    GgufCheckpoint checkpoint(f.root.string(), cancel);
     check(checkpoint.tensor_count() == 4 && checkpoint.tensor("q3").bytes == 440);
     check(checkpoint.tensor("q3").shape == std::array<std::uint64_t, 4>{256, 2, 2, 1});
     const auto id0 = checkpoint.identity("q3", 0), id1 = checkpoint.identity("q3", 1);
@@ -540,13 +547,16 @@ void reader_rows() {
     fails(
         [&] { checkpoint.read_rows("q3", 0, 0, output, cancelled); }, "gguf_cancelled"
     );
-    fails([&] { GgufCheckpoint bad(f.root, cancelled); }, "gguf_cancelled");
+    fails([&] { GgufCheckpoint bad(f.root.string(), cancelled); }, "gguf_cancelled");
+#ifndef _WIN32
+    // On Windows GgufCheckpoint opens with FILE_SHARE_READ, denying external appends.
     std::ofstream(f.file(1), std::ios::app).put(0);
     fails([&] { checkpoint.check_unchanged(); }, "gguf_checkpoint_changed");
     fails(
         [&] { checkpoint.read_packed_rows("q3", 0, 0, packed, cancel); },
         "gguf_checkpoint_changed"
     );
+#endif
 }
 
 void reader_batched_rows() {
@@ -579,7 +589,7 @@ void reader_batched_rows() {
         2
     );
     const std::atomic_bool cancel{false};
-    GgufCheckpoint checkpoint(f.root, cancel);
+    GgufCheckpoint checkpoint(f.root.string(), cancel);
     // Both selections cross a 1 MiB packed-read boundary and leave a partial
     // final batch. Values also distinguish the selected expert and first row.
     std::vector<float> dense_output(258 * 1024);
@@ -622,16 +632,19 @@ void metadata_failures() {
     Fixture f;
     const std::atomic_bool cancel{false};
     f.write(0, {}, 0);
-    fails([&] { GgufCheckpoint bad(f.root, cancel); }, "gguf_split_name");
+    fails([&] { GgufCheckpoint bad(f.root.string(), cancel); }, "gguf_split_name");
     f.write(1, {{"vector", 0, {4}, f32({1, 2, 3, 4})}}, 1);
-    fails([&] { GgufCheckpoint bad(f.root, cancel); }, "gguf_split_metadata");
+    fails([&] { GgufCheckpoint bad(f.root.string(), cancel); }, "gguf_split_metadata");
     f.write(0, {}, 1);
     f.write(1, {{"unsupported", 2, {4}, Bytes(18)}}, 1);
-    fails([&] { GgufCheckpoint bad(f.root, cancel); }, "gguf_tensor_type");
+    fails([&] { GgufCheckpoint bad(f.root.string(), cancel); }, "gguf_tensor_type");
     f.write(1, {{"unaligned", 11, {255, 1}, Bytes(110)}}, 1);
-    fails([&] { GgufCheckpoint bad(f.root, cancel); }, "gguf_tensor_block_alignment");
+    fails(
+        [&] { GgufCheckpoint bad(f.root.string(), cancel); },
+        "gguf_tensor_block_alignment"
+    );
     f.write(1, {{"rank", 0, {1, 1, 1, 1, 1}, f32({1})}}, 1);
-    fails([&] { GgufCheckpoint bad(f.root, cancel); }, "gguf_tensor_rank");
+    fails([&] { GgufCheckpoint bad(f.root.string(), cancel); }, "gguf_tensor_rank");
     f.write(
         1,
         {{"vector", 0, {4}, f32({1, 2, 3, std::numeric_limits<float>::infinity()})}},
@@ -639,7 +652,7 @@ void metadata_failures() {
     );
     // Metadata construction succeeds without interpreting any tensor payload.
     {
-        GgufCheckpoint checkpoint(f.root, cancel);
+        GgufCheckpoint checkpoint(f.root.string(), cancel);
         std::array<float, 4> output{};
         fails(
             [&] { checkpoint.read_vector("vector", output, cancel); },
@@ -653,7 +666,7 @@ void metadata_failures() {
         const char bytes[8] = {-1, -1, -1, -1, -1, -1, -1, 127};
         out.write(bytes, 8);
     }
-    fails([&] { GgufMetadata bad(f.file(0), cancel); }, "gguf_header_count");
+    fails([&] { GgufMetadata bad(f.file(0).string(), cancel); }, "gguf_header_count");
 }
 
 void single_file_tensors() {
@@ -682,7 +695,7 @@ void single_file_tensors() {
     // Companion mmproj GGUF files are skipped on directory open and loaded directly.
     std::filesystem::copy_file(f.root / "model.gguf", f.root / "mmproj-vision.gguf");
     const std::atomic_bool cancel{false};
-    GgufCheckpoint checkpoint(f.root, cancel);
+    GgufCheckpoint checkpoint(f.root.string(), cancel);
     check(checkpoint.tensor_count() == 5);
     check(checkpoint.has("muse-spark.hash_offsets") && !checkpoint.has("split.no"));
     const auto offsets = checkpoint.integers("muse-spark.hash_offsets");
@@ -703,7 +716,7 @@ void single_file_tensors() {
     std::array<float, 4> patch{};
     checkpoint.read_vector("patch", patch, cancel);
     check(patch[0] == 5.f && patch[3] == 8.f);
-    GgufCheckpoint direct(f.root / "mmproj-vision.gguf", cancel);
+    GgufCheckpoint direct((f.root / "mmproj-vision.gguf").string(), cancel);
     check(direct.tensor_count() == 5);
     std::array<float, 3> wrong{};
     fails([&] { checkpoint.read_vector("conv", wrong, cancel); }, "gguf_vector_shape");
@@ -789,7 +802,7 @@ void companion_ple_and_q5k_f16() {
             companion_path, {{"per_layer_token_embd.weight", 8, {128, 5}, ple_q8}}
         );
 
-        GgufCheckpoint ckpt(f.root, cancel);
+        GgufCheckpoint ckpt(f.root.string(), cancel);
         check(ckpt.tensor_count() == 3);
         check(ckpt.has_tensor("q5") && !ckpt.is_companion_tensor("q5"));
         check(ckpt.has_tensor("conv_f16") && !ckpt.is_companion_tensor("conv_f16"));
@@ -846,7 +859,10 @@ void companion_ple_and_q5k_f16() {
             "gguf_row_range"
         );
 
+#ifndef _WIN32
         // Companion file mutation is detected by check_unchanged and reads.
+        // On Windows GgufCheckpoint opens with FILE_SHARE_READ, denying external
+        // appends.
         std::ofstream(companion_path, std::ios::app).put(0);
         fails([&] { ckpt.check_unchanged(); }, "gguf_checkpoint_changed");
         fails(
@@ -857,6 +873,7 @@ void companion_ple_and_q5k_f16() {
             },
             "gguf_checkpoint_changed"
         );
+#endif
     }
 
     // Case 2: Auto-discovery inside engram/ subdirectory + direct file + explicit
@@ -869,12 +886,12 @@ void companion_ple_and_q5k_f16() {
         write_companion_shard(
             sub_companion, {{"per_layer_token_embd.weight", 8, {128, 5}, ple_q8}}
         );
-        GgufCheckpoint via_dir(f.root, cancel);
+        GgufCheckpoint via_dir(f.root.string(), cancel);
         check(
             via_dir.tensor_count() == 2
             && via_dir.is_companion_tensor("per_layer_token_embd.weight")
         );
-        GgufCheckpoint via_explicit(f.file(0), cancel, sub_companion);
+        GgufCheckpoint via_explicit(f.file(0).string(), cancel, sub_companion.string());
         check(
             via_explicit.tensor_count() == 2
             && via_explicit.is_companion_tensor("per_layer_token_embd.weight")
@@ -888,7 +905,9 @@ void companion_ple_and_q5k_f16() {
             f.root / "engram" / "model-engram-IQ4_NL.gguf_file",
             {{"per_layer_token_embd.weight", 8, {128, 5}, ple_q8}}
         );
-        fails([&] { GgufCheckpoint dup(f.root, cancel); }, "gguf_companion_count");
+        fails(
+            [&] { GgufCheckpoint dup(f.root.string(), cancel); }, "gguf_companion_count"
+        );
     }
 
     // Case 3: Duplicate tensor name across backbone and companion is rejected.
@@ -897,7 +916,10 @@ void companion_ple_and_q5k_f16() {
         f.write(0, {{"q5", 13, {256, 1}, q5}}, 1, true);
         const auto dup_companion = f.root / "ple-dup.gguf_file";
         write_companion_shard(dup_companion, {{"q5", 13, {256, 1}, q5}});
-        fails([&] { GgufCheckpoint dup(f.root, cancel); }, "gguf_duplicate_tensor");
+        fails(
+            [&] { GgufCheckpoint dup(f.root.string(), cancel); },
+            "gguf_duplicate_tensor"
+        );
     }
 }
 
@@ -907,7 +929,7 @@ void packed_f32_payload() {
     f.write(0, {}, 1);
     f.write(1, {{"dense", 0, {2, 2}, bytes}}, 1);
     const std::atomic_bool cancel{false};
-    GgufCheckpoint checkpoint(f.root, cancel);
+    GgufCheckpoint checkpoint(f.root.string(), cancel);
     std::array<std::byte, 16> packed{};
     checkpoint.read_packed_rows("dense", 0, 0, packed, cancel);
     for (std::size_t i = 0; i < packed.size(); ++i)
@@ -922,8 +944,10 @@ void packed_f32_payload() {
 
 int main() {
     try {
+#ifndef _WIN32
         buffered_metadata_boundaries();
         zero_tensor_metadata_buffering();
+#endif
         reader_rows();
         reader_batched_rows();
         packed_f32_payload();

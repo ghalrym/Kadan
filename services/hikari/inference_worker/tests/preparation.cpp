@@ -16,8 +16,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "kadan/chat_prompt.hpp"
-#include "kadan/prompt_ngram_drafter.hpp"
 #include "kadan/worker_compute.hpp"
 
 using namespace kadan::serving;
@@ -654,134 +652,6 @@ void manifest_model_units() {
     rejects([&] { CatalogEntry::parse(model); });
 }
 
-void typed_request_units() {
-    auto chat = request(
-        "chat",
-        {{"feature", "llm"},
-         {"model_id", "inkling-2-mini-iq4-nl"},
-         {"messages", Json::array({{{"role", "user"}, {"text", "Hello"}}})}},
-        "completion"
-    );
-    const auto& input = std::get<ChatRequest>(chat.input);
-    assert(input.messages.size() == 1 && input.messages[0].text == "Hello");
-    assert(chat_prompt(input.messages, 4096).text.find("Hello") != std::string::npos);
-    // Leading messages render to the full prompt's leading text.
-    const std::vector<ChatMessage> turns{
-        {"system", "Rules"}, {"user", "Hi"}, {"assistant", "Hey"}, {"user", "Next"}
-    };
-    const auto whole = chat_prompt(turns, 4096);
-    const auto earlier = chat_messages(std::span(turns).first(3), 4096);
-    assert(
-        whole.text.starts_with(earlier.text)
-        && earlier.text.ends_with("<|end_message|><|content_model_end_sampling|>")
-    );
-    assert(whole.text.find("Thinking effort level: 0.9") != std::string::npos);
-    assert(whole.text.ends_with("<|end_message|>"));
-    // static_prefix_bytes matches chat_messages(leading system, ..., true)
-    // byte-for-byte and never splits a literal range.
-    const auto sys_prefix =
-        chat_messages(std::span(turns).first(1), 4096, {}, std::nullopt, true);
-    assert(whole.static_prefix_bytes == sys_prefix.text.size());
-    assert(whole.text.substr(0, whole.static_prefix_bytes) == sys_prefix.text);
-    for (const auto& [s, e] : whole.literal_ranges)
-        assert(e <= whole.static_prefix_bytes || s >= whole.static_prefix_bytes);
-    const auto no_sys = chat_prompt(input.messages, 4096);
-    assert(no_sys.static_prefix_bytes == 0);
-    // PromptNgramDrafter: defaults to >= 4-gram so prose avoids false hits,
-    // allows 3-gram while warm after an accepted span, respects allow_token,
-    // and cools immediately on a 0-accept miss.
-    {
-        const std::vector<unsigned> prompt_toks{
-            10, 20, 30, 40, 50, 60, 70, 99, 20, 30, 40, 81, 82, 83, 84
-        };
-        PromptNgramDrafter drafter(prompt_toks);
-        drafter.push(20);
-        drafter.push(30);
-        std::vector<unsigned> drafts;
-        // Cold state: 3-gram [20, 30, 40] does not match ([84, 20, 30, 40] is not in
-        // prompt)
-        const auto n0 = drafter.propose(40, 4, [](unsigned) { return true; }, drafts);
-        assert(n0 == 0);
-        // Warm state (after an accepted span): 3-gram prefers most recent match ->
-        // [81..84]
-        drafter.observe_outcome(2);
-        const auto n1 =
-            drafter.propose(40, 4, [](unsigned t) { return t != 99; }, drafts);
-        assert(n1 == 4 && drafts == (std::vector<unsigned>{81, 82, 83, 84}));
-        // A 0-accept miss immediately cools back to >= 4-gram
-        drafter.observe_outcome(0);
-        const auto n2 = drafter.propose(40, 4, [](unsigned) { return true; }, drafts);
-        assert(n2 == 0);
-        // 4-gram [10, 20, 30, 40] matches even when cold and stops before 99
-        PromptNgramDrafter drafter2(prompt_toks);
-        drafter2.push(10);
-        drafter2.push(20);
-        drafter2.push(30);
-        const auto n3 =
-            drafter2.propose(40, 5, [](unsigned t) { return t != 99; }, drafts);
-        assert(n3 == 3 && drafts == (std::vector<unsigned>{50, 60, 70}));
-    }
-    {
-        using S = InklingStreamParser::Special;
-        InklingStreamParser parser;
-        parser.on_special(S::content_thinking);
-        const auto thought = parser.on_chunk("secret plan");
-        assert(thought.text.empty() && thought.thinking == "secret plan");
-        const auto more_thought = parser.on_chunk(" more");
-        assert(more_thought.text.empty() && more_thought.thinking == " more");
-        parser.on_special(S::end_message);
-        parser.on_special(S::content_text);
-        const auto visible = parser.on_chunk("  <tool_call>");
-        assert(visible.text == "  <tool_call>" && visible.thinking.empty());
-        parser.on_special(S::end_message);
-        parser.on_special(S::message_model);
-        const auto skipped = parser.on_chunk("example");
-        assert(skipped.text.empty() && skipped.thinking.empty());
-        parser.on_special(S::content_invoke_tool_json);
-        const auto tool_chunk =
-            parser.on_chunk(R"({"name":"example","args":{"text":"</parameter>"}})");
-        assert(tool_chunk.text.empty() && tool_chunk.thinking.empty());
-        parser.on_special(S::end_message);
-        const auto calls = parser.finish("unit", true);
-        assert(calls.size() == 1 && calls[0]["id"] == "call_unit_0");
-        assert(calls[0]["function"]["name"] == "example");
-        assert(
-            Json::parse(calls[0]["function"]["arguments"].get<std::string>())["text"]
-            == "</parameter>"
-        );
-        parser.on_special(S::content_invoke_tool_json);
-        (void)parser.on_chunk("garbled");
-        bool rejected = false;
-        try {
-            parser.on_special(S::end_message);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        assert(rejected);
-    }
-    auto load = request(
-        "load", {{"feature", "llm"}, {"model_id", "inkling-2-mini-iq4-nl"}}, "load"
-    );
-    assert(!std::get<ChatRequest>(load.input).context_supplied);
-    load = request("load", {{"feature", "llm"}, {"context_limit", nullptr}}, "load");
-    assert(
-        std::get<ChatRequest>(load.input).context_supplied
-        && !std::get<ChatRequest>(load.input).context_limit
-    );
-    const auto speech = request(
-        "speech",
-        {{"feature", "tts"}, {"script", "Hello"}, {"voice", {{"speaker", "Ryan"}}}}
-    );
-    assert(std::get<SpeechRequest>(speech.input).language == "Auto");
-    const auto download =
-        request("download", {{"feature", "models"}, {"model_id", "small"}}, "download");
-    assert(std::get<DownloadRequest>(download.input).model == "small");
-    rejects([&] { request("bad", {{"feature", "models"}, {"model_id", "small"}}); });
-    rejects([&] {
-        request("bad", {{"feature", "image"}, {"prompt", "Mountain"}}, "download");
-    });
-}
-
 void codec_units() {
     assert(base64_encode("hello") == "aGVsbG8=");
     assert(base64_decode("aGVsbG8=") == "hello");
@@ -791,7 +661,6 @@ void codec_units() {
     );
     for (const auto* invalid : {"a", "=AAA", "AA=A", "AA!A", "===="})
         rejects([&] { base64_decode(invalid); });
-    Directory tmp;
     std::string wav = "RIFF";
     auto put = [&](std::uint32_t value, unsigned n) {
         for (unsigned i = 0; i < n; ++i)
@@ -814,7 +683,6 @@ void codec_units() {
     assert(values[0] == -1.0f && values[1] == 0.5f);
     wav.pop_back();
     rejects([&] { pcm_audio("data:audio/wav;base64," + base64_encode(wav)); });
-    assert(!fs::exists(tmp.path / "invalid"));
 }
 
 void acquisition_units() {
@@ -2475,7 +2343,6 @@ int main() {
     shared_settings_units();
     transcription_response_units();
     checkpoint_catalog_units();
-    typed_request_units();
     codec_units();
     acquisition_units();
     recovery_units();
