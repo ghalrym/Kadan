@@ -1,6 +1,8 @@
 name: Tracing unit tests
 on:
   push:
+    branches:
+      - master
     paths:
       - 'services/tracing/**'
       - '.github/workflows/tracing.yml'

@@ -11,7 +11,9 @@
 #include <span>
 #include <vector>
 
+#ifdef KADAN_ENABLE_IMAGE_GENERATION
 #include "flux2_cuda.hpp"
+#endif
 #include "kadan/dense_compute.hpp"
 #include "kadan/gguf_quantization.hpp"
 #include "kadan/worker_compute.hpp"
@@ -37,7 +39,7 @@ int main() {
     if (devices.empty()) {
         std::cout << "No Metal GPU device in this environment; skipping GPU execution "
                      "checks.\n";
-        return 0;
+        return 77;
     }
     assert(!devices[0].uuid.empty());
     assert(devices[0].total_bytes > 0);
@@ -188,6 +190,7 @@ int main() {
     wc.park();
     assert(resources->snapshot().used[1] == 0);
 
+#ifdef KADAN_ENABLE_IMAGE_GENERATION
     // 6. FLUX.2 Metal primitive unit check (tensor round-trip, linear, rms_norm,
     // clamp_rgba).
     {
@@ -214,6 +217,7 @@ int main() {
         assert(close_f32(rgba.data[3], 1.0f));
         fg::synchronize_device(0);
     }
+#endif
 
     std::cout << "Metal compute, GGUF kernels, resource accounting, and FLUX.2 "
                  "primitives passed.\n";

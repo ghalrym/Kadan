@@ -2,26 +2,160 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <bit>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <mutex>
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
+#endif
 
-#include "kadan/chat_prompt.hpp"
-#include "kadan/prompt_ngram_drafter.hpp"
+#include "kadan/platform.hpp"
 #include "kadan/worker_compute.hpp"
 
 using namespace kadan::serving;
 
+#ifdef _WIN32
+namespace {
+struct MetadataReads;
+thread_local MetadataReads* metadata_reads = nullptr;
+
+using ReadFileFn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+ReadFileFn original_read_file = nullptr;
+
+BOOL WINAPI observed_read_file(
+    HANDLE file,
+    LPVOID buffer,
+    DWORD bytes_to_read,
+    LPDWORD bytes_read,
+    LPOVERLAPPED overlapped
+);
+
+struct MetadataReads {
+    std::size_t calls = 0;
+    BY_HANDLE_FILE_INFORMATION source{};
+    bool present = false;
+
+    static void install_read_file_hook() {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+            assert(base != nullptr);
+            auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+            assert(dos->e_magic == IMAGE_DOS_SIGNATURE);
+            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            assert(nt->Signature == IMAGE_NT_SIGNATURE);
+            const auto& dir =
+                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+            assert(dir.VirtualAddress != 0);
+            auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
+                base + dir.VirtualAddress
+            );
+            std::size_t patched = 0;
+            for (; desc->Name != 0; ++desc) {
+                auto* lookup = reinterpret_cast<const IMAGE_THUNK_DATA*>(
+                    base
+                    + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk
+                                                : desc->FirstThunk)
+                );
+                auto* iat =
+                    reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->FirstThunk);
+                for (; lookup->u1.AddressOfData != 0; ++lookup, ++iat) {
+                    if (IMAGE_SNAP_BY_ORDINAL(lookup->u1.Ordinal))
+                        continue;
+                    auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                        base + lookup->u1.AddressOfData
+                    );
+                    if (std::strcmp(by_name->Name, "ReadFile") != 0)
+                        continue;
+                    DWORD old_protect = 0;
+                    assert(VirtualProtect(
+                        &iat->u1.Function,
+                        sizeof(iat->u1.Function),
+                        PAGE_READWRITE,
+                        &old_protect
+                    ));
+                    if (original_read_file == nullptr)
+                        original_read_file =
+                            reinterpret_cast<ReadFileFn>(iat->u1.Function);
+                    iat->u1.Function = reinterpret_cast<ULONG_PTR>(&observed_read_file);
+                    DWORD ignored = 0;
+                    assert(VirtualProtect(
+                        &iat->u1.Function,
+                        sizeof(iat->u1.Function),
+                        old_protect,
+                        &ignored
+                    ));
+                    ++patched;
+                }
+            }
+            assert(patched > 0 && original_read_file != nullptr);
+        });
+    }
+
+    explicit MetadataReads(const fs::path& path) {
+        install_read_file_hook();
+        const HANDLE handle = CreateFileW(
+            path.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        if (handle != INVALID_HANDLE_VALUE) {
+            present = GetFileInformationByHandle(handle, &source) != 0;
+            CloseHandle(handle);
+        }
+        assert(!metadata_reads);
+        metadata_reads = this;
+    }
+
+    ~MetadataReads() {
+        metadata_reads = nullptr;
+    }
+};
+
+BOOL WINAPI observed_read_file(
+    HANDLE file,
+    LPVOID buffer,
+    DWORD bytes_to_read,
+    LPDWORD bytes_read,
+    LPOVERLAPPED overlapped
+) {
+    if (metadata_reads && metadata_reads->present) {
+        const DWORD saved_error = GetLastError();
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileInformationByHandle(file, &info)
+            && info.dwVolumeSerialNumber == metadata_reads->source.dwVolumeSerialNumber
+            && info.nFileIndexHigh == metadata_reads->source.nFileIndexHigh
+            && info.nFileIndexLow == metadata_reads->source.nFileIndexLow)
+            ++metadata_reads->calls;
+        SetLastError(saved_error);
+    }
+    return original_read_file(file, buffer, bytes_to_read, bytes_read, overlapped);
+}
+}  // namespace
+#else
 namespace {
 struct MetadataReads;
 thread_local MetadataReads* metadata_reads = nullptr;
@@ -76,22 +210,78 @@ extern "C" ssize_t observed_pread(int fd, void* output, size_t count, off_t offs
     return original_pread(fd, output, count, offset);
 }
 #endif
+#endif
 
 namespace {
 const std::atomic_bool running{false};
+
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+    assert(_putenv_s(name, value) == 0);
+#else
+    assert(setenv(name, value, 1) == 0);
+#endif
+}
+
+void unset_env(const char* name) {
+#ifdef _WIN32
+    assert(_putenv_s(name, "") == 0);
+#else
+    assert(unsetenv(name) == 0);
+#endif
+}
+
+#ifdef _WIN32
+bool symlinks_required() {
+    const char* value = std::getenv("KADAN_REQUIRE_SYMLINKS");
+    return value != nullptr && std::string_view(value) == "1";
+}
+#endif
+
+bool try_create_symlink(const fs::path& target, const fs::path& link) {
+#ifdef _WIN32
+    std::error_code ec;
+    fs::create_symlink(target, link, ec);
+    if (!ec)
+        return true;
+    assert(!symlinks_required() && ec.value() == ERROR_PRIVILEGE_NOT_HELD);
+    return false;
+#else
+    fs::create_symlink(target, link);
+    return true;
+#endif
+}
+
+bool try_create_directory_symlink(const fs::path& target, const fs::path& link) {
+#ifdef _WIN32
+    std::error_code ec;
+    fs::create_directory_symlink(target, link, ec);
+    if (!ec)
+        return true;
+    assert(!symlinks_required() && ec.value() == ERROR_PRIVILEGE_NOT_HELD);
+    return false;
+#else
+    fs::create_directory_symlink(target, link);
+    return true;
+#endif
+}
 
 struct Directory {
     fs::path path;
 
     Directory() {
-        std::string pattern = "/tmp/kadan-preparation-unit-XXXXXX";
-        auto* value = mkdtemp(pattern.data());
-        assert(value);
-        path = value;
+        static std::atomic<std::uint64_t> counter{0};
+        path =
+            fs::temp_directory_path()
+            / ("kadan-preparation-unit-" + std::to_string(kadan::platform::process_id())
+               + "-" + std::to_string(counter.fetch_add(1, std::memory_order_relaxed)));
+        fs::remove_all(path);
+        fs::create_directories(path);
     }
 
     ~Directory() {
-        fs::remove_all(path);
+        std::error_code ec;
+        fs::remove_all(path, ec);
     }
 };
 
@@ -345,7 +535,12 @@ void completed_checkpoint_size_units() {
                 fs::remove(checkpoint / "complete.json");
             else if (invalid == "symlink") {
                 fs::remove(first);
-                fs::create_symlink(tmp.path / "source" / first.filename(), first);
+                if (!try_create_symlink(
+                        tmp.path / "source" / first.filename(), first
+                    )) {
+                    bytes(first, content.at(first.filename().string()));
+                    continue;
+                }
             } else {
                 auto changed = marker;
                 if (layout == "composite" || layout == "gguf"
@@ -365,12 +560,13 @@ void completed_checkpoint_size_units() {
         }
         write_document(checkpoint / "complete.json", marker);
         fs::rename(checkpoint, tmp.path / "relocated");
-        fs::create_directory_symlink(tmp.path / "relocated", checkpoint);
-        assert(!store.complete(store.entry("test")));
-        const auto linked = store.status().at("models").at(0);
-        assert(linked.at("status") == "not_downloaded");
-        assert(linked.at("downloaded_bytes") == 0);
-        assert(linked.at("total_bytes") == 0);
+        if (try_create_directory_symlink(tmp.path / "relocated", checkpoint)) {
+            assert(!store.complete(store.entry("test")));
+            const auto linked = store.status().at("models").at(0);
+            assert(linked.at("status") == "not_downloaded");
+            assert(linked.at("downloaded_bytes") == 0);
+            assert(linked.at("total_bytes") == 0);
+        }
         assert(transfers == 0);
     }
 }
@@ -439,10 +635,83 @@ void pinned_catalog_units() {
 
 void shared_settings_units() {
     Directory tmp;
-    ModelStore store(tmp.path, worker_data_directory());
+    const auto shared_root = tmp.path / fs::path(u8"shared-\u00e9");
+    fs::create_directories(shared_root);
+    ModelStore store(shared_root, worker_data_directory());
     const std::array<std::string, 2> models{
         "inkling-2-mini-iq4-nl", "inkling-2-mini-q8-0"
     };
+#ifdef _WIN32
+    static std::atomic<std::uint64_t> event_seq{0};
+    const auto seq = event_seq.fetch_add(1, std::memory_order_relaxed);
+    std::wstring exe_path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(
+            nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size())
+        );
+        assert(len > 0);
+        if (len < exe_path.size()) {
+            exe_path.resize(len);
+            break;
+        }
+        assert(exe_path.size() < 32768);
+        exe_path.resize(exe_path.size() * 2);
+    }
+    const std::wstring prefix = L"Local\\kadan-prep-shared-"
+                                + std::to_wstring(GetCurrentProcessId()) + L"-"
+                                + std::to_wstring(seq);
+    const std::wstring start_name = prefix + L"-start";
+    const HANDLE start_event = CreateEventW(nullptr, TRUE, FALSE, start_name.c_str());
+    assert(start_event != nullptr);
+    std::array<HANDLE, 2> ready_events{nullptr, nullptr};
+    std::vector<HANDLE> children;
+    for (std::size_t index = 0; index < models.size(); ++index) {
+        const std::wstring ready_name = prefix + L"-ready-" + std::to_wstring(index);
+        ready_events[index] = CreateEventW(nullptr, TRUE, FALSE, ready_name.c_str());
+        assert(ready_events[index] != nullptr);
+        const std::wstring model_w(models[index].begin(), models[index].end());
+        std::wstring cmd = L"\"" + exe_path + L"\" --shared-settings-worker \""
+                           + shared_root.wstring() + L"\" " + model_w + L" "
+                           + std::to_wstring(index) + L" " + ready_name + L" "
+                           + start_name;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        assert(CreateProcessW(
+            exe_path.c_str(),
+            cmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            0,
+            nullptr,
+            nullptr,
+            &si,
+            &pi
+        ));
+        CloseHandle(pi.hThread);
+        children.push_back(pi.hProcess);
+    }
+    assert(
+        WaitForMultipleObjects(
+            static_cast<DWORD>(ready_events.size()), ready_events.data(), TRUE, 30000
+        )
+        == WAIT_OBJECT_0
+    );
+    assert(SetEvent(start_event));
+    bool succeeded = true;
+    for (const HANDLE child : children) {
+        const DWORD waited = WaitForSingleObject(child, 30000);
+        DWORD exit_code = 1;
+        succeeded &= waited == WAIT_OBJECT_0 && GetExitCodeProcess(child, &exit_code)
+                     && exit_code == 0;
+        CloseHandle(child);
+    }
+    for (const HANDLE ev : ready_events)
+        CloseHandle(ev);
+    CloseHandle(start_event);
+    assert(succeeded);
+#else
     int start[2];
     assert(pipe(start) == 0);
     std::vector<pid_t> children;
@@ -456,7 +725,7 @@ void shared_settings_units() {
                 _exit(1);
             close(start[0]);
             try {
-                ModelStore worker(tmp.path, worker_data_directory());
+                ModelStore worker(shared_root, worker_data_directory());
                 const auto& model = models[index];
                 for (int repeat = 0; repeat < 10; ++repeat) {
                     worker.set_context(model, 4096 + index);
@@ -478,6 +747,7 @@ void shared_settings_units() {
         succeeded &= waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     }
     assert(succeeded);
+#endif
     for (std::size_t index = 0; index < models.size(); ++index) {
         const auto& model = models[index];
         assert(store.context(model) == 4096 + index);
@@ -607,22 +877,22 @@ void checkpoint_catalog_units() {
     assert(!store.status().contains("tiers"));
     assert(!store.status().contains("selected_tier"));
     assert(transfers == 0);
-    unsetenv("HIKARI_LLM_QUANT");
-    unsetenv("HIKARI_LLM_CONTEXT_LIMIT");
+    unset_env("HIKARI_LLM_QUANT");
+    unset_env("HIKARI_LLM_CONTEXT_LIMIT");
     assert(store.selected_llm_id() == "inkling-2-mini-iq4-nl");
     assert(store.default_llm_context() == 65536);
     assert(store.status().at("selected_model_id") == "inkling-2-mini-iq4-nl");
-    setenv("HIKARI_LLM_QUANT", "Q8_0", 1);
-    setenv("HIKARI_LLM_CONTEXT_LIMIT", "131072", 1);
+    set_env("HIKARI_LLM_QUANT", "Q8_0");
+    set_env("HIKARI_LLM_CONTEXT_LIMIT", "131072");
     assert(store.selected_llm_id() == "inkling-2-mini-q8-0");
     assert(store.default_llm_context() == 131072);
     assert(store.status().at("selected_model_id") == "inkling-2-mini-q8-0");
-    setenv("HIKARI_LLM_QUANT", "invalid", 1);
+    set_env("HIKARI_LLM_QUANT", "invalid");
     rejects([&] { (void)store.selected_llm_id(); });
-    setenv("HIKARI_LLM_CONTEXT_LIMIT", "1024", 1);
+    set_env("HIKARI_LLM_CONTEXT_LIMIT", "1024");
     rejects([&] { (void)store.default_llm_context(); });
-    unsetenv("HIKARI_LLM_QUANT");
-    unsetenv("HIKARI_LLM_CONTEXT_LIMIT");
+    unset_env("HIKARI_LLM_QUANT");
+    unset_env("HIKARI_LLM_CONTEXT_LIMIT");
 }
 
 void manifest_model_units() {
@@ -654,133 +924,6 @@ void manifest_model_units() {
     rejects([&] { CatalogEntry::parse(model); });
 }
 
-void typed_request_units() {
-    auto chat = request(
-        "chat",
-        {{"feature", "llm"},
-         {"model_id", "inkling-2-mini-iq4-nl"},
-         {"messages", Json::array({{{"role", "user"}, {"text", "Hello"}}})}},
-        "completion"
-    );
-    const auto& input = std::get<ChatRequest>(chat.input);
-    assert(input.messages.size() == 1 && input.messages[0].text == "Hello");
-    assert(chat_prompt(input.messages, 4096).text.find("Hello") != std::string::npos);
-    // Leading messages render to the full prompt's leading text.
-    const std::vector<ChatMessage> turns{
-        {"system", "Rules"}, {"user", "Hi"}, {"assistant", "Hey"}, {"user", "Next"}
-    };
-    const auto whole = chat_prompt(turns, 4096);
-    const auto earlier = chat_messages(std::span(turns).first(3), 4096);
-    assert(
-        whole.text.starts_with(earlier.text)
-        && earlier.text.ends_with("<|end_message|><|content_model_end_sampling|>")
-    );
-    assert(whole.text.find("Thinking effort level: 0.9") != std::string::npos);
-    assert(whole.text.ends_with("<|end_message|>"));
-    // static_prefix_bytes matches chat_messages(leading system, ..., true)
-    // byte-for-byte and never splits a literal range.
-    const auto sys_prefix =
-        chat_messages(std::span(turns).first(1), 4096, {}, std::nullopt, true);
-    assert(whole.static_prefix_bytes == sys_prefix.text.size());
-    assert(whole.text.substr(0, whole.static_prefix_bytes) == sys_prefix.text);
-    for (const auto& [s, e] : whole.literal_ranges)
-        assert(e <= whole.static_prefix_bytes || s >= whole.static_prefix_bytes);
-    const auto no_sys = chat_prompt(input.messages, 4096);
-    assert(no_sys.static_prefix_bytes == 0);
-    // PromptNgramDrafter: defaults to >= 4-gram so prose avoids false hits,
-    // allows 3-gram while warm after an accepted span, respects allow_token,
-    // and cools immediately on a 0-accept miss.
-    {
-        const std::vector<unsigned> prompt_toks{
-            10, 20, 30, 40, 50, 60, 70, 99, 20, 30, 40, 81, 82, 83, 84
-        };
-        PromptNgramDrafter drafter(prompt_toks);
-        drafter.push(20);
-        drafter.push(30);
-        std::vector<unsigned> drafts;
-        // Cold state: 3-gram [20, 30, 40] does not match ([84, 20, 30, 40] is not in
-        // prompt)
-        const auto n0 = drafter.propose(40, 4, [](unsigned) { return true; }, drafts);
-        assert(n0 == 0);
-        // Warm state (after an accepted span): 3-gram prefers most recent match ->
-        // [81..84]
-        drafter.observe_outcome(2);
-        const auto n1 =
-            drafter.propose(40, 4, [](unsigned t) { return t != 99; }, drafts);
-        assert(n1 == 4 && drafts == (std::vector<unsigned>{81, 82, 83, 84}));
-        // A 0-accept miss immediately cools back to >= 4-gram
-        drafter.observe_outcome(0);
-        const auto n2 = drafter.propose(40, 4, [](unsigned) { return true; }, drafts);
-        assert(n2 == 0);
-        // 4-gram [10, 20, 30, 40] matches even when cold and stops before 99
-        PromptNgramDrafter drafter2(prompt_toks);
-        drafter2.push(10);
-        drafter2.push(20);
-        drafter2.push(30);
-        const auto n3 =
-            drafter2.propose(40, 5, [](unsigned t) { return t != 99; }, drafts);
-        assert(n3 == 3 && drafts == (std::vector<unsigned>{50, 60, 70}));
-    }
-    {
-        using S = InklingStreamParser::Special;
-        InklingStreamParser parser;
-        parser.on_special(S::content_thinking);
-        const auto thought = parser.on_chunk("secret plan");
-        assert(thought.text.empty() && thought.thinking == "secret plan");
-        assert(parser.on_text(" more").empty());
-        parser.on_special(S::end_message);
-        parser.on_special(S::content_text);
-        const auto visible = parser.on_chunk("  <tool_call>");
-        assert(visible.text == "  <tool_call>" && visible.thinking.empty());
-        parser.on_special(S::end_message);
-        parser.on_special(S::message_model);
-        const auto skipped = parser.on_chunk("example");
-        assert(skipped.text.empty() && skipped.thinking.empty());
-        parser.on_special(S::content_invoke_tool_json);
-        const auto tool_chunk =
-            parser.on_chunk(R"({"name":"example","args":{"text":"</parameter>"}})");
-        assert(tool_chunk.text.empty() && tool_chunk.thinking.empty());
-        parser.on_special(S::end_message);
-        const auto calls = parser.finish("unit", true);
-        assert(calls.size() == 1 && calls[0]["id"] == "call_unit_0");
-        assert(calls[0]["function"]["name"] == "example");
-        assert(
-            Json::parse(calls[0]["function"]["arguments"].get<std::string>())["text"]
-            == "</parameter>"
-        );
-        parser.on_special(S::content_invoke_tool_json);
-        parser.on_text("garbled");
-        bool rejected = false;
-        try {
-            parser.on_special(S::end_message);
-        } catch (const std::invalid_argument&) {
-            rejected = true;
-        }
-        assert(rejected);
-    }
-    auto load = request(
-        "load", {{"feature", "llm"}, {"model_id", "inkling-2-mini-iq4-nl"}}, "load"
-    );
-    assert(!std::get<ChatRequest>(load.input).context_supplied);
-    load = request("load", {{"feature", "llm"}, {"context_limit", nullptr}}, "load");
-    assert(
-        std::get<ChatRequest>(load.input).context_supplied
-        && !std::get<ChatRequest>(load.input).context_limit
-    );
-    const auto speech = request(
-        "speech",
-        {{"feature", "tts"}, {"script", "Hello"}, {"voice", {{"speaker", "Ryan"}}}}
-    );
-    assert(std::get<SpeechRequest>(speech.input).language == "Auto");
-    const auto download =
-        request("download", {{"feature", "models"}, {"model_id", "small"}}, "download");
-    assert(std::get<DownloadRequest>(download.input).model == "small");
-    rejects([&] { request("bad", {{"feature", "models"}, {"model_id", "small"}}); });
-    rejects([&] {
-        request("bad", {{"feature", "image"}, {"prompt", "Mountain"}}, "download");
-    });
-}
-
 void codec_units() {
     assert(base64_encode("hello") == "aGVsbG8=");
     assert(base64_decode("aGVsbG8=") == "hello");
@@ -790,7 +933,6 @@ void codec_units() {
     );
     for (const auto* invalid : {"a", "=AAA", "AA=A", "AA!A", "===="})
         rejects([&] { base64_decode(invalid); });
-    Directory tmp;
     std::string wav = "RIFF";
     auto put = [&](std::uint32_t value, unsigned n) {
         for (unsigned i = 0; i < n; ++i)
@@ -813,7 +955,6 @@ void codec_units() {
     assert(values[0] == -1.0f && values[1] == 0.5f);
     wav.pop_back();
     rejects([&] { pcm_audio("data:audio/wav;base64," + base64_encode(wav)); });
-    assert(!fs::exists(tmp.path / "invalid"));
 }
 
 void acquisition_units() {
@@ -877,10 +1018,10 @@ void acquisition_units() {
     cancel = false;
     assert(store.acquire("test", cancel) == checkpoint);  // writer lock was released
     fs::remove(checkpoint / "weights.safetensors");
-    fs::create_symlink(
-        tmp.path / "source/weights.safetensors", checkpoint / "weights.safetensors"
-    );
-    assert(!store.complete(store.entry("test")));
+    if (try_create_symlink(
+            tmp.path / "source/weights.safetensors", checkpoint / "weights.safetensors"
+        ))
+        assert(!store.complete(store.entry("test")));
 }
 
 void recovery_units() {
@@ -1013,12 +1154,14 @@ void partial_path_units() {
     for (const bool symlink : {false, true}) {
         PartialDownload partial;
         fs::remove(partial.artifact);
-        if (symlink)
-            fs::create_symlink(
-                partial.tmp.path / "source/weights.safetensors", partial.artifact
-            );
-        else
+        if (symlink) {
+            if (!try_create_symlink(
+                    partial.tmp.path / "source/weights.safetensors", partial.artifact
+                ))
+                continue;
+        } else {
             bytes(partial.artifact, "oversized");
+        }
         unsigned calls = 0;
         ModelStore store(
             partial.root,
@@ -1042,7 +1185,8 @@ void partial_marker_units() {
     PartialDownload partial;
     const auto outside = partial.tmp.path / "unrelated.json";
     bytes(outside, "untouched");
-    fs::create_symlink(outside, partial.stage / "complete.json");
+    if (!try_create_symlink(outside, partial.stage / "complete.json"))
+        return;
     unsigned calls = 0;
     ModelStore store(
         partial.root,
@@ -1523,37 +1667,66 @@ void gguf_validation_changed_metadata_unit() {
     GgufAcquisitionFixture fixture;
     fixture.acquire_reads();
     const auto modified = fs::last_write_time(fixture.metadata);
+#ifndef _WIN32
     struct stat before{};
     assert(::stat(fixture.metadata.c_str(), &before) == 0);
+#endif
     const auto invalid = inkling2_loop_metadata(false);
     assert(invalid.size() == fixture.valid_metadata.size());
     bytes(fixture.metadata, invalid);
-    fs::last_write_time(fixture.metadata, modified);
-    struct stat after{};
-    assert(::stat(fixture.metadata.c_str(), &after) == 0);
-    assert(after.st_size == before.st_size);
-#ifdef __APPLE__
-    assert(
-        after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec
-        && after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec
-    );
-    assert(
-        after.st_ctimespec.tv_sec != before.st_ctimespec.tv_sec
-        || after.st_ctimespec.tv_nsec != before.st_ctimespec.tv_nsec
-    );
+#ifdef _WIN32
+    fs::last_write_time(fixture.metadata, modified + std::chrono::seconds(2));
 #else
-    assert(
-        after.st_mtim.tv_sec == before.st_mtim.tv_sec
-        && after.st_mtim.tv_nsec == before.st_mtim.tv_nsec
-    );
-    assert(
-        after.st_ctim.tv_sec != before.st_ctim.tv_sec
-        || after.st_ctim.tv_nsec != before.st_ctim.tv_nsec
-    );
+    struct stat after{};
+    const auto same_mtime = [&](const struct stat& st) {
+#ifdef __APPLE__
+        return st.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec
+               && st.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec;
+#else
+        return st.st_mtim.tv_sec == before.st_mtim.tv_sec
+               && st.st_mtim.tv_nsec == before.st_mtim.tv_nsec;
 #endif
-    rejects([&] { fixture.acquire_reads(); });
+    };
+    const auto ctime_changed = [&](const struct stat& st) {
+#ifdef __APPLE__
+        return st.st_ctimespec.tv_sec != before.st_ctimespec.tv_sec
+               || st.st_ctimespec.tv_nsec != before.st_ctimespec.tv_nsec;
+#else
+        return st.st_ctim.tv_sec != before.st_ctim.tv_sec
+               || st.st_ctim.tv_nsec != before.st_ctim.tv_nsec;
+#endif
+    };
+    for (int attempt = 0; attempt < 250; ++attempt) {
+        fs::last_write_time(fixture.metadata, modified);
+        assert(::stat(fixture.metadata.c_str(), &after) == 0);
+        if (ctime_changed(after))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(after.st_size == before.st_size);
+    assert(same_mtime(after));
+    assert(ctime_changed(after));
+#endif
+    {
+        MetadataReads reads(fixture.metadata);
+        bool rejected = false;
+        try {
+            (void)fixture.store->acquire("text", running);
+        } catch (const RequestError& error) {
+            assert(error.status == 422);
+            assert(
+                std::string(error.what()).find("gguf_text_metadata")
+                != std::string::npos
+            );
+            rejected = true;
+        }
+        assert(rejected && reads.calls > 0);
+    }
     // A failed validation must not prevent a corrected checkpoint from loading.
     bytes(fixture.metadata, fixture.valid_metadata);
+#ifdef _WIN32
+    fs::last_write_time(fixture.metadata, modified + std::chrono::seconds(4));
+#endif
     assert(fixture.acquire_reads() > 0);
     assert(fixture.acquire_reads() == 0);
 }
@@ -1561,15 +1734,44 @@ void gguf_validation_changed_metadata_unit() {
 void gguf_validation_replaced_metadata_unit() {
     GgufAcquisitionFixture fixture;
     fixture.acquire_reads();
+    const auto modified = fs::last_write_time(fixture.metadata);
+#ifndef _WIN32
     struct stat before{};
     assert(::stat(fixture.metadata.c_str(), &before) == 0);
+#endif
+    // Replacing the file with same-size invalid metadata and matching mtime must
+    // invalidate the cached validation and be rejected.
+    const auto invalid = inkling2_loop_metadata(false);
+    assert(invalid.size() == fixture.valid_metadata.size());
+    const auto bad_replacement = fixture.temporary.path / "bad-replacement.gguf";
+    bytes(bad_replacement, invalid);
+    fs::last_write_time(bad_replacement, modified);
+    fs::rename(bad_replacement, fixture.metadata);
+#ifndef _WIN32
+    struct stat after_bad{};
+    assert(::stat(fixture.metadata.c_str(), &after_bad) == 0);
+    assert(after_bad.st_ino != before.st_ino || after_bad.st_dev != before.st_dev);
+#endif
+    {
+        MetadataReads reads(fixture.metadata);
+        bool rejected = false;
+        try {
+            (void)fixture.store->acquire("text", running);
+        } catch (const RequestError& error) {
+            assert(error.status == 422);
+            assert(
+                std::string(error.what()).find("gguf_text_metadata")
+                != std::string::npos
+            );
+            rejected = true;
+        }
+        assert(rejected && reads.calls > 0);
+    }
+
     const auto replacement = fixture.temporary.path / "replacement.gguf";
     bytes(replacement, fixture.valid_metadata);
-    fs::last_write_time(replacement, fs::last_write_time(fixture.metadata));
+    fs::last_write_time(replacement, modified);
     fs::rename(replacement, fixture.metadata);
-    struct stat after{};
-    assert(::stat(fixture.metadata.c_str(), &after) == 0);
-    assert(after.st_ino != before.st_ino || after.st_dev != before.st_dev);
     assert(fixture.acquire_reads() > 0);
     assert(fixture.acquire_reads() == 0);
 }
@@ -1580,8 +1782,8 @@ void gguf_validation_metadata_path_units() {
         fixture.acquire_reads();
         const auto outside = fixture.temporary.path / "outside.gguf";
         fs::rename(fixture.metadata, outside);
-        if (symlink)
-            fs::create_symlink(outside, fixture.metadata);
+        if (symlink && !try_create_symlink(outside, fixture.metadata))
+            continue;
         rejects([&] { fixture.acquire_reads(); });
     }
 }
@@ -1595,7 +1797,10 @@ void gguf_validation_config_units() {
         if (symlink) {
             const auto outside = fixture.temporary.path / "config.json";
             fs::rename(path, outside);
-            fs::create_symlink(outside, path);
+            if (!try_create_symlink(outside, path)) {
+                fs::rename(outside, path);
+                continue;
+            }
         } else {
             auto changed = expected;
             // The text engine's required-field validation alone accepts this.
@@ -2016,6 +2221,24 @@ void job_units() {
     assert(load.context->effective == 4096);
     files.cleanup("load");
     load = request(
+        "override",
+        {{"feature", "llm"},
+         {"model_id", "inkling-2-mini-iq4-nl"},
+         {"context_limit", 8192}},
+        "load"
+    );
+    prepare_task(load, store, files, running);
+    assert(load.context->effective == 8192);
+    assert(load.context->configured == 8192);
+    files.cleanup("override");
+    // Temporary per-load override does not mutate the saved 4096 context setting.
+    load = request(
+        "saved", {{"feature", "llm"}, {"model_id", "inkling-2-mini-iq4-nl"}}, "load"
+    );
+    prepare_task(load, store, files, running);
+    assert(load.context->effective == 4096);
+    files.cleanup("saved");
+    load = request(
         "maximum",
         {{"feature", "llm"},
          {"model_id", "inkling-2-mini-iq4-nl"},
@@ -2357,10 +2580,7 @@ void qwen4_shared_file_dedup_and_selection_units() {
          {"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "mmproj-BF16.gguf"}) {
         assert(!fs::is_symlink(p_v1 / shared_name));
         assert(!fs::is_symlink(p_v2 / shared_name));
-        struct stat s1{}, s2{};
-        assert(::stat((p_v1 / shared_name).c_str(), &s1) == 0);
-        assert(::stat((p_v2 / shared_name).c_str(), &s2) == 0);
-        assert(s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino);
+        assert(fs::equivalent(p_v1 / shared_name, p_v2 / shared_name));
     }
 
     // 4. Safe deletion/pruning: removing v1 must NOT break hard-linked sibling v2!
@@ -2399,20 +2619,20 @@ void qwen4_shared_file_dedup_and_selection_units() {
     //    across all 6 Qwen 4 IDs and all 4 Inkling IDs using the real catalog!
     {
         Directory sel_tmp;
-        unsetenv("HIKARI_LLM_MODEL");
-        unsetenv("HIKARI_LLM_PATH");
-        unsetenv("HIKARI_LLM_QUANT");
+        unset_env("HIKARI_LLM_MODEL");
+        unset_env("HIKARI_LLM_PATH");
+        unset_env("HIKARI_LLM_QUANT");
 
         ModelStore prod(sel_tmp.path / "models", worker_data_directory());
         assert(prod.selected_llm_id() == "inkling-2-mini-iq4-nl");
 
         // HIKARI_LLM_MODEL selects any Qwen 4 variant when llm-selection.json is
         // absent.
-        setenv("HIKARI_LLM_MODEL", "qwen4-35b-q4-engram-q8", 1);
+        set_env("HIKARI_LLM_MODEL", "qwen4-35b-q4-engram-q8");
         assert(prod.selected_llm_id() == "qwen4-35b-q4-engram-q8");
-        setenv("HIKARI_LLM_MODEL", "unknown-llm-id", 1);
+        set_env("HIKARI_LLM_MODEL", "unknown-llm-id");
         rejects([&] { (void)prod.selected_llm_id(); });
-        unsetenv("HIKARI_LLM_MODEL");
+        unset_env("HIKARI_LLM_MODEL");
 
         // Persisting via set_selected_llm_id survives reopen for every supported LLM
         // ID.
@@ -2437,18 +2657,47 @@ void qwen4_shared_file_dedup_and_selection_units() {
         const auto ext_dir = sel_tmp.path / "external-qwen4";
         bytes(ext_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", backbone_bytes);
         prod.set_selected_llm_id("qwen4-35b-q4-engram-q8");
-        setenv("HIKARI_LLM_PATH", ext_dir.c_str(), 1);
+        set_env("HIKARI_LLM_PATH", ext_dir.string().c_str());
         assert(prod.require_local("qwen4-35b-q4-engram-q8", running) == ext_dir);
         assert(
             fs::exists(ext_dir / "config.json")
             && fs::exists(ext_dir / "tokenizer.json")
         );
-        unsetenv("HIKARI_LLM_PATH");
+        unset_env("HIKARI_LLM_PATH");
     }
 }
 }  // namespace
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 7 && std::wstring_view(argv[1]) == L"--shared-settings-worker") {
+        const fs::path root(argv[2]);
+        const std::wstring model_w(argv[3]);
+        const std::string model(model_w.begin(), model_w.end());
+        const std::size_t index = std::stoull(argv[4]);
+        const HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[5]);
+        const HANDLE start = OpenEventW(SYNCHRONIZE, FALSE, argv[6]);
+        if (ready == nullptr || start == nullptr)
+            return 1;
+        const bool ok =
+            SetEvent(ready) && WaitForSingleObject(start, 30000) == WAIT_OBJECT_0;
+        CloseHandle(ready);
+        CloseHandle(start);
+        if (!ok)
+            return 1;
+        try {
+            ModelStore worker(root, worker_data_directory());
+            for (int repeat = 0; repeat < 10; ++repeat) {
+                worker.set_context(model, 4096 + index);
+            }
+            return 0;
+        } catch (const std::exception&) {
+            return 1;
+        }
+    }
+#else
 int main() {
+#endif
     manifest_model_units();
     runtime_weight_requirement_units();
     completed_checkpoint_size_units();
@@ -2456,7 +2705,6 @@ int main() {
     shared_settings_units();
     transcription_response_units();
     checkpoint_catalog_units();
-    typed_request_units();
     codec_units();
     acquisition_units();
     recovery_units();

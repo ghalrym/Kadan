@@ -1,0 +1,73 @@
+name: Desktop Rust
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'apps/kadan/src-tauri/**'
+      - '!apps/kadan/src-tauri/src/main.rs'
+      - '!apps/kadan/src-tauri/Info.ios.plist'
+      - '!apps/kadan/src-tauri/tauri.ios.conf.json'
+      - '!apps/kadan/src-tauri/tauri.android.conf.json'
+      - '!apps/kadan/src-tauri/icons/android/**'
+      - '!apps/kadan/src-tauri/icons/ios-source-1024.png'
+      - '.github/workflows/desktop-rust.yml'
+  pull_request:
+    paths:
+      - 'apps/kadan/src-tauri/**'
+      - '!apps/kadan/src-tauri/src/main.rs'
+      - '!apps/kadan/src-tauri/Info.ios.plist'
+      - '!apps/kadan/src-tauri/tauri.ios.conf.json'
+      - '!apps/kadan/src-tauri/tauri.android.conf.json'
+      - '!apps/kadan/src-tauri/icons/android/**'
+      - '!apps/kadan/src-tauri/icons/ios-source-1024.png'
+      - '.github/workflows/desktop-rust.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: desktop-rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rust-tests:
+    name: Desktop Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-2022
+            platform: windows
+          - os: macos-15
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/kadan/src-tauri -> target
+      - name: Create frontend dist placeholder for Tauri context
+        shell: bash
+        run: mkdir -p services/frontend/dist && touch services/frontend/dist/index.html
+      - name: Run Kadan Rust tests
+        if: matrix.platform != 'windows'
+        working-directory: apps/kadan/src-tauri
+        run: cargo test --lib
+      - name: Run Kadan Rust tests (Windows)
+        if: matrix.platform == 'windows'
+        working-directory: apps/kadan/src-tauri
+        env:
+          # Tauri v2 links TaskDialogIndirect (comctl32.dll v6); Cargo unit-test
+          # binaries do not inherit tauri_build's app manifest and fail with 0xc0000139
+          # unless the Common Controls v6 manifest is embedded directly.
+          RUSTFLAGS: -C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${{ github.workspace }}\apps\kadan\src-tauri\tests-comctl32.manifest
+        run: cargo test --lib

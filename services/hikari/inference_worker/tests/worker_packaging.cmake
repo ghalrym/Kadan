@@ -45,3 +45,105 @@ foreach(library IN LISTS libraries)
     message(FATAL_ERROR "Bundled runtime dependency unexpectedly excluded: ${library}")
   endif()
 endforeach()
+
+if(NOT WIN32)
+  if(NOT WRAPPER_STUB OR NOT EXISTS "${WRAPPER_STUB}")
+    message(FATAL_ERROR "WRAPPER_STUB executable is required to test packaging/run_worker.sh")
+  endif()
+  set(stage "${CMAKE_CURRENT_BINARY_DIR}/worker-wrapper-test")
+  file(REMOVE_RECURSE "${stage}")
+  file(MAKE_DIRECTORY "${stage}/bin" "${stage}/libexec" "${stage}/lib" "${stage}/existing-lib")
+  file(COPY_FILE
+    "${CMAKE_CURRENT_LIST_DIR}/../packaging/run_worker.sh"
+    "${stage}/bin/fake-worker"
+    ONLY_IF_DIFFERENT)
+  file(CHMOD "${stage}/bin/fake-worker"
+    PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+  file(COPY_FILE
+    "${WRAPPER_STUB}"
+    "${stage}/libexec/fake-worker"
+    ONLY_IF_DIFFERENT)
+  file(CHMOD "${stage}/libexec/fake-worker"
+    PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+  file(REAL_PATH "${stage}/libexec/fake-worker" expected_bin)
+  file(REAL_PATH "${stage}/lib" expected_lib)
+  file(REAL_PATH "${stage}/existing-lib" existing_lib)
+  if(APPLE)
+    set(wrapper_cmd
+      "${CMAKE_COMMAND}" -E env
+      "OPENBLAS_NUM_THREADS=7"
+      "OMP_NUM_THREADS=9"
+      "${stage}/bin/fake-worker" --workload=llm "two words")
+  else()
+    set(wrapper_cmd
+      "${CMAKE_COMMAND}" -E env
+      "OPENBLAS_NUM_THREADS=7"
+      "OMP_NUM_THREADS=9"
+      "LD_LIBRARY_PATH=${existing_lib}"
+      "${stage}/bin/fake-worker" --workload=llm "two words")
+  endif()
+  execute_process(
+    COMMAND ${wrapper_cmd}
+    RESULT_VARIABLE wrapper_rc
+    OUTPUT_VARIABLE wrapper_out
+    ERROR_VARIABLE wrapper_err
+  )
+  if(NOT wrapper_rc EQUAL 0)
+    file(REMOVE_RECURSE "${stage}")
+    message(FATAL_ERROR "Worker wrapper failed (${wrapper_rc}): ${wrapper_err}")
+  endif()
+  string(REGEX MATCH "(^|\n)BIN=([^\n]*)" _ "${wrapper_out}")
+  set(actual_bin_raw "${CMAKE_MATCH_2}")
+  if(NOT actual_bin_raw OR NOT EXISTS "${actual_bin_raw}")
+    file(REMOVE_RECURSE "${stage}")
+    message(FATAL_ERROR "Wrapper executed missing binary:\n${wrapper_out}")
+  endif()
+  file(REAL_PATH "${actual_bin_raw}" actual_bin)
+  if(NOT actual_bin STREQUAL expected_bin)
+    file(REMOVE_RECURSE "${stage}")
+    message(FATAL_ERROR "Wrapper executed unexpected binary '${actual_bin}' (expected '${expected_bin}')")
+  endif()
+  if(NOT wrapper_out MATCHES "ARGC=2\nARG=--workload=llm\nARG=two words\n")
+    file(REMOVE_RECURSE "${stage}")
+    message(FATAL_ERROR "Wrapper did not forward arguments verbatim:\n${wrapper_out}")
+  endif()
+  if(NOT wrapper_out MATCHES "OPENBLAS=1\nOMP=1\n")
+    file(REMOVE_RECURSE "${stage}")
+    message(FATAL_ERROR "Wrapper did not override BLAS/OMP threads to 1:\n${wrapper_out}")
+  endif()
+  if(APPLE)
+    string(REGEX MATCH "(^|\n)DYLD=([^\n]*)" _ "${wrapper_out}")
+    set(lib_env_val "${CMAKE_MATCH_2}")
+    string(REGEX REPLACE ":.*$" "" first_lib_raw "${lib_env_val}")
+    if(NOT first_lib_raw OR NOT EXISTS "${first_lib_raw}")
+      file(REMOVE_RECURSE "${stage}")
+      message(FATAL_ERROR "Wrapper did not set DYLD_LIBRARY_PATH to an existing directory:\n${wrapper_out}")
+    endif()
+    file(REAL_PATH "${first_lib_raw}" actual_lib)
+    file(REMOVE_RECURSE "${stage}")
+    if(NOT actual_lib STREQUAL expected_lib)
+      message(FATAL_ERROR "Wrapper prepended '${actual_lib}' to DYLD_LIBRARY_PATH (expected '${expected_lib}')")
+    endif()
+  else()
+    cmake_policy(SET CMP0007 NEW)
+    string(REGEX MATCH "(^|\n)LD=([^\n]*)" _ "${wrapper_out}")
+    set(lib_env_val "${CMAKE_MATCH_2}")
+    string(REPLACE ":" ";" lib_entries "${lib_env_val}")
+    list(LENGTH lib_entries lib_count)
+    if(NOT lib_count EQUAL 2)
+      file(REMOVE_RECURSE "${stage}")
+      message(FATAL_ERROR "Expected 2 LD_LIBRARY_PATH entries, got '${lib_env_val}'")
+    endif()
+    list(GET lib_entries 0 first_lib_raw)
+    list(GET lib_entries 1 second_lib_raw)
+    if(NOT first_lib_raw OR NOT EXISTS "${first_lib_raw}")
+      file(REMOVE_RECURSE "${stage}")
+      message(FATAL_ERROR "Wrapper did not prepend an existing directory to LD_LIBRARY_PATH:\n${wrapper_out}")
+    endif()
+    file(REAL_PATH "${first_lib_raw}" actual_first_lib)
+    file(REMOVE_RECURSE "${stage}")
+    if(NOT actual_first_lib STREQUAL expected_lib OR NOT second_lib_raw STREQUAL existing_lib)
+      message(FATAL_ERROR "Wrapper LD_LIBRARY_PATH mismatch: '${actual_first_lib}:${second_lib_raw}' (expected '${expected_lib}:${existing_lib}')")
+    endif()
+  endif()
+endif()

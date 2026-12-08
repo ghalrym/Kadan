@@ -1,0 +1,127 @@
+name: Hikari Worker
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'services/hikari/inference_worker/**'
+      - '!services/hikari/inference_worker/src/cuda/*.cu'
+      - '!services/hikari/inference_worker/src/cuda/*_gpu.cuh'
+      - '!services/hikari/inference_worker/src/cuda/flux2_cuda.hpp'
+      - '!services/hikari/inference_worker/src/cuda/nvfp4_numeric.hpp'
+      - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
+      - '!services/hikari/inference_worker/src/metal/**'
+      - '!services/hikari/inference_worker/tests/metal_compute.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_win32.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_macos.cpp'
+      - '!services/hikari/inference_worker/tests/windows_file_io.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_aten.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_generation.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_png.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_aten_stage.hpp'
+      - '!services/hikari/inference_worker/src/models/image/image_aten_modulation.hpp'
+      - '!services/hikari/inference_worker/src/inference/inference_image.cpp'
+      - '!services/hikari/inference_worker/src/inference/inference_speech.cpp'
+      - '!services/hikari/inference_worker/src/inference/inference_qwen3_asr.cpp'
+      - '!services/hikari/inference_worker/src/media/media_residency.cpp'
+      - '!services/hikari/inference_worker/src/media/media_session.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_vae.cpp'
+      - '!services/hikari/inference_worker/src/models/speech/tts_audio.cpp'
+      - '!services/hikari/inference_worker/src/models/speech/tts_generator.cpp'
+      - '!services/hikari/inference_worker/src/weights/weight_backing.cpp'
+      - '!services/hikari/inference_worker/include/kadan/bf16_projection.hpp'
+      - '!services/hikari/inference_worker/include/kadan/cuda_error.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_aten.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_attention.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_generation.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_timing.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_vae.hpp'
+      - '!services/hikari/inference_worker/include/kadan/tts_audio.hpp'
+      - '!services/hikari/inference_worker/include/kadan/tts_controls.hpp'
+      - '!services/hikari/inference_worker/include/kadan/tts_generator.hpp'
+      - '!services/hikari/inference_worker/include/kadan/weight_progress.hpp'
+      - '!services/hikari/inference_worker/include/kadan/windows_output.hpp'
+      - '!services/hikari/inference_worker/include/kadan/worker_runtime.hpp'
+      - '!services/hikari/inference_worker/src/models/image/image_activation.hpp'
+      - '!services/hikari/inference_worker/src/preparation/archive_reader.hpp'
+      - '!services/hikari/inference_worker/src/worker/worker_runtime.cpp'
+      - '!services/hikari/inference_worker/third_party/ggml/LICENSE'
+      - '!services/hikari/inference_worker/third_party/ggml/src/ggml-cpu/arch/arm/quants.c'
+      - '!services/hikari/inference_worker/workers/**'
+      - '.github/workflows/hikari-worker.yml'
+  pull_request:
+    paths:
+      - 'services/hikari/inference_worker/**'
+      - '!services/hikari/inference_worker/src/cuda/*.cu'
+      - '!services/hikari/inference_worker/src/cuda/*_gpu.cuh'
+      - '!services/hikari/inference_worker/src/cuda/flux2_cuda.hpp'
+      - '!services/hikari/inference_worker/src/cuda/nvfp4_numeric.hpp'
+      - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
+      - '!services/hikari/inference_worker/src/metal/**'
+      - '!services/hikari/inference_worker/tests/metal_compute.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_win32.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_macos.cpp'
+      - '!services/hikari/inference_worker/tests/windows_file_io.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_aten.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_generation.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_png.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_aten_stage.hpp'
+      - '!services/hikari/inference_worker/src/models/image/image_aten_modulation.hpp'
+      - '!services/hikari/inference_worker/src/inference/inference_image.cpp'
+      - '!services/hikari/inference_worker/src/inference/inference_speech.cpp'
+      - '!services/hikari/inference_worker/src/inference/inference_qwen3_asr.cpp'
+      - '!services/hikari/inference_worker/src/media/media_residency.cpp'
+      - '!services/hikari/inference_worker/src/media/media_session.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_vae.cpp'
+      - '!services/hikari/inference_worker/src/models/speech/tts_audio.cpp'
+      - '!services/hikari/inference_worker/src/models/speech/tts_generator.cpp'
+      - '!services/hikari/inference_worker/src/weights/weight_backing.cpp'
+      - '!services/hikari/inference_worker/include/kadan/bf16_projection.hpp'
+      - '!services/hikari/inference_worker/include/kadan/cuda_error.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_aten.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_attention.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_generation.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_timing.hpp'
+      - '!services/hikari/inference_worker/include/kadan/image_vae.hpp'
+      - '!services/hikari/inference_worker/include/kadan/tts_audio.hpp'
+      - '!services/hikari/inference_worker/include/kadan/tts_controls.hpp'
+      - '!services/hikari/inference_worker/include/kadan/tts_generator.hpp'
+      - '!services/hikari/inference_worker/include/kadan/weight_progress.hpp'
+      - '!services/hikari/inference_worker/include/kadan/windows_output.hpp'
+      - '!services/hikari/inference_worker/include/kadan/worker_runtime.hpp'
+      - '!services/hikari/inference_worker/src/models/image/image_activation.hpp'
+      - '!services/hikari/inference_worker/src/preparation/archive_reader.hpp'
+      - '!services/hikari/inference_worker/src/worker/worker_runtime.cpp'
+      - '!services/hikari/inference_worker/third_party/ggml/LICENSE'
+      - '!services/hikari/inference_worker/third_party/ggml/src/ggml-cpu/arch/arm/quants.c'
+      - '!services/hikari/inference_worker/workers/**'
+      - '.github/workflows/hikari-worker.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hikari-worker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  inference-worker:
+    name: C++ unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install worker preparation headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nlohmann-json3-dev libcurl4-openssl-dev libssl-dev libarchive-dev libpng-dev libicu-dev libpcre2-dev
+      - name: Build and run inference worker unit checks
+        run: |
+          set -euo pipefail
+          cmake -S services/hikari/inference_worker -B /tmp/kadan-inference-worker \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DKADAN_ENABLE_CUDA=OFF \
+            -DKADAN_TRACE_WEIGHT_CACHE=ON \
+            -DKADAN_BUILD_TOOLS=OFF \
+            -DKADAN_ENABLE_TTS_WORKER=OFF \
+            -DKADAN_ENABLE_IMAGE_GENERATION=OFF \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build /tmp/kadan-inference-worker --target kadan-unit-tests --parallel
+          ctest --test-dir /tmp/kadan-inference-worker --output-on-failure --parallel "$(nproc)"

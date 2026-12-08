@@ -5,16 +5,18 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <unistd.h>
 
 #include <nlohmann/json.hpp>
 #include <unicode/unistr.h>
 
+#include "kadan/platform.hpp"
+
 // Synthetic metadata only: no checkpoint weights, GPU, or inference.
 int main() {
     using Json = nlohmann::json;
-    const auto directory = std::filesystem::temp_directory_path()
-                           / ("kadan-tokenizer-unit-" + std::to_string(getpid()));
+    const auto directory =
+        std::filesystem::temp_directory_path()
+        / ("kadan-tokenizer-unit-" + std::to_string(kadan::platform::process_id()));
     std::filesystem::create_directory(directory);
     const auto path = directory / "tokenizer.json";
     Json vocabulary = Json::object();
@@ -258,24 +260,24 @@ int main() {
             rejects([&] { tokenizer.load(path.string(), cancel); }, expected);
             assert(bounded->snapshot().used[0] == 0);
         };
+        // Mutate in place before clearing vocab/merges to avoid deep-copying 300k
+        // nodes.
+        metadata["added_tokens"][0]["id"] = 97;
+        metadata["added_tokens"][0]["content"] = "a";
+        rejects_metadata(metadata, "text_tokenizer_added");
         // Early format checks do not need a full vocabulary on disk.
-        auto minimal = metadata;
-        minimal["model"]["vocab"] = Json::object();
-        minimal["model"]["merges"] = Json::array();
-        auto invalid = minimal;
+        metadata["model"]["vocab"] = Json::object();
+        metadata["model"]["merges"] = Json::array();
+        auto invalid = metadata;
         invalid["normalizer"] = nullptr;
         rejects_metadata(invalid, "text_tokenizer_normalizer");
-        invalid = minimal;
+        invalid = metadata;
         invalid["post_processor"]["type"] = "Unsupported";
         rejects_metadata(invalid, "text_tokenizer_post");
-        invalid = minimal;
+        invalid = metadata;
         invalid["model"]["ignore_merges"] = true;
         rejects_metadata(invalid, "text_tokenizer_model");
-        rejects_metadata(minimal, "text_tokenizer_vocab_size");
-        invalid = metadata;
-        invalid["added_tokens"][0]["id"] = 97;
-        invalid["added_tokens"][0]["content"] = "a";
-        rejects_metadata(invalid, "text_tokenizer_added");
+        rejects_metadata(metadata, "text_tokenizer_vocab_size");
     }
     std::filesystem::remove_all(directory);
     std::cout << "Shared BPE and H3/TTS format unit tests passed\n";

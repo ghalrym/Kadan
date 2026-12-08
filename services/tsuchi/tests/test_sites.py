@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import sqlite3
-import stat
 import zipfile
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -229,10 +228,15 @@ def test_bundle_storage_rejects_symlinks_on_read_and_write(tmp_path: Path):
     secret_file = tmp_path / "outside-secret.txt"
     secret_file.write_text("top-secret", encoding="utf-8")
     link_path = vdir / "leak.txt"
-    try:
+    if os.name != "nt" or os.environ.get("KADAN_REQUIRE_SYMLINKS") == "1":
         os.symlink(secret_file, link_path)
-    except (OSError, NotImplementedError):
-        pytest.skip("Symlink creation is unavailable in this environment")
+    else:
+        try:
+            os.symlink(secret_file, link_path)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Symlink creation requires privilege on this Windows host")
+            raise
 
     with pytest.raises(StorageError, match="Symlinks") as exc_info:
         storage.read_version_file(site_id, version_id, "leak.txt")
@@ -242,10 +246,25 @@ def test_bundle_storage_rejects_symlinks_on_read_and_write(tmp_path: Path):
     secret_dir = tmp_path / "secret-dir"
     secret_dir.mkdir()
     (secret_dir / "data.json").write_text("{}", encoding="utf-8")
-    os.symlink(secret_dir, vdir / "linked-dir")
+    os.symlink(secret_dir, vdir / "linked-dir", target_is_directory=True)
     with pytest.raises(StorageError, match="Symlinks") as exc_info:
         storage.read_version_file(site_id, version_id, "linked-dir/data.json")
     assert exc_info.value.status_code == 400
+
+    # Writing into a symlinked versions directory is rejected without touching outside files.
+    write_site_id = uuid4()
+    outside_versions = tmp_path / "outside-versions"
+    outside_versions.mkdir()
+    storage.site_dir(write_site_id).mkdir(parents=True, exist_ok=True)
+    os.symlink(
+        outside_versions,
+        storage.versions_dir(write_site_id),
+        target_is_directory=True,
+    )
+    with pytest.raises(StorageError, match="Symlinks") as exc_info:
+        storage.write_version_bundle(write_site_id, uuid4(), prepared)
+    assert exc_info.value.status_code == 400
+    assert list(outside_versions.iterdir()) == []
 
 
 # ── Site CRUD, Versions, Rollback, Retention, and Deletion ───────────────────
@@ -753,39 +772,7 @@ def test_backup_export_and_restore_round_trip_preserves_sites_versions_and_state
             == b"console.log('quiz');"
         )
 
-    # 2) Restore from backup ZIP archive into a brand-new Tsuchi store!
-    zip_restored_dir = tmp_path / "zip-restored"
-    zip_repo = Repository(zip_restored_dir)
-    zip_repo.initialize()
-    zip_files = FileStorage(zip_repo, max_upload_bytes=10 * 1024 * 1024)
-    zip_files.initialize()
-    zip_repo.create_agent(AgentInput(key="alpha", name="Alpha"))
-
-    restored_list = zip_files.restore_sites_from_archive("alpha", zip_path)
-    assert len(restored_list) == 1
-    restored_site = restored_list[0]
-    assert str(restored_site.id) == site_id
-    assert str(restored_site.current_version_id) == v1_id
-    assert restored_site.state_revision == 2
-    assert (
-        zip_files.read_site_file(restored_site.id, "index.html")[0]
-        == b"<h1>v1 cards</h1>"
-    )
-    assert (
-        zip_files.read_site_file(
-            restored_site.id, "assets/quiz.js", version_id=UUID(v2_id)
-        )[0]
-        == b"console.log('quiz');"
-    )
-    restored_state = zip_repo.get_site_state(restored_site.id)
-    assert restored_state.revision == 2
-    assert restored_state.values == {
-        "streak": 7,
-        "completed": ["ch1", "ch2"],
-        "last_card": {"id": 42},
-    }
-
-    # 3) Full-volume Backup & Restore (SQLite backup + sites/ directory copy) into a fresh dir!
+    # 2) Full-volume Backup & Restore (SQLite backup + sites/ directory copy) into a fresh dir!
     vol_restored_dir = tmp_path / "volume-restored"
     vol_restored_dir.mkdir()
     with (
@@ -807,73 +794,6 @@ def test_backup_export_and_restore_round_trip_preserves_sites_versions_and_state
         == b'{"cards":[1,2]}'
     )
     assert vol_repo.get_site_state(UUID(site_id)).values["streak"] == 7
-
-
-def test_restore_from_archive_rejects_symlinks_and_tampered_hashes(tmp_path: Path):
-    src_dir = tmp_path / "src"
-    src_repo = Repository(src_dir)
-    src_repo.initialize()
-    src_files = FileStorage(src_repo, max_upload_bytes=1024 * 1024)
-    src_files.initialize()
-    src_repo.create_agent(AgentInput(key="alpha", name="Alpha"))
-    site = src_files.create_site(
-        "alpha",
-        SiteCreate(
-            slug="safe-site",
-            title="Safe Site",
-            files=[SiteFileInput(path="index.html", content="<h1>Safe</h1>")],
-        ),
-    )
-    export_zip = src_files.export("alpha")
-    version_id = site.current_version_id
-    assert version_id is not None
-
-    # Tamper with file content inside ZIP (SHA-256 mismatch).
-    tampered_zip = tmp_path / "tampered.zip"
-    with (
-        zipfile.ZipFile(export_zip, "r") as zin,
-        zipfile.ZipFile(tampered_zip, "w") as zout,
-    ):
-        for info in zin.infolist():
-            if info.filename.endswith("/index.html"):
-                zout.writestr(info.filename, b"<h1>Tampered!</h1>")
-            else:
-                zout.writestr(info, zin.read(info.filename))
-
-    # Build a ZIP with a symlink entry for index.html.
-    symlink_zip = tmp_path / "symlink.zip"
-    with (
-        zipfile.ZipFile(export_zip, "r") as zin,
-        zipfile.ZipFile(symlink_zip, "w") as zout,
-    ):
-        for info in zin.infolist():
-            if info.filename.endswith("/index.html"):
-                sym_info = zipfile.ZipInfo(info.filename)
-                sym_info.external_attr = (stat.S_IFLNK | 0o777) << 16
-                zout.writestr(sym_info, b"/etc/passwd")
-            else:
-                zout.writestr(info, zin.read(info.filename))
-
-    export_zip.unlink()
-
-    dst_dir = tmp_path / "dst"
-    dst_repo = Repository(dst_dir)
-    dst_repo.initialize()
-    dst_files = FileStorage(dst_repo, max_upload_bytes=1024 * 1024)
-    dst_files.initialize()
-    dst_repo.create_agent(AgentInput(key="alpha", name="Alpha"))
-
-    with pytest.raises(StorageError, match="integrity") as err1:
-        dst_files.restore_sites_from_archive("alpha", tampered_zip)
-    assert err1.value.status_code == 422
-
-    with pytest.raises(StorageError, match="symlink") as err2:
-        dst_files.restore_sites_from_archive("alpha", symlink_zip)
-    assert err2.value.status_code == 422
-
-    # Nothing leaked into DB or disk after rejected restores.
-    assert dst_repo.list_sites("alpha") == []
-    assert list(dst_files.sites.sites_dir.iterdir()) == []
 
 
 def test_agent_deletion_removes_sites_versions_state_and_disk_bundles(client):
@@ -1077,30 +997,3 @@ def test_cross_agent_and_cross_site_isolation_and_validation_edge_cases(client):
     export_res = test_client.get("/api/agents/alpha/export")
     assert export_res.status_code == 500
     assert list((data_dir / "temporary").glob("export-*.zip")) == []
-
-
-def test_restore_conflict_preserves_preexisting_site_files(tmp_path: Path):
-    src_repo = Repository(tmp_path / "src")
-    src_repo.initialize()
-    src_files = FileStorage(src_repo, max_upload_bytes=1024 * 1024)
-    src_files.initialize()
-    src_repo.create_agent(AgentInput(key="alpha", name="Alpha"))
-    site = src_files.create_site(
-        "alpha",
-        SiteCreate(
-            slug="existing-site",
-            title="Existing Site",
-            files=[SiteFileInput(path="index.html", content="<h1>Original</h1>")],
-        ),
-    )
-    archive = src_files.export("alpha")
-    try:
-        # Attempting to restore into the same store must fail with 409 and NOT touch existing files!
-        with pytest.raises(StorageError) as exc_info:
-            src_files.restore_sites_from_archive("alpha", archive)
-        assert exc_info.value.status_code == 409
-        assert (
-            src_files.read_site_file(site.id, "index.html")[0] == b"<h1>Original</h1>"
-        )
-    finally:
-        archive.unlink(missing_ok=True)

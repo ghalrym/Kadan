@@ -203,8 +203,18 @@ if(WIN32 AND BUILD_TESTING)
   add_test(NAME windows-file-io COMMAND windows-file-io-tests)
 endif()
 if(BUILD_TESTING)
-  add_test(NAME worker-packaging
-    COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_packaging.cmake)
+  if(NOT WIN32)
+    add_executable(worker-wrapper-stub tests/worker_wrapper_stub.cpp)
+    target_compile_features(worker-wrapper-stub PRIVATE cxx_std_20)
+    target_compile_options(worker-wrapper-stub PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+    add_test(NAME worker-packaging
+      COMMAND ${CMAKE_COMMAND}
+        -DWRAPPER_STUB=$<TARGET_FILE:worker-wrapper-stub>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_packaging.cmake)
+  else()
+    add_test(NAME worker-packaging
+      COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_packaging.cmake)
+  endif()
 endif()
 
 # Bounded Whisper-compatible log-mel frontend; no transcription backend.
@@ -285,8 +295,6 @@ target_link_libraries(kadan_image_vae PUBLIC kadan_checkpoint kadan_resources ka
 target_compile_options(kadan_image_vae PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 
 # The text tokenizer serves several worker programs.
-find_package(nlohmann_json 3.10 REQUIRED)
-target_link_libraries(kadan_resources INTERFACE nlohmann_json::nlohmann_json)
 find_package(ICU REQUIRED COMPONENTS uc i18n)
 find_library(KADAN_TEXT_PCRE2 pcre2-8 REQUIRED)
 add_library(kadan_text_tokenizer src/tokenization/text_tokenizer.cpp)
@@ -372,14 +380,12 @@ if(BUILD_TESTING)
   add_executable(quantization-tests tests/quantization.cpp)
   target_link_libraries(quantization-tests PRIVATE kadan_quantization)
   add_test(NAME quantization COMMAND quantization-tests)
-  if(NOT WIN32)
-    add_executable(image-checkpoint-config-tests tests/image_checkpoint_config.cpp src/models/image/image_checkpoint_config.cpp)
-    target_compile_features(image-checkpoint-config-tests PRIVATE cxx_std_20)
-    target_include_directories(image-checkpoint-config-tests PRIVATE include)
-    target_link_libraries(image-checkpoint-config-tests PRIVATE nlohmann_json::nlohmann_json)
-    target_compile_options(image-checkpoint-config-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-    add_test(NAME image-checkpoint-config COMMAND image-checkpoint-config-tests)
-  endif()
+  add_executable(image-checkpoint-config-tests tests/image_checkpoint_config.cpp src/models/image/image_checkpoint_config.cpp)
+  target_compile_features(image-checkpoint-config-tests PRIVATE cxx_std_20)
+  target_include_directories(image-checkpoint-config-tests PRIVATE include)
+  target_link_libraries(image-checkpoint-config-tests PRIVATE kadan_platform nlohmann_json::nlohmann_json)
+  target_compile_options(image-checkpoint-config-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  add_test(NAME image-checkpoint-config COMMAND image-checkpoint-config-tests)
   add_executable(image-schedule-tests tests/image_schedule.cpp)
   target_compile_features(image-schedule-tests PRIVATE cxx_std_20)
   target_include_directories(image-schedule-tests PRIVATE include)
@@ -389,20 +395,16 @@ if(BUILD_TESTING)
   target_link_libraries(gguf-batch-partition-tests PRIVATE kadan_resources)
   target_compile_options(gguf-batch-partition-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_test(NAME gguf-batch-partition COMMAND gguf-batch-partition-tests)
-  if(NOT WIN32)
-    add_executable(projection-validation-tests tests/projection_validation.cpp)
-    target_link_libraries(projection-validation-tests PRIVATE kadan_checkpoint kadan_resources)
-    target_compile_options(projection-validation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-    add_test(NAME projection-validation COMMAND projection-validation-tests)
-  endif()
+  add_executable(projection-validation-tests tests/projection_validation.cpp)
+  target_link_libraries(projection-validation-tests PRIVATE kadan_checkpoint kadan_resources kadan_platform)
+  target_compile_options(projection-validation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  add_test(NAME projection-validation COMMAND projection-validation-tests)
   add_executable(checkpoint-floats-tests tests/checkpoint_floats.cpp)
   target_link_libraries(checkpoint-floats-tests PRIVATE kadan_checkpoint)
   add_test(NAME checkpoint-floats COMMAND checkpoint-floats-tests)
-  if(NOT WIN32)
-    add_executable(checkpoint-tests tests/checkpoint.cpp)
-    target_link_libraries(checkpoint-tests PRIVATE kadan_checkpoint)
-    add_test(NAME checkpoint COMMAND checkpoint-tests)
-  endif()
+  add_executable(checkpoint-tests tests/checkpoint.cpp)
+  target_link_libraries(checkpoint-tests PRIVATE kadan_checkpoint kadan_platform)
+  add_test(NAME checkpoint COMMAND checkpoint-tests)
   add_executable(device-workspace-tests tests/device_workspace.cpp)
   add_executable(device-weight-tests tests/device_weights.cpp)
   target_link_libraries(device-weight-tests PRIVATE kadan_checkpoint kadan_resources)
@@ -428,21 +430,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-  if(NOT WIN32)
-    add_executable(preparation-tests tests/preparation.cpp)
-    target_link_libraries(preparation-tests PRIVATE kadan_preparation LibArchive::LibArchive)
-    target_compile_options(preparation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-    if(NOT APPLE)
-      target_link_options(preparation-tests PRIVATE -Wl,--wrap=pread)
-    endif()
-    add_test(NAME preparation COMMAND preparation-tests)
+  add_executable(preparation-tests tests/preparation.cpp)
+  target_link_libraries(preparation-tests PRIVATE kadan_preparation kadan_platform LibArchive::LibArchive)
+  target_compile_options(preparation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  if(NOT WIN32 AND NOT APPLE)
+    target_link_options(preparation-tests PRIVATE -Wl,--wrap=pread)
   endif()
-  if(NOT WIN32)
-    add_executable(chat-load-tests tests/chat_load.cpp src/inference/inference_chat.cpp)
-    target_link_libraries(chat-load-tests PRIVATE kadan_preparation kadan_gguf_text kadan_text_tokenizer)
-    target_compile_options(chat-load-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-    add_test(NAME chat-load COMMAND chat-load-tests)
-  endif()
+  add_test(NAME preparation COMMAND preparation-tests)
+  add_executable(chat-load-tests tests/chat_load.cpp src/inference/inference_chat.cpp)
+  target_link_libraries(chat-load-tests PRIVATE kadan_preparation kadan_gguf_text kadan_text_tokenizer)
+  target_compile_options(chat-load-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  add_test(NAME chat-load COMMAND chat-load-tests)
   add_executable(inference-request-tests tests/inference_request.cpp)
   target_link_libraries(inference-request-tests PRIVATE kadan_preparation)
   target_compile_options(inference-request-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
@@ -455,12 +453,10 @@ if(BUILD_TESTING)
   target_link_libraries(text-sampling-tests PRIVATE kadan_resources)
   target_compile_options(text-sampling-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_test(NAME text-sampling COMMAND text-sampling-tests)
-  if(NOT WIN32)
-    add_executable(text-state-tests tests/text_state.cpp)
-    target_link_libraries(text-state-tests PRIVATE kadan_gguf_text kadan_platform ggml-base)
-    target_compile_options(text-state-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-    add_test(NAME text-state COMMAND text-state-tests)
-  endif()
+  add_executable(text-state-tests tests/text_state.cpp)
+  target_link_libraries(text-state-tests PRIVATE kadan_gguf_text kadan_platform ggml-base)
+  target_compile_options(text-state-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  add_test(NAME text-state COMMAND text-state-tests)
   add_executable(gguf-quantization-tests tests/gguf_quantization.cpp)
   target_link_libraries(gguf-quantization-tests PRIVATE kadan_quantization ggml-base)
   target_compile_options(gguf-quantization-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
@@ -469,27 +465,27 @@ if(BUILD_TESTING)
   target_link_libraries(gguf-text-tests PRIVATE kadan_gguf_text ggml-base)
   target_compile_options(gguf-text-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME gguf_text COMMAND gguf-text-tests)
-  if(NOT WIN32)
-    add_executable(gguf-checkpoint-tests tests/gguf_checkpoint.cpp)
-    if(NOT APPLE)
-      target_link_options(gguf-checkpoint-tests PRIVATE -Wl,--wrap=pread)
-    endif()
-    target_link_libraries(gguf-checkpoint-tests PRIVATE kadan_gguf_checkpoint ggml-base)
-    target_compile_options(gguf-checkpoint-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-    add_test(NAME gguf_checkpoint COMMAND gguf-checkpoint-tests)
+  add_executable(gguf-checkpoint-tests tests/gguf_checkpoint.cpp)
+  if(NOT WIN32 AND NOT APPLE)
+    target_link_options(gguf-checkpoint-tests PRIVATE -Wl,--wrap=pread)
   endif()
+  target_link_libraries(gguf-checkpoint-tests PRIVATE kadan_gguf_checkpoint kadan_platform ggml-base)
+  target_compile_options(gguf-checkpoint-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+  add_test(NAME gguf_checkpoint COMMAND gguf-checkpoint-tests)
   add_executable(inference-owner-tests tests/inference_owner.cpp)
   target_link_libraries(inference-owner-tests PRIVATE kadan_resources)
   add_test(NAME inference-owner COMMAND inference-owner-tests)
   add_executable(websocket-tests tests/websocket.cpp)
   target_link_libraries(websocket-tests PRIVATE kadan_transport)
   add_test(NAME websocket COMMAND websocket-tests)
+  add_executable(cuda-telemetry-tests tests/cuda_telemetry.cpp)
+  target_link_libraries(cuda-telemetry-tests PRIVATE kadan_resources)
   if(KADAN_ENABLE_CUDA)
-    add_executable(cuda-telemetry-tests tests/cuda_telemetry.cpp)
-    target_link_libraries(cuda-telemetry-tests PRIVATE kadan_resources)
     target_include_directories(cuda-telemetry-tests PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-    add_test(NAME cuda-telemetry COMMAND cuda-telemetry-tests)
+  else()
+    target_include_directories(cuda-telemetry-tests SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda_stubs)
   endif()
+  add_test(NAME cuda-telemetry COMMAND cuda-telemetry-tests)
   add_executable(inference-trace-tests tests/inference_trace.cpp)
   target_link_libraries(inference-trace-tests PRIVATE kadan_resources)
   add_test(NAME inference-trace COMMAND inference-trace-tests)
@@ -607,12 +603,15 @@ endif()
 
 if(BUILD_TESTING AND KADAN_ENABLE_METAL)
   add_executable(metal-compute-tests tests/metal_compute.cpp)
-  target_compile_definitions(metal-compute-tests PRIVATE KADAN_WORKER_METAL=1)
+  target_compile_definitions(metal-compute-tests PRIVATE
+    KADAN_WORKER_METAL=1
+    $<$<BOOL:${KADAN_ENABLE_IMAGE_GENERATION}>:KADAN_ENABLE_IMAGE_GENERATION=1>)
   target_link_libraries(metal-compute-tests PRIVATE kadan_metal_compute kadan_metal_device
     $<$<BOOL:${KADAN_ENABLE_IMAGE_GENERATION}>:kadan_flux2_metal>)
   target_include_directories(metal-compute-tests PRIVATE src/metal src/cuda)
   target_compile_options(metal-compute-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_test(NAME metal-compute COMMAND metal-compute-tests)
+  set_tests_properties(metal-compute PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(BUILD_TESTING)
@@ -628,11 +627,9 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING AND TARGET kadan_text_tokenizer)
-  if(NOT WIN32)
-    add_executable(text-tokenizer-tests tests/text_tokenizer.cpp)
-    target_link_libraries(text-tokenizer-tests PRIVATE kadan_text_tokenizer nlohmann_json::nlohmann_json ICU::uc)
-    add_test(NAME text-tokenizer COMMAND text-tokenizer-tests)
-  endif()
+  add_executable(text-tokenizer-tests tests/text_tokenizer.cpp)
+  target_link_libraries(text-tokenizer-tests PRIVATE kadan_text_tokenizer kadan_platform nlohmann_json::nlohmann_json ICU::uc)
+  add_test(NAME text-tokenizer COMMAND text-tokenizer-tests)
   add_executable(text-decision-tests tests/text_decision.cpp)
   target_link_libraries(text-decision-tests PRIVATE kadan_gguf_text kadan_text_tokenizer)
   target_compile_options(text-decision-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
@@ -649,10 +646,64 @@ endif()
 if(BUILD_TESTING)
   get_directory_property(kadan_build_targets BUILDSYSTEM_TARGETS)
   foreach(kadan_target IN LISTS kadan_build_targets)
-    if(kadan_target MATCHES "-tests$")
+    get_target_property(_kadan_target_type ${kadan_target} TYPE)
+    if(_kadan_target_type STREQUAL "EXECUTABLE" AND kadan_target MATCHES "-tests$")
       target_compile_options(${kadan_target} PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-UNDEBUG>)
     endif()
   endforeach()
+
+  set(_KADAN_UNIT_TEST_CANDIDATES
+    platform-tests
+    windows-file-io-tests
+    worker-wrapper-stub
+    image-input-tests
+    image-reference-tests
+    image-aten-plan-tests
+    image-aten-performance-tests
+    image-batch-performance-tests
+    qwen3-asr-tests
+    image-weight-cache-tests
+    resource-tests
+    quantization-tests
+    image-checkpoint-config-tests
+    image-schedule-tests
+    gguf-batch-partition-tests
+    projection-validation-tests
+    checkpoint-floats-tests
+    checkpoint-tests
+    device-workspace-tests
+    device-weight-tests
+    packed-read-team-tests
+    device-weight-trace-tests
+    worker-compute-tests
+    preparation-tests
+    chat-load-tests
+    inference-request-tests
+    text-prefix-tests
+    text-sampling-tests
+    text-state-tests
+    gguf-quantization-tests
+    gguf-text-tests
+    gguf-checkpoint-tests
+    inference-owner-tests
+    websocket-tests
+    cuda-telemetry-tests
+    inference-trace-tests
+    worker-host-tests
+    metal-compute-tests
+    image-upload-tests
+    image-edit-tests
+    inference-worker-text-tests
+    text-tokenizer-tests
+    text-decision-tests
+  )
+  set(_KADAN_UNIT_TEST_TARGETS)
+  foreach(_kadan_test_target IN LISTS _KADAN_UNIT_TEST_CANDIDATES)
+    if(TARGET ${_kadan_test_target})
+      list(APPEND _KADAN_UNIT_TEST_TARGETS ${_kadan_test_target})
+    endif()
+  endforeach()
+  add_custom_target(kadan-unit-tests DEPENDS ${_KADAN_UNIT_TEST_TARGETS})
 endif()
