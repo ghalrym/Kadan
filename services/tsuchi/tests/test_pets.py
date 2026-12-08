@@ -419,7 +419,7 @@ def test_pet_exclusivity_preserves_exact_retries_and_existing_active_updates(
 def test_ready_pet_persists_and_exports_without_auto_activation(
     repository, reference_mode
 ):
-    pet = ready_pet(repository, reference_mode)
+    pet = _build_ready_pet(repository, reference_mode)
     assert repository.selected_pet("alpha") is None
     reloaded = Repository(repository.data_dir)
     assert reloaded.get_pet("alpha", pet.id) == pet

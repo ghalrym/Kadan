@@ -93,6 +93,22 @@ int main() {
     assert(std::get<ChatRequest>(parse_request(chat).input).reuse_prefix);
     chat["input"]["reuse_prefix"] = false;
     assert(!std::get<ChatRequest>(parse_request(chat).input).reuse_prefix);
+    auto load = envelope;
+    load["operation"] = "load";
+    load["input"] = {{"feature", "llm"}, {"model_id", "inkling-2-mini-iq4-nl"}};
+    assert(!std::get<ChatRequest>(parse_request(load).input).context_supplied);
+    load["input"]["context_limit"] = nullptr;
+    {
+        const auto parsed_load = parse_request(load);
+        const auto& chat_load = std::get<ChatRequest>(parsed_load.input);
+        assert(chat_load.context_supplied && !chat_load.context_limit);
+    }
+    load["input"]["context_limit"] = 8192;
+    {
+        const auto parsed_load = parse_request(load);
+        const auto& chat_load = std::get<ChatRequest>(parsed_load.input);
+        assert(chat_load.context_supplied && chat_load.context_limit == 8192);
+    }
     std::string unicode_id;
     for (int i = 0; i < 65; ++i)
         unicode_id += "\xc3\xa9";

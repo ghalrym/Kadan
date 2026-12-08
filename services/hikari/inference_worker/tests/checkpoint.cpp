@@ -422,6 +422,8 @@ void converted_cache_cases() {
     );
     auto resources = std::make_shared<kadan::Resources>(kadan::Footprint{4096});
     auto cache = std::make_shared<ReadCache>(resources, 4096, kadan::Workload::image);
+    // MSVC's std::pmr::map allocates an empty sentinel node from the budget.
+    const auto empty_allocated = cache->stats().allocated;
     std::atomic_bool cancel = false;
     {
         Shard shard(f.root_str.c_str(), "model.safetensors", budget());
@@ -464,13 +466,18 @@ void converted_cache_cases() {
     }
     cache.reset();
     check(resources->snapshot().used[0] == 0);
-    cache = std::make_shared<ReadCache>(resources, 1, kadan::Workload::image);
+    cache = std::make_shared<ReadCache>(
+        resources, empty_allocated + 1, kadan::Workload::image
+    );
     {
         Shard shard(f.root_str.c_str(), "model.safetensors", budget());
         shard.cache_reads(cache, &cancel);
         float value = 0;
         shard.read_float_tensor("half", 3, {&value, 1}, cancel);
-        check(value == -2 && cache->stats().entries == 0);
+        check(
+            value == -2 && cache->stats().entries == 0
+            && cache->stats().allocated == empty_allocated
+        );
     }
 }
 
@@ -480,6 +487,8 @@ void cache_cases() {
     auto q = budget();
     auto resources = std::make_shared<kadan::Resources>(kadan::Footprint{4096});
     auto cache = std::make_shared<ReadCache>(resources, 4096, kadan::Workload::image);
+    // MSVC's std::pmr::map allocates an empty sentinel node from the budget.
+    const auto empty_allocated = cache->stats().allocated;
     std::atomic_bool cancel = false;
     std::array<std::uint8_t, 4> out{};
     {
@@ -515,7 +524,9 @@ void cache_cases() {
     cache.reset();
     check(resources->snapshot().used[0] == 0);
     // A tensor larger than the cache streams into the caller's destination.
-    cache = std::make_shared<ReadCache>(resources, 1, kadan::Workload::image);
+    cache = std::make_shared<ReadCache>(
+        resources, empty_allocated + 1, kadan::Workload::image
+    );
     std::size_t reads = 0;
     ReadCache::Key key{};
     cache->read(
@@ -530,8 +541,8 @@ void cache_cases() {
         &cancel
     );
     check(
-        reads == 1 && cache->stats().allocated == 0 && cache->stats().entries == 0
-        && out[0] == 7
+        reads == 1 && cache->stats().allocated == empty_allocated
+        && cache->stats().entries == 0 && out[0] == 7
     );
     cache.reset();
     check(resources->snapshot().used[0] == 0);
@@ -542,7 +553,7 @@ void cache_cases() {
         },
         "checkpoint_cache_cancelled"
     );
-    check(cache->stats().entries == 0 && cache->stats().allocated == 0);
+    check(cache->stats().entries == 0 && cache->stats().allocated == empty_allocated);
     cancel = false;
     fails(
         [&] {
@@ -557,10 +568,12 @@ void cache_cases() {
         },
         "source_failure"
     );
-    check(cache->stats().entries == 0 && cache->stats().allocated == 0);
+    check(cache->stats().entries == 0 && cache->stats().allocated == empty_allocated);
     cache.reset();
     // Payload fits exactly, but its map entry does not: stream and retain none.
-    cache = std::make_shared<ReadCache>(resources, 4, kadan::Workload::image);
+    cache = std::make_shared<ReadCache>(
+        resources, empty_allocated + 4, kadan::Workload::image
+    );
     cache->read(
         key,
         4,
@@ -569,7 +582,10 @@ void cache_cases() {
         [](auto, auto dst) { std::fill(dst.begin(), dst.end(), 3); },
         &cancel
     );
-    check(cache->stats().allocated == 0 && out[0] == 3);
+    check(
+        cache->stats().allocated == empty_allocated && cache->stats().entries == 0
+        && out[0] == 3
+    );
     cache.reset();
     resources = std::make_shared<kadan::Resources>(
         kadan::Footprint{3 * ReadCache::chunk_bytes}
@@ -600,7 +616,10 @@ void cache_cases() {
         },
         "checkpoint_cache_cancelled"
     );
-    check(reads == 2 && cache->stats().allocated == 0 && cache->stats().entries == 0);
+    check(
+        reads == 2 && cache->stats().allocated == empty_allocated
+        && cache->stats().entries == 0
+    );
     cancel = false;
 }
 }  // namespace

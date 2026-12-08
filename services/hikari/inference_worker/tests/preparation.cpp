@@ -727,7 +727,8 @@ void typed_request_units() {
         parser.on_special(S::content_thinking);
         const auto thought = parser.on_chunk("secret plan");
         assert(thought.text.empty() && thought.thinking == "secret plan");
-        assert(parser.on_text(" more").empty());
+        const auto more_thought = parser.on_chunk(" more");
+        assert(more_thought.text.empty() && more_thought.thinking == " more");
         parser.on_special(S::end_message);
         parser.on_special(S::content_text);
         const auto visible = parser.on_chunk("  <tool_call>");
@@ -749,7 +750,7 @@ void typed_request_units() {
             == "</parameter>"
         );
         parser.on_special(S::content_invoke_tool_json);
-        parser.on_text("garbled");
+        (void)parser.on_chunk("garbled");
         bool rejected = false;
         try {
             parser.on_special(S::end_message);

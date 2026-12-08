@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: write
+  checks: read
 
 jobs:
   prepare-release:
@@ -208,13 +209,49 @@ jobs:
           txt = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', txt, count=1)
           open(cargo_path, "w").write(txt)
 
+      - name: Check if Desktop Rust CI already passed for this commit
+        id: rust-ci
+        shell: python
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_NAME: Desktop Rust (${{ matrix.os }})
+        run: |
+          import json, os, subprocess
+          passed = False
+          try:
+              out = subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      "--slurp",
+                      f"repos/{os.environ['GITHUB_REPOSITORY']}/commits/{os.environ['GITHUB_SHA']}/check-runs",
+                  ],
+                  text=True,
+              )
+              pages = json.loads(out)
+              target = os.environ["CHECK_NAME"]
+              passed = any(
+                  run.get("name") == target
+                  and run.get("status") == "completed"
+                  and run.get("conclusion") == "success"
+                  for page in pages
+                  for run in page.get("check_runs", [])
+              )
+          except Exception as exc:
+              print(f"Could not query check runs ({exc}); will run Rust tests.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"passed={'true' if passed else 'false'}\n")
+          if passed:
+              print(f"{os.environ['CHECK_NAME']} already passed for {os.environ['GITHUB_SHA']}; skipping duplicate cargo test.")
+
       - name: Run Kadan Rust tests
-        if: matrix.platform != 'windows'
+        if: matrix.platform != 'windows' && steps.rust-ci.outputs.passed != 'true'
         working-directory: apps/kadan/src-tauri
         run: cargo test
 
       - name: Run Kadan Rust tests (Windows)
-        if: matrix.platform == 'windows'
+        if: matrix.platform == 'windows' && steps.rust-ci.outputs.passed != 'true'
         working-directory: apps/kadan/src-tauri
         env:
           RUSTFLAGS: -C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${{ github.workspace }}\apps\kadan\src-tauri\tests-comctl32.manifest

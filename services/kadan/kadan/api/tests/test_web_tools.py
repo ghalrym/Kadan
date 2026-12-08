@@ -20,9 +20,7 @@ from kadan.runner.tools.web import (
     DUCKDUCKGO_LITE_URL,
     AsyncRateLimiter,
     WebFetchArguments,
-    WebResearchClient,
     WebSearchArguments,
-    WebSearchService,
     extract_readable_markdown,
     parse_duckduckgo_results,
     unwrap_duckduckgo_url,
@@ -315,7 +313,6 @@ def test_web_fetch_follows_redirects_enforces_limits_and_allows_internal_hosts()
 
 
 def test_web_tools_registered_and_validate_arguments():
-    assert WebResearchClient is WebSearchService
     assert {t.name for t in WEB_TOOLS} == {"web_search", "web_fetch"}
     assert set(WEB_TOOLS_BY_NAME) == {"web_search", "web_fetch"}
     assert {"web_search", "web_fetch"} <= {t.name for t in CONVERSATION_TOOLS}

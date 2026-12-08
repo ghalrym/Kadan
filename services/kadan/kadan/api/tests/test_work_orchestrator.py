@@ -762,13 +762,15 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
             delegate_payload,
         ),
     ]
-    out = io.BytesIO(stdout_buf.getvalue())
-    first_raw, first_lsp = mcp_stdio._read_message(out)
-    second_raw, second_lsp = mcp_stdio._read_message(out)
-    third_raw, third_lsp = mcp_stdio._read_message(out)
-    assert first_raw == init_body and first_lsp is False
-    assert second_raw == listed_body and second_lsp is True
-    assert third_raw == delegated_body and third_lsp is False
+    expected_stdout = (
+        init_body
+        + b"\n"
+        + f"Content-Length: {len(listed_body)}\r\n\r\n".encode("ascii")
+        + listed_body
+        + delegated_body
+        + b"\n"
+    )
+    assert stdout_buf.getvalue() == expected_stdout
 
 
 def test_external_adapters_inject_kadan_mcp_and_preference_prompt(tmp_path):

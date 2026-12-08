@@ -1,3 +1,5 @@
+#include <array>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -89,6 +91,52 @@ int main() {
             std::filesystem::file_size(model) == bytes.size(),
             "existing output overwritten"
         );
+        // Exercise GgufCheckpoint::read_rows / read_indexed_rows on Windows I/O.
+        std::vector<std::uint8_t> tensor_bytes{'G', 'G', 'U', 'F', 3, 0, 0, 0};
+        auto append_num = [&](std::uint64_t value, int width = 8) {
+            for (int i = 0; i < width; ++i)
+                tensor_bytes.push_back(std::uint8_t(value >> (8 * i)));
+        };
+        auto append_text = [&](const std::string& value) {
+            append_num(value.size());
+            tensor_bytes.insert(tensor_bytes.end(), value.begin(), value.end());
+        };
+        append_num(1);  // tensor_count
+        append_num(1);  // kv_count
+        append_text("general.alignment");
+        append_num(4, 4);  // GGUF_TYPE_UINT32
+        append_num(32, 4);
+        append_text("w");
+        append_num(2, 4);  // rank
+        append_num(2);     // columns
+        append_num(2);     // rows
+        append_num(0, 4);  // GGML_TYPE_F32
+        append_num(0);     // data offset
+        while (tensor_bytes.size() % 32)
+            tensor_bytes.push_back(0);
+        for (float v : {1.5f, -2.0f, 3.25f, 4.5f})
+            append_num(std::bit_cast<std::uint32_t>(v), 4);
+        while (tensor_bytes.size() % 32)
+            tensor_bytes.push_back(0);
+        const auto tensor_model = root / "tensor.gguf";
+        kadan::platform::write_new_output(tensor_model, tensor_bytes, cancel);
+        {
+            kadan::checkpoint::GgufCheckpoint checkpoint(tensor_model.string(), cancel);
+            check(checkpoint.tensor_count() == 1, "unexpected tensor count");
+            std::array<float, 2> row{};
+            checkpoint.read_rows("w", 0, 1, row, cancel);
+            check(
+                row == (std::array<float, 2>{3.25f, 4.5f}),
+                "Windows GgufCheckpoint::read_rows mismatch"
+            );
+            const std::array<std::uint64_t, 2> indices{1, 0};
+            std::array<float, 4> indexed{};
+            checkpoint.read_indexed_rows("w", 0, indices, indexed, cancel);
+            check(
+                indexed == (std::array<float, 4>{3.25f, 4.5f, 1.5f, -2.0f}),
+                "Windows GgufCheckpoint::read_indexed_rows mismatch"
+            );
+        }
         const auto sparse = root / "large.gguf";
         kadan::platform::write_new_output(sparse, bytes, cancel);
         HANDLE sparse_handle = CreateFileW(

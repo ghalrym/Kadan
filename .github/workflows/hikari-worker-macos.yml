@@ -1,0 +1,69 @@
+name: Hikari Worker (macOS Metal)
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'services/hikari/inference_worker/**'
+      - '!services/hikari/inference_worker/src/cuda/*.cu'
+      - '!services/hikari/inference_worker/src/cuda/*_gpu.cuh'
+      - '!services/hikari/inference_worker/src/cuda/nvfp4_numeric.hpp'
+      - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_aten_modulation.hpp'
+      - '!services/hikari/inference_worker/src/platform/platform_win32.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_posix.cpp'
+      - '!services/hikari/inference_worker/tests/windows_file_io.cpp'
+      - '!services/hikari/inference_worker/tests/device_weight_trace.cpp'
+      - '!services/hikari/inference_worker/packaging/**'
+      - '.github/workflows/hikari-worker-macos.yml'
+  pull_request:
+    paths:
+      - 'services/hikari/inference_worker/**'
+      - '!services/hikari/inference_worker/src/cuda/*.cu'
+      - '!services/hikari/inference_worker/src/cuda/*_gpu.cuh'
+      - '!services/hikari/inference_worker/src/cuda/nvfp4_numeric.hpp'
+      - '!services/hikari/inference_worker/src/cuda/cuda_media_session.cpp'
+      - '!services/hikari/inference_worker/src/models/image/image_aten_modulation.hpp'
+      - '!services/hikari/inference_worker/src/platform/platform_win32.cpp'
+      - '!services/hikari/inference_worker/src/platform/platform_posix.cpp'
+      - '!services/hikari/inference_worker/tests/windows_file_io.cpp'
+      - '!services/hikari/inference_worker/tests/device_weight_trace.cpp'
+      - '!services/hikari/inference_worker/packaging/**'
+      - '.github/workflows/hikari-worker-macos.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hikari-worker-macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  inference-worker-macos:
+    name: C++ unit tests (macOS Metal)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native worker dependencies (Homebrew)
+        run: |
+          brew install cmake ninja nlohmann-json libarchive libpng icu4c openssl@3 pcre2
+      - name: Build and run macOS Metal C++ unit tests
+        run: |
+          set -euo pipefail
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          cmake -S services/hikari/inference_worker -B /tmp/kadan-inference-worker-mac -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
+            -DKADAN_ENABLE_CUDA=OFF \
+            -DKADAN_ENABLE_METAL=ON \
+            -DKADAN_ENABLE_TTS_WORKER=ON \
+            -DKADAN_ENABLE_IMAGE_GENERATION=ON
+          cmake --build /tmp/kadan-inference-worker-mac --target kadan-unit-tests kadan-worker kadan-worker-llm kadan-worker-tts kadan-worker-speech kadan-worker-image --parallel
+          ctest --test-dir /tmp/kadan-inference-worker-mac --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
+          /tmp/kadan-inference-worker-mac/kadan-worker --list-workloads | python3 -c '
+          import json, sys
+          caps = json.load(sys.stdin)
+          assert caps.get("metal") is True, caps
+          found = {w["id"] for w in caps.get("workloads", [])}
+          assert {"llm", "speech", "tts", "image"}.issubset(found), caps
+          '

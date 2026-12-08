@@ -6,7 +6,7 @@ import ts from "typescript";
 
 const transpiledCache = new Map();
 
-function loadTs(filename, mocks) {
+function transpileTs(filename) {
   let source = transpiledCache.get(filename);
   if (source === undefined) {
     source = ts.transpileModule(
@@ -21,6 +21,11 @@ function loadTs(filename, mocks) {
     ).outputText;
     transpiledCache.set(filename, source);
   }
+  return source;
+}
+
+function loadTs(filename, mocks) {
+  const source = transpileTs(filename);
   const exports = {};
   runInNewContext(source, {
     exports,
@@ -1044,16 +1049,7 @@ test("RoutineRunView keeps live polling with retry on transient errors while a r
     { ...baseRun, status: "completed", finished_at: "2026-11-29T13:00:10Z" },
   ];
 
-  const source = ts.transpileModule(
-    readFileSync(new URL("./RoutineRunView.tsx", import.meta.url), "utf8"),
-    {
-      compilerOptions: {
-        module: ts.ModuleKind.CommonJS,
-        target: ts.ScriptTarget.ES2022,
-        jsx: ts.JsxEmit.ReactJSX,
-      },
-    },
-  ).outputText;
+  const source = transpileTs("./RoutineRunView.tsx");
   const modExports = {};
   const modules = {
     react: {
@@ -1149,9 +1145,7 @@ test("RoutineRunView that can't be opened offers Try again and Back to routines"
   const effects = [];
   let cursor = 0;
   let back = 0;
-  const source = ts.transpileModule(readFileSync(new URL("./RoutineRunView.tsx", import.meta.url), "utf8"), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
-  }).outputText;
+  const source = transpileTs("./RoutineRunView.tsx");
   const modExports = {};
   const modules = {
     react: {

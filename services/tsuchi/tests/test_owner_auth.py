@@ -310,7 +310,10 @@ def test_password_change_and_removal_revoke_work_device_tokens(tmp_path, monkeyp
     assert repository.get_work_machine(machine.id).status == "offline"
 
 
-def test_mobile_device_sessions_and_legacy_schema_upgrade(tmp_path):
+def test_mobile_device_sessions_and_legacy_schema_upgrade(tmp_path, monkeypatch):
+    import tsuchi.repository as repo_mod
+
+    monkeypatch.setattr(repo_mod, "hash_password", lambda password: f"stub:{password}")
     repository = Repository(tmp_path)
     repository.initialize()
 
