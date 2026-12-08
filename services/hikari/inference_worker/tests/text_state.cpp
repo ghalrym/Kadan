@@ -2,6 +2,7 @@
 // projection tensors exist. No forward pass, generation or device execution.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <ggml.h>
@@ -10,11 +11,11 @@
 #include <limits>
 #include <numeric>
 #include <type_traits>
-#include <unistd.h>
 
 #include "../src/models/text/gguf_model.hpp"
 #include "kadan/gguf_text.hpp"
 #include "kadan/inkling_gpu.hpp"
+#include "kadan/platform.hpp"
 #include "kadan/qwen4_gpu.hpp"
 
 namespace {
@@ -32,10 +33,11 @@ public:
     std::vector<std::string> tables;
 
     Parameters() {
-        char pattern[] = "/tmp/kadan-text-state-XXXXXX";
-        const auto* directory = mkdtemp(pattern);
-        check(directory, "state_parameters_directory");
-        root = directory;
+        static std::atomic<std::uint64_t> counter{0};
+        root = std::filesystem::temp_directory_path()
+               / ("kadan-text-state-" + std::to_string(kadan::platform::process_id())
+                  + "-" + std::to_string(++counter));
+        std::filesystem::create_directories(root);
         const std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors(
             ggml_init({4 << 20, nullptr, false}), ggml_free
         );
@@ -89,7 +91,9 @@ public:
                 add_table(prefix + "loop_msg_query.weight");
         }
         check(
-            gguf_write_to_file(metadata.get(), (root / "state.gguf").c_str(), false),
+            gguf_write_to_file(
+                metadata.get(), (root / "state.gguf").string().c_str(), false
+            ),
             "state_parameters_write"
         );
     }
@@ -178,7 +182,7 @@ void fp16_conversion_round_trip() {
 
 void round_trip() {
     Parameters parameters;
-    GgufWeights weights(parameters.root.c_str(), nullptr);
+    GgufWeights weights(parameters.root.string().c_str(), nullptr);
     for (const auto& name : parameters.vectors)
         weights.vector(name, {1});
     for (const auto& name : parameters.tables)
@@ -408,15 +412,19 @@ void hybrid_host_cache_lru_and_variant_eviction() {
         gguf_add_tensor(meta.get(), dn);
 
         check(
-            gguf_write_to_file(meta.get(), (dir / "experts.gguf").c_str(), false),
+            gguf_write_to_file(
+                meta.get(), (dir / "experts.gguf").string().c_str(), false
+            ),
             "hybrid_cache_write_gguf"
         );
     };
 
-    char pattern[] = "/tmp/kadan-hybrid-cache-XXXXXX";
-    const auto* directory = mkdtemp(pattern);
-    check(directory, "hybrid_cache_dir");
-    const std::filesystem::path root = directory;
+    static std::atomic<std::uint64_t> cache_counter{0};
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path()
+        / ("kadan-hybrid-cache-" + std::to_string(kadan::platform::process_id()) + "-"
+           + std::to_string(++cache_counter));
+    std::filesystem::create_directories(root);
 
     struct Cleanup {
         std::filesystem::path path;
@@ -430,7 +438,7 @@ void hybrid_host_cache_lru_and_variant_eviction() {
     write_expert_gguf(root / "base", 1.0f);
 
     const std::atomic_bool cancel{false};
-    GgufWeights weights((root / "base").c_str(), &cancel);
+    GgufWeights weights((root / "base").string().c_str(), &cancel);
     weights.matrix("blk.6.ffn_gate_up_exps.weight", 4, 4, 3);
     weights.matrix("blk.6.ffn_down_exps.weight", 4, 4, 3);
     weights.finish();

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -11,10 +12,12 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#ifndef _WIN32
 #include <sys/stat.h>
-#include <unistd.h>
+#endif
 
 #include "kadan/checkpoint_cache.hpp"
+#include "kadan/platform.hpp"
 #include "kadan/weight_inventory.hpp"
 
 using namespace kadan::checkpoint;
@@ -43,13 +46,12 @@ template <class F> void fails(F fn, std::string_view expected) {
 class Fixture {
 public:
     Fixture() {
-        std::array<char, 40> pattern{};
-        std::string name = "/tmp/kadan-checkpoint-XXXXXX";
-        std::copy(name.begin(), name.end(), pattern.begin());
-        const auto path = ::mkdtemp(pattern.data());
-        if (!path)
-            throw std::runtime_error("tempdir_failed");
-        root = path;
+        static std::atomic<std::uint64_t> counter{0};
+        root = std::filesystem::temp_directory_path()
+               / ("kadan-checkpoint-" + std::to_string(kadan::platform::process_id())
+                  + "-" + std::to_string(++counter));
+        std::filesystem::create_directories(root);
+        root_str = root.string();
     }
 
     ~Fixture() {
@@ -73,6 +75,7 @@ public:
     }
 
     std::filesystem::path root;
+    std::string root_str;
 };
 
 std::string tensor(
@@ -95,7 +98,7 @@ void u32_tensor() {
     Fixture f;
     const std::vector<std::uint8_t> payload{0x88, 0xc6, 0xfa, 0x88, 0xff, 0, 0, 0};
     f.write("{" + tensor("packed", "U32", "[1,2]", 0, 8) + "}", payload);
-    Shard shard(f.root.c_str(), "model.safetensors", budget());
+    Shard shard(f.root_str.c_str(), "model.safetensors", budget());
     const auto info = shard.tensor("packed");
     check(
         info.dtype == Dtype::u32 && info.bytes == 8 && info.rank == 2
@@ -112,7 +115,7 @@ void u32_tensor() {
     );
     f.write("{" + tensor("packed", "U32", "[2]", 0, 2) + "}", {0, 0});
     fails(
-        [&] { Shard bad(f.root.c_str(), "model.safetensors", budget()); },
+        [&] { Shard bad(f.root_str.c_str(), "model.safetensors", budget()); },
         "tensor_byte_size"
     );
 }
@@ -138,7 +141,7 @@ void rejection_cases() {
                       std::vector<std::uint8_t> data,
                       std::string_view error) {
         f.write(std::move(header), std::move(data));
-        fails([&] { Shard s(f.root.c_str(), "model.safetensors", q); }, error);
+        fails([&] { Shard s(f.root_str.c_str(), "model.safetensors", q); }, error);
         check(q->used() == 0);
     };
     reject(
@@ -197,7 +200,8 @@ void rejection_cases() {
     reject(" " + std::string("{}"), {}, "header_start");
     f.write("{}");
     fails(
-        [&] { Shard s(f.root.c_str(), "model.safetensors", q, {1, 10}); }, "header_size"
+        [&] { Shard s(f.root_str.c_str(), "model.safetensors", q, {1, 10}); },
+        "header_size"
     );
     check(q->used() == 0);
     f.write(
@@ -206,18 +210,18 @@ void rejection_cases() {
         {0, 0, 0, 0}
     );
     fails(
-        [&] { Shard s(f.root.c_str(), "model.safetensors", q, {1024, 1}); },
+        [&] { Shard s(f.root_str.c_str(), "model.safetensors", q, {1024, 1}); },
         "tensor_limit_or_name"
     );
     check(q->used() == 0);
     {
-        Shard valid_empty_tensor(f.root.c_str(), "model.safetensors", q);
+        Shard valid_empty_tensor(f.root_str.c_str(), "model.safetensors", q);
         check(valid_empty_tensor.tensor_count() == 2);
     }
     auto tiny = budget(1);
     bool exhausted = false;
     try {
-        Shard s(f.root.c_str(), "model.safetensors", tiny);
+        Shard s(f.root_str.c_str(), "model.safetensors", tiny);
     } catch (const std::bad_alloc&) {
         exhausted = true;
     }
@@ -231,7 +235,7 @@ void half_metadata_limits() {
         signed_fixture.write(
             "{" + tensor("signed", "I8", "[3]", 0, 3) + "}", {128, 0, 127}
         );
-        Shard shard(signed_fixture.root.c_str(), "model.safetensors", admitted);
+        Shard shard(signed_fixture.root_str.c_str(), "model.safetensors", admitted);
         check(
             shard.tensor("signed").dtype == Dtype::i8
             && shard.tensor("signed").bytes == 3
@@ -247,7 +251,7 @@ void half_metadata_limits() {
             "{" + tensor("bn.num_batches_tracked", "I64", "[]", 0, 8) + "}",
             {1, 0, 0, 0, 0, 0, 0, 0}
         );
-        Shard shard(i64_fixture.root.c_str(), "model.safetensors", admitted);
+        Shard shard(i64_fixture.root_str.c_str(), "model.safetensors", admitted);
         const auto info = shard.tensor("bn.num_batches_tracked");
         check(info.dtype == Dtype::i64 && info.rank == 0 && info.bytes == 8);
         WeightInventory inv;
@@ -257,7 +261,9 @@ void half_metadata_limits() {
             "{" + tensor("bad_i64", "I64", "[]", 0, 4) + "}", {1, 0, 0, 0}
         );
         fails(
-            [&] { Shard s(i64_fixture.root.c_str(), "model.safetensors", admitted); },
+            [&] {
+                Shard s(i64_fixture.root_str.c_str(), "model.safetensors", admitted);
+            },
             "tensor_byte_size"
         );
     }
@@ -268,11 +274,11 @@ void half_metadata_limits() {
                         + "\"}," + tensor("half", "F16", "[1]", 0, 2) + "}";
     f.write(header, {0, 60});
     fails(
-        [&] { Shard shard(f.root.c_str(), "model.safetensors", q); },
+        [&] { Shard shard(f.root_str.c_str(), "model.safetensors", q); },
         "json_string_limit"
     );
     {
-        Shard shard(f.root.c_str(), "model.safetensors", q, {8192, 4, 4096});
+        Shard shard(f.root_str.c_str(), "model.safetensors", q, {8192, 4, 4096});
         check(
             shard.tensor("half").dtype == Dtype::fp16 && shard.tensor("half").bytes == 2
         );
@@ -280,11 +286,14 @@ void half_metadata_limits() {
     check(q->used() == 0);
     f.write("{" + tensor("half", "F16", "[1]", 0, 1) + "}", {0});
     fails(
-        [&] { Shard shard(f.root.c_str(), "model.safetensors", q); }, "tensor_byte_size"
+        [&] { Shard shard(f.root_str.c_str(), "model.safetensors", q); },
+        "tensor_byte_size"
     );
     f.write("{" + tensor(std::string(513, 'a'), "F16", "[1]", 0, 2) + "}", {0, 60});
     fails(
-        [&] { Shard shard(f.root.c_str(), "model.safetensors", q, {8192, 4, 4096}); },
+        [&] {
+            Shard shard(f.root_str.c_str(), "model.safetensors", q, {8192, 4, 4096});
+        },
         "json_string_limit"
     );
     check(q->used() == 0);
@@ -296,31 +305,50 @@ void filesystem_cases() {
     auto q = budget();
     for (const auto name :
          {"../model.safetensors", "/tmp/model.safetensors", ".", "..", "x/y", ""})
-        fails([&] { Shard s(f.root.c_str(), name, q); }, "invalid_shard_name");
+        fails([&] { Shard s(f.root_str.c_str(), name, q); }, "invalid_shard_name");
+#ifdef _WIN32
+    {
+        std::error_code ec;
+        std::filesystem::create_symlink(
+            f.root / "model.safetensors", f.root / "link.safetensors", ec
+        );
+        if (!ec)
+            fails(
+                [&] { Shard s(f.root_str.c_str(), "link.safetensors", q); },
+                "not_safetensors_file"
+            );
+    }
+    std::filesystem::create_directory(f.root / "directory");
+    fails([&] { Shard s(f.root_str.c_str(), "directory", q); }, "open_failed");
+    std::filesystem::resize_file(f.root / "model.safetensors", 8);
+    fails([&] { Shard s(f.root_str.c_str(), "model.safetensors", q); }, "header_size");
+    check(q->used() == 0);
+#else
     std::filesystem::create_symlink(
         f.root / "model.safetensors", f.root / "link.safetensors"
     );
-    fails([&] { Shard s(f.root.c_str(), "link.safetensors", q); }, "open_failed");
+    fails([&] { Shard s(f.root_str.c_str(), "link.safetensors", q); }, "open_failed");
     check(::mkfifo((f.root / "fifo").c_str(), 0600) == 0);
-    fails([&] { Shard s(f.root.c_str(), "fifo", q); }, "not_safetensors_file");
+    fails([&] { Shard s(f.root_str.c_str(), "fifo", q); }, "not_safetensors_file");
     std::filesystem::create_directory(f.root / "directory");
-    fails([&] { Shard s(f.root.c_str(), "directory", q); }, "not_safetensors_file");
+    fails([&] { Shard s(f.root_str.c_str(), "directory", q); }, "not_safetensors_file");
     {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
+        Shard shard(f.root_str.c_str(), "model.safetensors", q);
         std::filesystem::resize_file(f.root / "model.safetensors", 8);
         std::array<std::uint8_t, 4> raw{};
         fails([&] { shard.read_tensor("p.weight", 0, raw); }, "checkpoint_changed");
     }
     check(q->used() == 0);
-    fails([&] { Shard s(f.root.c_str(), "model.safetensors", q); }, "header_size");
+    fails([&] { Shard s(f.root_str.c_str(), "model.safetensors", q); }, "header_size");
     check(q->used() == 0);
+#endif
 }
 
 void inventory_cases() {
     Fixture f;
     nvfp4_fixture(f);
     auto q = budget();
-    Shard shard(f.root.c_str(), "model.safetensors", q);
+    Shard shard(f.root_str.c_str(), "model.safetensors", q);
     const auto before = q->used();
     WeightInventory inventory;
     inventory.add(shard);
@@ -389,7 +417,7 @@ void converted_cache_cases() {
     auto cache = std::make_shared<ReadCache>(resources, 4096, kadan::Workload::image);
     std::atomic_bool cancel = false;
     {
-        Shard shard(f.root.c_str(), "model.safetensors", budget());
+        Shard shard(f.root_str.c_str(), "model.safetensors", budget());
         shard.cache_reads(cache, &cancel);
         std::array<std::uint8_t, 2> raw{};
         shard.read_tensor("half", 0, raw);
@@ -421,7 +449,7 @@ void converted_cache_cases() {
     // Reopening (including after a GPU park) keeps decoded values, no source reads.
     const auto before = cache->stats().source_bytes;
     {
-        Shard shard(f.root.c_str(), "model.safetensors", budget());
+        Shard shard(f.root_str.c_str(), "model.safetensors", budget());
         shard.cache_reads(cache, &cancel);
         float value = 0;
         shard.read_float_tensor("half", 0, {&value, 1}, cancel);
@@ -431,7 +459,7 @@ void converted_cache_cases() {
     check(resources->snapshot().used[0] == 0);
     cache = std::make_shared<ReadCache>(resources, 1, kadan::Workload::image);
     {
-        Shard shard(f.root.c_str(), "model.safetensors", budget());
+        Shard shard(f.root_str.c_str(), "model.safetensors", budget());
         shard.cache_reads(cache, &cancel);
         float value = 0;
         shard.read_float_tensor("half", 3, {&value, 1}, cancel);
@@ -448,7 +476,7 @@ void cache_cases() {
     std::atomic_bool cancel = false;
     std::array<std::uint8_t, 4> out{};
     {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
+        Shard shard(f.root_str.c_str(), "model.safetensors", q);
         shard.cache_reads(cache, &cancel);
         shard.read_tensor("p.weight", 0, out);
         check(out == std::array<std::uint8_t, 4>{0x22, 0x22, 0x22, 0x22});
@@ -458,7 +486,7 @@ void cache_cases() {
         );
     }
     {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
+        Shard shard(f.root_str.c_str(), "model.safetensors", q);
         shard.cache_reads(cache, &cancel);
         shard.read_tensor("p.weight", 4, out);
         check(cache->stats().hits == 1 && cache->stats().source_bytes == 16);

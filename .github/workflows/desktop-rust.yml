@@ -47,5 +47,15 @@ jobs:
         shell: bash
         run: mkdir -p services/frontend/dist && touch services/frontend/dist/index.html
       - name: Run Kadan Rust tests
+        if: matrix.platform != 'windows'
         working-directory: apps/kadan/src-tauri
         run: cargo test
+      - name: Run Kadan Rust tests (Windows)
+        if: matrix.platform == 'windows'
+        working-directory: apps/kadan/src-tauri
+        env:
+          # Tauri v2 links TaskDialogIndirect (comctl32.dll v6); Cargo unit-test
+          # binaries do not inherit tauri_build's app manifest and fail with 0xc0000139
+          # unless the Common Controls v6 manifest is embedded directly.
+          RUSTFLAGS: -C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${{ github.workspace }}\apps\kadan\src-tauri\tests-comctl32.manifest
+        run: cargo test --lib

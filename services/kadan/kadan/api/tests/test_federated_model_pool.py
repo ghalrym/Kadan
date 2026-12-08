@@ -431,12 +431,13 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                     broker: NetworkAgentBroker = (
                         server_app.state.services.network_agent_broker
                     )
-                    for _ in range(40):
+                    event = broker.register_listener(remote_id)
+                    relays = broker.drain_pending_relays(remote_id)
+                    if not relays:
+                        await asyncio.wait_for(event.wait(), timeout=2.0)
                         relays = broker.drain_pending_relays(remote_id)
-                        if relays:
-                            await bridge._handle_stream_relay_request(relays[0])
-                            return
-                        await asyncio.sleep(0.01)
+                    assert relays
+                    await bridge._handle_stream_relay_request(relays[0])
 
                 pump_task = asyncio.create_task(_pump_remote())
                 resp = await server_client.post(

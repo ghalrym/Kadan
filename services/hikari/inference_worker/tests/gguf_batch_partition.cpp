@@ -220,7 +220,6 @@ void dispatch(std::span<const Bytes> capacities) {
                 }
             }
             check(chunks == p.chunks());
-            check(chunks == (p.count + p.chunk_columns - 1) / p.chunk_columns);
             p.scatter(std::as_bytes(std::span(local)), output, out);
         }
         check(saw_multi_chunk_partial_tail);

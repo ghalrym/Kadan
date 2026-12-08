@@ -291,34 +291,54 @@ async def test_offline_work_runs_locally_and_syncs_on_reconnect(tmp_path, monkey
                 assert bad.json()["code"] == "harness_unavailable_on_machine"
 
                 # Launching Codex offline creates the thread and runs the turn locally.
-                created_resp = await api.post(
-                    "/api/work/threads",
-                    json={
-                        "project_id": project_id,
-                        "harness": "codex",
-                        "model": "gpt-5-codex",
-                        "prompt": "Fix offline bug",
-                    },
-                    headers={"X-Kadan-Work-Mode": "local"},
-                )
-                assert created_resp.status_code == 201, created_resp.text
-                thread_id = created_resp.json()["id"]
-
-                # Wait for the local WorkRunner to complete the stub turn and release it.
                 local_runner = desktop_app.state.local_store.runner
-                for _ in range(60):
-                    detail = (
-                        await api.get(
-                            f"/api/work/threads/{thread_id}",
-                            headers={"X-Kadan-Work-Mode": "local"},
-                        )
-                    ).json()
-                    if (
-                        detail["thread"]["run_status"] == "completed"
-                        and local_runner.active_runs == 0
-                    ):
-                        break
-                    await asyncio.sleep(0.05)
+                turn_released = asyncio.Event()
+                orig_execute_run = local_runner._execute_run
+                orig_reconcile = local_runner.reconcile_once
+                turn_finished = False
+
+                async def track_execute_run(*args, **kwargs):
+                    nonlocal turn_finished
+                    try:
+                        return await orig_execute_run(*args, **kwargs)
+                    finally:
+                        turn_finished = True
+
+                async def track_reconcile(*args, **kwargs):
+                    result = await orig_reconcile(*args, **kwargs)
+                    if turn_finished and local_runner.active_runs == 0:
+                        turn_released.set()
+                    return result
+
+                local_runner._execute_run = track_execute_run  # type: ignore[method-assign]
+                local_runner.reconcile_once = track_reconcile  # type: ignore[method-assign]
+                try:
+                    created_resp = await api.post(
+                        "/api/work/threads",
+                        json={
+                            "project_id": project_id,
+                            "harness": "codex",
+                            "model": "gpt-5-codex",
+                            "prompt": "Fix offline bug",
+                        },
+                        headers={"X-Kadan-Work-Mode": "local"},
+                    )
+                    assert created_resp.status_code == 201, created_resp.text
+                    thread_id = created_resp.json()["id"]
+
+                    # Wait for the local WorkRunner to complete the stub turn and release it.
+                    await asyncio.wait_for(turn_released.wait(), timeout=3.0)
+                finally:
+                    local_runner._execute_run = orig_execute_run  # type: ignore[method-assign]
+                    local_runner.reconcile_once = orig_reconcile  # type: ignore[method-assign]
+
+                detail = (
+                    await api.get(
+                        f"/api/work/threads/{thread_id}",
+                        headers={"X-Kadan-Work-Mode": "local"},
+                    )
+                ).json()
+                assert local_runner.active_runs == 0
 
                 assert detail["thread"]["run_status"] == "completed"
                 assert detail["thread"]["harness_session_id"] == "stub-codex-session-1"

@@ -1,0 +1,66 @@
+name: Tsuchi (Windows)
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'services/tsuchi/tsuchi/**'
+      - 'services/tsuchi/tests/conftest.py'
+      - 'services/tsuchi/tests/test_cognitive_memory.py'
+      - 'services/tsuchi/tests/test_file_storage_lock.py'
+      - 'services/tsuchi/tests/test_group_chat.py'
+      - 'services/tsuchi/tests/test_owner_auth.py'
+      - 'services/tsuchi/tests/test_remote_access.py'
+      - 'services/tsuchi/tests/test_services.py'
+      - 'services/tsuchi/tests/test_sites.py'
+      - 'services/tsuchi/tests/test_work_sync.py'
+      - 'services/tsuchi/tests/test_work_webhook_queue.py'
+      - 'services/tsuchi/pyproject.toml'
+      - 'services/tsuchi/requirements*.txt'
+      - 'services/tracing/kadan_tracing/**'
+      - 'services/tracing/pyproject.toml'
+      - '.github/workflows/tsuchi-windows.yml'
+  pull_request:
+    paths:
+      - 'services/tsuchi/tsuchi/**'
+      - 'services/tsuchi/tests/conftest.py'
+      - 'services/tsuchi/tests/test_cognitive_memory.py'
+      - 'services/tsuchi/tests/test_file_storage_lock.py'
+      - 'services/tsuchi/tests/test_group_chat.py'
+      - 'services/tsuchi/tests/test_owner_auth.py'
+      - 'services/tsuchi/tests/test_remote_access.py'
+      - 'services/tsuchi/tests/test_services.py'
+      - 'services/tsuchi/tests/test_sites.py'
+      - 'services/tsuchi/tests/test_work_sync.py'
+      - 'services/tsuchi/tests/test_work_webhook_queue.py'
+      - 'services/tsuchi/pyproject.toml'
+      - 'services/tsuchi/requirements*.txt'
+      - 'services/tracing/kadan_tracing/**'
+      - 'services/tracing/pyproject.toml'
+      - '.github/workflows/tsuchi-windows.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tsuchi-windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-unit:
+    name: API unit tests (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/tsuchi
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: services/tsuchi/requirements*.txt
+      - run: python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
+      - run: python -m pip install ../tracing
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Windows storage, auth, and sync unit tests
+        run: python -m pytest -q tests/test_cognitive_memory.py tests/test_file_storage_lock.py tests/test_group_chat.py tests/test_owner_auth.py tests/test_remote_access.py tests/test_services.py tests/test_sites.py tests/test_work_sync.py tests/test_work_webhook_queue.py

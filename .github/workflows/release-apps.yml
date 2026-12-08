@@ -209,8 +209,16 @@ jobs:
           open(cargo_path, "w").write(txt)
 
       - name: Run Kadan Rust tests
+        if: matrix.platform != 'windows'
         working-directory: apps/kadan/src-tauri
         run: cargo test
+
+      - name: Run Kadan Rust tests (Windows)
+        if: matrix.platform == 'windows'
+        working-directory: apps/kadan/src-tauri
+        env:
+          RUSTFLAGS: -C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${{ github.workspace }}\apps\kadan\src-tauri\tests-comctl32.manifest
+        run: cargo test --lib
 
       - name: Bundle Kadan installer
         uses: tauri-apps/tauri-action@v0

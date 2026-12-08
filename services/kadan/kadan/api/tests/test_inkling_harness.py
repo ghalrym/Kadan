@@ -355,6 +355,7 @@ async def test_run_command_bounded_head_tail_timeout_and_git_inspect(
             return f"HEAD_MARKER\n{'x' * 2000}\nTAIL_MARKER\n", "", 0
         if isinstance(command, str) and "sleep" in command:
             assert shell is True
+            assert timeout_seconds == 1
             raise TimeoutError()
         if isinstance(command, list) and command[:1] == ["git"]:
             assert shell is False
