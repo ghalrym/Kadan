@@ -1170,85 +1170,113 @@ def test_interactive_turn_runner_handoff_auto_title_and_sse_replay():
         _close_client(client, app)
 
 
-def test_stream_endpoint_with_in_process_neutral_handler_and_manual_title_preservation():
+def test_stream_chat_message_forces_reply_and_streams_queued_turn():
     tsuchi = _FakeRegularChatTsuchi()
     client, app = _make_client(tsuchi)
     try:
-        services = app.state.services
+        thread = client.post(
+            "/api/agents/kadan/chats", json={"title": "Stream Route"}
+        ).json()
+        thread_id = thread["id"]
+        broker = app.state.services.regular_chat_turns
+        real_subscribe = broker.subscribe
+        subscribed: list[tuple[str, UUID, UUID, int]] = []
 
-        async def neutral_handler(turn, broker: RegularChatTurnBroker) -> None:
-            broker.publish_delta(turn.agent_key, turn.thread_id, turn.id, "Hello ")
-            broker.publish_delta(
-                turn.agent_key, turn.thread_id, turn.id, "from neutral chat."
-            )
-            write = await services.regular_chat.append_message(
-                turn.agent_key,
-                turn.thread_id,
+        async def drive_queued_turn(
+            agent_key: str, chat_id: UUID, turn_id: UUID
+        ) -> None:
+            claimed = await broker.claim(worker_id=uuid4(), agent_keys=[agent_key])
+            assert claimed is not None
+            assert claimed.id == turn_id
+            assert claimed.agent_key == agent_key
+            assert claimed.thread_id == chat_id
+            broker.publish_delta(agent_key, chat_id, turn_id, "Hello from stream")
+            write_result = await app.state.services.regular_chat.append_message(
+                agent_key,
+                chat_id,
                 RegularChatMessageInput(
+                    id=uuid4(),
                     role="assistant",
-                    content="Hello from neutral chat.",
+                    content="Hello from stream",
                 ),
             )
-            renamed = await services.regular_chat.auto_title_if_default(
-                turn.agent_key, turn.thread_id, "Greeting Summary"
-            )
-            thread_now = renamed or write.thread
-            if renamed is not None:
-                broker.publish_title_updated(
-                    turn.agent_key,
-                    turn.thread_id,
-                    turn.id,
-                    renamed.title,
-                    thread=renamed,
-                )
             hydrated = (
-                await services.regular_chat.hydrate_messages(
-                    turn.agent_key, [write.message]
+                await app.state.services.regular_chat.hydrate_messages(
+                    agent_key, [write_result.message]
                 )
             )[0]
             broker.complete(
-                turn.agent_key,
-                turn.thread_id,
-                turn.id,
-                thread=thread_now,
+                agent_key,
+                chat_id,
+                turn_id,
+                thread=write_result.thread,
                 message=hydrated,
             )
 
-        services.regular_chat_turns.set_turn_handler(neutral_handler)
+        async def wrapped_subscribe(
+            agent_key: str,
+            chat_id: UUID,
+            turn_id: UUID,
+            *,
+            after_event_id: int = 0,
+        ):
+            subscribed.append((agent_key, chat_id, turn_id, after_event_id))
+            turn = broker.get_turn(agent_key, chat_id, turn_id)
+            assert turn.status == "queued"
+            chunks: list[str] = []
 
-        # Thread 1: default title -> auto-titled during /messages/stream
-        t1 = client.post("/api/agents/kadan/chats", json={}).json()
-        stream_resp = client.post(
-            f"/api/agents/kadan/chats/{t1['id']}/messages/stream",
-            json={"content": "Say hello neutrally"},
+            async def collect_stream() -> None:
+                async with asyncio.timeout(5.0):
+                    async for chunk in real_subscribe(
+                        agent_key, chat_id, turn_id, after_event_id=after_event_id
+                    ):
+                        chunks.append(chunk)
+
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(collect_stream())
+                tg.create_task(drive_queued_turn(agent_key, chat_id, turn_id))
+
+            for chunk in chunks:
+                yield chunk
+
+        broker.subscribe = wrapped_subscribe  # type: ignore[method-assign]
+
+        resp = client.post(
+            f"/api/agents/kadan/chats/{thread_id}/messages/stream",
+            json={"content": "Please stream this", "trigger_reply": False},
         )
-        assert stream_resp.status_code == 200
-        assert stream_resp.headers["content-type"].startswith("text/event-stream")
-        parsed = _parse_sse(stream_resp.text)
-        names = [name for _, name, _ in parsed]
-        assert names == [
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        assert resp.headers.get("cache-control") == "no-cache, no-store"
+
+        stored_messages = tsuchi.messages[thread_id]
+        assert len(stored_messages) == 2
+        user_msg_id = UUID(stored_messages[0]["id"])
+        assistant_msg_id = stored_messages[1]["id"]
+        assert subscribed == [("kadan", UUID(thread_id), user_msg_id, 0)]
+
+        events = _parse_sse(resp.text)
+        assert [seq for seq, _, _ in events] == [1, 2, 3, 4]
+        assert [name for _, name, _ in events] == [
             "message_saved",
             "turn_started",
             "delta",
-            "delta",
-            "title_updated",
             "turn_completed",
         ]
-        assert parsed[-1][2]["thread"]["title"] == "Greeting Summary"
-        assert parsed[-1][2]["message"]["content"] == "Hello from neutral chat."
-
-        # Thread 2: user already named the thread -> auto_title_if_default preserves manual title
-        t2 = client.post(
-            "/api/agents/kadan/chats", json={"title": "My Custom Name"}
-        ).json()
-        stream2 = client.post(
-            f"/api/agents/kadan/chats/{t2['id']}/messages/stream",
-            json={"content": "Keep my title"},
-        )
-        assert stream2.status_code == 200
-        parsed2 = _parse_sse(stream2.text)
-        assert "title_updated" not in [name for _, name, _ in parsed2]
-        assert parsed2[-1][2]["thread"]["title"] == "My Custom Name"
+        assert events[0][2]["turn_id"] == str(user_msg_id)
+        assert events[0][2]["thread"]["id"] == thread_id
+        assert events[0][2]["message"]["id"] == str(user_msg_id)
+        assert events[0][2]["message"]["content"] == "Please stream this"
+        assert events[1][2]["turn_id"] == str(user_msg_id)
+        assert events[1][2]["thread_id"] == thread_id
+        assert events[2][2]["turn_id"] == str(user_msg_id)
+        assert events[2][2]["delta"] == "Hello from stream"
+        assert events[3][2]["turn"]["id"] == str(user_msg_id)
+        assert events[3][2]["turn"]["status"] == "completed"
+        assert events[3][2]["thread"]["id"] == thread_id
+        assert events[3][2]["message"]["id"] == assistant_msg_id
+        assert events[3][2]["message"]["role"] == "assistant"
+        assert events[3][2]["message"]["content"] == "Hello from stream"
     finally:
         _close_client(client, app)
 
@@ -1483,7 +1511,8 @@ def test_broker_wait_claim_and_delete_isolation():
         claim_task = asyncio.create_task(
             broker.claim(worker_id=worker_id, agent_keys=["kadan"], wait_seconds=2.0)
         )
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        assert not claim_task.done()
         turn, created = broker.enqueue(
             agent_key="kadan",
             thread=thread,

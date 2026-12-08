@@ -505,11 +505,12 @@ test("repair includes all expressive and preserved strips on an upgraded pet", a
   assert.equal(view.button("Add feelings"), undefined);
 });
 
+const petStageSource = ts.transpileModule(
+  readFileSync(new URL("./PetStage.tsx", import.meta.url), "utf8"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } },
+).outputText;
+
 function stage(sheet) {
-  const source = ts.transpileModule(
-    readFileSync(new URL("./PetStage.tsx", import.meta.url), "utf8"),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } },
-  ).outputText;
   const jsx = (type, props) => ({ type, props });
   const timers = [];
   const modules = {
@@ -517,7 +518,7 @@ function stage(sheet) {
     "react/jsx-runtime": { jsx, jsxs: jsx }, "./Pet.tsx": { default: "Pet" }, "./pet": pet, "./petLabels": petLabels,
   };
   const exports = {};
-  runInNewContext(source, {
+  runInNewContext(petStageSource, {
     exports, require: name => { assert.ok(name in modules, name); return modules[name]; },
     window: { setTimeout: (_, ms) => timers.push(ms) }, clearTimeout() {},
   });

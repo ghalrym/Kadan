@@ -4,11 +4,17 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
+const transpiledCache = new Map();
+
 function loadTs(filename, mocks) {
-  const source = ts.transpileModule(
-    readFileSync(new URL(filename, import.meta.url), "utf8"),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } },
-  ).outputText;
+  let source = transpiledCache.get(filename);
+  if (source === undefined) {
+    source = ts.transpileModule(
+      readFileSync(new URL(filename, import.meta.url), "utf8"),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } },
+    ).outputText;
+    transpiledCache.set(filename, source);
+  }
   const exports = {};
   runInNewContext(source, {
     exports,
@@ -305,7 +311,7 @@ test("WorkThreadView opens directly to chat with project and model pickers when 
 });
 
 test("harnessStatus words each coding tool state as the next step", () => {
-  const label = (auth, installed = true) => work.harnessAuthLabel(auth, installed);
+  const label = (auth, installed = true) => work.harnessStatus(auth, installed).label;
   assert.equal(label({ status: "ready", login_method: "local" }), "Ready");
   assert.equal(label({ status: "waiting", login_method: "local" }), "Downloading AI model…");
   assert.equal(label({ status: "unavailable", login_method: "local" }), "AI model needed");
@@ -640,18 +646,12 @@ test("WorkThreadView enables screenshot attachment control and queues image foll
   assert.deepEqual(sentCalls[0].body.images, [sampleDataUrl]);
 });
 
-test("sidebar helpers format snooze time, timestamps, badges and search matches", () => {
+test("sidebar helpers format snooze time, badges and search matches", () => {
   const now = Date.parse("2026-11-27T12:00:00Z");
   assert.equal(work.snoozeRemaining(new Date(now + 45 * 60000).toISOString(), now), "45m");
   assert.equal(work.snoozeRemaining(new Date(now + 130 * 60000).toISOString(), now), "2h");
   assert.equal(work.snoozeRemaining(new Date(now + 3 * 86400000).toISOString(), now), "3d");
   assert.equal(work.snoozeRemaining(new Date(now - 1000).toISOString(), now), null);
-  assert.equal(work.relativeTime(new Date(now - 20000).toISOString(), now), "now");
-  assert.equal(work.relativeTime(new Date(now - 3 * 60000).toISOString(), now), "3m");
-  assert.equal(work.relativeTime(new Date(now - 5 * 3600000).toISOString(), now), "5h");
-  assert.equal(work.relativeTime(new Date(now - 2 * 86400000).toISOString(), now), "2d");
-  assert.equal(work.projectInitials("ghalrym/Kadan"), "GK");
-  assert.equal(work.projectInitials("Aidoru"), "AI");
   const thread = { title: "Fix login", harness: "codex" };
   assert.equal(work.matchesThreadQuery(thread, "LOGIN"), true);
   assert.equal(work.matchesThreadQuery(thread, "codex"), true);

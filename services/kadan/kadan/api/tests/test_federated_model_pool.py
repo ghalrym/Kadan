@@ -334,6 +334,19 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
         )
 
         received_local_bodies: list[dict] = []
+        observed_in_flight: list[int] = []
+        first_chunk_forwarded = asyncio.Event()
+        first_chunk = b'data: {"choices":[{"delta":{"content":"Hello from "}}]}\n\n'
+        second_chunk = (
+            b'data: {"choices":[{"delta":{"content":"omarchy Qwen 4!"}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+
+        class _TwoChunkStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield first_chunk
+                await asyncio.wait_for(first_chunk_forwarded.wait(), timeout=2.0)
+                yield second_chunk
 
         def local_hikari_handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/hikari/v1/chat/completions":
@@ -341,7 +354,7 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    content=_sse_reply("Hello from omarchy Qwen 4!"),
+                    stream=_TwoChunkStream(),
                 )
             return httpx.Response(404)
 
@@ -389,9 +402,27 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 ),
             )
 
+            async def observing_server_app(scope, receive, send):
+                async def observing_send(message):
+                    if (
+                        scope["type"] == "http"
+                        and scope["path"] == "/api/network/inference/chat/completions"
+                        and message["type"] == "http.response.body"
+                        and message.get("body")
+                    ):
+                        observed_in_flight.append(
+                            server_app.state.services.model_pool._in_flight.get(
+                                remote_id, 0
+                            )
+                        )
+                        first_chunk_forwarded.set()
+                    await send(message)
+
+                await server_app(scope, receive, observing_send)
+
             # Build a client talking to server_app ASGI directly (loopback).
             asgi_transport = httpx.ASGITransport(
-                app=server_app, client=("127.0.0.1", 12345)
+                app=observing_server_app, client=("127.0.0.1", 12345)
             )
             async with (
                 httpx.AsyncClient(
@@ -431,12 +462,13 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                     broker: NetworkAgentBroker = (
                         server_app.state.services.network_agent_broker
                     )
-                    for _ in range(40):
+                    event = broker.register_listener(remote_id)
+                    relays = broker.drain_pending_relays(remote_id)
+                    if not relays:
+                        await asyncio.wait_for(event.wait(), timeout=2.0)
                         relays = broker.drain_pending_relays(remote_id)
-                        if relays:
-                            await bridge._handle_stream_relay_request(relays[0])
-                            return
-                        await asyncio.sleep(0.01)
+                    assert relays
+                    await bridge._handle_stream_relay_request(relays[0])
 
                 pump_task = asyncio.create_task(_pump_remote())
                 resp = await server_client.post(
@@ -453,12 +485,11 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 assert resp.status_code == 200
                 assert resp.headers.get("x-kadan-worker-name") == "omarchy"
                 assert resp.headers.get("x-kadan-worker-role") == "remote"
-                assert "Hello from omarchy Qwen 4!" in resp.text
+                assert resp.content == first_chunk + second_chunk
                 assert len(received_local_bodies) == 1
                 assert received_local_bodies[0]["model"] == "qwen4-35b-q4-engram-q8"
-                assert (
-                    server_app.state.services.model_pool.in_flight_count(remote_id) == 0
-                )
+                assert observed_in_flight == [1, 1]
+                assert remote_id not in server_app.state.services.model_pool._in_flight
                 await remote_services.client.aclose()
 
     asyncio.run(_run())

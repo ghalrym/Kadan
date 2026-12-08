@@ -15,11 +15,13 @@ class FakeApiError extends Error {
   }
 }
 
+const regularChatSource = ts.transpileModule(
+  readFileSync(new URL("./regularChat.ts", import.meta.url), "utf8"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+).outputText;
+
 function loadRegularChat({ apiCalls = [], apiResult = () => null, fetchImpl = null, targetPrefix = "/kadan/api" } = {}) {
-  const source = ts.transpileModule(
-    readFileSync(new URL("./regularChat.ts", import.meta.url), "utf8"),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
-  ).outputText;
+  const source = regularChatSource;
   const exports = {};
   const dispatched = [];
   const context = {

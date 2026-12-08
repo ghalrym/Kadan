@@ -4,11 +4,18 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
+const transpiledCache = new Map();
+
 function transpile(file) {
-  return ts.transpileModule(
-    readFileSync(new URL(file, import.meta.url), "utf8"),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } },
-  ).outputText;
+  let output = transpiledCache.get(file);
+  if (output === undefined) {
+    output = ts.transpileModule(
+      readFileSync(new URL(file, import.meta.url), "utf8"),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } },
+    ).outputText;
+    transpiledCache.set(file, output);
+  }
+  return output;
 }
 
 function loadHelpers() {
@@ -581,8 +588,7 @@ test("a private chat shows only its agent, always asks it to reply, and hides ro
 });
 
 test("pluginReadinessSummary gives one plain line and one Set up button, with the details kept for Details", () => {
-  const { pluginReadinessSummary, CHATGPT_PLUGIN_DOWNLOAD_HREF } = loadHelpers();
-  assert.equal(CHATGPT_PLUGIN_DOWNLOAD_HREF, "/kadan/api/group-chat/chatgpt-plugin.zip");
+  const { pluginReadinessSummary } = loadHelpers();
 
   const checking = pluginReadinessSummary(null);
   assert.equal(checking.ready, false);

@@ -4,13 +4,14 @@ import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { runInNewContext } from "node:vm";
 
+const integrationsSource = ts.transpileModule(
+  readFileSync(new URL("./integrations.ts", import.meta.url), "utf8"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+).outputText;
+
 function loadHelpers() {
-  const source = ts.transpileModule(
-    readFileSync(new URL("./integrations.ts", import.meta.url), "utf8"),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
-  ).outputText;
   const exports = {};
-  runInNewContext(source, { exports });
+  runInNewContext(integrationsSource, { exports });
   return exports;
 }
 

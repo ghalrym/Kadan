@@ -933,17 +933,30 @@ def test_model_parsers_for_acp_grok_and_agy():
 async def test_model_catalog_cache_coalesces_and_reloads_on_key_change():
     cache = ModelCatalogCache(ttl_seconds=60.0, error_ttl_seconds=10.0)
     calls = 0
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
 
     async def loader():
         nonlocal calls
         calls += 1
-        await asyncio.sleep(0.01)
+        if calls == 1:
+            first_started.set()
+            await release_first.wait()
         return [HarnessModelInfo(id=f"m-{calls}", label=f"Model {calls}")], f"m-{calls}"
 
-    r1, r2 = await asyncio.gather(
-        cache.get_or_load("k1", loader),
-        cache.get_or_load("k1", loader),
-    )
+    async with asyncio.timeout(5.0):
+        async with asyncio.TaskGroup() as tg:
+            t1 = tg.create_task(cache.get_or_load("k1", loader))
+
+            async def join_and_release():
+                await first_started.wait()
+                t2 = tg.create_task(cache.get_or_load("k1", loader))
+                await asyncio.sleep(0)
+                release_first.set()
+                return await t2
+
+            t2_result = tg.create_task(join_and_release())
+    r1, r2 = t1.result(), t2_result.result()
     assert calls == 1
     assert r1 == r2
 
