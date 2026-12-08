@@ -334,9 +334,13 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
         )
 
         received_local_bodies: list[dict] = []
+        observed_in_flight: list[int] = []
 
         def local_hikari_handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/hikari/v1/chat/completions":
+                observed_in_flight.append(
+                    server_app.state.services.model_pool._in_flight.get(remote_id, 0)
+                )
                 received_local_bodies.append(json.loads(request.content))
                 return httpx.Response(
                     200,
@@ -457,6 +461,7 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 assert "Hello from omarchy Qwen 4!" in resp.text
                 assert len(received_local_bodies) == 1
                 assert received_local_bodies[0]["model"] == "qwen4-35b-q4-engram-q8"
+                assert observed_in_flight == [1]
                 assert remote_id not in server_app.state.services.model_pool._in_flight
                 await remote_services.client.aclose()
 

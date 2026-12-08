@@ -45,6 +45,7 @@ on:
       - '!services/hikari/inference_worker/src/models/image/image_activation.hpp'
       - '!services/hikari/inference_worker/src/preparation/archive_reader.hpp'
       - '!services/hikari/inference_worker/src/worker/worker_runtime.cpp'
+      - '!services/hikari/inference_worker/third_party/ggml/LICENSE'
       - '!services/hikari/inference_worker/workers/**'
       - '.github/workflows/hikari-worker.yml'
   pull_request:
@@ -90,6 +91,7 @@ on:
       - '!services/hikari/inference_worker/src/models/image/image_activation.hpp'
       - '!services/hikari/inference_worker/src/preparation/archive_reader.hpp'
       - '!services/hikari/inference_worker/src/worker/worker_runtime.cpp'
+      - '!services/hikari/inference_worker/third_party/ggml/LICENSE'
       - '!services/hikari/inference_worker/workers/**'
       - '.github/workflows/hikari-worker.yml'
   workflow_dispatch:

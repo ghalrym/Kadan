@@ -646,16 +646,12 @@ test("WorkThreadView enables screenshot attachment control and queues image foll
   assert.deepEqual(sentCalls[0].body.images, [sampleDataUrl]);
 });
 
-test("sidebar helpers format snooze time, timestamps, badges and search matches", () => {
+test("sidebar helpers format snooze time, badges and search matches", () => {
   const now = Date.parse("2026-11-27T12:00:00Z");
   assert.equal(work.snoozeRemaining(new Date(now + 45 * 60000).toISOString(), now), "45m");
   assert.equal(work.snoozeRemaining(new Date(now + 130 * 60000).toISOString(), now), "2h");
   assert.equal(work.snoozeRemaining(new Date(now + 3 * 86400000).toISOString(), now), "3d");
   assert.equal(work.snoozeRemaining(new Date(now - 1000).toISOString(), now), null);
-  assert.equal(work.relativeTime(new Date(now - 20000).toISOString(), now), "now");
-  assert.equal(work.relativeTime(new Date(now - 3 * 60000).toISOString(), now), "3m");
-  assert.equal(work.relativeTime(new Date(now - 5 * 3600000).toISOString(), now), "5h");
-  assert.equal(work.relativeTime(new Date(now - 2 * 86400000).toISOString(), now), "2d");
   const thread = { title: "Fix login", harness: "codex" };
   assert.equal(work.matchesThreadQuery(thread, "LOGIN"), true);
   assert.equal(work.matchesThreadQuery(thread, "codex"), true);

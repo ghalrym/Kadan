@@ -24,6 +24,7 @@
 #else
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #endif
 
@@ -1676,29 +1677,35 @@ void gguf_validation_changed_metadata_unit() {
 #ifdef _WIN32
     fs::last_write_time(fixture.metadata, modified + std::chrono::seconds(2));
 #else
-    fs::last_write_time(fixture.metadata, modified);
     struct stat after{};
-    assert(::stat(fixture.metadata.c_str(), &after) == 0);
-    assert(after.st_size == before.st_size);
+    const auto same_mtime = [&](const struct stat& st) {
 #ifdef __APPLE__
-    assert(
-        after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec
-        && after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec
-    );
-    assert(
-        after.st_ctimespec.tv_sec != before.st_ctimespec.tv_sec
-        || after.st_ctimespec.tv_nsec != before.st_ctimespec.tv_nsec
-    );
+        return st.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec
+               && st.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec;
 #else
-    assert(
-        after.st_mtim.tv_sec == before.st_mtim.tv_sec
-        && after.st_mtim.tv_nsec == before.st_mtim.tv_nsec
-    );
-    assert(
-        after.st_ctim.tv_sec != before.st_ctim.tv_sec
-        || after.st_ctim.tv_nsec != before.st_ctim.tv_nsec
-    );
+        return st.st_mtim.tv_sec == before.st_mtim.tv_sec
+               && st.st_mtim.tv_nsec == before.st_mtim.tv_nsec;
 #endif
+    };
+    const auto ctime_changed = [&](const struct stat& st) {
+#ifdef __APPLE__
+        return st.st_ctimespec.tv_sec != before.st_ctimespec.tv_sec
+               || st.st_ctimespec.tv_nsec != before.st_ctimespec.tv_nsec;
+#else
+        return st.st_ctim.tv_sec != before.st_ctim.tv_sec
+               || st.st_ctim.tv_nsec != before.st_ctim.tv_nsec;
+#endif
+    };
+    for (int attempt = 0; attempt < 250; ++attempt) {
+        fs::last_write_time(fixture.metadata, modified);
+        assert(::stat(fixture.metadata.c_str(), &after) == 0);
+        if (ctime_changed(after))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(after.st_size == before.st_size);
+    assert(same_mtime(after));
+    assert(ctime_changed(after));
 #endif
     {
         MetadataReads reads(fixture.metadata);
