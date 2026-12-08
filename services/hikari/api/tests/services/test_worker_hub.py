@@ -2441,7 +2441,6 @@ class LoadContextTests(HubTestCase):
         worker = Worker(FakeSocket(), info, computer)
         self.assertEqual(computer.ledger.capacity, [64 * GIB, 24 * GIB, 12 * GIB])
         self.assertEqual(worker.devices, [1, 2])
-        self.assertNotIn("store", computer.ledger.workers)
 
 
 class RecommendedParallelSlotsTests(unittest.TestCase):

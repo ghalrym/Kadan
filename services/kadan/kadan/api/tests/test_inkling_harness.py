@@ -408,65 +408,81 @@ async def test_inkling_toolset_run_subprocess_enforces_timeout_and_cleans_up(
     import signal
 
     toolset = InklingToolset(tmp_path)
-    spawned: list[tuple[str, dict]] = []
-    signals_sent: list[tuple[int, int]] = []
-    active_during_run: list[int] = []
 
-    class _StalledShellProcess:
-        def __init__(self) -> None:
-            self.pid = 424242
+    class _StalledProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
             self.returncode: int | None = None
-            self._exited = asyncio.Event()
+            self.wait_calls = 0
+            self._terminated = asyncio.Event()
 
         async def communicate(self) -> tuple[bytes, bytes]:
-            active_during_run.append(len(toolset._active_procs))
-            await self._exited.wait()
+            await self._terminated.wait()
             return b"", b""
 
         def terminate(self) -> None:
-            self.returncode = -signal.SIGTERM
-            self._exited.set()
+            self._terminated.set()
 
         def kill(self) -> None:
             self.returncode = -signal.SIGKILL
-            self._exited.set()
+            self._terminated.set()
 
         async def wait(self) -> int:
-            await self._exited.wait()
-            assert self.returncode is not None
+            self.wait_calls += 1
+            await self._terminated.wait()
+            if self.returncode is None:
+                self.returncode = -signal.SIGTERM
             return self.returncode
 
-    proc = _StalledShellProcess()
+    for shell, cmd, pid in (
+        (True, "sleep 5", 424242),
+        (False, ["git", "status"], 424243),
+    ):
+        proc = _StalledProcess(pid)
+        spawned: list[tuple[object, dict]] = []
+        signals_sent: list[tuple[int, int]] = []
+        active_during_run: list[int] = []
+        orig_communicate = proc.communicate
 
-    async def fake_create_subprocess_shell(cmd: str, **kwargs):
-        spawned.append((cmd, kwargs))
-        return proc
+        async def tracking_communicate(
+            _orig=orig_communicate, _buf=active_during_run
+        ) -> tuple[bytes, bytes]:
+            _buf.append(len(toolset._active_procs))
+            return await _orig()
 
-    def fake_killpg(pid: int, sig: int) -> None:
-        signals_sent.append((pid, sig))
-        proc.terminate()
+        proc.communicate = tracking_communicate  # type: ignore[method-assign]
 
-    monkeypatch.setattr(
-        asyncio, "create_subprocess_shell", fake_create_subprocess_shell
-    )
-    monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
+        async def fake_spawn(*args, _proc=proc, _spawned=spawned, **kwargs):
+            _spawned.append((args[0] if len(args) == 1 else list(args), kwargs))
+            return _proc
 
-    with pytest.raises(TimeoutError):
-        await toolset._run_subprocess(
-            "sleep 5",
-            cwd=tmp_path,
-            timeout_seconds=0.02,
-            shell=True,
-        )
+        def fake_killpg(
+            target_pid: int, sig: int, _proc=proc, _signals=signals_sent
+        ) -> None:
+            _signals.append((target_pid, sig))
+            _proc.terminate()
 
-    assert len(spawned) == 1
-    assert spawned[0][0] == "sleep 5"
-    assert spawned[0][1]["cwd"] == str(tmp_path)
-    assert spawned[0][1]["start_new_session"] is True
-    assert active_during_run == [1]
-    assert signals_sent == [(proc.pid, signal.SIGTERM)]
-    assert proc.returncode == -signal.SIGTERM
-    assert toolset._active_procs == set()
+        spawn_attr = "create_subprocess_shell" if shell else "create_subprocess_exec"
+        monkeypatch.setattr(asyncio, spawn_attr, fake_spawn)
+        monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
+
+        with pytest.raises(TimeoutError):
+            await toolset._run_subprocess(
+                cmd,
+                cwd=tmp_path,
+                timeout_seconds=0.02,
+                shell=shell,
+            )
+
+        assert len(spawned) == 1
+        assert spawned[0][0] == cmd
+        assert spawned[0][1]["cwd"] == str(tmp_path)
+        assert spawned[0][1]["start_new_session"] is True
+        assert active_during_run == [1]
+        assert signals_sent == [(proc.pid, signal.SIGTERM)]
+        assert proc.wait_calls == 1
+        assert proc.returncode == -signal.SIGTERM
+        assert toolset._active_procs == set()
 
 
 def test_guided_argument_validation_null_coercion_and_cap_tool_output():

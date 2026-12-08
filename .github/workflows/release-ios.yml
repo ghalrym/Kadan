@@ -115,6 +115,17 @@ jobs:
         if: steps.creds.outputs.configured == 'true'
         run: |
           bash scripts/prepare-ios.sh
+          python3 - <<'PY'
+          import json, os
+          if os.path.isfile("services/frontend/dist/index.html"):
+              for path in (
+                  "apps/kadan/src-tauri/tauri.conf.json",
+                  "apps/kadan/src-tauri/tauri.ios.conf.json",
+              ):
+                  cfg = json.load(open(path))
+                  cfg.setdefault("build", {})["beforeBuildCommand"] = ""
+                  json.dump(cfg, open(path, "w"), indent=2)
+          PY
 
       - name: Build Kadan iOS Release Archive (arm64)
         if: steps.creds.outputs.configured == 'true'

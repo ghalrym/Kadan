@@ -2,13 +2,19 @@
 #include "../src/cuda/cuda_telemetry.cuh"
 
 #include <cassert>
+#include <deque>
 #include <future>
 #include <map>
 #include <thread>
 using namespace kadan;
 
+struct CUctx_st {};
+
+struct CUevent_st {};
+
 namespace {
-std::uintptr_t next_event = 0;
+CUctx_st fake_context{};
+std::deque<CUevent_st> event_pool;
 std::map<CUevent, bool> ready;
 unsigned creates = 0, destroys = 0, copies = 0, waits = 0, launches = 0;
 bool event_failure = false, destroy_failure = false;
@@ -17,7 +23,7 @@ std::promise<void>* end_recorded = nullptr;
 }  // namespace
 
 extern "C" CUresult CUDAAPI cuCtxGetCurrent(CUcontext* context) {
-    *context = reinterpret_cast<CUcontext>(1);
+    *context = &fake_context;
     return CUDA_SUCCESS;
 }
 
@@ -29,14 +35,15 @@ extern "C" CUresult CUDAAPI cuCtxGetDevice(CUdevice* device) {
 extern "C" CUresult CUDAAPI cuEventCreate(CUevent* event, unsigned) {
     if (event_failure)
         return CUDA_ERROR_OUT_OF_MEMORY;
-    *event = reinterpret_cast<CUevent>(++next_event);
+    event_pool.emplace_back();
+    *event = &event_pool.back();
     ready[*event] = false;
     ++creates;
     return CUDA_SUCCESS;
 }
 
 extern "C" CUresult CUDAAPI cuEventRecord(CUevent event, CUstream) {
-    if (end_recorded && event == reinterpret_cast<CUevent>(next_event))
+    if (end_recorded && !event_pool.empty() && event == &event_pool.back())
         end_recorded->set_value();
     return CUDA_SUCCESS;
 }

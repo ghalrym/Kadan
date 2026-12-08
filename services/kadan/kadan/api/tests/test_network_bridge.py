@@ -192,8 +192,22 @@ async def test_network_agent_bridge_arrival_order_group_chat_and_relay(tmp_path)
             assert str(reply_res.message.participant_id) == laptop_gc_pid
 
             # 5. Live relay from server to laptop's local API
-            poll_task = asyncio.create_task(bridge.poll_once(timeout=2.0))
-            await asyncio.sleep(0.05)
+            listener_ready = asyncio.Event()
+            server_broker = server_kadan.state.services.network_agent_broker
+            orig_register = server_broker.register_listener
+
+            def track_register(mid, *args, **kwargs):
+                event = orig_register(mid, *args, **kwargs)
+                if mid == laptop_id:
+                    listener_ready.set()
+                return event
+
+            server_broker.register_listener = track_register  # type: ignore[method-assign]
+            try:
+                poll_task = asyncio.create_task(bridge.poll_once(timeout=2.0))
+                await asyncio.wait_for(listener_ready.wait(), timeout=2.0)
+            finally:
+                server_broker.register_listener = orig_register  # type: ignore[method-assign]
             relayed = await server_http.get(
                 f"/kadan/api/network/agents/{laptop_id}/relay/kadan/api/agents"
             )

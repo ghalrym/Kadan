@@ -5,16 +5,18 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <unistd.h>
 
 #include <nlohmann/json.hpp>
 #include <unicode/unistr.h>
 
+#include "kadan/platform.hpp"
+
 // Synthetic metadata only: no checkpoint weights, GPU, or inference.
 int main() {
     using Json = nlohmann::json;
-    const auto directory = std::filesystem::temp_directory_path()
-                           / ("kadan-tokenizer-unit-" + std::to_string(getpid()));
+    const auto directory =
+        std::filesystem::temp_directory_path()
+        / ("kadan-tokenizer-unit-" + std::to_string(kadan::platform::process_id()));
     std::filesystem::create_directory(directory);
     const auto path = directory / "tokenizer.json";
     Json vocabulary = Json::object();

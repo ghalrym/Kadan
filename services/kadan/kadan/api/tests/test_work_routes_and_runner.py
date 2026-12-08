@@ -217,27 +217,40 @@ async def test_work_runner_pending_approval_and_event_driven_chat_wakeups(
         # Run WorkRunner reconciliation; it should claim the run, pause on approval,
         # and emit a `kind="work"` event-run into the originating conversation.
         runner = WorkRunner(services)
-        await runner.reconcile_once()
+        approval_waiting = asyncio.Event()
+        orig_json_request = services.json_request
 
-        # Wait until the pending approval and its chat wakeup are both persisted.
-        work_events: list[dict] = []
-        for _ in range(80):
-            detail = await services.work.get_thread_detail(UUID(first["thread_id"]))
-            agent_runs = await services.json_request(
-                "Tsuchi",
-                "GET",
-                f"/api/agents/kadan/resources/{convo['id']}/runs",
-            )
-            work_events = [
-                json.loads(r["trigger_event"]["content"])
-                for r in agent_runs
-                if r.get("trigger_event") and r["trigger_event"]["kind"] == "work"
-            ]
-            if detail.thread.run_status == "waiting" and any(
-                ev["event_type"] == "pending_approval" for ev in work_events
+        async def track_approval_ready(service, method, path, **kwargs):
+            result = await orig_json_request(service, method, path, **kwargs)
+            payload = kwargs.get("json")
+            if (
+                method == "PUT"
+                and path == f"/api/work/runs/{first['run_id']}"
+                and isinstance(payload, dict)
+                and payload.get("status") == "waiting"
             ):
-                break
-            await asyncio.sleep(0.05)
+                approval_waiting.set()
+            return result
+
+        services.json_request = track_approval_ready  # type: ignore[method-assign]
+        try:
+            await runner.reconcile_once()
+            # Wait until the pending approval and its chat wakeup are both persisted.
+            await asyncio.wait_for(approval_waiting.wait(), timeout=3.0)
+        finally:
+            services.json_request = orig_json_request  # type: ignore[method-assign]
+
+        detail = await services.work.get_thread_detail(UUID(first["thread_id"]))
+        agent_runs = await services.json_request(
+            "Tsuchi",
+            "GET",
+            f"/api/agents/kadan/resources/{convo['id']}/runs",
+        )
+        work_events = [
+            json.loads(r["trigger_event"]["content"])
+            for r in agent_runs
+            if r.get("trigger_event") and r["trigger_event"]["kind"] == "work"
+        ]
 
         assert detail.thread.run_status == "waiting"
         assert detail.thread.bucket == "default"
@@ -492,18 +505,35 @@ async def test_work_runner_streams_reasoning_in_place_and_finalizes_on_answer(
         )
 
         runner = WorkRunner(services)
-        await runner.reconcile_once()
+        reasoning_ready = asyncio.Event()
+        orig_json_request = services.json_request
 
-        # Even before 240 chars accumulate, reasoning should flush live into a single streaming row.
-        live_reasoning = []
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            live_reasoning = [
-                item for item in detail.activity if item.kind == "reasoning"
-            ]
-            if live_reasoning and "claude_adapter.py." in live_reasoning[0].text:
-                break
-            await asyncio.sleep(0.05)
+        async def track_live_reasoning(service, method, path, **kwargs):
+            result = await orig_json_request(service, method, path, **kwargs)
+            payload = kwargs.get("json")
+            if (
+                method == "POST"
+                and path == f"/api/work/threads/{thread.id}/activity"
+                and isinstance(payload, list)
+                and any(
+                    item.get("kind") == "reasoning"
+                    and "claude_adapter.py." in str(item.get("text") or "")
+                    for item in payload
+                )
+            ):
+                reasoning_ready.set()
+            return result
+
+        services.json_request = track_live_reasoning  # type: ignore[method-assign]
+        try:
+            await runner.reconcile_once()
+            # Even before 240 chars accumulate, reasoning should flush live into a single streaming row.
+            await asyncio.wait_for(reasoning_ready.wait(), timeout=3.0)
+        finally:
+            services.json_request = orig_json_request  # type: ignore[method-assign]
+
+        detail = await services.work.get_thread_detail(thread.id)
+        live_reasoning = [item for item in detail.activity if item.kind == "reasoning"]
 
         assert len(live_reasoning) == 1
         assert live_reasoning[0].text == "Inspecting claude_adapter.py."
@@ -639,21 +669,38 @@ async def test_work_runner_streams_long_markdown_assistant_text_in_place_and_fin
         )
 
         runner = WorkRunner(services)
-        await runner.reconcile_once()
+        assistant_ready = asyncio.Event()
+        orig_json_request = services.json_request
 
-        live_assistant = []
-        for _ in range(120):
-            detail = await services.work.get_thread_detail(thread.id)
-            live_assistant = [
-                item for item in detail.activity if item.kind == "assistant_message"
-            ]
+        async def track_live_assistant(service, method, path, **kwargs):
+            result = await orig_json_request(service, method, path, **kwargs)
+            payload = kwargs.get("json")
             if (
-                live_assistant
-                and live_assistant[0].data.get("streaming") is True
-                and len(live_assistant[0].text) >= 240
+                method == "POST"
+                and path == f"/api/work/threads/{thread.id}/activity"
+                and isinstance(payload, list)
+                and any(
+                    item.get("kind") == "assistant_message"
+                    and isinstance(item.get("data"), dict)
+                    and item["data"].get("streaming") is True
+                    and len(str(item.get("text") or "")) >= 240
+                    for item in payload
+                )
             ):
-                break
-            await asyncio.sleep(0.05)
+                assistant_ready.set()
+            return result
+
+        services.json_request = track_live_assistant  # type: ignore[method-assign]
+        try:
+            await runner.reconcile_once()
+            await asyncio.wait_for(assistant_ready.wait(), timeout=3.0)
+        finally:
+            services.json_request = orig_json_request  # type: ignore[method-assign]
+
+        detail = await services.work.get_thread_detail(thread.id)
+        live_assistant = [
+            item for item in detail.activity if item.kind == "assistant_message"
+        ]
 
         assert len(live_assistant) == 1
         assert live_assistant[0].data.get("streaming") is True

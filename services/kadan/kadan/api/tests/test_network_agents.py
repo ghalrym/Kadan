@@ -234,8 +234,22 @@ async def test_network_agents_api_end_to_end_with_tsuchi(tmp_path):
                 )
                 assert done.status_code == 204
 
-            poll_task = asyncio.create_task(laptop_relay_handler())
-            await asyncio.sleep(0.05)
+            listener_ready = asyncio.Event()
+            broker = kadan_app.state.services.network_agent_broker
+            orig_register = broker.register_listener
+
+            def track_register(mid, *args, **kwargs):
+                event = orig_register(mid, *args, **kwargs)
+                if str(mid) == laptop_id:
+                    listener_ready.set()
+                return event
+
+            broker.register_listener = track_register  # type: ignore[method-assign]
+            try:
+                poll_task = asyncio.create_task(laptop_relay_handler())
+                await asyncio.wait_for(listener_ready.wait(), timeout=2.0)
+            finally:
+                broker.register_listener = orig_register  # type: ignore[method-assign]
             relayed = await api.get(
                 f"/api/network/agents/{laptop_id}/relay/hikari/v1/models"
             )

@@ -1483,7 +1483,8 @@ def test_broker_wait_claim_and_delete_isolation():
         claim_task = asyncio.create_task(
             broker.claim(worker_id=worker_id, agent_keys=["kadan"], wait_seconds=2.0)
         )
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        assert not claim_task.done()
         turn, created = broker.enqueue(
             agent_key="kadan",
             thread=thread,

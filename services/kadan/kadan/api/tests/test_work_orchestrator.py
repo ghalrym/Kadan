@@ -359,14 +359,29 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 )
 
                 # One reconcile tick claims BOTH children in parallel.
-                await runner.reconcile_once()
+                c1_waiting = asyncio.Event()
+                orig_json_request = services.json_request
 
-                # Wait for c1 to pause on its question and wake the parent immediately.
-                for _ in range(60):
-                    c1_thread = await services.work.get_thread(UUID(c1["thread_id"]))
-                    if c1_thread.run_status == "waiting":
-                        break
-                    await asyncio.sleep(0.05)
+                async def track_c1_waiting(service, method, path, **kwargs):
+                    result = await orig_json_request(service, method, path, **kwargs)
+                    payload = kwargs.get("json")
+                    if (
+                        method == "PUT"
+                        and path == f"/api/work/runs/{c1['run_id']}"
+                        and isinstance(payload, dict)
+                        and payload.get("status") == "waiting"
+                    ):
+                        c1_waiting.set()
+                    return result
+
+                services.json_request = track_c1_waiting  # type: ignore[method-assign]
+                try:
+                    await runner.reconcile_once()
+                    # Wait for c1 to pause on its question and wake the parent immediately.
+                    await asyncio.wait_for(c1_waiting.wait(), timeout=3.0)
+                finally:
+                    services.json_request = orig_json_request  # type: ignore[method-assign]
+                c1_thread = await services.work.get_thread(UUID(c1["thread_id"]))
                 assert c1_thread.run_status == "waiting"
 
                 # Reconcile so parent runs the question wakeup turn.

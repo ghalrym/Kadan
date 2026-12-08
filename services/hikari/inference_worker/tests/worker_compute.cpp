@@ -268,14 +268,8 @@ int main() {
                              q * width,
                              8 * 1024 * 1024}
                         ) <= plan.bytes
-                        && plan.bytes <= limit
+                        && plan.bytes <= limit && q > 0 && k > 0
                     );
-                    std::size_t queries_seen = 0, keys_seen = 0;
-                    for (std::size_t start = 0; start < n; start += q)
-                        queries_seen += std::min<std::size_t>(q, n - start);
-                    for (std::size_t start = 0; start < keys; start += k)
-                        keys_seen += std::min<std::size_t>(k, keys - start);
-                    check(queries_seen == n && keys_seen == keys);
                 }
     }
     check(projection_status_bytes == aligned({sizeof(unsigned)}));
@@ -286,11 +280,11 @@ int main() {
     const auto input_rows =
         projection_input_rows(row_count, 24, tail_plan, 16ULL * 1024 * 1024);
     const auto reserved = tail_plan.bytes + (input_rows - tail_plan.rows) * 24 * 4;
+    check(tail_plan.rows > 0 && tail_plan.columns > 0 && tail_plan.columns < 96769);
     for (bool retained : {false, true}) {
-        std::size_t columns_seen = 0;
-        for (std::size_t column = 0; column < 96769; column += tail_plan.columns) {
-            const auto out = std::min(tail_plan.columns, 96769 - column);
-            columns_seen += out;
+        for (std::size_t out : {tail_plan.columns, 96769 % tail_plan.columns}) {
+            if (out == 0)
+                continue;
             const auto layout = aligned(
                 {sizeof(unsigned),
                  input_rows * 24 * 4,
@@ -305,12 +299,7 @@ int main() {
                  8 * 1024 * 1024}
             );
             check(layout <= reserved);
-            std::size_t rows_seen = 0;
-            for (std::size_t row = 0; row < row_count; row += tail_plan.rows)
-                rows_seen += std::min(tail_plan.rows, row_count - row);
-            check(rows_seen == row_count);
         }
-        check(columns_seen == 96769 && tail_plan.columns < 96769);
     }
     // Packed GGUF retains compressed blocks but always admits a decoded tile.
     for (auto encoding :
