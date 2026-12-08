@@ -3162,3 +3162,249 @@ def test_attribute_dot_batch_handles_legacy_503_eight_question_worker_cap():
         assert seen_batch_sizes == [18, 8, 8, 2]
 
     asyncio.run(scenario())
+
+
+def test_select_dot_replay_slice_packs_sessions_and_snaps_on_gaps():
+    from kadan.runner.chatgpt_import import select_dot_replay_slice
+
+    base = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
+    # 16 rapid messages (1 min apart), then a 2-hour gap, then 10 more messages.
+    msgs = [
+        Message(
+            id=uuid4(),
+            role="user" if i % 2 == 0 else "assistant",
+            content=f"Session 1 message {i}",
+            created_at=base + timedelta(minutes=i),
+        )
+        for i in range(16)
+    ] + [
+        Message(
+            id=uuid4(),
+            role="user" if i % 2 == 0 else "assistant",
+            content=f"Session 2 message {i}",
+            created_at=base + timedelta(hours=3, minutes=i),
+        )
+        for i in range(10)
+    ]
+
+    first = select_dot_replay_slice(msgs)
+    assert len(first) == 16
+    assert first[-1].content == "Session 1 message 15"
+    second = select_dot_replay_slice(msgs[len(first) :])
+    assert len(second) == 10
+    assert second[0].content == "Session 2 message 0"
+
+
+def test_dot_replay_wave_batches_kv_extract_honors_gate_and_survives_502(
+    tmp_path: Path,
+):
+    from kadan.runner.chatgpt_import import (
+        BULK_EXTRACT_CONVERSATION_KEY,
+        BULK_EXTRACT_REASONING_TOKENS,
+        BULK_RECONCILE_CONVERSATION_KEY,
+    )
+
+    async def scenario():
+        # Start with a complete persona so wave-batching (wave_size > 1) activates immediately.
+        full_persona = (
+            "# Identity\n"
+            "- **Name:** Echo\n"
+            "- **User's Name:** Andrew\n"
+            "- **Vibe & Tone:** Direct and warm\n"
+            "- **Role:** Companion\n"
+            "- **Communication Style:** Concise\n"
+            "- **Appearance:** Blue heron"
+        )
+        t0 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC).timestamp()
+        # 3 distinct sessions separated by 2-hour gaps (each 12 messages -> 3 slices in one wave):
+        # Session 1: low decision score (0.05) -> MUST be skipped even though >=4 user messages!
+        # Session 2: high decision score (0.90) -> extracts & reconciles cleanly!
+        # Session 3: high decision score (0.90) -> reconcile throws 502 twice -> falls back & advances!
+        raw_msgs = []
+        for s_idx, tag in enumerate(("CHITCHAT", "PREFERENCE", "FAILRECON")):
+            for m_idx in range(12):
+                raw_msgs.append(
+                    {
+                        "id": f"s{s_idx}-m{m_idx}",
+                        "text": f"{tag} turn {m_idx}: concrete details here for session {s_idx}.",
+                        "create_time": t0 + s_idx * 7200 + m_idx * 30,
+                    }
+                )
+        staging_dir = tmp_path / "staging"
+        zip_path = _write_zip(
+            staging_dir / "kadan" / f"{uuid4()}.zip",
+            {
+                "group_chats.json": json.dumps(
+                    [{"id": "dot", "title": "Dot", "messages": raw_msgs}]
+                )
+            },
+        )
+        backend = FakeRunnerServices(staging_dir, initial_persona=full_persona)
+        inf = FakeInference()
+
+        orig_decisions = inf.decision_answers
+
+        async def _gated_decisions(state: str, questions: list[dict[str, Any]]):
+            if questions and questions[0].get("key") == "should_save_memory":
+                low_gate = "CHITCHAT" in state
+                return [
+                    {
+                        "key": q["key"],
+                        "type": "Noul",
+                        "value": 0.05
+                        if low_gate
+                        else (0.90 if q["key"] != "should_update_persona" else 0.10),
+                    }
+                    for q in questions
+                ]
+            return await orig_decisions(state, questions)
+
+        inf.decision_answers = _gated_decisions  # type: ignore[method-assign]
+
+        call_order: list[tuple[str, str | None, bool, int | None]] = []
+
+        def _wave_complete(
+            sys_text: str, user_text: str, kwargs: dict[str, Any]
+        ) -> str:
+            low = sys_text.lower()
+            if "audit tentative speaker role labels" in low:
+                return json.dumps({"flips": []})
+            if "reconcile newly extracted memory candidates" in low:
+                call_order.append(
+                    (
+                        "reconcile",
+                        kwargs.get("conversation_key"),
+                        bool(kwargs.get("reuse_prefix")),
+                        kwargs.get("reasoning_tokens"),
+                    )
+                )
+                if "FailRecon Fact" in user_text:
+                    raise ServiceError(
+                        "Hikari inference error: chat_unexpected_control_token",
+                        502,
+                        "invalid_stream",
+                    )
+                return json.dumps(
+                    {"decisions": [{"candidate_index": 0, "operation": "add"}]}
+                )
+            call_order.append(
+                (
+                    "extract",
+                    kwargs.get("conversation_key"),
+                    bool(kwargs.get("reuse_prefix")),
+                    kwargs.get("reasoning_tokens"),
+                )
+            )
+            if "PREFERENCE" in user_text:
+                return json.dumps(
+                    {
+                        "episode": "2026-10-01 Andrew confirmed morning call preference.",
+                        "episode_entities": ["Andrew"],
+                        "candidates": [
+                            {
+                                "kind": "fact",
+                                "memory_type": "preference",
+                                "profile_slot": "preferences",
+                                "title": "Morning Call Preference",
+                                "markdown": "Andrew prefers morning voice calls for planning.",
+                                "entities": ["Andrew"],
+                                "cues": ["morning calls"],
+                                "tags": ["preference"],
+                                "confidence": 0.9,
+                            }
+                        ],
+                    }
+                )
+            return json.dumps(
+                {
+                    "episode": None,
+                    "episode_entities": [],
+                    "candidates": [
+                        {
+                            "kind": "fact",
+                            "memory_type": "preference",
+                            "profile_slot": "preferences",
+                            "title": "FailRecon Fact",
+                            "markdown": "Fallback fact that should still save after 502 reconcile.",
+                            "entities": ["Andrew"],
+                            "cues": ["fallback fact"],
+                            "tags": ["preference"],
+                            "confidence": 0.85,
+                        }
+                    ],
+                }
+            )
+
+        # Capture conversation_key inside complete_calls by wrapping complete_text.
+        async def _recording_complete(
+            messages: list[Any],
+            model_id: str | None,
+            conversation_key: str | None = None,
+            **kwargs: Any,
+        ) -> str:
+            kwargs_with_key = {**kwargs, "conversation_key": conversation_key}
+            sys_text = str(messages[0].content) if messages else ""
+            user_text = str(messages[-1].content) if len(messages) > 1 else ""
+            inf.complete_calls.append((sys_text, user_text, kwargs_with_key))
+            return _wave_complete(sys_text, user_text, kwargs_with_key)
+
+        inf.complete_text = _recording_complete  # type: ignore[method-assign]
+
+        # Seed one existing preference so reconcile runs for both sessions.
+        await backend.json_request(
+            "Tsuchi",
+            "POST",
+            "/api/agents/kadan/resources",
+            json={
+                "kind": "memory",
+                "title": "Existing Preference",
+                "markdown": "Andrew likes concise messages.",
+                "memory_type": "preference",
+                "profile_slot": "preferences",
+                "entities": ["Andrew"],
+                "cues": ["concise messages"],
+                "tags": ["preference"],
+            },
+        )
+
+        job = await backend.chatgpt_imports.create_job(
+            "kadan",
+            ChatGptImportJobCreate(
+                selected_categories=["dot_chat"],
+                staged_zip_path=str(zip_path),
+                source_filename="wave.zip",
+            ),
+        )
+        worker = ChatGptImportWorker(
+            backend,
+            inference=inf,
+            yield_seconds=0.0,
+            dream_every_dot_messages=1000,
+        )
+        done = await worker.process_job(job, model_id="qwen4-35b-q4-engram-q8")
+
+        assert done.status == "completed"
+        assert done.checkpoint["dot_chat"]["replay_index"] == 36
+        # Session 1 (CHITCHAT) was skipped -> only 2 extract calls, BOTH ran BEFORE reconcile!
+        extracts = [c for c in call_order if c[0] == "extract"]
+        reconciles = [c for c in call_order if c[0] == "reconcile"]
+        assert len(extracts) == 2
+        assert all(
+            ck == BULK_EXTRACT_CONVERSATION_KEY
+            and rp is True
+            and rt == BULK_EXTRACT_REASONING_TOKENS
+            for _, ck, rp, rt in extracts
+        )
+        # Wave order: both extracts ran before the first reconcile!
+        assert [c[0] for c in call_order[:2]] == ["extract", "extract"]
+        assert reconciles[0][1] == BULK_RECONCILE_CONVERSATION_KEY
+        assert reconciles[0][2] is True
+        # FailRecon retried once with reuse_prefix=False then saved via direct fallback instead of deadlocking!
+        assert any(rp is False for _, _, rp, _ in reconciles)
+        assert any(
+            m.title == "Morning Call Preference" for m in backend.memories.values()
+        )
+        assert any(m.title == "FailRecon Fact" for m in backend.memories.values())
+        assert any("Reconciliation fallback" in w for w in done.summary.warnings)
+
+    asyncio.run(scenario())

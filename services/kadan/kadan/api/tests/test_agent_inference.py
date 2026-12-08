@@ -822,3 +822,15 @@ def test_call_and_chat_model_forward_and_validate_sampling_controls():
         "seed",
     ):
         assert omitted not in seen[1]
+
+
+def test_stream_error_event_preserves_hikari_message_and_status():
+    stream = (
+        'data: {"error":{"message":"chat_unexpected_control_token","code":502}}\n\n'
+        "data: [DONE]\n\n"
+    )
+    with pytest.raises(ServiceError) as error:
+        invoke(stream)
+    assert error.value.code == "invalid_stream"
+    assert error.value.status == 502
+    assert "chat_unexpected_control_token" in str(error.value)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -163,6 +164,8 @@ EXTRACTION_SYSTEM_PROMPT = (
     "a short standing rule. Do NOT save one-off task requests (e.g. 'rename this variable' or 'fix line 42').\n"
     "- Keep each candidate's 'markdown' concise: 1-2 crisp factual sentences (under 220 characters) "
     "and at most 8 'cues'. Never write multi-paragraph summaries.\n"
+    "- Extract at most 6 candidates per slice (prioritize standing rules, preferences, state changes, "
+    "and durable facts over minor details).\n"
     "- Resolve pronouns and floating dates ('he', 'that server', 'tomorrow', 'next Tuesday') into "
     "explicit names and absolute YYYY-MM-DD calendar dates using the message timestamps.\n"
     "- Use kind='state_change' when the user switches tools/machines/plans/preferences/appearance (e.g. moved "
@@ -405,11 +408,124 @@ def select_turn_slice(
     return selected
 
 
+_OVERLAP_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "have",
+        "has",
+        "had",
+        "are",
+        "was",
+        "were",
+        "will",
+        "would",
+        "could",
+        "should",
+        "not",
+        "but",
+        "all",
+        "any",
+        "can",
+        "use",
+        "using",
+        "used",
+        "when",
+        "only",
+        "about",
+        "after",
+        "before",
+        "over",
+        "under",
+        "just",
+        "more",
+        "also",
+        "they",
+        "them",
+        "their",
+        "his",
+        "her",
+        "its",
+        "our",
+        "your",
+        "user",
+        "assistant",
+        "still",
+        "new",
+        "keep",
+        "wants",
+        "want",
+        "prefers",
+        "prefer",
+    }
+)
+_OVERLAP_TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
+
+
+def _content_overlap_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in _OVERLAP_TOKEN_RE.findall(text.casefold())
+        if tok not in _OVERLAP_STOP_WORDS
+    }
+
+
+def neighbor_has_substantive_overlap(
+    candidate: MemoryCandidate, neighbor: Resource
+) -> bool:
+    """Return True when a recalled memory shares meaningful content overlap with an archival fact."""
+    cand_text = f"{candidate.title} {candidate.markdown} {' '.join(candidate.entities)}"
+    mem_text = f"{neighbor.title} {neighbor.markdown} {' '.join(neighbor.entities)}"
+    ta = _content_overlap_tokens(cand_text)
+    tb = _content_overlap_tokens(mem_text)
+    if not ta or not tb:
+        return False
+    inter = ta & tb
+    if len(inter) < 2:
+        return False
+    jacc = len(inter) / len(ta | tb)
+    containment = len(inter) / min(len(ta), len(tb))
+    return jacc >= 0.14 or containment >= 0.28
+
+
+def format_decision_excerpt(
+    messages: Sequence[Message],
+    *,
+    max_chars: int = MAX_DECISION_STATE_CHARS,
+) -> str:
+    """Format an arbitrary-length chronological slice into a compact excerpt fitting /v1/decisions."""
+    if not messages:
+        return ""
+    # Reserve per-message budget so every turn in a 40-60 msg session stays visible under legacy 8k caps.
+    per_msg_budget = max(140, min(1200, (max_chars // max(1, len(messages))) - 36))
+    lines: list[str] = []
+    for message in messages:
+        stamp = message.created_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        speaker = "User" if message.role == "user" else "Assistant"
+        content = " ".join(message.content.split()).strip()
+        if len(content) > per_msg_budget:
+            content = content[: per_msg_budget - 1].rstrip() + "…"
+        lines.append(f"[{stamp}] {speaker}: {content}")
+    joined = "\n\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    return joined[: max_chars - 1].rstrip() + "…"
+
+
 def format_turn_slice(
-    messages: Sequence[Message], *, max_chars: int = MAX_DECISION_STATE_CHARS
+    messages: Sequence[Message],
+    *,
+    max_chars: int = MAX_DECISION_STATE_CHARS,
+    max_messages: int | None = MAX_SLICE_MESSAGES,
 ) -> str:
     """Format the chronological conversation slice concisely with absolute UTC dates."""
-    selected = list(messages[:MAX_SLICE_MESSAGES])
+    selected = list(messages) if max_messages is None else list(messages[:max_messages])
     lines = [_format_single_message(message) for message in selected]
     joined = "\n\n".join(lines)
     if len(joined) <= max_chars:
@@ -1147,6 +1263,17 @@ class MemoryQueue:
         model_id: str | None,
         use_decision_gate: bool = True,
         respect_active_runs: bool = False,
+        max_slice_chars: int = MAX_DECISION_STATE_CHARS,
+        allow_dense_bypass: bool = True,
+        system_prompt: str | None = None,
+        extract_conversation_key: str | None = None,
+        reconcile_conversation_key: str | None = None,
+        reuse_prefix: bool = False,
+        extract_max_tokens: int | None = None,
+        extract_reasoning_tokens: int | None = None,
+        reconcile_max_tokens: int | None = None,
+        reconcile_reasoning_tokens: int | None = None,
+        filter_weak_archival_neighbors: bool = False,
     ) -> tuple[int, bool, int]:
         """Distill a Regular Chat slice into Cognitive Memory v2 without touching persona or primary chat.
 
@@ -1160,13 +1287,24 @@ class MemoryQueue:
         if not user_messages:
             return 0, False, len(slice_messages)
 
-        slice_text = format_turn_slice(slice_messages)
+        slice_text = format_turn_slice(
+            slice_messages,
+            max_chars=max_slice_chars,
+            max_messages=len(slice_messages),
+        )
         save_memory = True
         if use_decision_gate:
             questions = build_decision_questions(include_persona_gate=False)
-            scores = await self.inference.evaluate_decisions(slice_text, questions)
+            decision_state = (
+                format_decision_excerpt(
+                    slice_messages, max_chars=MAX_DECISION_STATE_CHARS
+                )
+                if len(slice_text) > MAX_DECISION_STATE_CHARS
+                else slice_text
+            )
+            scores = await self.inference.evaluate_decisions(decision_state, questions)
             user_chars = sum(len(m.content.strip()) for m in user_messages)
-            dense_slice = (
+            dense_slice = allow_dense_bypass and (
                 len(user_messages) >= DENSE_SLICE_USER_MESSAGES
                 or user_chars >= DENSE_SLICE_USER_CHARS
             )
@@ -1188,6 +1326,11 @@ class MemoryQueue:
             extraction = await self._extract_candidates(
                 slice_text=slice_text,
                 model_id=model_id,
+                system_prompt=system_prompt,
+                conversation_key=extract_conversation_key,
+                reuse_prefix=reuse_prefix,
+                max_tokens=extract_max_tokens,
+                reasoning_tokens=extract_reasoning_tokens,
             )
         except (ServiceError, ValidationError, ValueError, TypeError) as error:
             if (isinstance(error, ServiceError) and error.status in {409, 503}) or len(
@@ -1208,8 +1351,19 @@ class MemoryQueue:
                 thread_id=thread_id,
                 slice_messages=slice_messages[:mid],
                 model_id=model_id,
-                use_decision_gate=use_decision_gate,
+                use_decision_gate=False,
                 respect_active_runs=respect_active_runs,
+                max_slice_chars=max_slice_chars,
+                allow_dense_bypass=allow_dense_bypass,
+                system_prompt=system_prompt,
+                extract_conversation_key=extract_conversation_key,
+                reconcile_conversation_key=reconcile_conversation_key,
+                reuse_prefix=reuse_prefix,
+                extract_max_tokens=extract_max_tokens,
+                extract_reasoning_tokens=extract_reasoning_tokens,
+                reconcile_max_tokens=reconcile_max_tokens,
+                reconcile_reasoning_tokens=reconcile_reasoning_tokens,
+                filter_weak_archival_neighbors=filter_weak_archival_neighbors,
             )
 
         if respect_active_runs:
@@ -1230,6 +1384,11 @@ class MemoryQueue:
                 observed_at=last_message.created_at,
                 candidates=extraction.candidates[:MAX_EXTRACTED_MEMORIES_PER_BATCH],
                 model_id=model_id,
+                conversation_key=reconcile_conversation_key,
+                reuse_prefix=reuse_prefix,
+                max_tokens=reconcile_max_tokens,
+                reasoning_tokens=reconcile_reasoning_tokens,
+                filter_weak_archival_neighbors=filter_weak_archival_neighbors,
             )
 
         episode_recorded = False
@@ -1468,19 +1627,32 @@ class MemoryQueue:
         *,
         slice_text: str,
         model_id: str | None,
+        system_prompt: str | None = None,
+        conversation_key: str | None = None,
+        reuse_prefix: bool = False,
+        max_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
     ) -> ExtractionPayload:
         is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
+        resolved_max_tokens = (
+            max_tokens if max_tokens is not None else (4096 if is_qwen4 else 1536)
+        )
+        resolved_reasoning = (
+            reasoning_tokens
+            if reasoning_tokens is not None
+            else (512 if is_qwen4 else 256)
+        )
         raw = await self.inference.complete_text(
             [
-                SystemMessage(content=EXTRACTION_SYSTEM_PROMPT),
+                SystemMessage(content=system_prompt or EXTRACTION_SYSTEM_PROMPT),
                 HumanMessage(content=f"New conversation messages:\n{slice_text}"),
             ],
             model_id,
-            conversation_key=None,
+            conversation_key=conversation_key if reuse_prefix else None,
             priority="background",
-            reuse_prefix=False,
-            max_tokens=4096 if is_qwen4 else 1536,
-            reasoning_tokens=512 if is_qwen4 else 256,
+            reuse_prefix=reuse_prefix,
+            max_tokens=resolved_max_tokens,
+            reasoning_tokens=resolved_reasoning,
             reasoning_effort="low",
         )
         return parse_extraction_json(raw)
@@ -1627,6 +1799,10 @@ class MemoryQueue:
         *,
         batch: Sequence[tuple[int, MemoryCandidate, list[Resource]]],
         model_id: str | None,
+        conversation_key: str | None = None,
+        reuse_prefix: bool = False,
+        max_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
     ) -> list[ReconcileDecision]:
         lines: list[str] = []
         for idx, cand, neighbors in batch:
@@ -1648,17 +1824,25 @@ class MemoryQueue:
             else:
                 lines.append("  Retrieved existing active memories: (none)")
         is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
+        resolved_max_tokens = (
+            max_tokens if max_tokens is not None else (2560 if is_qwen4 else 1536)
+        )
+        resolved_reasoning = (
+            reasoning_tokens
+            if reasoning_tokens is not None
+            else (512 if is_qwen4 else 256)
+        )
         raw = await self.inference.complete_text(
             [
                 SystemMessage(content=RECONCILE_SYSTEM_PROMPT),
                 HumanMessage(content="\n\n".join(lines)),
             ],
             model_id,
-            conversation_key=None,
+            conversation_key=conversation_key if reuse_prefix else None,
             priority="background",
-            reuse_prefix=False,
-            max_tokens=2560 if is_qwen4 else 1536,
-            reasoning_tokens=512 if is_qwen4 else 256,
+            reuse_prefix=reuse_prefix,
+            max_tokens=resolved_max_tokens,
+            reasoning_tokens=resolved_reasoning,
             reasoning_effort="low",
         )
         return parse_reconcile_json(raw).decisions
@@ -1672,6 +1856,11 @@ class MemoryQueue:
         observed_at: datetime,
         candidates: Sequence[MemoryCandidate],
         model_id: str | None,
+        conversation_key: str | None = None,
+        reuse_prefix: bool = False,
+        max_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        filter_weak_archival_neighbors: bool = False,
     ) -> int:
         base_path = f"/api/agents/{agent_key}/resources"
         valid_from_iso = observed_at.astimezone(UTC).isoformat()
@@ -1722,6 +1911,17 @@ class MemoryQueue:
             neighbors = await self._retrieve_neighbors(
                 agent_key, cand, slot_memories=slot_mems
             )
+            if (
+                filter_weak_archival_neighbors
+                and cand.kind == "fact"
+                and cand.profile_slot is None
+                and neighbors
+            ):
+                neighbors = [
+                    mem
+                    for mem in neighbors
+                    if neighbor_has_substantive_overlap(cand, mem)
+                ]
             for mem in neighbors:
                 neighbor_by_id[mem.id] = mem
             if not neighbors and cand.kind == "fact":
@@ -1740,7 +1940,14 @@ class MemoryQueue:
         if not to_reconcile:
             return applied
 
-        decisions = await self._reconcile_batch(batch=to_reconcile, model_id=model_id)
+        decisions = await self._reconcile_batch(
+            batch=to_reconcile,
+            model_id=model_id,
+            conversation_key=conversation_key,
+            reuse_prefix=reuse_prefix,
+            max_tokens=max_tokens,
+            reasoning_tokens=reasoning_tokens,
+        )
         decision_by_idx = {d.candidate_index: d for d in decisions}
 
         for idx, cand, neighbors in to_reconcile:

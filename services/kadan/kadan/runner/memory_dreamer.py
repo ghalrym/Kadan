@@ -55,8 +55,19 @@ MAX_REFLECT_PASSES = 3
 DUPLICATE_SIMILARITY_THRESHOLD = 0.68
 DUPLICATE_BATCH_LIMIT = 10
 CONTRADICTION_PAIR_LIMIT = 8
+MAX_KEPT_PAIR_CACHE = 5000
 PROMOTE_RECALL_THRESHOLD = 5
 PROMOTE_CONFIDENCE_THRESHOLD = 0.85
+
+
+def _versioned_pair_key(
+    first: Resource, second: Resource
+) -> tuple[UUID, int, UUID, int]:
+    """Canonical versioned identity for an unordered memory pair."""
+    if str(first.id) <= str(second.id):
+        return (first.id, first.version, second.id, second.version)
+    return (second.id, second.version, first.id, first.version)
+
 
 _TYPE_TO_SLOT: dict[str, ProfileSlot] = {
     "identity": "identity",
@@ -299,6 +310,7 @@ class MemoryDreamer:
         self.runner: asyncio.Task | None = None
         self._active_work: asyncio.Task | None = None
         self._last_dream_at: dict[str, datetime] = {}
+        self._kept_pairs: dict[str, set[tuple[UUID, int, UUID, int]]] = {}
 
     def set_agent_keys_provider(self, provider: Callable[[], Sequence[str]]) -> None:
         self._agent_keys = provider
@@ -454,6 +466,8 @@ class MemoryDreamer:
         *,
         model_id: str | None = None,
         now: datetime | None = None,
+        reasoning_tokens: int | None = None,
+        max_reflect_passes: int | None = None,
     ) -> bool:
         """Run one complete dreaming cycle with per-phase error isolation."""
         current_time = now or datetime.now(UTC)
@@ -461,12 +475,20 @@ class MemoryDreamer:
         for phase_name, coro in (
             (
                 "reflect_observations",
-                self._reflect_observations(agent_key, model_id=model_id),
+                self._reflect_observations(
+                    agent_key,
+                    model_id=model_id,
+                    reasoning_tokens=reasoning_tokens,
+                    max_passes=max_reflect_passes,
+                ),
             ),
             (
                 "consolidate_duplicates",
                 self._consolidate_duplicates(
-                    agent_key, model_id=model_id, now=current_time
+                    agent_key,
+                    model_id=model_id,
+                    now=current_time,
+                    reasoning_tokens=reasoning_tokens,
                 ),
             ),
             ("rebalance_working_profile", self._rebalance_working_profile(agent_key)),
@@ -492,11 +514,22 @@ class MemoryDreamer:
         return changed
 
     async def _reflect_observations(
-        self, agent_key: str, *, model_id: str | None
+        self,
+        agent_key: str,
+        *,
+        model_id: str | None,
+        reasoning_tokens: int | None = None,
+        max_passes: int | None = None,
     ) -> bool:
         changed = False
         is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
-        for _ in range(MAX_REFLECT_PASSES):
+        passes = max(1, max_passes if max_passes is not None else MAX_REFLECT_PASSES)
+        resolved_reasoning = (
+            reasoning_tokens
+            if reasoning_tokens is not None
+            else (512 if is_qwen4 else 256)
+        )
+        for _ in range(passes):
             try:
                 raw = await self.services.json_request(
                     "Tsuchi",
@@ -534,7 +567,7 @@ class MemoryDreamer:
                 priority="background",
                 reuse_prefix=False,
                 max_tokens=3072 if is_qwen4 else 2048,
-                reasoning_tokens=512 if is_qwen4 else 256,
+                reasoning_tokens=resolved_reasoning,
                 reasoning_effort="low",
             )
             summaries = parse_reflection_json(raw_text)
@@ -561,10 +594,16 @@ class MemoryDreamer:
         return changed
 
     async def _consolidate_duplicates(
-        self, agent_key: str, *, model_id: str | None, now: datetime
+        self,
+        agent_key: str,
+        *,
+        model_id: str | None,
+        now: datetime,
+        reasoning_tokens: int | None = None,
     ) -> bool:
         pairs: list[tuple[Resource, Resource, str]] = []
         seen_pair_ids: set[frozenset[UUID]] = set()
+        kept_cache = self._kept_pairs.setdefault(agent_key, set())
         try:
             raw_pairs = await self.services.json_request(
                 "Tsuchi",
@@ -589,6 +628,8 @@ class MemoryDreamer:
                 if pair_key in seen_pair_ids:
                     continue
                 seen_pair_ids.add(pair_key)
+                if _versioned_pair_key(first, second) in kept_cache:
+                    continue
                 pairs.append((first, second, f"similarity={sim:.2f}"))
 
         # Also check low-lexical same-slot / shared-entity contradiction pairs involving Tier 1 memories.
@@ -606,6 +647,8 @@ class MemoryDreamer:
             limit=CONTRADICTION_PAIR_LIMIT,
         ):
             seen_pair_ids.add(frozenset((first.id, second.id)))
+            if _versioned_pair_key(first, second) in kept_cache:
+                continue
             pairs.append((first, second, reason))
 
         if not pairs:
@@ -622,6 +665,11 @@ class MemoryDreamer:
             )
 
         is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
+        resolved_reasoning = (
+            reasoning_tokens
+            if reasoning_tokens is not None
+            else (512 if is_qwen4 else 256)
+        )
         raw_text = await self.inference.complete_text(
             [
                 SystemMessage(content=CONSOLIDATE_DUPLICATES_PROMPT),
@@ -632,7 +680,7 @@ class MemoryDreamer:
             priority="background",
             reuse_prefix=False,
             max_tokens=3072 if is_qwen4 else 2048,
-            reasoning_tokens=512 if is_qwen4 else 256,
+            reasoning_tokens=resolved_reasoning,
             reasoning_effort="low",
         )
         actions = parse_duplicate_actions_json(raw_text)
@@ -652,6 +700,9 @@ class MemoryDreamer:
                 continue
             op = act.action.strip().lower()
             if op == "keep":
+                if len(kept_cache) >= MAX_KEPT_PAIR_CACHE:
+                    kept_cache.clear()
+                kept_cache.add(_versioned_pair_key(first, second))
                 continue
             if op == "supersede_first":
                 await self._retire_memory(agent_key, first, now_iso)

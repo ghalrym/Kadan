@@ -66,7 +66,12 @@ from .chat_images import (
     _fetch_chat_image_data_url,
     user_message_content,
 )
-from .memory_queue import MemoryQueue, select_turn_slice
+from .memory_queue import (
+    MAX_EXTRACTION_SLICE_CHARS,
+    MAX_SLICE_MESSAGES,
+    MemoryQueue,
+    select_turn_slice,
+)
 
 if TYPE_CHECKING:
     from ..api.services import LocalServices
@@ -593,6 +598,18 @@ async def learn_from_regular_chat_thread(
     use_decision_gate: bool = True,
     respect_active_runs: bool = False,
     check_readiness: bool = True,
+    max_slice_messages: int = MAX_SLICE_MESSAGES,
+    max_slice_chars: int = MAX_EXTRACTION_SLICE_CHARS,
+    allow_dense_bypass: bool = True,
+    system_prompt: str | None = None,
+    extract_conversation_key: str | None = None,
+    reconcile_conversation_key: str | None = None,
+    reuse_prefix: bool = False,
+    extract_max_tokens: int | None = None,
+    extract_reasoning_tokens: int | None = None,
+    reconcile_max_tokens: int | None = None,
+    reconcile_reasoning_tokens: int | None = None,
+    filter_weak_archival_neighbors: bool = False,
 ) -> RegularChatMemoryLearnResult:
     """Distill messages past a Regular Chat thread's `memory_cursor` into Cognitive Memory v2.
 
@@ -668,7 +685,11 @@ async def learn_from_regular_chat_thread(
 
         converted = [_to_memory_message(item) for item in page.messages]
         seq_by_id = {item.id: item.seq for item in page.messages}
-        slice_messages = select_turn_slice(converted)
+        slice_messages = select_turn_slice(
+            converted,
+            max_messages=max_slice_messages,
+            max_chars=max_slice_chars,
+        )
         if not slice_messages:
             has_more = False
             break
@@ -684,6 +705,17 @@ async def learn_from_regular_chat_thread(
             model_id=resolved_model_id,
             use_decision_gate=use_decision_gate,
             respect_active_runs=respect_active_runs,
+            max_slice_chars=max_slice_chars,
+            allow_dense_bypass=allow_dense_bypass,
+            system_prompt=system_prompt,
+            extract_conversation_key=extract_conversation_key,
+            reconcile_conversation_key=reconcile_conversation_key,
+            reuse_prefix=reuse_prefix,
+            extract_max_tokens=extract_max_tokens,
+            extract_reasoning_tokens=extract_reasoning_tokens,
+            reconcile_max_tokens=reconcile_max_tokens,
+            reconcile_reasoning_tokens=reconcile_reasoning_tokens,
+            filter_weak_archival_neighbors=filter_weak_archival_neighbors,
         )
         processed_slice = slice_messages[:processed_count]
         last_msg = processed_slice[-1]

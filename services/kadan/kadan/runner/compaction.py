@@ -484,6 +484,16 @@ class IdleCompactor:
         )
         active_conversation_ids = {run.conversation_id for run in active_runs}
         active_agent_keys = {run.agent_key for run in active_runs}
+        regular_chat_runner = getattr(self.services, "regular_chat_runner", None)
+        if regular_chat_runner is not None and hasattr(
+            regular_chat_runner, "active_agent_keys"
+        ):
+            active_agent_keys.update(regular_chat_runner.active_agent_keys())
+        chatgpt_importer = getattr(self.services, "chatgpt_importer", None)
+        if chatgpt_importer is not None and hasattr(
+            chatgpt_importer, "active_agent_keys"
+        ):
+            active_agent_keys.update(chatgpt_importer.active_agent_keys())
 
         compacted_count = 0
         for agent_key in agent_keys:

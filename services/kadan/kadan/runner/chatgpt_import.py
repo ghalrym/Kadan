@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import math
 import posixpath
@@ -70,11 +71,14 @@ from .memory_queue import (
     DENSE_SLICE_USER_MESSAGES,
     MAX_EXTRACTED_MEMORIES_PER_BATCH,
     PERSONA_ONBOARDING_THRESHOLD,
+    PERSONA_STEADY_THRESHOLD,
     ExtractionPayload,
     MemoryCandidate,
     MemoryQueue,
+    _format_single_message,
     _strip_json_object,
     build_decision_questions,
+    format_decision_excerpt,
     format_turn_slice,
     parse_extraction_json,
     select_turn_slice,
@@ -113,8 +117,37 @@ DOT_AUDIT_EXCERPT_CHARS = 420
 DOT_AUDIT_LOW_CONF_THRESHOLD = 0.85
 DOT_AUDIT_PAIR_CONF_THRESHOLD = 0.95
 
-DOT_PERSONA_EVOLUTION_THRESHOLD = 0.55
+DOT_PERSONA_EVOLUTION_THRESHOLD = PERSONA_STEADY_THRESHOLD
 DREAM_EVERY_DOT_SLICES = 8
+DREAM_EVERY_DOT_MESSAGES = 1_800
+
+DOT_REPLAY_MAX_MESSAGES = 48
+DOT_REPLAY_MAX_CHARS = 18_000
+DOT_REPLAY_SESSION_GAP_SECONDS = 1_800
+DOT_REPLAY_SESSION_MIN_MESSAGES = 12
+DOT_REPLAY_SESSION_MIN_CHARS = 4_500
+DOT_REPLAY_DECISION_MAX_CHARS = 6_500
+DOT_REPLAY_WAVE_SIZE = 6
+DOT_REPLAY_BORDERLINE_BYPASS_MIN_SCORE = 0.30
+
+REGULAR_CHAT_IMPORT_MAX_MESSAGES = 48
+REGULAR_CHAT_IMPORT_MAX_CHARS = 18_000
+
+BULK_EXTRACT_REASONING_TOKENS = 96
+BULK_EXTRACT_MAX_TOKENS_QWEN4 = 2_048
+BULK_EXTRACT_MAX_TOKENS_DEFAULT = 1_280
+BULK_RECONCILE_REASONING_TOKENS = 96
+BULK_RECONCILE_MAX_TOKENS_QWEN4 = 1_536
+BULK_RECONCILE_MAX_TOKENS_DEFAULT = 1_024
+BULK_DREAM_REASONING_TOKENS = 128
+BULK_DOC_REASONING_TOKENS = 96
+BULK_DOC_MAX_TOKENS_QWEN4 = 1_792
+BULK_DOC_MAX_TOKENS_DEFAULT = 1_280
+BULK_EXTRACT_CONVERSATION_KEY = "chatgpt-import-memory-extract"
+BULK_RECONCILE_CONVERSATION_KEY = "chatgpt-import-memory-reconcile"
+BULK_DOC_CONVERSATION_KEY = "chatgpt-import-doc-extract"
+
+_DEFAULT_SELECT_TURN_SLICE = select_turn_slice
 
 DOCUMENT_CHUNK_CHARS = 6000
 MAX_DOCUMENT_CHUNKS = 4
@@ -227,6 +260,44 @@ PROGRESSIVE_PERSONA_EVOLUTION_PROMPT = (
     "(`- **Name:** ...`, `- **User's Name:** ...`, `- **Vibe & Tone:** ...`, `- **Role:** ...`, "
     "`- **Communication Style:** ...`, `- **Appearance:** ...`).\n"
     '- If this episode reveals no new persona signal, return {"persona_markdown": null, "agent_name": null}.'
+)
+
+BULK_IMPORT_EXTRACTION_SYSTEM_PROMPT = (
+    "You distill ONLY durable, long-term memories, major state changes/resolutions, and an optional "
+    "dated episodic milestone from a historical conversation session between a user and their AI assistant.\n"
+    "Output ONLY a valid JSON object matching this exact schema (no markdown fences, "
+    "no preamble, no extra text):\n"
+    "{\n"
+    '  "episode": "<1 concise sentence with explicit YYYY-MM-DD date summarizing any notable decision, state change, or milestone from this session, or null>",\n'
+    '  "episode_entities": ["<proper nouns/topics in the episode>"],\n'
+    '  "episode_importance": 0.65,\n'
+    '  "candidates": [\n'
+    "    {\n"
+    '      "kind": "fact" | "state_change" | "resolution",\n'
+    '      "memory_type": "identity" | "preference" | "project" | "correction" | "event" | "person" | "fact",\n'
+    '      "profile_slot": "identity" | "preferences" | "projects" | "corrections" | null,\n'
+    '      "title": "<concise specific title>",\n'
+    '      "markdown": "<1 crisp factual sentence under 180 chars with resolved names & absolute dates>",\n'
+    '      "entities": ["<people, machines, tools, games, projects, places>"],\n'
+    '      "cues": ["<2-4 specific query synonyms & 2-3 word situation triggers>"],\n'
+    '      "tags": ["<lowercase tags>"],\n'
+    '      "replaces_hint": "<short phrase describing an earlier fact/plan this changes or finishes, or null>",\n'
+    '      "confidence": 0.85\n'
+    "    }\n"
+    "  ]\n"
+    "}\n\n"
+    "Strict historical-import rules:\n"
+    "- Extract AT MOST 4 high-signal durable candidates per session (or [] if pure debugging/chatter). "
+    "Synthesize the net outcome of the whole session instead of saving intermediate steps.\n"
+    "- DO NOT save ephemeral task/coding status chatter: skip individual PR or issue numbers/approvals/merges, "
+    "CI/build/lint runs, temporary bug reports, or one-off commands unless they establish a lasting rule or major architecture pivot.\n"
+    "- ALWAYS capture durable personal facts, relationships, standing preferences, explicit reusable rules/corrections, "
+    "machines/tools/accounts, major project goals/pivots, and lasting state changes or resolutions.\n"
+    "- Resolve pronouns and floating dates into explicit names and absolute YYYY-MM-DD calendar dates.\n"
+    "- Be VERY selective with profile_slot: use 'identity', 'preferences', 'corrections', or 'projects' ONLY for "
+    "core ongoing profile items; everything else MUST use profile_slot: null.\n"
+    "- Keep each candidate compact: 1 sentence <=180 chars, 2-4 specific cues (no generic single words like 'work', 'chat', 'project', 'code').\n"
+    '- If nothing durable warrants saving, return {"episode": null, "episode_entities": [], "candidates": []}.'
 )
 
 DOCUMENT_MEMORY_EXTRACTION_PROMPT = (
@@ -1394,6 +1465,47 @@ def parse_progressive_persona_json(raw: str) -> tuple[str | None, str | None]:
     return persona_md, agent_name
 
 
+def select_dot_replay_slice(
+    messages: Sequence[Message],
+    *,
+    max_messages: int = DOT_REPLAY_MAX_MESSAGES,
+    max_chars: int = DOT_REPLAY_MAX_CHARS,
+    session_gap_seconds: float = DOT_REPLAY_SESSION_GAP_SECONDS,
+    min_session_messages: int = DOT_REPLAY_SESSION_MIN_MESSAGES,
+    min_session_chars: int = DOT_REPLAY_SESSION_MIN_CHARS,
+) -> list[Message]:
+    """Select a chronological session-aware window for bulk Dot Chat memory replay.
+
+    Packs up to `max_messages` / `max_chars` and snaps cleanly at natural conversation
+    pauses (`>= session_gap_seconds`) once the window has reached minimum session size.
+    """
+    if not messages:
+        return []
+    if select_turn_slice is not _DEFAULT_SELECT_TURN_SLICE:
+        return select_turn_slice(messages)
+
+    selected: list[Message] = []
+    total_chars = 0
+    for message in messages[:max_messages]:
+        formatted = _format_single_message(message)
+        sep = 2 if selected else 0
+        if selected:
+            if (total_chars + sep + len(formatted)) > max_chars:
+                break
+            gap_seconds = (
+                message.created_at.astimezone(UTC)
+                - selected[-1].created_at.astimezone(UTC)
+            ).total_seconds()
+            if gap_seconds >= session_gap_seconds and (
+                len(selected) >= min_session_messages
+                or total_chars >= min_session_chars
+            ):
+                break
+        selected.append(message)
+        total_chars += sep + len(formatted)
+    return selected
+
+
 async def evolve_persona_from_slice(
     inference: AgentInference,
     *,
@@ -1418,7 +1530,7 @@ async def evolve_persona_from_slice(
         priority="background",
         reuse_prefix=False,
         max_tokens=1536 if is_qwen4 else 1024,
-        reasoning_tokens=256,
+        reasoning_tokens=BULK_EXTRACT_REASONING_TOKENS,
         reasoning_effort="low",
     )
     return parse_progressive_persona_json(raw)
@@ -1585,7 +1697,9 @@ class ChatGptImportWorker:
         memory_dreamer: MemoryDreamer | None = None,
         poll_seconds: float = IMPORT_POLL_SECONDS,
         yield_seconds: float = INTERACTIVE_YIELD_SECONDS,
-        dream_every_dot_slices: int = DREAM_EVERY_DOT_SLICES,
+        dream_every_dot_slices: int | None = None,
+        dream_every_dot_messages: int = DREAM_EVERY_DOT_MESSAGES,
+        dot_replay_wave_size: int = DOT_REPLAY_WAVE_SIZE,
     ) -> None:
         self.services = services
         self._agent_keys = agent_keys
@@ -1596,7 +1710,13 @@ class ChatGptImportWorker:
         self._memory_dreamer = memory_dreamer
         self.poll_seconds = poll_seconds
         self.yield_seconds = yield_seconds
-        self.dream_every_dot_slices = max(1, dream_every_dot_slices)
+        self.dream_every_dot_slices = (
+            max(1, dream_every_dot_slices)
+            if dream_every_dot_slices is not None
+            else None
+        )
+        self.dream_every_dot_messages = max(1, dream_every_dot_messages)
+        self.dot_replay_wave_size = max(1, dot_replay_wave_size)
         self.wakeup = asyncio.Event()
         self.runner: asyncio.Task[None] | None = None
         self._active_work: asyncio.Task[Any] | None = None
@@ -1653,6 +1773,22 @@ class ChatGptImportWorker:
             return existing
         self._memory_dreamer = MemoryDreamer(self.services, inference=self.inference)
         return self._memory_dreamer
+
+    async def _run_bulk_dream(
+        self,
+        memory_dreamer: MemoryDreamer,
+        agent_key: str,
+        *,
+        model_id: str | None,
+    ) -> bool:
+        """Run MemoryDreamer with tight bulk-import budgets when supported by the dreamer."""
+        params = inspect.signature(memory_dreamer.dream_agent).parameters
+        kwargs: dict[str, Any] = {"model_id": model_id}
+        if "reasoning_tokens" in params:
+            kwargs["reasoning_tokens"] = BULK_DREAM_REASONING_TOKENS
+        if "max_reflect_passes" in params:
+            kwargs["max_reflect_passes"] = 2
+        return await memory_dreamer.dream_agent(agent_key, **kwargs)
 
     async def _has_interactive_work(self) -> bool:
         """Return True if live Dot chat, Regular Chat, or image generation needs the GPU."""
@@ -1952,8 +2088,10 @@ class ChatGptImportWorker:
                 progress.message = "Organizing imported memories…"
                 await persist(status="running")
                 try:
-                    await memory_dreamer.dream_agent(
-                        current_job.agent_key, model_id=resolved_model_id
+                    await self._run_bulk_dream(
+                        memory_dreamer,
+                        current_job.agent_key,
+                        model_id=resolved_model_id,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -2071,6 +2209,7 @@ class ChatGptImportWorker:
         dot_state.setdefault("merged_message_ids", [])
         dot_state.setdefault("replay_index", 0)
         dot_state.setdefault("replay_slices_since_dream", 0)
+        dot_state.setdefault("replay_messages_since_dream", 0)
         dot_state.setdefault("onboarding_seeded", False)
         return raw
 
@@ -2575,6 +2714,7 @@ class ChatGptImportWorker:
             dot_state["merged_message_ids"] = [str(m.id) for m in actually_added]
             dot_state["replay_index"] = 0
             dot_state["replay_slices_since_dream"] = 0
+            dot_state["replay_messages_since_dream"] = 0
             # Compact away per-message attribution maps once durably merged & recorded in ledger.
             dot_state["attributed_roles"] = {}
             dot_state["attributed_confidences"] = {}
@@ -2611,50 +2751,123 @@ class ChatGptImportWorker:
                     ordered_new.append(found)
 
             slices_since_dream = int(dot_state.get("replay_slices_since_dream", 0))
+            messages_since_dream = int(dot_state.get("replay_messages_since_dream", 0))
             while replay_index < len(ordered_new):
                 await self._yield_to_interactive()
-                remaining = ordered_new[replay_index:]
-                slice_msgs = select_turn_slice(remaining)
-                if not slice_msgs:
+                persona = await self.services.agent_persona(job.agent_key)
+                current_persona_md = (
+                    persona.markdown
+                    if persona is not None and persona.markdown.strip()
+                    else STARTER_PERSONA_MARKDOWN
+                )
+                missing_fields = inspect_persona_gaps(current_persona_md)
+                # Keep single-slice cadence while onboarding fields are still filling so
+                # each slice sees freshly populated persona gaps; switch to wave-batched
+                # KV-cached extract -> strict-order reconcile once persona is populated.
+                wave_limit = 1 if missing_fields else self.dot_replay_wave_size
+                planned_slices: list[list[Message]] = []
+                cursor = replay_index
+                while cursor < len(ordered_new) and len(planned_slices) < wave_limit:
+                    next_slice = select_dot_replay_slice(ordered_new[cursor:])
+                    if not next_slice:
+                        break
+                    planned_slices.append(next_slice)
+                    cursor += len(next_slice)
+                if not planned_slices:
                     break
 
-                applied, episode_saved, consumed = await self._replay_dot_slice(
-                    agent_key=job.agent_key,
-                    conversation_id=conversation.id,
-                    slice_messages=slice_msgs,
-                    memory_queue=memory_queue,
-                    model_id=model_id,
-                )
-                replay_index += consumed
-                slices_since_dream += 1
-                dot_stats["memories_learned"] = (
-                    int(dot_stats.get("memories_learned", 0))
-                    + applied
-                    + (1 if episode_saved else 0)
-                )
-                dot_state["replay_index"] = replay_index
-                dot_state["replay_slices_since_dream"] = slices_since_dream
-                dot_prog.memory_processed = min(replay_index, len(ordered_new))
-                dot_prog.detail = f"Replayed {dot_prog.memory_processed:,} of {len(ordered_new):,} messages"
-                await persist(status="running")
-
-                if slices_since_dream >= self.dream_every_dot_slices:
+                # Phase A: Decisions gate sweep across the chronological wave.
+                gated_wave: list[tuple[list[Message], bool, bool]] = []
+                for slice_msgs in planned_slices:
                     await self._yield_to_interactive()
-                    try:
-                        await memory_dreamer.dream_agent(
-                            job.agent_key, model_id=model_id
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except (ServiceError, ValueError, TypeError, OSError) as err:
-                        logger.warning(
-                            "Periodic Dot replay consolidation failed for agent=%s: %s",
-                            job.agent_key,
-                            err,
-                        )
-                    slices_since_dream = 0
-                    dot_state["replay_slices_since_dream"] = 0
+                    save_memory, evolve_persona = await self._evaluate_dot_slice_gate(
+                        slice_messages=slice_msgs,
+                        missing_fields=missing_fields,
+                        memory_queue=memory_queue,
+                    )
+                    gated_wave.append((slice_msgs, save_memory, evolve_persona))
+
+                # Phase B: KV-cached Stage 1 extraction sweep (pure function of transcript).
+                extracted_wave: list[
+                    tuple[list[Message], ExtractionPayload | None, bool]
+                ] = []
+                for slice_msgs, save_memory, evolve_persona in gated_wave:
+                    if not save_memory:
+                        extracted_wave.append((slice_msgs, None, evolve_persona))
+                        continue
+                    await self._yield_to_interactive()
+                    (
+                        extraction,
+                        effective_msgs,
+                    ) = await self._extract_dot_slice_resilient(
+                        agent_key=job.agent_key,
+                        slice_messages=slice_msgs,
+                        memory_queue=memory_queue,
+                        model_id=model_id,
+                        warnings=state["warnings"],
+                    )
+                    extracted_wave.append((effective_msgs, extraction, evolve_persona))
+                    if len(effective_msgs) < len(slice_msgs):
+                        # Halving occurred: stop this wave cleanly so the remainder runs next in order.
+                        break
+
+                # Phase C: Strict chronological reconcile, episode write, persona update, & checkpoint.
+                for slice_msgs, extraction, evolve_persona in extracted_wave:
+                    await self._yield_to_interactive()
+                    applied, episode_saved = await self._commit_dot_slice_result(
+                        agent_key=job.agent_key,
+                        conversation_id=conversation.id,
+                        slice_messages=slice_msgs,
+                        extraction=extraction,
+                        evolve_persona=evolve_persona,
+                        memory_queue=memory_queue,
+                        model_id=model_id,
+                        warnings=state["warnings"],
+                    )
+                    consumed = len(slice_msgs)
+                    replay_index += consumed
+                    slices_since_dream += 1
+                    messages_since_dream += consumed
+                    dot_stats["memories_learned"] = (
+                        int(dot_stats.get("memories_learned", 0))
+                        + applied
+                        + (1 if episode_saved else 0)
+                    )
+                    dot_state["replay_index"] = replay_index
+                    dot_state["replay_slices_since_dream"] = slices_since_dream
+                    dot_state["replay_messages_since_dream"] = messages_since_dream
+                    dot_prog.memory_processed = min(replay_index, len(ordered_new))
+                    dot_prog.detail = f"Replayed {dot_prog.memory_processed:,} of {len(ordered_new):,} messages"
                     await persist(status="running")
+
+                    should_dream = (
+                        messages_since_dream >= self.dream_every_dot_messages
+                        or (
+                            self.dream_every_dot_slices is not None
+                            and slices_since_dream >= self.dream_every_dot_slices
+                        )
+                    )
+                    if should_dream:
+                        await self._yield_to_interactive()
+                        try:
+                            await self._run_bulk_dream(
+                                memory_dreamer,
+                                job.agent_key,
+                                model_id=model_id,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except (ServiceError, ValueError, TypeError, OSError) as err:
+                            logger.warning(
+                                "Periodic Dot replay consolidation failed for agent=%s: %s",
+                                job.agent_key,
+                                err,
+                            )
+                        slices_since_dream = 0
+                        messages_since_dream = 0
+                        dot_state["replay_slices_since_dream"] = 0
+                        dot_state["replay_messages_since_dream"] = 0
+                        await persist(status="running")
 
             # Advance conversation's memory cursor cleanly when fresh so MemoryQueue doesn't double-replay.
             if ordered_new:
@@ -2663,10 +2876,14 @@ class ChatGptImportWorker:
                 )
 
             # Consolidate remaining Dot replay slices if any ran since the last dream.
-            if slices_since_dream > 0:
+            if slices_since_dream > 0 or messages_since_dream > 0:
                 await self._yield_to_interactive()
                 try:
-                    await memory_dreamer.dream_agent(job.agent_key, model_id=model_id)
+                    await self._run_bulk_dream(
+                        memory_dreamer,
+                        job.agent_key,
+                        model_id=model_id,
+                    )
                 except asyncio.CancelledError:
                     raise
                 except (ServiceError, ValueError, TypeError, OSError) as err:
@@ -2676,6 +2893,7 @@ class ChatGptImportWorker:
                         err,
                     )
                 dot_state["replay_slices_since_dream"] = 0
+                dot_state["replay_messages_since_dream"] = 0
                 await persist(status="running")
 
         # 2C. Natural onboarding gap-filling after replay completes.
@@ -2790,50 +3008,45 @@ class ChatGptImportWorker:
                 agent_key,
             )
 
-    async def _replay_dot_slice(
+    async def _evaluate_dot_slice_gate(
         self,
         *,
-        agent_key: str,
-        conversation_id: UUID,
-        slice_messages: list[Message],
+        slice_messages: Sequence[Message],
+        missing_fields: Sequence[str],
         memory_queue: MemoryQueue,
-        model_id: str | None,
-    ) -> tuple[int, bool, int]:
-        """Replay one chronological Dot Chat slice through Memory v2 and progressive persona evolution."""
+    ) -> tuple[bool, bool]:
+        """Evaluate fast Decisions memory & persona gates for one chronological Dot slice."""
         if not slice_messages:
-            return 0, False, 0
+            return False, False
+        user_messages = [m for m in slice_messages if m.role == "user"]
+        if not user_messages:
+            return False, False
 
-        last_msg = slice_messages[-1]
-        slice_text = format_turn_slice(slice_messages)
-        persona = await self.services.agent_persona(agent_key)
-        current_persona_md = (
-            persona.markdown
-            if persona is not None and persona.markdown.strip()
-            else STARTER_PERSONA_MARKDOWN
+        excerpt = format_decision_excerpt(
+            slice_messages, max_chars=DOT_REPLAY_DECISION_MAX_CHARS
         )
-        missing_fields = inspect_persona_gaps(current_persona_md)
-
-        decision_state = slice_text
+        decision_state = excerpt
         if missing_fields:
-            decision_state = (
-                f"Unfilled persona fields: {', '.join(missing_fields)}\n\n"
-                f"Chronological conversation:\n{slice_text}"
-            )[:6500]
+            prefix = f"Unfilled persona fields: {', '.join(missing_fields)}\n\nChronological conversation:\n"
+            budget = max(500, DOT_REPLAY_DECISION_MAX_CHARS - len(prefix))
+            decision_state = prefix + format_decision_excerpt(
+                slice_messages, max_chars=budget
+            )
 
         questions = build_decision_questions(include_persona_gate=True)
         scores = await self.inference.evaluate_decisions(decision_state, questions)
 
-        user_messages = [m for m in slice_messages if m.role == "user"]
         user_chars = sum(len(m.content.strip()) for m in user_messages)
         dense_slice = (
             len(user_messages) >= DENSE_SLICE_USER_MESSAGES
             or user_chars >= DENSE_SLICE_USER_CHARS
         )
-        save_memory = (
-            scores.get("should_save_memory", 0.0) >= memory_queue.decision_threshold
-            or scores.get("should_record_episode", 0.0)
-            >= memory_queue.decision_threshold
-            or dense_slice
+        max_mem_score = max(
+            scores.get("should_save_memory", 0.0),
+            scores.get("should_record_episode", 0.0),
+        )
+        save_memory = max_mem_score >= memory_queue.decision_threshold or (
+            dense_slice and max_mem_score >= DOT_REPLAY_BORDERLINE_BYPASS_MIN_SCORE
         )
         persona_threshold = (
             PERSONA_ONBOARDING_THRESHOLD
@@ -2841,45 +3054,191 @@ class ChatGptImportWorker:
             else DOT_PERSONA_EVOLUTION_THRESHOLD
         )
         evolve_persona = scores.get("should_update_persona", 0.0) >= persona_threshold
+        return save_memory, evolve_persona
 
-        applied_count = 0
-        episode_recorded = False
+    async def _extract_dot_slice_resilient(
+        self,
+        *,
+        agent_key: str,
+        slice_messages: list[Message],
+        memory_queue: MemoryQueue,
+        model_id: str | None,
+        warnings: list[str] | None = None,
+    ) -> tuple[ExtractionPayload, list[Message]]:
+        """Run KV-cached Stage 1 extraction with non-deadlocking halving & fallback."""
+        is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
+        max_tokens = (
+            BULK_EXTRACT_MAX_TOKENS_QWEN4
+            if is_qwen4
+            else BULK_EXTRACT_MAX_TOKENS_DEFAULT
+        )
+        current_msgs = list(slice_messages)
+        reuse_prefix = True
 
-        if save_memory:
+        while True:
+            slice_text = format_turn_slice(
+                current_msgs,
+                max_chars=DOT_REPLAY_MAX_CHARS,
+                max_messages=len(current_msgs),
+            )
             try:
                 extraction = await memory_queue._extract_candidates(
                     slice_text=slice_text,
                     model_id=model_id,
+                    system_prompt=BULK_IMPORT_EXTRACTION_SYSTEM_PROMPT,
+                    conversation_key=BULK_EXTRACT_CONVERSATION_KEY,
+                    reuse_prefix=reuse_prefix,
+                    max_tokens=max_tokens,
+                    reasoning_tokens=BULK_EXTRACT_REASONING_TOKENS,
                 )
+                return extraction, current_msgs
+            except asyncio.CancelledError:
+                raise
             except (ServiceError, ValidationError, ValueError, TypeError) as err:
-                if (isinstance(err, ServiceError) and err.status in {409, 503}) or len(
-                    slice_messages
-                ) <= 2:
+                if isinstance(err, ServiceError) and err.status in {409, 503, 504}:
                     raise
-                mid = max(2, len(slice_messages) // 2)
-                logger.info(
-                    "Halving Dot replay slice (%d -> %d msgs) for agent=%s after error: %s",
-                    len(slice_messages),
-                    mid,
+                if len(current_msgs) > 2:
+                    mid = max(2, len(current_msgs) // 2)
+                    logger.info(
+                        "Halving Dot replay slice (%d -> %d msgs) for agent=%s after error: %s",
+                        len(current_msgs),
+                        mid,
+                        agent_key,
+                        err,
+                    )
+                    current_msgs = current_msgs[:mid]
+                    reuse_prefix = False
+                    continue
+                if reuse_prefix:
+                    reuse_prefix = False
+                    continue
+                logger.warning(
+                    "Skipping unparseable/failing Dot replay micro-slice (%d msgs) for agent=%s: %s",
+                    len(current_msgs),
                     agent_key,
                     err,
                 )
-                return await self._replay_dot_slice(
+                if warnings is not None:
+                    _append_capped(
+                        warnings,
+                        f"Skipped memory extraction for {len(current_msgs)} Dot message(s): {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                return ExtractionPayload(), current_msgs
+
+    async def _reconcile_dot_candidates_resilient(
+        self,
+        *,
+        agent_key: str,
+        conversation_id: UUID,
+        source_message_id: UUID,
+        observed_at: datetime,
+        candidates: Sequence[MemoryCandidate],
+        memory_queue: MemoryQueue,
+        model_id: str | None,
+        warnings: list[str] | None = None,
+    ) -> int:
+        """Run KV-cached Stage 2 reconciliation with bounded retry & direct-fact fallback on 502/parse error."""
+        is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
+        max_tokens = (
+            BULK_RECONCILE_MAX_TOKENS_QWEN4
+            if is_qwen4
+            else BULK_RECONCILE_MAX_TOKENS_DEFAULT
+        )
+        bounded = list(candidates[:MAX_EXTRACTED_MEMORIES_PER_BATCH])
+        if not bounded:
+            return 0
+        for attempt, use_prefix in enumerate((True, False)):
+            try:
+                return await memory_queue._reconcile_and_apply(
                     agent_key=agent_key,
                     conversation_id=conversation_id,
-                    slice_messages=slice_messages[:mid],
-                    memory_queue=memory_queue,
+                    source_message_id=source_message_id,
+                    observed_at=observed_at,
+                    candidates=bounded,
                     model_id=model_id,
+                    conversation_key=BULK_RECONCILE_CONVERSATION_KEY,
+                    reuse_prefix=use_prefix,
+                    max_tokens=max_tokens,
+                    reasoning_tokens=BULK_RECONCILE_REASONING_TOKENS,
+                    filter_weak_archival_neighbors=True,
                 )
+            except asyncio.CancelledError:
+                raise
+            except (ServiceError, ValidationError, ValueError, TypeError) as err:
+                if isinstance(err, ServiceError) and err.status in {409, 503, 504}:
+                    raise
+                if attempt == 0:
+                    logger.info(
+                        "Retrying Dot memory reconciliation without prefix cache for agent=%s after error: %s",
+                        agent_key,
+                        err,
+                    )
+                    continue
+                logger.warning(
+                    "Dot memory reconciliation failed for agent=%s; saving direct facts and continuing: %s",
+                    agent_key,
+                    err,
+                )
+                if warnings is not None:
+                    _append_capped(
+                        warnings,
+                        f"Reconciliation fallback used during Dot import: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                base_path = f"/api/agents/{agent_key}/resources"
+                valid_from_iso = observed_at.astimezone(UTC).isoformat()
+                saved = 0
+                for cand in bounded:
+                    if cand.kind == "resolution":
+                        continue
+                    try:
+                        created = await memory_queue._create_memory_record(
+                            base_path,
+                            cand,
+                            conversation_id=conversation_id,
+                            source_message_id=source_message_id,
+                            valid_from_iso=valid_from_iso,
+                        )
+                        if created is not None:
+                            saved += 1
+                    except ServiceError as create_err:
+                        if create_err.status in {409, 503, 504}:
+                            raise
+                return saved
+        return 0
 
+    async def _commit_dot_slice_result(
+        self,
+        *,
+        agent_key: str,
+        conversation_id: UUID,
+        slice_messages: list[Message],
+        extraction: ExtractionPayload | None,
+        evolve_persona: bool,
+        memory_queue: MemoryQueue,
+        model_id: str | None,
+        warnings: list[str] | None = None,
+    ) -> tuple[int, bool]:
+        """Commit one chronological Dot slice's memories, episode, and optional persona evolution."""
+        if not slice_messages:
+            return 0, False
+
+        last_msg = slice_messages[-1]
+        applied_count = 0
+        episode_recorded = False
+
+        if extraction is not None:
             if extraction.candidates:
-                applied_count = await memory_queue._reconcile_and_apply(
+                applied_count = await self._reconcile_dot_candidates_resilient(
                     agent_key=agent_key,
                     conversation_id=conversation_id,
                     source_message_id=last_msg.id,
                     observed_at=last_msg.created_at,
-                    candidates=extraction.candidates[:MAX_EXTRACTED_MEMORIES_PER_BATCH],
+                    candidates=extraction.candidates,
+                    memory_queue=memory_queue,
                     model_id=model_id,
+                    warnings=warnings,
                 )
             if extraction.episode:
                 await memory_queue._record_episode(
@@ -2896,6 +3255,17 @@ class ChatGptImportWorker:
                 episode_recorded = True
 
         if evolve_persona:
+            persona = await self.services.agent_persona(agent_key)
+            current_persona_md = (
+                persona.markdown
+                if persona is not None and persona.markdown.strip()
+                else STARTER_PERSONA_MARKDOWN
+            )
+            slice_text = format_turn_slice(
+                slice_messages,
+                max_chars=DOT_REPLAY_MAX_CHARS,
+                max_messages=len(slice_messages),
+            )
             try:
                 new_persona_md, discovered_name = await evolve_persona_from_slice(
                     self.inference,
@@ -2906,7 +3276,7 @@ class ChatGptImportWorker:
             except asyncio.CancelledError:
                 raise
             except ServiceError as err:
-                if err.status in {409, 502, 503, 504}:
+                if err.status in {409, 503, 504}:
                     raise
                 new_persona_md, discovered_name = None, None
             except (ValueError, TypeError, ValidationError):
@@ -2921,7 +3291,52 @@ class ChatGptImportWorker:
             if discovered_name:
                 await self._maybe_rename_default_agent(agent_key, discovered_name)
 
-        return applied_count, episode_recorded, len(slice_messages)
+        return applied_count, episode_recorded
+
+    async def _replay_dot_slice(
+        self,
+        *,
+        agent_key: str,
+        conversation_id: UUID,
+        slice_messages: list[Message],
+        memory_queue: MemoryQueue,
+        model_id: str | None,
+    ) -> tuple[int, bool, int]:
+        """Replay one chronological Dot Chat slice through Memory v2 and progressive persona evolution."""
+        if not slice_messages:
+            return 0, False, 0
+
+        persona = await self.services.agent_persona(agent_key)
+        current_persona_md = (
+            persona.markdown
+            if persona is not None and persona.markdown.strip()
+            else STARTER_PERSONA_MARKDOWN
+        )
+        missing_fields = inspect_persona_gaps(current_persona_md)
+        save_memory, evolve_persona = await self._evaluate_dot_slice_gate(
+            slice_messages=slice_messages,
+            missing_fields=missing_fields,
+            memory_queue=memory_queue,
+        )
+        extraction: ExtractionPayload | None = None
+        effective_msgs = slice_messages
+        if save_memory:
+            extraction, effective_msgs = await self._extract_dot_slice_resilient(
+                agent_key=agent_key,
+                slice_messages=slice_messages,
+                memory_queue=memory_queue,
+                model_id=model_id,
+            )
+        applied_count, episode_recorded = await self._commit_dot_slice_result(
+            agent_key=agent_key,
+            conversation_id=conversation_id,
+            slice_messages=effective_msgs,
+            extraction=extraction,
+            evolve_persona=evolve_persona,
+            memory_queue=memory_queue,
+            model_id=model_id,
+        )
+        return applied_count, episode_recorded, len(effective_msgs)
 
     async def _save_persona_with_retry(
         self,
@@ -3003,6 +3418,17 @@ class ChatGptImportWorker:
         progress.current_category = "regular_chat"
         progress.message = "Learning memories from your imported chats…"
         kadan_api_url = resolve_kadan_api_url(self.services)
+        is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
+        extract_max_tokens = (
+            BULK_EXTRACT_MAX_TOKENS_QWEN4
+            if is_qwen4
+            else BULK_EXTRACT_MAX_TOKENS_DEFAULT
+        )
+        reconcile_max_tokens = (
+            BULK_RECONCILE_MAX_TOKENS_QWEN4
+            if is_qwen4
+            else BULK_RECONCILE_MAX_TOKENS_DEFAULT
+        )
 
         for raw_tid in pending_ids:
             if raw_tid in learned_set:
@@ -3028,6 +3454,18 @@ class ChatGptImportWorker:
                         use_decision_gate=True,
                         respect_active_runs=False,
                         check_readiness=False,
+                        max_slice_messages=REGULAR_CHAT_IMPORT_MAX_MESSAGES,
+                        max_slice_chars=REGULAR_CHAT_IMPORT_MAX_CHARS,
+                        allow_dense_bypass=False,
+                        system_prompt=BULK_IMPORT_EXTRACTION_SYSTEM_PROMPT,
+                        extract_conversation_key=BULK_EXTRACT_CONVERSATION_KEY,
+                        reconcile_conversation_key=BULK_RECONCILE_CONVERSATION_KEY,
+                        reuse_prefix=True,
+                        extract_max_tokens=extract_max_tokens,
+                        extract_reasoning_tokens=BULK_EXTRACT_REASONING_TOKENS,
+                        reconcile_max_tokens=reconcile_max_tokens,
+                        reconcile_reasoning_tokens=BULK_RECONCILE_REASONING_TOKENS,
+                        filter_weak_archival_neighbors=True,
                     )
                     rc_stats["memories_learned"] = (
                         int(rc_stats.get("memories_learned", 0))
@@ -3039,7 +3477,7 @@ class ChatGptImportWorker:
             except asyncio.CancelledError:
                 raise
             except ServiceError as err:
-                if err.status in {409, 502, 503, 504}:
+                if err.status in {409, 503, 504}:
                     raise
                 _append_capped(
                     state["warnings"],
@@ -3069,6 +3507,8 @@ class ChatGptImportWorker:
         system_prompt: str,
         document_text: str,
         model_id: str | None,
+        conversation_key: str | None = BULK_DOC_CONVERSATION_KEY,
+        reuse_prefix: bool = True,
     ) -> ExtractionPayload:
         is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
         raw = await self.inference.complete_text(
@@ -3077,11 +3517,13 @@ class ChatGptImportWorker:
                 HumanMessage(content=document_text),
             ],
             model_id,
-            conversation_key=None,
+            conversation_key=conversation_key if reuse_prefix else None,
             priority="background",
-            reuse_prefix=False,
-            max_tokens=3072 if is_qwen4 else 1536,
-            reasoning_tokens=384 if is_qwen4 else 256,
+            reuse_prefix=reuse_prefix,
+            max_tokens=(
+                BULK_DOC_MAX_TOKENS_QWEN4 if is_qwen4 else BULK_DOC_MAX_TOKENS_DEFAULT
+            ),
+            reasoning_tokens=BULK_DOC_REASONING_TOKENS,
             reasoning_effort="low",
         )
         return parse_extraction_json(raw)
@@ -3143,15 +3585,17 @@ class ChatGptImportWorker:
                             )
                             applied = 0
                             if extraction.candidates:
-                                applied = await memory_queue._reconcile_and_apply(
-                                    agent_key=agent_key,
-                                    conversation_id=resource.id,
-                                    source_message_id=resource.id,
-                                    observed_at=observed_at,
-                                    candidates=extraction.candidates[
-                                        :MAX_EXTRACTED_MEMORIES_PER_BATCH
-                                    ],
-                                    model_id=model_id,
+                                applied = (
+                                    await self._reconcile_dot_candidates_resilient(
+                                        agent_key=agent_key,
+                                        conversation_id=resource.id,
+                                        source_message_id=resource.id,
+                                        observed_at=observed_at,
+                                        candidates=extraction.candidates,
+                                        memory_queue=memory_queue,
+                                        model_id=model_id,
+                                        warnings=state["warnings"],
+                                    )
                                 )
                             episode_added = 0
                             if extraction.episode:
@@ -3175,7 +3619,7 @@ class ChatGptImportWorker:
             except asyncio.CancelledError:
                 raise
             except ServiceError as err:
-                if err.status in {409, 502, 503, 504}:
+                if err.status in {409, 503, 504}:
                     raise
                 _append_capped(
                     state["warnings"],
@@ -3286,13 +3730,15 @@ class ChatGptImportWorker:
                             confidence=0.82,
                         )
                     ]
-                applied = await memory_queue._reconcile_and_apply(
+                applied = await self._reconcile_dot_candidates_resilient(
                     agent_key=agent_key,
                     conversation_id=site.id,
                     source_message_id=site.id,
                     observed_at=observed_at,
                     candidates=candidates,
+                    memory_queue=memory_queue,
                     model_id=model_id,
+                    warnings=state["warnings"],
                 )
                 episode_added = 0
                 if extraction.episode:
@@ -3312,7 +3758,7 @@ class ChatGptImportWorker:
             except asyncio.CancelledError:
                 raise
             except ServiceError as err:
-                if err.status in {409, 502, 503, 504}:
+                if err.status in {409, 503, 504}:
                     raise
                 _append_capped(
                     state["warnings"],

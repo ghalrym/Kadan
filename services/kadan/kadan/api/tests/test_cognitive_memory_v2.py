@@ -1026,3 +1026,130 @@ def test_stage2_noop_enriches_existing_memory_with_novel_situation_cues():
     assert "complex discussions" in updated.cues
     assert "deep brainstorming" in updated.cues
     assert "work" not in updated.cues
+
+
+def test_weak_archival_neighbor_filter_skips_reconcile_llm_for_unrelated_facts():
+    from kadan.runner.memory_queue import MemoryCandidate
+
+    unrelated = _mem(
+        "Han's POS vendor is SPOT",
+        "Han uses SPOT for restaurant point-of-sale and wants to build his own.",
+        memory_type="fact",
+        entities=["Han", "SPOT"],
+    )
+    related = _mem(
+        "Never replace existing UI design",
+        "Never replace existing UI design when wiring backend APIs in Kadan.",
+        memory_type="correction",
+        entities=["Kadan"],
+    )
+    stub = _V2MemoryStub([], [unrelated, related])
+    fake_inf = SimpleNamespace(
+        complete_text=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "candidate_index": 0,
+                            "operation": "noop",
+                            "target_id": str(related.id),
+                        }
+                    ]
+                }
+            )
+        )
+    )
+    queue = MemoryQueue(stub, agent_keys=lambda: ["alpha"], inference=fake_inf)
+    now = datetime(2026, 10, 5, 12, 0, tzinfo=UTC)
+
+    # 1. Distinct archival fact matching only one accidental word ("spot") skips LLM reconcile!
+    ramen_fact = MemoryCandidate(
+        kind="fact",
+        memory_type="fact",
+        profile_slot=None,
+        title="Favorite ramen spot in Seattle",
+        markdown="Andrew loves tonkotsu ramen in Capitol Hill Seattle.",
+        entities=["Seattle"],
+        cues=["seattle ramen"],
+    )
+    applied = asyncio.run(
+        queue._reconcile_and_apply(
+            agent_key="alpha",
+            conversation_id=uuid4(),
+            source_message_id=uuid4(),
+            observed_at=now,
+            candidates=[ramen_fact],
+            model_id="qwen4-35b-q4-engram-q8",
+            filter_weak_archival_neighbors=True,
+        )
+    )
+    assert applied == 1
+    assert fake_inf.complete_text.await_count == 0
+    assert any(m.title == "Favorite ramen spot in Seattle" for m in stub.memories)
+
+    # 2. Substantively overlapping fact STILL calls reconcile LLM!
+    ui_fact = MemoryCandidate(
+        kind="fact",
+        memory_type="correction",
+        profile_slot=None,
+        title="Never replace existing UI design when wiring APIs",
+        markdown="Keep the existing Kadan UI design intact when wiring backend APIs.",
+        entities=["Kadan"],
+        cues=["kadan ui design"],
+    )
+    asyncio.run(
+        queue._reconcile_and_apply(
+            agent_key="alpha",
+            conversation_id=uuid4(),
+            source_message_id=uuid4(),
+            observed_at=now,
+            candidates=[ui_fact],
+            model_id="qwen4-35b-q4-engram-q8",
+            filter_weak_archival_neighbors=True,
+        )
+    )
+    assert fake_inf.complete_text.await_count == 1
+
+
+def test_memory_dreamer_caches_kept_pairs_until_version_changes():
+    base = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+    mem_a = _mem(
+        "Morning Coffee",
+        "Andrew drinks black coffee in the morning.",
+        memory_type="preference",
+        profile_slot="preferences",
+        updated_at=base,
+    )
+    mem_b = _mem(
+        "Evening Tea",
+        "Andrew drinks herbal tea at night.",
+        memory_type="preference",
+        profile_slot="preferences",
+        updated_at=base + timedelta(hours=1),
+    )
+    stub = _V2MemoryStub([], [mem_a, mem_b])
+    keep_out = json.dumps({"actions": [{"pair_index": 0, "action": "keep"}]})
+    fake_inf = SimpleNamespace(complete_text=AsyncMock(return_value=keep_out))
+    dreamer = MemoryDreamer(stub, agent_keys=lambda: ["alpha"], inference=fake_inf)
+
+    # First pass evaluates the pair and caches "keep" by (id, version).
+    asyncio.run(
+        dreamer.dream_agent(
+            "alpha",
+            model_id="qwen4-35b-q4-engram-q8",
+            reasoning_tokens=128,
+        )
+    )
+    assert fake_inf.complete_text.await_count == 1
+    assert fake_inf.complete_text.await_args.kwargs["reasoning_tokens"] == 128
+
+    # Second pass with unchanged versions skips the LLM call completely!
+    asyncio.run(dreamer.dream_agent("alpha", model_id="qwen4-35b-q4-engram-q8"))
+    assert fake_inf.complete_text.await_count == 1
+
+    # Once either memory's version bumps, the pair is re-evaluated.
+    stub.memories[0] = stub.memories[0].model_copy(
+        update={"version": mem_a.version + 1}
+    )
+    asyncio.run(dreamer.dream_agent("alpha", model_id="qwen4-35b-q4-engram-q8"))
+    assert fake_inf.complete_text.await_count == 2

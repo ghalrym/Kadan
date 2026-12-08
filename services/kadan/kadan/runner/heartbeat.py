@@ -718,10 +718,23 @@ class AgentHeartbeat:
 
     async def _active_chat_agent_keys(self) -> set[str]:
         raw_runs = await self.services.json_request("Tsuchi", "GET", "/api/agent-runs")
-        if not isinstance(raw_runs, list):
-            return set()
-        runs = [AgentRun.model_validate(item) for item in raw_runs]
-        return {run.agent_key for run in runs if run.status in {"queued", "running"}}
+        runs = (
+            [AgentRun.model_validate(item) for item in raw_runs]
+            if isinstance(raw_runs, list)
+            else []
+        )
+        active = {run.agent_key for run in runs if run.status in {"queued", "running"}}
+        regular_chat_runner = getattr(self.services, "regular_chat_runner", None)
+        if regular_chat_runner is not None and hasattr(
+            regular_chat_runner, "active_agent_keys"
+        ):
+            active.update(regular_chat_runner.active_agent_keys())
+        chatgpt_importer = getattr(self.services, "chatgpt_importer", None)
+        if chatgpt_importer is not None and hasattr(
+            chatgpt_importer, "active_agent_keys"
+        ):
+            active.update(chatgpt_importer.active_agent_keys())
+        return active
 
     async def _has_active_image_jobs(self) -> bool:
         """Return True if any image generation job is queued, running, or cancelling."""

@@ -309,8 +309,33 @@ class HikariChatModel(BaseChatModel):
                         break
                     try:
                         chunk = json.loads(data, object_pairs_hook=unique_fields)
-                        if not isinstance(chunk, dict) or "error" in chunk:
-                            raise ValueError("Invalid or failed inference event")
+                        if not isinstance(chunk, dict):
+                            raise TypeError("Invalid or failed inference event")
+                        if "error" in chunk:
+                            err_obj = chunk["error"]
+                            err_msg = (
+                                err_obj.get("message", "").strip()
+                                if isinstance(err_obj, dict)
+                                and isinstance(err_obj.get("message"), str)
+                                else ""
+                            )
+                            err_status = (
+                                err_obj.get("code")
+                                if isinstance(err_obj, dict)
+                                and isinstance(err_obj.get("code"), int)
+                                and not isinstance(err_obj.get("code"), bool)
+                                and 400 <= err_obj.get("code") < 600
+                                else 502
+                            )
+                            raise ServiceError(
+                                (
+                                    f"Hikari inference error: {err_msg}"
+                                    if err_msg
+                                    else "Hikari returned an invalid or incomplete agent response."
+                                ),
+                                err_status,
+                                "invalid_stream",
+                            )
                         choices = chunk["choices"]
                         if not isinstance(choices, list) or len(choices) != 1:
                             raise ValueError("Expected one choice")

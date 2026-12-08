@@ -517,3 +517,20 @@ def test_idle_compactor_defers_for_routine_image_and_can_be_preempted(tmp_path):
         assert boundary.compaction_requests == []
 
     asyncio.run(scenario())
+
+
+def test_idle_compactor_defers_while_chatgpt_import_is_active(tmp_path):
+    instructions = tmp_path / "AGENT.md"
+    instructions.write_text("Base instructions.")
+    base = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    messages = make_messages(4, base=base)
+    boundary = CompactionBoundary(instructions, messages)
+    boundary.chatgpt_importer = SimpleNamespace(active_agent_keys=lambda: {"alpha"})
+    fake = FakeInference("Should not run during ChatGPT import")
+    compactor = IdleCompactor(boundary, agent_keys=lambda: ["alpha"], inference=fake)
+
+    count = asyncio.run(compactor.poll_once(now=base + timedelta(hours=1)))
+
+    assert count == 0
+    assert fake.complete_calls == []
+    assert boundary.compaction_requests == []
