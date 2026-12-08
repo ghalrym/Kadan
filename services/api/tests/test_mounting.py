@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from combined.mounting import create_app
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 
@@ -107,3 +107,82 @@ def test_root_well_known_oauth_discovery_forwards_to_kadan_with_prefix(
         spa = client.get("/group-chat")
         assert spa.status_code == 200
         assert "<html>spa</html>" in spa.text
+
+
+def test_sites_routes_forward_to_kadan_instead_of_spa_fallback(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("<html>spa</html>", encoding="utf-8")
+    (tmp_path / "sites").mkdir()
+    (tmp_path / "sites" / "index.html").write_text(
+        "<html>wrong-static-sites</html>", encoding="utf-8"
+    )
+    monkeypatch.setenv("KADAN_FRONTEND_DIR", str(tmp_path))
+
+    kadan = FastAPI()
+
+    @kadan.get("/sites")
+    @kadan.get("/sites/")
+    async def sites_root(request: Request):
+        return {
+            "route": "sites_root",
+            "root_path": request.scope.get("root_path"),
+        }
+
+    @kadan.api_route("/sites/{slug}", methods=["GET", "HEAD"])
+    @kadan.api_route("/sites/{slug}/{rest:path}", methods=["GET", "HEAD"])
+    async def site_shell(slug: str, request: Request, rest: str = ""):
+        return {
+            "slug": slug,
+            "rest": rest,
+            "query": request.url.query,
+            "root_path": request.scope.get("root_path"),
+            "path": request.url.path,
+        }
+
+    app = create_app({"kadan": kadan})
+    with TestClient(app) as client:
+        bare = client.get("/sites/groceries")
+        assert bare.status_code == 200
+        assert bare.json() == {
+            "slug": "groceries",
+            "rest": "",
+            "query": "",
+            "root_path": "/kadan",
+            "path": "/sites/groceries",
+        }
+
+        trailing = client.get("/sites/groceries/")
+        assert trailing.status_code == 200
+        assert trailing.json() == {
+            "slug": "groceries",
+            "rest": "",
+            "query": "",
+            "root_path": "/kadan",
+            "path": "/sites/groceries/",
+        }
+
+        nested = client.get("/sites/groceries/lists/weekly?sort=asc")
+        assert nested.status_code == 200
+        assert nested.json() == {
+            "slug": "groceries",
+            "rest": "lists/weekly",
+            "query": "sort=asc",
+            "root_path": "/kadan",
+            "path": "/sites/groceries/lists/weekly",
+        }
+
+        head = client.head("/sites/groceries/")
+        assert head.status_code == 200
+
+        root = client.get("/sites")
+        assert root.status_code == 200
+        assert root.json() == {"route": "sites_root", "root_path": "/kadan"}
+
+        prefixed = client.get("/kadan/sites/groceries")
+        assert prefixed.status_code == 200
+        assert prefixed.json()["slug"] == "groceries"
+
+        # Unrelated browser routes (including prefix-lookalikes) still serve the SPA.
+        for spa_path in ("/sites-guide", "/group-chat"):
+            spa = client.get(spa_path)
+            assert spa.status_code == 200
+            assert "<html>spa</html>" in spa.text

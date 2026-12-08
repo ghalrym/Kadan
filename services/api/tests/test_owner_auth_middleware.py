@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import dataclass
+from urllib.parse import quote
 from uuid import uuid4
 
 import pytest
@@ -15,8 +17,10 @@ from combined.owner_auth import (
     PUBLIC_FUNNEL_HEADER,
     is_public_funnel_scope,
     is_trusted_local_scope,
+    validate_sites_next_path,
 )
-from fastapi import FastAPI, Request, WebSocket
+from fastapi import FastAPI, Request, Response, WebSocket
+from fastapi.responses import RedirectResponse
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -155,6 +159,76 @@ def _build_combined(repo: _FakeRepo):
             "delegated": True,
             "auth": request.scope.get("state", {}).get("owner_auth"),
         }
+
+    @kadan.api_route("/sites/{slug}", methods=["GET", "HEAD"])
+    @kadan.api_route("/sites/{slug}/{rest:path}", methods=["GET", "HEAD"])
+    def site_shell(slug: str, request: Request, rest: str = ""):
+        auth = request.scope.get("state", {}).get("owner_auth")
+        forced_redirect = request.query_params.get("_test_redirect")
+        if forced_redirect is not None:
+            response = RedirectResponse(url=forced_redirect, status_code=303)
+            if request.query_params.get("_test_dup_location") == "1":
+                response.headers.append("Location", f"/sites/{slug}/")
+            return response
+        if request.query_params.get("_test_not_modified") == "1":
+            return Response(status_code=304)
+        if request.query_params.get("_test_signin_redirect") == "1" and not (
+            auth and auth.get("authenticated")
+        ):
+            target = request.url.path
+            if request.url.query:
+                target = f"{target}?{request.url.query}"
+            return RedirectResponse(
+                url=f"/?next={quote(target, safe='')}", status_code=303
+            )
+        return {
+            "slug": slug,
+            "rest": rest,
+            "root_path": request.scope.get("root_path"),
+            "auth": auth,
+        }
+
+    @kadan.post("/sites/{slug}")
+    def site_shell_post(slug: str):
+        return {"posted": slug}
+
+    @kadan.get("/api/sites")
+    @kadan.post("/api/sites")
+    def sites_collection():
+        return {"sites": []}
+
+    @kadan.get("/api/sites/{site_id}/state")
+    @kadan.post("/api/sites/{site_id}/state")
+    def site_state(site_id: str):
+        return {"site_id": site_id, "state": {}}
+
+    @kadan.post("/api/sites/{site_id}/session")
+    def site_session(site_id: str):
+        return {"site_id": site_id, "token": "kdn_site_issued_token"}
+
+    @kadan.api_route(
+        "/api/sites/content/{site_token}/{asset_path:path}",
+        methods=["GET", "HEAD", "POST", "DELETE"],
+    )
+    def site_content(site_token: str, asset_path: str):
+        return {"site_token": site_token, "asset_path": asset_path}
+
+    @kadan.get("/api/sites/content")
+    @kadan.get("/api/sites/content/{site_token}")
+    def site_content_bare(site_token: str = ""):
+        return {"site_token": site_token}
+
+    @kadan.websocket("/sites/{slug}/ws")
+    async def site_shell_ws(ws: WebSocket, slug: str):
+        await ws.accept()
+        await ws.send_json({"slug": slug})
+        await ws.close()
+
+    @kadan.websocket("/api/sites/{site_id}/state/ws")
+    async def site_state_ws(ws: WebSocket, site_id: str):
+        await ws.accept()
+        await ws.send_json({"site_id": site_id})
+        await ws.close()
 
     @kadan.websocket("/api/agents/kadan/calls")
     async def agent_call_ws(ws: WebSocket):
@@ -639,3 +713,518 @@ def test_path_normalization_blocks_double_slash_and_traversal_bypasses():
         for path in ("/kadan/api/auth/mobile-login", "/kadan/api/auth/pair/redeem"):
             assert client.post(path, headers=funnel).status_code == 404
             assert client.post(path, headers=remote).status_code != 401
+
+
+async def _raw_asgi_response(
+    app,
+    path: str,
+    headers: dict[str, str],
+    *,
+    method: str = "GET",
+    raw_path: bytes | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    status = 0
+    response_headers: dict[str, str] = {}
+    body_chunks: list[bytes] = []
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": raw_path if raw_path is not None else path.encode("latin1"),
+        "query_string": b"",
+        "headers": [
+            (k.lower().encode("latin1"), v.encode("latin1")) for k, v in headers.items()
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8000),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = message["status"]
+            for raw_k, raw_v in message.get("headers") or ():
+                response_headers[raw_k.decode("latin1").lower()] = raw_v.decode(
+                    "latin1"
+                )
+        elif message["type"] == "http.response.body":
+            body_chunks.append(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status, response_headers, b"".join(body_chunks)
+
+
+def test_sites_trusted_local_and_tailnet_auth_flows(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("<html>kadan-spa</html>", encoding="utf-8")
+    monkeypatch.setenv("KADAN_FRONTEND_DIR", str(tmp_path))
+    monkeypatch.setenv(LOCAL_AUTH_TOKEN_ENV, "desktop-secret-123")
+
+    repo = _FakeRepo(configured=True)
+    raw_token = "kdn_own_sites_tailnet_session"
+    sid = repo.add_session(raw_token)
+    app = _build_combined(repo)
+    remote = {"Host": "kadan.tail.ts.net", "X-Forwarded-Proto": "https"}
+    cookie_headers = {**remote, "Cookie": f"{OWNER_SESSION_COOKIE}={raw_token}"}
+    bearer_headers = {**remote, "Authorization": f"Bearer {raw_token}"}
+    local_token_headers = {**remote, LOCAL_AUTH_TOKEN_HEADER: "desktop-secret-123"}
+
+    with TestClient(app) as client:
+        # Trusted local loopback reaches /sites/* and /kadan/api/sites/* with local auth.
+        local_site = client.get("/sites/groceries/items")
+        assert local_site.status_code == 200
+        assert local_site.json()["slug"] == "groceries"
+        assert local_site.json()["rest"] == "items"
+        assert local_site.json()["root_path"] == "/kadan"
+        assert local_site.json()["auth"]["authenticated"] is True
+        assert local_site.json()["auth"]["is_local"] is True
+        assert client.get("/kadan/api/sites").status_code == 200
+        assert client.get("/kadan/api/sites/site-1/state").status_code == 200
+
+        # Trusted local token also authenticates /sites/* cleanly.
+        tok_site = client.get("/sites/groceries/", headers=local_token_headers)
+        assert tok_site.status_code == 200
+        assert tok_site.json()["auth"]["authenticated"] is True
+        assert tok_site.json()["auth"]["is_local"] is True
+
+        # Tailnet authenticated (cookie & Bearer) reaches /sites/* and /kadan/api/sites/*.
+        authed_site = client.get("/sites/groceries/weekly", headers=cookie_headers)
+        assert authed_site.status_code == 200
+        assert authed_site.json()["slug"] == "groceries"
+        assert authed_site.json()["rest"] == "weekly"
+        assert authed_site.json()["auth"]["authenticated"] is True
+        assert authed_site.json()["auth"]["is_local"] is False
+        assert authed_site.json()["auth"]["session_id"] == sid
+        assert client.get("/kadan/api/sites", headers=cookie_headers).status_code == 200
+        assert (
+            client.post(
+                "/kadan/api/sites/site-1/state",
+                headers={**cookie_headers, "Origin": "https://kadan.tail.ts.net"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/kadan/api/sites/site-1/state", headers=bearer_headers
+            ).status_code
+            == 200
+        )
+
+        # Cookie CSRF still blocks cross-site state changes on /kadan/api/sites/* and /sites/*.
+        bad_state = client.post(
+            "/kadan/api/sites/site-1/state",
+            headers={**cookie_headers, "Origin": "https://evil.example"},
+        )
+        assert bad_state.status_code == 403
+        assert bad_state.json()["code"] == "csrf_origin_mismatch"
+        bad_site_post = client.post(
+            "/sites/groceries",
+            headers={**cookie_headers, "Sec-Fetch-Site": "cross-site"},
+        )
+        assert bad_site_post.status_code == 403
+        assert bad_site_post.json()["code"] == "csrf_cross_site"
+
+        # Tailnet unauthenticated GET/HEAD /sites/* delegates to Kadan (not raw JSON 401).
+        unauth_site = client.get("/sites/groceries/weekly", headers=remote)
+        assert unauth_site.status_code == 200
+        assert unauth_site.json()["auth"] == {
+            "authenticated": False,
+            "is_local": False,
+            "configured": True,
+            "session_id": None,
+            "auth_method": None,
+            "password_updated_at": None,
+        }
+        assert client.head("/sites/groceries/", headers=remote).status_code == 200
+
+        # Friendly Tailnet browser sign-in redirect returning strictly to /sites/{slug}/...
+        signin_redir = client.get(
+            "/sites/groceries/weekly?_test_signin_redirect=1",
+            headers=remote,
+            follow_redirects=False,
+        )
+        assert signin_redir.status_code == 303
+        assert (
+            signin_redir.headers["location"]
+            == "/?next=%2Fsites%2Fgroceries%2Fweekly%3F_test_signin_redirect%3D1"
+        )
+
+        # Unauthenticated non-GET/HEAD on /sites/*, /kadan/sites/*, and /kadan/api/sites/* stay 401.
+        assert client.post("/sites/groceries", headers=remote).status_code == 401
+        assert client.get("/kadan/sites/groceries", headers=remote).status_code == 401
+        for api_path in (
+            "/kadan/api/sites",
+            "/kadan/api/sites/site-1/state",
+            "/kadan/api/sites/site-1/session",
+        ):
+            res = client.get(api_path, headers=remote)
+            assert res.status_code == 401, api_path
+            assert res.json()["code"] == "auth_required"
+
+        # Unauthenticated remote WebSockets to /sites/* and /kadan/api/sites/* are rejected.
+        for ws_path in ("/sites/groceries/ws", "/kadan/api/sites/site-1/state/ws"):
+            with (
+                pytest.raises(WebSocketDisconnect),
+                client.websocket_connect(ws_path, headers=remote),
+            ):
+                pass
+
+    # Unconfigured remote owner password still delegates GET /sites/* so Kadan can render
+    # friendly setup guidance instead of a raw JSON 401.
+    unconfigured_app = _build_combined(_FakeRepo(configured=False))
+    with TestClient(unconfigured_app) as client:
+        unconf_site = client.get("/sites/groceries/", headers=remote)
+        assert unconf_site.status_code == 200
+        assert unconf_site.json()["auth"]["authenticated"] is False
+        assert unconf_site.json()["auth"]["configured"] is False
+        unconf_api = client.get("/kadan/api/sites", headers=remote)
+        assert unconf_api.status_code == 401
+        assert unconf_api.json()["code"] == "auth_not_configured"
+
+
+def test_sites_opaque_origin_content_passthrough(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("<html>kadan-spa</html>", encoding="utf-8")
+    monkeypatch.setenv("KADAN_FRONTEND_DIR", str(tmp_path))
+
+    repo = _FakeRepo(configured=True)
+    app = _build_combined(repo)
+    # Sandboxed opaque-origin iframe omits SameSite=Lax cookies and sends Origin: null.
+    iframe_headers = {
+        "Host": "kadan.tail.ts.net",
+        "X-Forwarded-Proto": "https",
+        "Origin": "null",
+        "Sec-Fetch-Site": "cross-site",
+    }
+
+    with TestClient(app) as client:
+        for asset_path in (
+            "groceries/index.html",
+            "groceries/",
+            "groceries/assets/app.js",
+            "groceries/sub/page.html",
+        ):
+            res = client.get(
+                f"/kadan/api/sites/content/kdn_site_cap_123/{asset_path}",
+                headers=iframe_headers,
+            )
+            assert res.status_code == 200, asset_path
+            assert res.json() == {
+                "site_token": "kdn_site_cap_123",
+                "asset_path": asset_path,
+            }
+
+        assert (
+            client.head(
+                "/kadan/api/sites/content/kdn_site_cap_123/groceries/assets/app.js",
+                headers=iframe_headers,
+            ).status_code
+            == 200
+        )
+
+        # Bare content prefix or token-only path without asset path requires owner auth.
+        for bare_path in (
+            "/kadan/api/sites/content",
+            "/kadan/api/sites/content/kdn_site_cap_123",
+            "/kadan/api/sites/content/kdn_site_cap_123/",
+        ):
+            res = client.get(bare_path, headers=iframe_headers)
+            assert res.status_code == 401, bare_path
+
+        # State-changing methods on content paths are NEVER exempt from owner auth.
+        for method in ("POST", "DELETE"):
+            res = client.request(
+                method,
+                "/kadan/api/sites/content/kdn_site_cap_123/groceries/index.html",
+                headers=iframe_headers,
+            )
+            assert res.status_code == 401, method
+
+
+def test_sites_strict_tailscale_funnel_404_isolation(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("<html>kadan-spa</html>", encoding="utf-8")
+    monkeypatch.setenv("KADAN_FRONTEND_DIR", str(tmp_path))
+    monkeypatch.setenv(LOCAL_AUTH_TOKEN_ENV, "desktop-secret-123")
+
+    repo = _FakeRepo(configured=True)
+    raw_token = "kdn_own_valid_funnel_sites_token"
+    repo.add_session(raw_token)
+    app = _build_combined(repo)
+
+    funnel_variants = (
+        {
+            "Host": "kadan.tail.ts.net",
+            "X-Forwarded-Proto": "https",
+            "Tailscale-Funnel-Request": "?1",
+        },
+        {
+            "Host": "kadan.tail.ts.net",
+            "X-Forwarded-Proto": "https",
+            "Tailscale-Funnel-Request": "?1",
+            "Cookie": f"{OWNER_SESSION_COOKIE}={raw_token}",
+            "Origin": "https://kadan.tail.ts.net",
+            LOCAL_AUTH_TOKEN_HEADER: "desktop-secret-123",
+        },
+        {
+            "Host": "kadan.tail.ts.net",
+            "X-Forwarded-Proto": "https",
+            "Tailscale-Funnel-Request": "?1",
+            "Authorization": f"Bearer {raw_token}",
+        },
+        {
+            "Host": "kadan.tail.ts.net",
+            "X-Forwarded-Proto": "https",
+            "Tailscale-Funnel-Request": "?0, ?1",
+            "Cookie": f"{OWNER_SESSION_COOKIE}={raw_token}",
+        },
+    )
+
+    blocked_requests = (
+        ("GET", "/sites"),
+        ("GET", "/sites/"),
+        ("GET", "/sites/groceries"),
+        ("GET", "/sites/groceries/"),
+        ("GET", "/sites/groceries/sub/page"),
+        ("HEAD", "/sites/groceries/"),
+        ("POST", "/sites/groceries"),
+        ("GET", "/kadan/sites/groceries"),
+        ("GET", "/kadan/api/sites"),
+        ("POST", "/kadan/api/sites"),
+        ("GET", "/kadan/api/sites/site-1/state"),
+        ("POST", "/kadan/api/sites/site-1/state"),
+        ("POST", "/kadan/api/sites/site-1/session"),
+        ("GET", "/kadan/api/sites/content/kdn_site_valid_tok/groceries/index.html"),
+        ("HEAD", "/kadan/api/sites/content/kdn_site_valid_tok/groceries/assets/app.js"),
+    )
+
+    with TestClient(app) as client:
+        for headers in funnel_variants:
+            for method, path in blocked_requests:
+                res = client.request(method, path, headers=headers)
+                assert res.status_code == 404, (
+                    f"Expected 404 on Funnel for {method} {path}, got {res.status_code}"
+                )
+                assert res.headers.get("cache-control") == "no-store"
+
+        # WebSockets to Sites routes are also refused on Funnel.
+        for ws_path in ("/sites/groceries/ws", "/kadan/api/sites/site-1/state/ws"):
+            with (
+                pytest.raises(WebSocketDisconnect),
+                client.websocket_connect(ws_path, headers=funnel_variants[1]),
+            ):
+                pass
+
+    # Normalized / double-slash / dot-segment variants on Funnel MUST still return 404 no-store.
+    funnel_headers = funnel_variants[1]
+    for raw_variant in (
+        "//sites/groceries",
+        "/sites//groceries",
+        "/sites/groceries//sub",
+        "/sites/./groceries",
+        "//kadan/sites/groceries",
+        "//kadan/api/sites",
+        "/kadan/api/sites//site-1/state",
+        "//kadan/api/sites/content/kdn_site_valid_tok/groceries/index.html",
+        "/kadan/api/sites/content//kdn_site_valid_tok/groceries/index.html",
+        "/kadan/api/sites/content/kdn_site_valid_tok//groceries/index.html",
+    ):
+        status, resp_headers, _ = asyncio.run(
+            _raw_asgi_response(app, raw_variant, funnel_headers)
+        )
+        assert status == 404, f"Expected 404 on Funnel for {raw_variant}, got {status}"
+        assert resp_headers.get("cache-control") == "no-store"
+
+
+def test_sites_path_traversal_and_double_slash_rejection(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("<html>kadan-spa</html>", encoding="utf-8")
+    monkeypatch.setenv("KADAN_FRONTEND_DIR", str(tmp_path))
+
+    repo = _FakeRepo(configured=True)
+    raw_token = "kdn_own_traversal_test"
+    repo.add_session(raw_token)
+    app = _build_combined(repo)
+
+    local_headers = {"Host": "127.0.0.1:8000"}
+    tailnet_headers = {
+        "Host": "kadan.tail.ts.net",
+        "X-Forwarded-Proto": "https",
+        "Cookie": f"{OWNER_SESSION_COOKIE}={raw_token}",
+    }
+    funnel_headers = {**tailnet_headers, "Tailscale-Funnel-Request": "?1"}
+
+    # Path traversal, backslash, NUL, and control characters return 400 everywhere.
+    unsafe_paths = (
+        "/sites/../kadan/api/agents",
+        "/sites/groceries/../../kadan/api/agents",
+        "/sites/%2e%2e/kadan/api/agents",
+        "/sites/groceries\\evil",
+        "/sites/groceries%5cevil",
+        "/sites/groceries\x00",
+        "/sites/groceries\r\nX-Inject: 1",
+        "/kadan/api/sites/content/kdn_site_tok/../../agents",
+        "/kadan/api/sites/content/kdn_site_tok/%2e%2e/secret",
+    )
+    for bad_path in unsafe_paths:
+        for env_name, hdrs in (
+            ("local", local_headers),
+            ("tailnet", tailnet_headers),
+            ("funnel", funnel_headers),
+        ):
+            status, resp_headers, _ = asyncio.run(
+                _raw_asgi_response(
+                    app,
+                    bad_path,
+                    hdrs,
+                    raw_path=bad_path.encode("latin1", errors="ignore"),
+                )
+            )
+            assert status == 400, (
+                f"Expected 400 on {env_name} for {bad_path!r}, got {status}"
+            )
+            assert resp_headers.get("cache-control") == "no-store"
+
+    # Double-slash and dot-segment variants on Sites paths return 400 on local & Tailnet
+    # (and 404 on Funnel, already verified above).
+    non_canonical_paths = (
+        "//sites/groceries",
+        "/sites//groceries",
+        "/sites/groceries//sub",
+        "/sites/%2f%2fevil.example",
+        "/sites/./groceries",
+        "/sites/groceries/./index.html",
+        "//kadan/sites/groceries",
+        "//kadan/api/sites",
+        "/kadan/api/sites//site-1/state",
+        "//kadan/api/sites/content/kdn_site_tok/groceries/index.html",
+        "/kadan/api/sites/content//kdn_site_tok/groceries/index.html",
+        "/kadan/api/sites/content/kdn_site_tok/./groceries/index.html",
+    )
+    for bad_path in non_canonical_paths:
+        for env_name, hdrs in (("local", local_headers), ("tailnet", tailnet_headers)):
+            status, resp_headers, _ = asyncio.run(
+                _raw_asgi_response(app, bad_path, hdrs)
+            )
+            assert status == 400, (
+                f"Expected 400 on {env_name} for {bad_path!r}, got {status}"
+            )
+            assert resp_headers.get("cache-control") == "no-store"
+
+
+def test_sites_open_redirect_prevention():
+    # Direct validator checks for strict /sites/{slug}[/...] return paths.
+    for valid in (
+        "/sites/groceries",
+        "/sites/groceries/",
+        "/sites/groceries/sub/page?tab=open&sort=asc#top",
+        "/sites/app_2-demo/assets/my%20file.js",
+        "/sites/v1.2/index.html",
+    ):
+        assert validate_sites_next_path(valid) == valid, valid
+
+    for invalid in (
+        None,
+        "",
+        "/",
+        "/sites",
+        "/sites/",
+        " /sites/groceries",
+        "/sites/groceries ",
+        "//sites/groceries",
+        "/sites//groceries",
+        "/sites/groceries//sub",
+        "https://evil.example/sites/groceries",
+        "http://evil.example/sites/groceries",
+        "//evil.example/sites/groceries",
+        "/\\evil.example/sites/groceries",
+        "/sites/groceries\\evil",
+        "/sites/groceries%5cevil",
+        "/sites/../kadan/api/agents",
+        "/sites/./groceries",
+        "/sites/groceries/../../kadan/api/agents",
+        "/sites/%2e%2e/kadan/api/agents",
+        "/sites/%252e%252e/kadan/api/agents",
+        "/sites/%2f%2fevil.example",
+        "/sites/groceries\r\nLocation: https://evil.example",
+        "/sites/groceries\x00",
+        "javascript:alert(1)",
+        "/kadan/api/agents",
+        "/sites/a..b",
+        "/sites/user@evil.example",
+        "/sites/http:evil",
+    ):
+        assert validate_sites_next_path(invalid) is None, f"Should reject {invalid!r}"
+
+    # End-to-end redirect guard on delegated /sites/* responses.
+    repo = _FakeRepo(configured=True)
+    app = _build_combined(repo)
+    remote = {"Host": "kadan.tail.ts.net", "X-Forwarded-Proto": "https"}
+
+    with TestClient(app) as client:
+        # Legitimate redirects and 304 responses pass cleanly.
+        for safe_target in (
+            "/sites/groceries/",
+            "/sites/groceries/items?view=list",
+            "/?next=%2Fsites%2Fgroceries%2F",
+            "/kadan/api/auth/login?next=%2Fsites%2Fgroceries%2Fsub%3Fa%3D1",
+            "/#sites",
+        ):
+            res = client.get(
+                "/sites/groceries",
+                params={"_test_redirect": safe_target},
+                headers=remote,
+                follow_redirects=False,
+            )
+            assert res.status_code == 303, safe_target
+            assert res.headers["location"] == safe_target
+
+        not_mod = client.get(
+            "/sites/groceries",
+            params={"_test_not_modified": "1"},
+            headers=remote,
+            follow_redirects=False,
+        )
+        assert not_mod.status_code == 304
+
+        # Open-redirect and invalid next targets are blocked with 400 no-store.
+        for evil_target in (
+            "https://evil.example/phish",
+            "//evil.example/sites/groceries/",
+            "/\\evil.example",
+            "/?next=https://evil.example",
+            "/?next=//evil.example",
+            "/?next=/kadan/api/agents",
+            "/?next=/sites/../kadan/api/agents",
+            "/?next=/sites/",
+            "/sites/",
+            "/%2f%2fevil.example",
+        ):
+            res = client.get(
+                "/sites/groceries",
+                params={"_test_redirect": evil_target},
+                headers=remote,
+                follow_redirects=False,
+            )
+            assert res.status_code == 400, (
+                f"Expected 400 for redirect {evil_target!r}, got {res.status_code}"
+            )
+            assert res.json()["code"] == "invalid_redirect"
+            assert res.headers.get("cache-control") == "no-store"
+            assert "location" not in res.headers
+
+        # Duplicate Location headers are also rejected.
+        dup = client.get(
+            "/sites/groceries",
+            params={
+                "_test_redirect": "/sites/groceries/",
+                "_test_dup_location": "1",
+            },
+            headers=remote,
+            follow_redirects=False,
+        )
+        assert dup.status_code == 400
+        assert dup.json()["code"] == "invalid_redirect"
+        assert dup.headers.get("cache-control") == "no-store"
