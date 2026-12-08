@@ -71,5 +71,16 @@ jobs:
       - name: Windows startup, sign-in and storage unit tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $symlinkProbe = Join-Path $env:RUNNER_TEMP "kadan-symlink-probe-$PID"
+          New-Item -ItemType Directory -Force -Path (Join-Path $symlinkProbe 'dir-target') | Out-Null
+          Set-Content -Path (Join-Path $symlinkProbe 'file-target') -Value 'ok' -Encoding ascii
+          try {
+            New-Item -ItemType SymbolicLink -Path (Join-Path $symlinkProbe 'file-link') -Target (Join-Path $symlinkProbe 'file-target') | Out-Null
+            New-Item -ItemType SymbolicLink -Path (Join-Path $symlinkProbe 'dir-link') -Target (Join-Path $symlinkProbe 'dir-target') | Out-Null
+          } finally {
+            Remove-Item -Recurse -Force $symlinkProbe -ErrorAction SilentlyContinue
+          }
+          $env:KADAN_REQUIRE_SYMLINKS = '1'
           $env:PYTHONPATH = "$PWD/services/kadan;$PWD/services/tsuchi;$PWD/services/tracing"
           python -m pytest -q services/kadan/kadan/api/tests/test_cognitive_memory_v2.py services/kadan/kadan/api/tests/test_group_chat_oauth_and_plugin.py services/kadan/kadan/api/tests/test_owner_auth.py services/kadan/kadan/api/tests/test_runner_main.py services/kadan/kadan/api/tests/test_sites_tools.py services/kadan/kadan/api/tests/test_tailscale_remote_access.py services/kadan/kadan/api/tests/test_work_auth_windows.py services/kadan/kadan/api/tests/test_work_offline_store.py

@@ -12,8 +12,15 @@ function checkpoint(id, overrides = {}) {
   }
 }
 
+const strippedSources = new Map()
+
 async function load(path) {
-  return new SourceTextModule(stripTypeScriptTypes(await readFile(new URL(path, import.meta.url), 'utf8')))
+  let source = strippedSources.get(path)
+  if (!source) {
+    source = readFile(new URL(path, import.meta.url), 'utf8').then(stripTypeScriptTypes)
+    strippedSources.set(path, source)
+  }
+  return new SourceTextModule(await source)
 }
 
 async function settingsApi(response = { ok: true }, data = { models: [] }, error = undefined) {

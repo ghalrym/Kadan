@@ -63,4 +63,17 @@ jobs:
       - run: python -m pip install ../tracing
       - run: python -m pip install -r requirements-dev.txt
       - name: Windows storage, auth, and sync unit tests
-        run: python -m pytest -q tests/test_cognitive_memory.py tests/test_file_storage_lock.py tests/test_group_chat.py tests/test_owner_auth.py tests/test_remote_access.py tests/test_services.py tests/test_sites.py tests/test_work_sync.py tests/test_work_webhook_queue.py
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $symlinkProbe = Join-Path $env:RUNNER_TEMP "kadan-symlink-probe-$PID"
+          New-Item -ItemType Directory -Force -Path (Join-Path $symlinkProbe 'dir-target') | Out-Null
+          Set-Content -Path (Join-Path $symlinkProbe 'file-target') -Value 'ok' -Encoding ascii
+          try {
+            New-Item -ItemType SymbolicLink -Path (Join-Path $symlinkProbe 'file-link') -Target (Join-Path $symlinkProbe 'file-target') | Out-Null
+            New-Item -ItemType SymbolicLink -Path (Join-Path $symlinkProbe 'dir-link') -Target (Join-Path $symlinkProbe 'dir-target') | Out-Null
+          } finally {
+            Remove-Item -Recurse -Force $symlinkProbe -ErrorAction SilentlyContinue
+          }
+          $env:KADAN_REQUIRE_SYMLINKS = '1'
+          python -m pytest -q tests/test_cognitive_memory.py tests/test_file_storage_lock.py tests/test_group_chat.py tests/test_owner_auth.py tests/test_remote_access.py tests/test_services.py tests/test_sites.py tests/test_work_sync.py tests/test_work_webhook_queue.py

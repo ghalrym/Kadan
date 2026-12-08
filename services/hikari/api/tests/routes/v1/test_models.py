@@ -13,8 +13,12 @@ class ModelDownloadRouteTests(unittest.IsolatedAsyncioTestCase):
             recommended_parallel_slots=3,
             max_concurrent_llm_slots=5,
         )
-        with patch.object(models.inference, "models_status", return_value=snapshot):
+        with (
+            patch.object(models.inference, "models_status", return_value=snapshot),
+            patch.object(models.inference, "submit", new=AsyncMock()) as submit,
+        ):
             result = models.list_models()
+        submit.assert_not_called()
         self.assertEqual(result.models, [])
         self.assertEqual(result.selected_model_id, "qwen4-35b-q4-engram-q8")
         self.assertEqual(result.recommended_parallel_slots, 3)

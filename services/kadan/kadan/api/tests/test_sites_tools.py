@@ -746,8 +746,8 @@ def test_publish_site_directory_requires_title_for_nonexistent_slug(tmp_path):
 def _try_symlink(
     link: Path, target: Path, *, target_is_directory: bool = False
 ) -> bool:
-    """Create a real symlink where supported; return False only on Windows privilege denial."""
-    if os.name != "nt":
+    """Create a real symlink where supported; return False only on unprivileged Windows hosts."""
+    if os.name != "nt" or os.environ.get("KADAN_REQUIRE_SYMLINKS") == "1":
         link.symlink_to(target, target_is_directory=target_is_directory)
         return True
     try:

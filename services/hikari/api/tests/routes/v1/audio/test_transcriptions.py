@@ -68,7 +68,9 @@ class TranscriptionRouteTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(with_lang.text, "Pay $1.25, not $125.")
         self.assertEqual(with_lang.language, "en")
+        self.assertEqual(with_lang.model, "qwen3-asr-1.7b")
         self.assertIsNone(without_lang.language)
+        self.assertEqual(without_lang.model, "qwen3-asr-1.7b")
         self.assertEqual(captured[0][0].input.feature, "stt")
         self.assertEqual(captured[0][0].input.audio, "data:audio/wav;base64,AAAA")
         self.assertEqual(captured[0][0].input.language, "en")

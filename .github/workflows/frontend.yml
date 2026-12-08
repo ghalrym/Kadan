@@ -34,6 +34,7 @@ jobs:
           fetch-depth: 2
       - name: Determine whether application build inputs changed
         id: build_scope
+        working-directory: ${{ github.workspace }}
         shell: bash
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then

@@ -228,10 +228,15 @@ def test_bundle_storage_rejects_symlinks_on_read_and_write(tmp_path: Path):
     secret_file = tmp_path / "outside-secret.txt"
     secret_file.write_text("top-secret", encoding="utf-8")
     link_path = vdir / "leak.txt"
-    try:
+    if os.name != "nt" or os.environ.get("KADAN_REQUIRE_SYMLINKS") == "1":
         os.symlink(secret_file, link_path)
-    except (OSError, NotImplementedError):
-        pytest.skip("Symlink creation is unavailable in this environment")
+    else:
+        try:
+            os.symlink(secret_file, link_path)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Symlink creation requires privilege on this Windows host")
+            raise
 
     with pytest.raises(StorageError, match="Symlinks") as exc_info:
         storage.read_version_file(site_id, version_id, "leak.txt")
