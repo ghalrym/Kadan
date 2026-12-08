@@ -203,8 +203,18 @@ if(WIN32 AND BUILD_TESTING)
   add_test(NAME windows-file-io COMMAND windows-file-io-tests)
 endif()
 if(BUILD_TESTING)
-  add_test(NAME worker-packaging
-    COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_packaging.cmake)
+  if(NOT WIN32)
+    add_executable(worker-wrapper-stub tests/worker_wrapper_stub.cpp)
+    target_compile_features(worker-wrapper-stub PRIVATE cxx_std_20)
+    target_compile_options(worker-wrapper-stub PRIVATE ${KADAN_STRICT_CXX_FLAGS})
+    add_test(NAME worker-packaging
+      COMMAND ${CMAKE_COMMAND}
+        -DWRAPPER_STUB=$<TARGET_FILE:worker-wrapper-stub>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_packaging.cmake)
+  else()
+    add_test(NAME worker-packaging
+      COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_packaging.cmake)
+  endif()
 endif()
 
 # Bounded Whisper-compatible log-mel frontend; no transcription backend.
@@ -649,6 +659,7 @@ if(BUILD_TESTING)
   set(_KADAN_UNIT_TEST_CANDIDATES
     platform-tests
     windows-file-io-tests
+    worker-wrapper-stub
     image-input-tests
     image-reference-tests
     image-aten-plan-tests

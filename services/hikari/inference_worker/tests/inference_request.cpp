@@ -689,7 +689,7 @@ int main() {
         const std::vector<unsigned> prompt_toks{
             10, 20, 30, 40, 50, 60, 70, 99, 20, 30, 40, 81, 82, 83, 84
         };
-        kadan::PromptNgramDrafter drafter(prompt_toks);
+        PromptNgramDrafter drafter(prompt_toks);
         drafter.push(20);
         drafter.push(30);
         std::vector<unsigned> drafts;
@@ -702,7 +702,7 @@ int main() {
         drafter.observe_outcome(0);
         const auto n2 = drafter.propose(40, 4, [](unsigned) { return true; }, drafts);
         assert(n2 == 0);
-        kadan::PromptNgramDrafter drafter2(prompt_toks);
+        PromptNgramDrafter drafter2(prompt_toks);
         drafter2.push(10);
         drafter2.push(20);
         drafter2.push(30);

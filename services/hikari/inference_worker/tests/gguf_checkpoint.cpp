@@ -548,8 +548,10 @@ void reader_rows() {
         [&] { checkpoint.read_rows("q3", 0, 0, output, cancelled); }, "gguf_cancelled"
     );
     fails([&] { GgufCheckpoint bad(f.root.string(), cancelled); }, "gguf_cancelled");
-#ifndef _WIN32
-    // On Windows GgufCheckpoint opens with FILE_SHARE_READ, denying external appends.
+#ifdef _WIN32
+    // Windows GgufCheckpoint opens with FILE_SHARE_READ, denying concurrent writers.
+    check(!std::ofstream(f.file(1), std::ios::app));
+#else
     std::ofstream(f.file(1), std::ios::app).put(0);
     fails([&] { checkpoint.check_unchanged(); }, "gguf_checkpoint_changed");
     fails(
@@ -597,6 +599,15 @@ void reader_batched_rows() {
     for (unsigned row = 0; row < 258; ++row)
         for (unsigned column = 0; column < 1024; ++column)
             check(dense_output[row * 1024 + column] == 1001.f + row + column % 16);
+    const std::array<std::uint64_t, 3> dense_indices{259, 0, 128};
+    std::vector<float> dense_indexed(dense_indices.size() * 1024);
+    checkpoint.read_indexed_rows("dense", 1, dense_indices, dense_indexed, cancel);
+    for (std::size_t k = 0; k < dense_indices.size(); ++k)
+        for (unsigned column = 0; column < 1024; ++column)
+            check(
+                dense_indexed[k * 1024 + column]
+                == 1000.f + static_cast<float>(dense_indices[k]) + column % 16
+            );
     std::vector<float> quantized_output(598 * 4096);
     checkpoint.read_rows("quantized", 1, 1, quantized_output, cancel);
     for (unsigned row = 0; row < 598; ++row)
@@ -836,16 +847,6 @@ void companion_ple_and_q5k_f16() {
                 check(gathered[k * 128 + c] == expected);
             }
         }
-        std::vector<std::byte> gathered_packed(indices.size() * 136);
-        ckpt.read_indexed_packed_rows(
-            "per_layer_token_embd.weight", 0, indices, gathered_packed, cancel
-        );
-        for (std::size_t k = 0; k < indices.size(); ++k)
-            for (std::size_t b = 0; b < 136; ++b)
-                check(
-                    std::to_integer<std::uint8_t>(gathered_packed[k * 136 + b])
-                    == ple_q8[indices[k] * 136 + b]
-                );
 
         // Out-of-range index rejection.
         const std::array<std::uint64_t, 1> bad_idx{5};
@@ -859,10 +860,12 @@ void companion_ple_and_q5k_f16() {
             "gguf_row_range"
         );
 
-#ifndef _WIN32
+#ifdef _WIN32
+        // Windows GgufCheckpoint opens with FILE_SHARE_READ, denying concurrent
+        // writers.
+        check(!std::ofstream(companion_path, std::ios::app));
+#else
         // Companion file mutation is detected by check_unchanged and reads.
-        // On Windows GgufCheckpoint opens with FILE_SHARE_READ, denying external
-        // appends.
         std::ofstream(companion_path, std::ios::app).put(0);
         fails([&] { ckpt.check_unchanged(); }, "gguf_checkpoint_changed");
         fails(

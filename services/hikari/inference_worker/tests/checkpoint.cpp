@@ -377,8 +377,10 @@ void inventory_cases() {
     t.shape[0] = std::numeric_limits<std::uint64_t>::max();
     fails([&] { inventory.add(t); }, "weight_inventory_overflow");
     check(inventory.stored_bytes == 24);
-#ifndef _WIN32
-    // On Windows Shard opens with FILE_SHARE_READ, which denies external truncation.
+#ifdef _WIN32
+    // Windows Shard opens with FILE_SHARE_READ, denying concurrent writers.
+    check(!std::ofstream(f.root / "model.safetensors", std::ios::app));
+#else
     std::filesystem::resize_file(f.root / "model.safetensors", 8);
     fails([&] { inventory.add(shard); }, "checkpoint_changed");
     check(inventory.stored_bytes == 24);
@@ -514,9 +516,10 @@ void cache_cases() {
         fails(
             [&] { shard.read_tensor("p.weight", 15, out); }, "checkpoint_cache_range"
         );
-#ifndef _WIN32
-        // On Windows Shard opens with FILE_SHARE_READ, which denies external
-        // truncation.
+#ifdef _WIN32
+        // Windows Shard opens with FILE_SHARE_READ, denying concurrent writers.
+        check(!std::ofstream(f.root / "model.safetensors", std::ios::app));
+#else
         std::filesystem::resize_file(f.root / "model.safetensors", 8);
         fails([&] { shard.read_tensor("p.weight", 0, out); }, "checkpoint_changed");
 #endif

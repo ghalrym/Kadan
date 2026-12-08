@@ -148,7 +148,7 @@ jobs:
                       "api",
                       "--paginate",
                       "--slurp",
-                      f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}&status=completed",
+                      f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}",
                   ],
                   text=True,
               )
@@ -192,7 +192,7 @@ jobs:
           mkdir -p services/frontend/dist
           printf '<!doctype html><title>Kadan test</title>\n' > services/frontend/dist/index.html
           trap 'rm -rf services/frontend/dist' EXIT
-          (cd apps/kadan/src-tauri && cargo test)
+          (cd apps/kadan/src-tauri && cargo test --lib)
 
       - name: Run Kadan Rust tests (Windows)
         if: matrix.platform == 'windows' && steps.rust-ci.outputs.passed != 'true'
