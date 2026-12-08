@@ -336,16 +336,26 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
         received_local_bodies: list[dict] = []
         observed_in_flight: list[int] = []
 
+        class _TwoChunkStream(httpx.AsyncByteStream):
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = chunks
+
+            async def __aiter__(self):
+                for chunk in self._chunks:
+                    yield chunk
+
         def local_hikari_handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/hikari/v1/chat/completions":
-                observed_in_flight.append(
-                    server_app.state.services.model_pool._in_flight.get(remote_id, 0)
-                )
                 received_local_bodies.append(json.loads(request.content))
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    content=_sse_reply("Hello from omarchy Qwen 4!"),
+                    stream=_TwoChunkStream(
+                        [
+                            b'data: {"choices":[{"delta":{"content":"Hello from "}}]}\n\n',
+                            b'data: {"choices":[{"delta":{"content":"omarchy Qwen 4!"}}]}\n\ndata: [DONE]\n\n',
+                        ]
+                    ),
                 )
             return httpx.Response(404)
 
@@ -393,9 +403,26 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 ),
             )
 
+            async def observing_server_app(scope, receive, send):
+                async def observing_send(message):
+                    if (
+                        scope["type"] == "http"
+                        and scope["path"] == "/api/network/inference/chat/completions"
+                        and message["type"] == "http.response.body"
+                        and message.get("body")
+                    ):
+                        observed_in_flight.append(
+                            server_app.state.services.model_pool._in_flight.get(
+                                remote_id, 0
+                            )
+                        )
+                    await send(message)
+
+                await server_app(scope, receive, observing_send)
+
             # Build a client talking to server_app ASGI directly (loopback).
             asgi_transport = httpx.ASGITransport(
-                app=server_app, client=("127.0.0.1", 12345)
+                app=observing_server_app, client=("127.0.0.1", 12345)
             )
             async with (
                 httpx.AsyncClient(
@@ -458,10 +485,11 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 assert resp.status_code == 200
                 assert resp.headers.get("x-kadan-worker-name") == "omarchy"
                 assert resp.headers.get("x-kadan-worker-role") == "remote"
-                assert "Hello from omarchy Qwen 4!" in resp.text
+                assert "Hello from " in resp.text
+                assert "omarchy Qwen 4!" in resp.text
                 assert len(received_local_bodies) == 1
                 assert received_local_bodies[0]["model"] == "qwen4-35b-q4-engram-q8"
-                assert observed_in_flight == [1]
+                assert observed_in_flight == [1, 1]
                 assert remote_id not in server_app.state.services.model_pool._in_flight
                 await remote_services.client.aclose()
 

@@ -27,7 +27,7 @@ from kadan.api.pydantic_models.regular_chat import (
     RegularChatTurnFailInput,
     RegularChatUserMessageCreate,
 )
-from kadan.api.regular_chat_broker import RegularChatTurnBroker
+from kadan.api.regular_chat_broker import RegularChatTurnBroker, format_sse_event
 from kadan.api.regular_chat_client import suggest_fallback_title
 from kadan.api.server import create_app
 from kadan.api.services import LocalServices
@@ -1165,6 +1165,70 @@ def test_interactive_turn_runner_handoff_auto_title_and_sse_replay():
         )
         assert double_complete.status_code == 409
         assert double_complete.json()["code"] == "turn_not_active"
+    finally:
+        _close_client(client, app)
+
+
+def test_stream_chat_message_forces_reply_and_streams_queued_turn():
+    tsuchi = _FakeRegularChatTsuchi()
+    client, app = _make_client(tsuchi)
+    try:
+        thread = client.post(
+            "/api/agents/kadan/chats", json={"title": "Stream Route"}
+        ).json()
+        thread_id = thread["id"]
+        broker = app.state.services.regular_chat_turns
+        subscribed: list[tuple[str, UUID, UUID, int]] = []
+
+        async def fake_subscribe(
+            agent_key: str,
+            chat_id: UUID,
+            turn_id: UUID,
+            *,
+            after_event_id: int = 0,
+        ):
+            subscribed.append((agent_key, chat_id, turn_id, after_event_id))
+            turn = broker.get_turn(agent_key, chat_id, turn_id)
+            assert turn.status == "queued"
+            yield format_sse_event(
+                1,
+                "message_saved",
+                {"turn_id": str(turn_id), "thread_id": str(chat_id)},
+            )
+            yield format_sse_event(
+                2,
+                "delta",
+                {"turn_id": str(turn_id), "text": "Hello from stream"},
+            )
+            yield format_sse_event(
+                3,
+                "turn_completed",
+                {"turn_id": str(turn_id)},
+            )
+
+        broker.subscribe = fake_subscribe  # type: ignore[method-assign]
+
+        resp = client.post(
+            f"/api/agents/kadan/chats/{thread_id}/messages/stream",
+            json={"content": "Please stream this", "trigger_reply": False},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        assert resp.headers.get("cache-control") == "no-cache, no-store"
+
+        stored_messages = tsuchi.messages[thread_id]
+        assert len(stored_messages) == 1
+        user_msg_id = UUID(stored_messages[0]["id"])
+        assert subscribed == [("kadan", UUID(thread_id), user_msg_id, 0)]
+
+        events = _parse_sse(resp.text)
+        assert [name for _, name, _ in events] == [
+            "message_saved",
+            "delta",
+            "turn_completed",
+        ]
+        assert events[1][2]["text"] == "Hello from stream"
+        assert events[2][2]["turn_id"] == str(user_msg_id)
     finally:
         _close_client(client, app)
 
