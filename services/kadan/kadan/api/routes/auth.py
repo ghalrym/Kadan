@@ -38,6 +38,7 @@ from ..owner_auth import (
     set_owner_session_cookie,
     validate_csrf_for_cookie_request,
 )
+from ..sites import site_token_store_for_app
 
 MAX_LOGIN_FORM_BODY_BYTES = 16 * 1024
 
@@ -247,6 +248,7 @@ async def setup_owner_password(
         fail_if_configured=True,
         revoke_other_sessions=True,
     )
+    site_token_store_for_app(request.app).revoke_all()
     return OwnerAuthStatusResponse(
         configured=True,
         authenticated=True,
@@ -583,7 +585,9 @@ async def logout_owner(request: Request) -> JSONResponse:
                 hash_owner_session_token(raw_token), touch=False
             )
             if session is not None:
-                await services.owner_auth.revoke_session(UUID(str(session["id"])))
+                sid = UUID(str(session["id"]))
+                await services.owner_auth.revoke_session(sid)
+                site_token_store_for_app(request.app).revoke_for_session(sid)
         except (ServiceError, ValueError, KeyError):
             pass
     response = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
@@ -624,6 +628,7 @@ async def change_owner_password(
         limiter.record_success(rl_key)
     if body.revoke_other_sessions:
         _pairing_store(request).clear()
+    site_token_store_for_app(request.app).revoke_all()
     return OwnerAuthStatusResponse(
         configured=True,
         authenticated=True,
@@ -647,6 +652,7 @@ async def delete_owner_password(request: Request) -> JSONResponse:
         validate_csrf_for_cookie_request(request)
     result = await request.app.state.services.owner_auth.delete_password()
     _pairing_store(request).clear()
+    site_token_store_for_app(request.app).revoke_all()
     response = JSONResponse(
         {"configured": False, "revoked": int(result.get("revoked", 0))},
         headers={"Cache-Control": "no-store"},
@@ -679,6 +685,7 @@ async def list_owner_sessions(request: Request) -> list[OwnerSessionSummary]:
 async def revoke_owner_session(request: Request, session_id: UUID) -> Response:
     auth = await require_owner_auth(request)
     await request.app.state.services.owner_auth.revoke_session(session_id)
+    site_token_store_for_app(request.app).revoke_for_session(session_id)
     response = Response(status_code=204)
     if auth.session_id == session_id:
         clear_owner_session_cookie(response, secure=is_https_request(request))
@@ -694,6 +701,7 @@ async def revoke_all_owner_sessions(
     result = await request.app.state.services.owner_auth.revoke_all_sessions(
         except_session_id=except_id
     )
+    site_token_store_for_app(request.app).revoke_all_remote(except_session_id=except_id)
     response = JSONResponse(
         {"revoked": int(result.get("revoked", 0))},
         headers={"Cache-Control": "no-store"},
