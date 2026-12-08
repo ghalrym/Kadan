@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -35,6 +36,75 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ..runner.agent_inference import unique_fields
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _subprocess_launch_kwargs() -> dict[str, Any]:
+    if _is_windows():
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
+    """Terminate a subprocess and its process tree across POSIX and Windows."""
+    if proc.returncode is not None:
+        return
+    if _is_windows():
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/PID",
+                str(proc.pid),
+                "/T",
+                "/F",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=5.0)
+            if killer.returncode not in (0, None) and proc.returncode is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        except (OSError, TimeoutError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except TimeoutError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if killpg is not None:
+        try:
+            killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.terminate()
+    else:
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except TimeoutError:
+        if killpg is not None:
+            try:
+                killpg(proc.pid, sigkill)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+        else:
+            proc.kill()
+
 
 MAX_TOOL_RESULT_CHARS = 24_000
 MAX_CHATTY_TOOL_RESULT_CHARS = 14_000
@@ -838,20 +908,7 @@ class InklingToolset:
     async def cancel_running(self) -> None:
         """Terminate any active subprocess groups started by this toolset."""
         for proc in list(self._active_procs):
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except TimeoutError:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        proc.kill()
+            await _terminate_subprocess(proc)
 
     async def execute(self, tool_name: str, args: BaseModel) -> ToolExecutionResult:
         if tool_name == "read_file":
@@ -1429,6 +1486,7 @@ class InklingToolset:
         timeout_seconds: int,
         shell: bool,
     ) -> tuple[str, str, int]:
+        launch_kwargs = _subprocess_launch_kwargs()
         if shell:
             assert isinstance(cmd, str)
             proc = await asyncio.create_subprocess_shell(
@@ -1436,7 +1494,7 @@ class InklingToolset:
                 cwd=str(cwd),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
+                **launch_kwargs,
             )
         else:
             assert isinstance(cmd, list)
@@ -1445,7 +1503,7 @@ class InklingToolset:
                 cwd=str(cwd),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
+                **launch_kwargs,
             )
         self._active_procs.add(proc)
         try:
@@ -1458,18 +1516,7 @@ class InklingToolset:
                 proc.returncode if proc.returncode is not None else -1,
             )
         except (TimeoutError, asyncio.CancelledError):
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except TimeoutError:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        proc.kill()
+            await _terminate_subprocess(proc)
             raise
         finally:
             self._active_procs.discard(proc)
