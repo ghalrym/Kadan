@@ -33,6 +33,7 @@ from .routes.agents.memories import MemoryUpdate
 from .routes.status import InferenceState, ServiceState, Status
 from .routines_client import RoutinesClient
 from .run_client import RunClient
+from .sites_client import SitesClient
 from .space_client import SpaceClient
 from .update_client import UpdateClient
 
@@ -105,6 +106,7 @@ class LocalServices:
         self.owner_auth = OwnerAuthClient(self)
         self.remote_access = RemoteAccessClient(self)
         self.conversations = ConversationClient(self)
+        self.sites = SitesClient(self)
         self.space = SpaceClient(self)
         self.updates = UpdateClient(self)
         self.work_commands = WorkCommandBroker()

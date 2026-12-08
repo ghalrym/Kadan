@@ -25,6 +25,7 @@ from .routes import (
     profile,
     remote_access,
     runners,
+    sites,
     status,
     transcriptions,
     updates,
@@ -43,6 +44,7 @@ from .routes.agents.assets import content
 from .routes.agents.conversations import notes, results, runs
 from .routes.agents.space import folders, items, pages, slides, trash
 from .services import LocalServices
+from .sites import SiteStateBroadcaster, SiteTokenStore
 from .tailscale import TailscaleManager
 
 
@@ -64,6 +66,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers=default_headers,
         ) as client:
             app.state.services = LocalServices(client, config)
+            app.state.site_token_store = SiteTokenStore()
+            app.state.site_state_broadcaster = SiteStateBroadcaster()
             app.state.tailscale_manager = TailscaleManager()
             app.state.group_chat_rate_limiter = GroupChatRateLimiter()
             app.state.owner_login_rate_limiter = OwnerLoginRateLimiter()
@@ -99,6 +103,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         auth.router,
         remote_access.router,
         runners.router,
+        sites.router,
         status.router,
         updates.router,
         mcp.router,
