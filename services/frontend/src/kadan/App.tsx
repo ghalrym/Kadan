@@ -29,6 +29,8 @@ import { agentHue } from "./pet";
 import PetEditor from "./PetEditor";
 import Plugins from "./Plugins";
 import Sidebar, { type Page, type SidebarMode } from "./Sidebar";
+import SitesLibrary from "./SitesLibrary";
+import type { Site } from "./sites";
 import SpaceLibrary from "./SpaceLibrary";
 import ServerSettings, { runLocationLabel } from "./ServerSettings";
 import SettingsPage from "./SettingsPage";
@@ -175,7 +177,6 @@ export default function App() {
   const agentDisconnected = serverDisconnected && !localAgentAvailableOffline;
   const userPetJob = usePetRefJob(profile.pet);
   const groupChat = useGroupChatSummary(!!agent, page.name === "group-chat");
-  const navPreviews = useNavPreviews(key, page.name);
   const directChats = useDirectChats(!!agent, page.name === "direct" ? page.participantId : null);
   const openDirectId = page.name === "direct" ? page.participantId : null;
   useEffect(() => {
@@ -199,6 +200,14 @@ export default function App() {
   const [leftCollapsed, setLeftCollapsed] = useState(() => {
     try { return localStorage.getItem("kadan:left-sidebar-collapsed") === "1"; } catch { return false; }
   });
+  const [chatDraftRequest, setChatDraftRequest] = useState<{ id: number; text: string } | null>(null);
+  const [sitesPreviewOverride, setSitesPreviewOverride] = useState<{ scope: string; sites: Site[] } | null>(null);
+  const baseNavPreviews = useNavPreviews(key, page.name);
+  const sitesPreviewScope = `${selectedMachineId ?? ""}:${key}`;
+  const navPreviews =
+    sitesPreviewOverride && sitesPreviewOverride.scope === sitesPreviewScope
+      ? { ...baseNavPreviews, sites: sitesPreviewOverride.sites }
+      : baseNavPreviews;
   const lastNonSettingsPage = useRef<Page>({ name: "chat" });
   useEffect(() => {
     if (page.name !== "settings") lastNonSettingsPage.current = page;
@@ -1064,6 +1073,7 @@ export default function App() {
               name === "chat" ||
               name === "group-chat" ||
               name === "space" ||
+              name === "sites" ||
               name === "plugins" ||
               name === "settings"
             ) {
@@ -1454,6 +1464,38 @@ export default function App() {
               />
             )}
           </>
+        ) : page.name === "sites" ? (
+          <>
+            <NetworkAgentSwitcher
+              agents={visibleNetworkAgents}
+              selectedMachineId={selectedMachineId}
+              onSelect={selectNetworkMachine}
+              label="Sites on"
+            />
+            {activeRemoteOffline && activeNetworkAgent ? (
+              <Notice>
+                {activeNetworkAgent.computer_name} is offline. Open Kadan there to view its Sites.
+              </Notice>
+            ) : (
+              <SitesLibrary
+                key={`${selectedMachineId ?? key}:${key}:${page.siteId ?? ""}`}
+                agentKey={key}
+                agentName={activeNetworkAgent?.effective_display_name || agent?.name || key}
+                openSiteId={page.siteId}
+                onAskAgentToEdit={(prompt) => {
+                  setChatDraftRequest((previous) => ({
+                    id: (previous?.id ?? 0) + 1,
+                    text: prompt,
+                  }));
+                  show({ name: "chat" });
+                }}
+                onOpenSettings={(section) => openSettings(section)}
+                onSitesChanged={(nextSites) =>
+                  setSitesPreviewOverride({ scope: sitesPreviewScope, sites: nextSites })
+                }
+              />
+            )}
+          </>
         ) : page.name === "space" ? (
           <>
             <NetworkAgentSwitcher
@@ -1494,6 +1536,8 @@ export default function App() {
             refreshStatus={refreshStatus}
             companionRailOpen={sidebarPetDocked}
             onOpenSpace={(itemId) => show({ name: "space", itemId })}
+            draftRequest={chatDraftRequest}
+            onDraftRequestConsumed={() => setChatDraftRequest(null)}
           />
         ) : (
           <Loading fill>Loading messages…</Loading>

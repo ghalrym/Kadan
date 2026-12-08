@@ -48,6 +48,9 @@ interface Props {
   companionRailOpen?: boolean;
   /** Opens Space, where saved replies live. */
   onOpenSpace?: (itemId?: string) => void;
+  /** Pre-fills and focuses the composer (e.g., when asking the agent to edit a Site). */
+  draftRequest?: { id: number; text: string } | null;
+  onDraftRequestConsumed?: () => void;
 }
 /** Messages further apart than 30 minutes get a full-width timestamp divider bar. */
 const BREAK_MS = 30 * 60 * 1000;
@@ -122,6 +125,8 @@ export default function Chat({
   companionRailOpen = false,
   onOpenSettings,
   onOpenSpace,
+  draftRequest,
+  onDraftRequestConsumed,
 }: Props) {
   const petSheet = useAgentPet(agentKey);
   const { draft: draftKey, pending: pendingKey } = chatStorageKeys(agentKey, chain.id);
@@ -601,6 +606,21 @@ export default function Chat({
   const imageJob = visibleImageJobs(chain, images).at(-1);
   const pictureStatus = imageJob && imageStatus(imageJob);
   const composerField = useRef<HTMLTextAreaElement>(null);
+  const appliedDraftRequestId = useRef<number | null>(null);
+  useEffect(() => {
+    if (!draftRequest || appliedDraftRequestId.current === draftRequest.id) return;
+    appliedDraftRequestId.current = draftRequest.id;
+    setDraft(draftRequest.text);
+    const field = composerField.current;
+    if (field) {
+      field.focus();
+      const end = draftRequest.text.length;
+      if (typeof field.setSelectionRange === "function") {
+        field.setSelectionRange(end, end);
+      }
+    }
+    onDraftRequestConsumed?.();
+  }, [draftRequest, onDraftRequestConsumed]);
   function pickStarter(text: string) {
     setDraft(text);
     composerField.current?.focus();

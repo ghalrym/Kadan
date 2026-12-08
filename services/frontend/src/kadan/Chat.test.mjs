@@ -155,6 +155,7 @@ async function chat(initialRuns, initialConversation = chain, storedPending = nu
       onAgentName(name) { agentNames.push(name); },
       onOpenSettings(section, view) { settingsOpened.push(view ?? null); callOptions.onOpenSettings?.(section); },
       blocked: false, refreshStatus: async () => {}, onOpenSpace: callOptions.onOpenSpace,
+      draftRequest: callOptions.draftRequest, onDraftRequestConsumed: callOptions.onDraftRequestConsumed,
     });
     effects.splice(0).forEach(effect => effect());
   }
@@ -688,4 +689,14 @@ test("a picture in progress shows in the one status line with Stop picture", asy
   await view.poll([], chain, null, { images: [{ id: "img", conversation_id: chain.id, status: "running", created_at: "2026-10-23T10:00:00Z" }] });
   assert.deepEqual(view.notices(), ["Making your picture…"]);
   assert.equal(view.statusLine().action.props.children, "Stop picture");
+});
+
+test("draftRequest pre-fills the composer once and signals consumption", async () => {
+  let consumed = 0;
+  const view = await chat([], chain, null, {
+    draftRequest: { id: 1, text: 'Please update my "Habits" site (/sites/habits/): ' },
+    onDraftRequestConsumed: () => { consumed += 1; },
+  });
+  assert.equal(view.composer().value, 'Please update my "Habits" site (/sites/habits/): ');
+  assert.equal(consumed, 1);
 });

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Eye,
+  Globe,
   HeartPulse,
   LayoutGrid,
   MoreHorizontal,
@@ -69,6 +70,7 @@ export type Page =
   | { name: "group-chat"; openDrawer?: boolean }
   | { name: "direct"; participantId: string }
   | { name: "space"; itemId?: string }
+  | { name: "sites"; siteId?: string }
   | { name: "plugins" }
   | { name: "settings"; section?: SettingsSectionId; linked?: boolean; returnToGroupChat?: boolean }
   | { name: "work-new"; mode?: "work" | "routine" }
@@ -268,6 +270,7 @@ export default function Sidebar(props: Props) {
     props.serverConnection && props.serverConnection.state !== "connected",
   );
   const { plugins } = props.navPreviews;
+  const sites = props.navPreviews.sites ?? [];
   const pluginTrouble = plugins.some((server) => server.enabled && server.status === "error");
   // Until Group Chat answers, the agent is the only other member worth showing.
   const groupMembers = props.groupChat
@@ -720,6 +723,18 @@ export default function Sidebar(props: Props) {
             <NavTile hue={174} size={24}><LayoutGrid size={14} /></NavTile>
           </span>
           <span className="rich-nav-name">Space</span>
+        </button>
+        <button
+          className={`rich-nav-link ${page.name === "sites" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
+          disabled={!key && !serverDisconnected}
+          aria-current={page.name === "sites" ? "page" : undefined}
+          onClick={() => props.onPage("sites")}
+        >
+          <span className="member-stack" aria-hidden="true">
+            <NavTile hue={336} size={24}><Globe size={14} /></NavTile>
+          </span>
+          <span className="rich-nav-name">Sites</span>
+          {sites.length > 0 && <span className="member-count">{sites.length}</span>}
         </button>
         <button
           className={`rich-nav-link ${page.name === "plugins" ? "selected" : ""} ${serverDisconnected ? "is-disconnected" : ""}`}
