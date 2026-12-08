@@ -28,6 +28,18 @@ import Pet, { agentPet } from "./Pet.tsx";
 import { agentHue } from "./pet";
 import PetEditor from "./PetEditor";
 import Plugins from "./Plugins";
+import RegularChatView from "./RegularChatView";
+import {
+  EMPTY_REGULAR_CHATS,
+  REGULAR_CHAT_PAGE_SIZE,
+  appendRegularChatsPage,
+  deleteRegularChat,
+  listRegularChats,
+  removeRegularChat,
+  renameRegularChat,
+  upsertRegularChat,
+  type RegularChatListState,
+} from "./regularChat";
 import Sidebar, { type Page, type SidebarMode } from "./Sidebar";
 import SitesLibrary from "./SitesLibrary";
 import type { Site } from "./sites";
@@ -208,6 +220,16 @@ export default function App() {
     sitesPreviewOverride && sitesPreviewOverride.scope === sitesPreviewScope
       ? { ...baseNavPreviews, sites: sitesPreviewOverride.sites }
       : baseNavPreviews;
+  const [regularChatsState, setRegularChatsState] = useState<RegularChatListState>(EMPTY_REGULAR_CHATS);
+  const [regularChatsLoaded, setRegularChatsLoaded] = useState(false);
+  const [regularChatsLoading, setRegularChatsLoading] = useState(false);
+  const [loadingMoreRegularChats, setLoadingMoreRegularChats] = useState(false);
+  const [regularChatsProblem, setRegularChatsProblem] = useState<unknown>("");
+  const [regularChatQuery, setRegularChatQuery] = useState("");
+  const [regularChatInstance, setRegularChatInstance] = useState(0);
+  const regularChatRequestSeq = useRef(0);
+  const regularChatQueryRef = useRef(regularChatQuery);
+  regularChatQueryRef.current = regularChatQuery;
   const lastNonSettingsPage = useRef<Page>({ name: "chat" });
   useEffect(() => {
     if (page.name !== "settings") lastNonSettingsPage.current = page;
@@ -292,6 +314,11 @@ export default function App() {
     setSettledRoutineState(EMPTY_SETTLED_RUNS);
     setUnreadFailedRoutineRuns(0);
     setHeartbeatPulsing(false);
+    setRegularChatsState(EMPTY_REGULAR_CHATS);
+    setRegularChatsLoaded(false);
+    setRegularChatsLoading(false);
+    setRegularChatsProblem("");
+    setRegularChatQuery("");
   }, []);
 
   useEffect(() => {
@@ -614,6 +641,11 @@ export default function App() {
         setSettledRoutineState(EMPTY_SETTLED_RUNS);
         setUnreadFailedRoutineRuns(0);
         setHeartbeatPulsing(false);
+        setRegularChatsState(EMPTY_REGULAR_CHATS);
+        setRegularChatsLoaded(false);
+        setRegularChatsLoading(false);
+        setRegularChatsProblem("");
+        setRegularChatQuery("");
         if (hadAgent) setPage({ name: "chat" });
       }
       setAgent(first ?? null);
@@ -665,6 +697,57 @@ export default function App() {
     }
   }, []);
 
+  const refreshRegularChats = useCallback(async (targetKey?: string, queryOverride?: string) => {
+    const activeKey = targetKey ?? currentAgentKey.current;
+    if (!activeKey) return;
+    const activeQuery = queryOverride ?? regularChatQueryRef.current;
+    const reqId = ++regularChatRequestSeq.current;
+    setRegularChatsLoading(true);
+    try {
+      const pageData = await listRegularChats(activeKey, {
+        q: activeQuery,
+        limit: REGULAR_CHAT_PAGE_SIZE,
+      });
+      if (currentAgentKey.current !== activeKey || reqId !== regularChatRequestSeq.current) return;
+      setRegularChatsState({
+        items: pageData.items,
+        total: pageData.total,
+        hasMore: pageData.has_more,
+        nextCursor: pageData.next_cursor,
+      });
+      setRegularChatsLoaded(true);
+      setRegularChatsProblem("");
+    } catch (error) {
+      if (currentAgentKey.current === activeKey && reqId === regularChatRequestSeq.current) {
+        setRegularChatsProblem(error);
+      }
+    } finally {
+      if (currentAgentKey.current === activeKey && reqId === regularChatRequestSeq.current) {
+        setRegularChatsLoading(false);
+      }
+    }
+  }, []);
+
+  const loadMoreRegularChats = useCallback(async () => {
+    const activeKey = currentAgentKey.current;
+    const cursor = regularChatsState.nextCursor;
+    if (!activeKey || !cursor || loadingMoreRegularChats) return;
+    setLoadingMoreRegularChats(true);
+    try {
+      const pageData = await listRegularChats(activeKey, {
+        q: regularChatQueryRef.current,
+        limit: REGULAR_CHAT_PAGE_SIZE,
+        cursor,
+      });
+      if (currentAgentKey.current !== activeKey) return;
+      setRegularChatsState((prev) => appendRegularChatsPage(prev, pageData));
+    } catch {
+      // Ignore transient pagination errors.
+    } finally {
+      setLoadingMoreRegularChats(false);
+    }
+  }, [regularChatsState.nextCursor, loadingMoreRegularChats]);
+
   // Changes made elsewhere show up when the person comes back to Kadan, without
   // loading states, and failures keep what is already on screen.
   useReloadOnReturn(() => Promise.all([
@@ -672,6 +755,9 @@ export default function App() {
     refreshStatus(true),
     refreshWorkThreads(),
     refreshRoutines(),
+    ...(regularChatsLoaded || sidebarMode === "chats" || page.name === "regular-chat"
+      ? [refreshRegularChats()]
+      : []),
   ]));
 
   const loadMoreSettledRuns = useCallback(async () => {
@@ -788,6 +874,20 @@ export default function App() {
     }, pollMs);
     return () => clearInterval(timer);
   }, [key, selectedMachineId, refreshRoutines, sidebarMode, page.name, runningRoutineRuns.length]);
+
+  useEffect(() => {
+    if (!key) return;
+    if (sidebarMode !== "chats" && page.name !== "regular-chat") return;
+    const trimmed = regularChatQuery.trim();
+    if (!trimmed) {
+      void refreshRegularChats(key, "");
+      return;
+    }
+    const timer = setTimeout(() => {
+      void refreshRegularChats(key, regularChatQuery);
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [key, selectedMachineId, sidebarMode, page.name, regularChatQuery, refreshRegularChats]);
 
   useEffect(() => {
     if (!key || page.name === "chat") return;
@@ -938,6 +1038,11 @@ export default function App() {
     setSettledRoutineState(EMPTY_SETTLED_RUNS);
     setUnreadFailedRoutineRuns(0);
     setHeartbeatPulsing(false);
+    setRegularChatsState(EMPTY_REGULAR_CHATS);
+    setRegularChatsLoaded(false);
+    setRegularChatsLoading(false);
+    setRegularChatsProblem("");
+    setRegularChatQuery("");
     setAgentSettingsView(null);
     setPage({ name: "chat" });
     void refreshAgent();
@@ -1058,6 +1163,9 @@ export default function App() {
             void refreshStatus();
             void refreshWorkThreads();
             void refreshRoutines(undefined, true);
+            if (sidebarMode === "chats" || page.name === "regular-chat" || regularChatsLoaded) {
+              void refreshRegularChats();
+            }
           }}
           onOpenSettings={(section, view) => {
             if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
@@ -1141,6 +1249,54 @@ export default function App() {
             show({ name: "routine-run", runId });
           }}
           onLoadMoreSettledRuns={() => void loadMoreSettledRuns()}
+          regularChats={regularChatsState.items}
+          regularChatsLoaded={regularChatsLoaded}
+          regularChatsLoading={regularChatsLoading}
+          regularChatsHasMore={regularChatsState.hasMore}
+          loadingMoreRegularChats={loadingMoreRegularChats}
+          regularChatsProblem={regularChatsProblem}
+          regularChatQuery={regularChatQuery}
+          onRegularChatQueryChange={setRegularChatQuery}
+          onOpenRegularChat={(threadId) => {
+            if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
+              window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
+            }
+            setSidebarMode("chats");
+            if (page.name !== "regular-chat" || page.threadId !== threadId) {
+              setRegularChatInstance((n) => n + 1);
+            }
+            show({ name: "regular-chat", threadId });
+          }}
+          onNewRegularChat={() => {
+            if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
+              window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
+            }
+            setSidebarMode("chats");
+            setRegularChatInstance((n) => n + 1);
+            show({ name: "regular-chat", threadId: null });
+          }}
+          onRenameRegularChat={async (thread, nextTitle) => {
+            if (!key) return;
+            const updated = await renameRegularChat(key, thread.id, nextTitle, thread.version);
+            setRegularChatsState((prev) => ({
+              ...prev,
+              items: upsertRegularChat(prev.items, updated),
+            }));
+          }}
+          onDeleteRegularChat={async (thread) => {
+            if (!key) return;
+            await deleteRegularChat(key, thread.id, thread.version);
+            setRegularChatsState((prev) => ({
+              ...prev,
+              items: removeRegularChat(prev.items, thread.id),
+              total: Math.max(0, prev.total - 1),
+            }));
+            if (page.name === "regular-chat" && page.threadId === thread.id) {
+              setRegularChatInstance((n) => n + 1);
+              show({ name: "regular-chat", threadId: null });
+            }
+          }}
+          onLoadMoreRegularChats={() => void loadMoreRegularChats()}
           desktopHost={desktopHost}
           onServerSettings={desktopMode ? () => { setMenu(false); setServerSettingsOpen(true); } : undefined}
           serverConnection={agentDisconnected ? serverConnection : undefined}
@@ -1370,6 +1526,52 @@ export default function App() {
             )}
             {hasProblem(error) && <ProblemDetails detail={describeProblem(error).detail} message={describeProblem(error).message} />}
           </div>
+        ) : page.name === "regular-chat" ? (
+          <RegularChatView
+            key={`regular-chat:${selectedMachineId ?? key}:${regularChatInstance}`}
+            agentKey={key}
+            threadId={page.threadId ?? null}
+            status={status}
+            initialThread={
+              page.threadId
+                ? regularChatsState.items.find((item) => item.id === page.threadId) ?? null
+                : null
+            }
+            onThreadCreated={(created) => {
+              setRegularChatsState((prev) => ({
+                ...prev,
+                items: upsertRegularChat(prev.items, created),
+                total: prev.total + 1,
+              }));
+              setRegularChatsLoaded(true);
+              setPage({ name: "regular-chat", threadId: created.id });
+            }}
+            onThreadUpdated={(updated) => {
+              setRegularChatsState((prev) => ({
+                ...prev,
+                items:
+                  prev.items.some((item) => item.id === updated.id) ||
+                  !regularChatQueryRef.current.trim()
+                    ? upsertRegularChat(prev.items, updated)
+                    : prev.items,
+              }));
+            }}
+            onThreadDeleted={(deletedId) => {
+              setRegularChatsState((prev) => ({
+                ...prev,
+                items: removeRegularChat(prev.items, deletedId),
+                total: Math.max(0, prev.total - 1),
+              }));
+              setRegularChatInstance((n) => n + 1);
+              show({ name: "regular-chat", threadId: null });
+            }}
+            onNewChat={() => {
+              setSidebarMode("chats");
+              setRegularChatInstance((n) => n + 1);
+              show({ name: "regular-chat", threadId: null });
+            }}
+            onOpenSettings={openSettings}
+          />
         ) : page.name === "direct" ? (
           <DirectChat
             key={page.participantId}

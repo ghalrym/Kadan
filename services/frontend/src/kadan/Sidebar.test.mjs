@@ -47,6 +47,19 @@ const labelsSource = ts.transpileModule(
 const labelsExports = {};
 runInNewContext(labelsSource, { exports: labelsExports });
 
+const regularChatSource = ts.transpileModule(
+  readFileSync(new URL("./regularChat.ts", import.meta.url), "utf8"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS } },
+).outputText;
+const regularChatExports = {};
+runInNewContext(regularChatSource, {
+  exports: regularChatExports,
+  require: name => {
+    if (name === "./api") return { agentPath: key => `/agents/${key}`, api: async () => null, ApiError: Error, resolveKadanApiUrl: path => `/kadan/api${path}` };
+    throw new Error(`Unexpected import ${name}`);
+  },
+});
+
 const source = ts.transpileModule(
   readFileSync(new URL("./Sidebar.tsx", import.meta.url), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } },
@@ -78,6 +91,8 @@ function renderSidebar(overrides = {}, stateOverrides = []) {
     "./groupChat": { isParticipantActive: p => p.enabled && p.revoked_at === null },
     "./ProviderIcon": { default: "ProviderIcon" },
     "./routines": routinesExports,
+    "./regularChat": regularChatExports,
+    "./ConfirmDialog": { default: "ConfirmDialog" },
     "./work": workExports,
     "./settings/sections": sectionsExports,
     "./sidebarLabels": labelsExports,
@@ -573,13 +588,16 @@ test("sidebar shows Tasks/Routines toggle with unread failed dot and renders Run
     onSidebarModeChange: m => modeChanges.push(m),
   });
   const tabs = elements(threadsTree).filter(n => n.props?.role === "tab");
-  assert.deepEqual(tabs.map(t => textOf(t)), ["Agents", "Tasks", "Routines"]);
+  assert.deepEqual(tabs.map(t => textOf(t)), ["Agents", "Chats", "Tasks", "Routines"]);
   assert.equal(tabs[0].props["aria-selected"], false);
-  assert.equal(tabs[1].props["aria-selected"], true);
-  assert.equal(tabs[2].props["aria-selected"], false);
-  assert.ok(elements(tabs[2]).some(n => n.props?.className === "routine-error-dot"));
-  tabs[2].props.onClick();
+  assert.equal(tabs[1].props["aria-selected"], false);
+  assert.equal(tabs[2].props["aria-selected"], true);
+  assert.equal(tabs[3].props["aria-selected"], false);
+  assert.ok(elements(tabs[3]).some(n => n.props?.className === "routine-error-dot"));
+  tabs[3].props.onClick();
   assert.deepEqual(modeChanges, ["routines"]);
+  tabs[1].props.onClick();
+  assert.deepEqual(modeChanges, ["routines", "chats"]);
 
   // In Routines mode with Settled expanded: Running, Upcoming, Later, Settled with error badge and Show more.
   const routinesTree = renderSidebar(
@@ -767,7 +785,7 @@ test("the agent's screens show the Tasks | Routines pill with Tasks selected and
     const nodes = elements(tree);
     assert.ok(nodes.some(node => node.props?.className === "sidebar-mode-bar"), name);
     const tabs = nodes.filter(node => node.props?.role === "tab");
-    assert.deepEqual(tabs.map(tab => tab.props["aria-selected"]), [false, true, false], name);
+    assert.deepEqual(tabs.map(tab => tab.props["aria-selected"]), [false, false, true, false], name);
     assert.ok(textOf(tree).includes("Fix bug"), name);
     // No unselected launcher pill anywhere.
     assert.equal(nodes.some(node => node.type === "nav" && node.props?.["aria-label"] === "Tasks and routines"), false, name);
@@ -859,4 +877,181 @@ test("disconnected sidebar shows main agent as Not connected, keeps New task ena
   assert.equal(textOf(authAttention), "Sign in to connect.Sign in");
   elements(authAttention).find(node => node.type === "button").props.onClick();
   assert.equal(signIns, 1);
+});
+
+const sampleRegularChats = [
+  {
+    id: "c-old",
+    agent_key: "mi",
+    conversation_scope: "regular_chat",
+    title: "Older imported notes",
+    external_source: "chatgpt",
+    external_id: "gpt-1",
+    memory_cursor: null,
+    memory_cursor_seq: 0,
+    message_count: 14,
+    last_message_at: "2026-12-01T10:00:00Z",
+    version: 2,
+    created_at: "2026-12-01T09:00:00Z",
+    updated_at: "2026-12-01T10:00:00Z",
+  },
+  {
+    id: "c-new",
+    agent_key: "mi",
+    conversation_scope: "regular_chat",
+    title: "Trip itinerary ideas",
+    external_source: null,
+    external_id: null,
+    memory_cursor: null,
+    memory_cursor_seq: 0,
+    message_count: 4,
+    last_message_at: "2026-12-07T18:30:00Z",
+    version: 3,
+    created_at: "2026-12-07T18:00:00Z",
+    updated_at: "2026-12-07T18:30:00Z",
+  },
+];
+
+test("Chats tab sits beside Tasks, searches chats, opens new/existing threads, and paginates with Show more chats", () => {
+  const queries = [];
+  const opened = [];
+  let createdCount = 0;
+  let loadedMore = 0;
+  const tree = renderSidebar({
+    sidebarMode: "chats",
+    page: { name: "regular-chat", threadId: "c-new" },
+    regularChats: sampleRegularChats,
+    regularChatsLoaded: true,
+    regularChatsHasMore: true,
+    regularChatQuery: "",
+    onRegularChatQueryChange: q => queries.push(q),
+    onOpenRegularChat: id => opened.push(id),
+    onNewRegularChat: () => { createdCount += 1; },
+    onLoadMoreRegularChats: () => { loadedMore += 1; },
+  });
+  const nodes = elements(tree);
+  const tabs = nodes.filter(n => n.props?.role === "tab");
+  assert.deepEqual(tabs.map(textOf), ["Agents", "Chats", "Tasks", "Routines"]);
+  assert.deepEqual(tabs.map(t => t.props["aria-selected"]), [false, true, false, false]);
+
+  const searchInput = nodes.find(n => n.type === "input" && n.props?.type === "search");
+  assert.equal(searchInput.props["aria-label"], "Search chats");
+  assert.equal(searchInput.props.placeholder, "Search chats");
+  searchInput.props.onChange({ target: { value: "itinerary" } });
+  assert.deepEqual(queries, ["itinerary"]);
+
+  const newChatBtn = nodes.find(n => n.type === "Button");
+  assert.equal(newChatBtn.props["aria-label"], "New chat");
+  assert.equal(newChatBtn.props.disabled, false);
+  newChatBtn.props.onClick();
+  assert.equal(createdCount, 1);
+
+  const chatsSection = nodes.find(n => n.props?.["aria-label"] === "Chats");
+  const rows = elements(chatsSection).filter(n => n.props?.className?.split?.(" ").includes("regular-chat-row"));
+  assert.equal(rows.length, 2);
+  // Sorted newest activity first: c-new before c-old.
+  assert.ok(textOf(rows[0]).includes("Trip itinerary ideas"));
+  assert.ok(rows[0].props.className.includes("selected"));
+  assert.ok(textOf(rows[1]).includes("Older imported notes"));
+  assert.ok(textOf(rows[1]).includes("ChatGPT"));
+
+  elements(rows[1]).find(n => n.props?.className === "chat-row-open").props.onClick();
+  assert.deepEqual(opened, ["c-old"]);
+
+  const showMore = elements(chatsSection).find(n => n.props?.className === "work-show-more");
+  assert.equal(textOf(showMore), "Show more chats");
+  showMore.props.onClick();
+  assert.equal(loadedMore, 1);
+});
+
+test("Chats tab shows plain loading, empty, search-empty, disconnected, and error states", () => {
+  const loadingTree = renderSidebar({
+    sidebarMode: "chats",
+    regularChatsLoaded: false,
+    regularChatsLoading: true,
+  });
+  assert.ok(textOf(loadingTree).includes("Loading chats…"));
+
+  const emptyTree = renderSidebar({
+    sidebarMode: "chats",
+    regularChatsLoaded: true,
+    regularChats: [],
+    regularChatQuery: "",
+  });
+  assert.ok(textOf(emptyTree).includes("No chats yet"));
+
+  const searchEmptyTree = renderSidebar({
+    sidebarMode: "chats",
+    regularChatsLoaded: true,
+    regularChats: [],
+    regularChatQuery: "missing topic",
+  });
+  assert.ok(textOf(searchEmptyTree).includes("No chats found"));
+
+  const disconnectedTree = renderSidebar({
+    sidebarMode: "chats",
+    agent: null,
+    regularChatsLoaded: false,
+    serverConnection: { state: "disconnected", retry() {}, openSignIn() {} },
+  });
+  assert.ok(textOf(disconnectedTree).includes("Chats need Kadan to be connected."));
+  const newBtn = elements(disconnectedTree).find(n => n.type === "Button");
+  assert.equal(newBtn.props.disabled, true);
+
+  const problem = Object.assign(new Error("offline"), { status: 0 });
+  const retries = [];
+  const errorTree = renderSidebar({
+    sidebarMode: "chats",
+    regularChatsLoaded: false,
+    regularChatsLoading: false,
+    regularChatsProblem: problem,
+    onRetry: () => retries.push(true),
+  });
+  const chatsSection = elements(errorTree).find(n => n.props?.["aria-label"] === "Chats");
+  const pm = elements(chatsSection).find(n => n.type === "ProblemMessage");
+  assert.equal(pm.props.error, problem);
+  pm.props.onRetry();
+  assert.deepEqual(retries, [true]);
+  assert.equal(textOf(chatsSection).includes("No chats yet"), false);
+});
+
+test("Chats row menu supports inline Rename and Delete confirmation dialog", async () => {
+  const renamed = [];
+  const deleted = [];
+  // State slots: 0 query, 1 shelves, 2 settledLimit, 3 projects, 4 localMode, 5 routineShelves,
+  // 6 renamingChatId, 7 renameChatDraft, 8 renameChatBusy, 9 renameChatError, 10 deletingChat
+  const baseStates = ["", { working: true, snoozed: false, settled: false }, 25, [], "chats", { running: true, settled: false }];
+
+  // Inline rename active for c-new
+  const renameTree = renderSidebar(
+    {
+      sidebarMode: "chats",
+      regularChats: sampleRegularChats,
+      regularChatsLoaded: true,
+      onRenameRegularChat: async (thread, title) => { renamed.push({ id: thread.id, title }); },
+    },
+    [...baseStates, "c-new", "Updated itinerary", false, "", null],
+  );
+  const renameForm = elements(renameTree).find(n => n.type === "form" && n.props?.className === "regular-chat-row-rename");
+  assert.ok(renameForm);
+  await renameForm.props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(renamed, [{ id: "c-new", title: "Updated itinerary" }]);
+
+  // Delete confirmation dialog open for c-old
+  const deleteTree = renderSidebar(
+    {
+      sidebarMode: "chats",
+      regularChats: sampleRegularChats,
+      regularChatsLoaded: true,
+      onDeleteRegularChat: async (thread) => { deleted.push(thread.id); },
+    },
+    [...baseStates, null, "", false, "", sampleRegularChats[0]],
+  );
+  const dialog = elements(deleteTree).find(n => n.type === "ConfirmDialog");
+  assert.ok(dialog);
+  assert.equal(dialog.props.title, 'Delete "Older imported notes"?');
+  assert.equal(dialog.props.confirm, "Delete");
+  assert.equal(dialog.props.tone, "danger");
+  await dialog.props.onConfirm();
+  assert.deepEqual(deleted, ["c-old"]);
 });
