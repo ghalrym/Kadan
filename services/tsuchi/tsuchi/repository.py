@@ -153,6 +153,18 @@ from .models import (
     PluginWatchStatus,
     PluginWatchUpdate,
     ReferenceSnapshot,
+    RegularChatMemoryCursorUpdate,
+    RegularChatMessage,
+    RegularChatMessageBatchInput,
+    RegularChatMessageBatchResult,
+    RegularChatMessageInput,
+    RegularChatMessagesPage,
+    RegularChatMessageWriteResult,
+    RegularChatThread,
+    RegularChatThreadInput,
+    RegularChatThreadPage,
+    RegularChatThreadUpdate,
+    RegularChatThreadWriteResult,
     RemoteAccessSettings,
     RemoteAccessSettingsUpdate,
     RequestReference,
@@ -821,6 +833,50 @@ class Repository:
                 );
                 CREATE INDEX IF NOT EXISTS site_state_site_updated
                     ON site_state(site_id, updated_at DESC);
+                CREATE TABLE IF NOT EXISTS regular_chat_threads (
+                    id TEXT PRIMARY KEY,
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    title TEXT NOT NULL,
+                    external_source TEXT,
+                    external_id TEXT,
+                    memory_cursor TEXT,
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    last_message_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    UNIQUE(agent_key, external_source, external_id)
+                );
+                CREATE INDEX IF NOT EXISTS regular_chat_threads_agent_activity
+                    ON regular_chat_threads(agent_key, updated_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS regular_chat_threads_external
+                    ON regular_chat_threads(agent_key, external_source, external_id);
+                CREATE TABLE IF NOT EXISTS regular_chat_messages (
+                    id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES regular_chat_threads(id) ON DELETE CASCADE,
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    seq INTEGER NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+                    content TEXT NOT NULL,
+                    external_id TEXT,
+                    created_at TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    UNIQUE(thread_id, seq),
+                    UNIQUE(thread_id, external_id)
+                );
+                CREATE INDEX IF NOT EXISTS regular_chat_messages_thread_seq
+                    ON regular_chat_messages(thread_id, seq);
+                CREATE INDEX IF NOT EXISTS regular_chat_messages_thread_created
+                    ON regular_chat_messages(thread_id, created_at, seq);
+                CREATE INDEX IF NOT EXISTS regular_chat_messages_agent
+                    ON regular_chat_messages(agent_key, thread_id);
+                CREATE VIRTUAL TABLE IF NOT EXISTS regular_chat_search USING fts5(
+                    thread_id UNINDEXED,
+                    agent_key UNINDEXED,
+                    title,
+                    content,
+                    tokenize='unicode61'
+                );
             """)
             # Serialize migrations for existing storage volumes.
             db.execute("BEGIN IMMEDIATE")
@@ -833,6 +889,7 @@ class Repository:
             upgrade_work_storage(db)
             upgrade_transcripts(db)
             self._backfill_memory_index(db)
+            self._backfill_regular_chat_search(db)
             db.commit()
 
     @contextmanager
@@ -2186,6 +2243,9 @@ class Repository:
             db.execute("DELETE FROM agent_heartbeat_state WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM chatgpt_import_jobs WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM chatgpt_import_ledger WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM regular_chat_search WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM regular_chat_messages WHERE agent_key = ?", (key,))
+            db.execute("DELETE FROM regular_chat_threads WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM pet_jobs WHERE agent_key = ?", (key,))
             db.execute(
                 "DELETE FROM t3_thread_watches WHERE json_extract(data, '$.origin_agent_key') = ?",
@@ -4077,6 +4137,18 @@ class Repository:
                         "Remove this asset from active resources before moving it to trash",
                         409,
                     )
+            for row in db.execute(
+                "SELECT data FROM regular_chat_messages WHERE agent_key = ? AND instr(data, ?) > 0",
+                (key, str(asset_id)),
+            ):
+                if (
+                    asset_id
+                    in RegularChatMessage.model_validate_json(row[0]).attachment_ids
+                ):
+                    raise StorageError(
+                        "Remove this asset from active chats before moving it to trash",
+                        409,
+                    )
             now = utc_now()
             updated = current.model_copy(
                 update={
@@ -4229,6 +4301,20 @@ class Repository:
             ],
             heartbeat_state=self._heartbeat_row(db, key),
             sites=self._export_sites(db, key),
+            regular_chat_threads=[
+                RegularChatThread.model_validate_json(row[0])
+                for row in db.execute(
+                    "SELECT data FROM regular_chat_threads WHERE agent_key = ? ORDER BY created_at, id",
+                    (key,),
+                )
+            ],
+            regular_chat_messages=[
+                RegularChatMessage.model_validate_json(row[0])
+                for row in db.execute(
+                    "SELECT data FROM regular_chat_messages WHERE agent_key = ? ORDER BY thread_id, seq",
+                    (key,),
+                )
+            ],
         )
 
     def list_mcp_servers(self) -> list[McpServer]:
@@ -11922,3 +12008,712 @@ class Repository:
             )
             row = self._site_row(db, site_meta.id, agent_key)
             return self._site_from_row(db, row)
+
+    # ── Regular Chat (isolated multi-thread chats) ───────────────────────────
+
+    MAX_REGULAR_CHAT_OFFSET = 1_000_000
+
+    @staticmethod
+    def _regular_chat_thread(
+        db: sqlite3.Connection, key: str, thread_id: UUID
+    ) -> RegularChatThread:
+        row = db.execute(
+            "SELECT data FROM regular_chat_threads WHERE agent_key = ? AND id = ?",
+            (key, str(thread_id)),
+        ).fetchone()
+        if row is None:
+            raise StorageError("Regular chat thread not found", 404)
+        return RegularChatThread.model_validate_json(row[0])
+
+    @staticmethod
+    def _save_regular_chat_thread(
+        db: sqlite3.Connection, thread: RegularChatThread
+    ) -> None:
+        db.execute(
+            """INSERT INTO regular_chat_threads (
+                id, agent_key, title, external_source, external_id,
+                memory_cursor, message_count, last_message_at,
+                created_at, updated_at, data
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title=excluded.title,
+                external_source=excluded.external_source,
+                external_id=excluded.external_id,
+                memory_cursor=excluded.memory_cursor,
+                message_count=excluded.message_count,
+                last_message_at=excluded.last_message_at,
+                updated_at=excluded.updated_at,
+                data=excluded.data""",
+            (
+                str(thread.id),
+                thread.agent_key,
+                thread.title,
+                thread.external_source,
+                thread.external_id,
+                str(thread.memory_cursor) if thread.memory_cursor is not None else None,
+                thread.message_count,
+                iso_utc(thread.last_message_at)
+                if thread.last_message_at is not None
+                else None,
+                iso_utc(thread.created_at),
+                iso_utc(thread.updated_at),
+                thread.model_dump_json(),
+            ),
+        )
+
+    @staticmethod
+    def _sync_regular_chat_search(
+        db: sqlite3.Connection, thread: RegularChatThread
+    ) -> None:
+        thread_id = str(thread.id)
+        db.execute(
+            "DELETE FROM regular_chat_search WHERE thread_id = ?",
+            (thread_id,),
+        )
+        contents = [
+            row[0]
+            for row in db.execute(
+                "SELECT content FROM regular_chat_messages WHERE thread_id = ? ORDER BY seq ASC",
+                (thread_id,),
+            ).fetchall()
+            if row[0]
+        ]
+        db.execute(
+            "INSERT INTO regular_chat_search (thread_id, agent_key, title, content) "
+            "VALUES (?, ?, ?, ?)",
+            (thread_id, thread.agent_key, thread.title, "\n".join(contents)),
+        )
+
+    def _backfill_regular_chat_search(self, db: sqlite3.Connection) -> None:
+        db.execute(
+            "DELETE FROM regular_chat_search "
+            "WHERE thread_id NOT IN (SELECT id FROM regular_chat_threads)"
+        )
+        cursor = db.execute(
+            "SELECT data FROM regular_chat_threads "
+            "WHERE id NOT IN (SELECT thread_id FROM regular_chat_search)"
+        )
+        if cursor is None:
+            return
+        for row in cursor.fetchall():
+            thread = RegularChatThread.model_validate_json(row[0])
+            self._sync_regular_chat_search(db, thread)
+
+    @staticmethod
+    def _encode_regular_chat_cursor(thread: RegularChatThread) -> str:
+        payload = {"u": iso_utc(thread.updated_at), "i": str(thread.id)}
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_regular_chat_cursor(cursor: str) -> tuple[str, str]:
+        if not cursor or len(cursor) > 512:
+            raise StorageError("Invalid pagination cursor", 422)
+        try:
+            padding = "=" * (-len(cursor) % 4)
+            payload = json.loads(
+                base64.urlsafe_b64decode((cursor + padding).encode("ascii")).decode(
+                    "utf-8"
+                )
+            )
+        except (ValueError, UnicodeDecodeError) as error:
+            raise StorageError("Invalid pagination cursor", 422) from error
+        if not isinstance(payload, dict) or set(payload) != {"u", "i"}:
+            raise StorageError("Invalid pagination cursor", 422)
+        try:
+            updated_raw = payload["u"]
+            thread_id_raw = payload["i"]
+            if not isinstance(updated_raw, str) or not isinstance(thread_id_raw, str):
+                raise TypeError("Invalid cursor field types")
+            updated_dt = _require_aware(datetime.fromisoformat(updated_raw), "cursor")
+            assert updated_dt is not None
+            thread_id = str(UUID(thread_id_raw))
+            return (iso_utc(updated_dt), thread_id)
+        except (KeyError, ValueError, TypeError) as error:
+            raise StorageError("Invalid pagination cursor", 422) from error
+
+    @traced("kadan.storage.create_regular_chat_thread")
+    def create_regular_chat_thread(
+        self, key: str, value: RegularChatThreadInput
+    ) -> RegularChatThreadWriteResult:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            if value.external_source is not None and value.external_id is not None:
+                existing_row = db.execute(
+                    "SELECT data FROM regular_chat_threads "
+                    "WHERE agent_key = ? AND external_source = ? AND external_id = ?",
+                    (key, value.external_source, value.external_id),
+                ).fetchone()
+                if existing_row is not None:
+                    existing = RegularChatThread.model_validate_json(existing_row[0])
+                    if value.id is not None and value.id != existing.id:
+                        raise StorageError(
+                            "This external thread ID already belongs to a different thread",
+                            409,
+                            code="idempotency_conflict",
+                        )
+                    return RegularChatThreadWriteResult(thread=existing, created=False)
+
+            thread_id = value.id or uuid4()
+            existing_id_row = db.execute(
+                "SELECT data FROM regular_chat_threads WHERE id = ?",
+                (str(thread_id),),
+            ).fetchone()
+            if existing_id_row is not None:
+                existing = RegularChatThread.model_validate_json(existing_id_row[0])
+                if (
+                    existing.agent_key == key
+                    and existing.external_source == value.external_source
+                    and existing.external_id == value.external_id
+                    and existing.title == value.title
+                    and (
+                        value.created_at is None
+                        or existing.created_at == value.created_at
+                    )
+                ):
+                    return RegularChatThreadWriteResult(thread=existing, created=False)
+                raise StorageError(
+                    "This regular chat thread ID already exists",
+                    409,
+                    code="idempotency_conflict",
+                )
+
+            now = utc_now()
+            created_at = value.created_at or now
+            updated_at = value.updated_at or created_at
+            thread = RegularChatThread(
+                id=thread_id,
+                agent_key=key,
+                conversation_scope="regular_chat",
+                title=value.title,
+                external_source=value.external_source,
+                external_id=value.external_id,
+                memory_cursor=None,
+                memory_cursor_seq=0,
+                message_count=0,
+                last_message_at=None,
+                version=1,
+                created_at=created_at,
+                updated_at=updated_at,
+            )
+            self._save_regular_chat_thread(db, thread)
+            self._sync_regular_chat_search(db, thread)
+            return RegularChatThreadWriteResult(thread=thread, created=True)
+
+    def get_regular_chat_thread(self, key: str, thread_id: UUID) -> RegularChatThread:
+        with self.connect() as db:
+            self._agent(db, key)
+            return self._regular_chat_thread(db, key, thread_id)
+
+    def list_regular_chat_threads(
+        self,
+        key: str,
+        *,
+        query: str = "",
+        external_source: str | None = None,
+        external_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        cursor: str | None = None,
+    ) -> RegularChatThreadPage:
+        if limit < 1 or limit > 200:
+            raise StorageError("Limit must be between 1 and 200", 422)
+        if offset < 0 or offset > self.MAX_REGULAR_CHAT_OFFSET:
+            raise StorageError(
+                f"Offset must be between 0 and {self.MAX_REGULAR_CHAT_OFFSET}", 422
+            )
+        if cursor is not None and offset > 0:
+            raise StorageError("Specify cursor or offset, not both", 422)
+
+        source_filter: str | None = None
+        if external_source is not None:
+            source_filter = external_source.strip()
+            if not source_filter:
+                raise StorageError("external_source cannot be blank", 422)
+        ext_id_filter: str | None = None
+        if external_id is not None:
+            ext_id_filter = external_id.strip()
+            if not ext_id_filter:
+                raise StorageError("external_id cannot be blank", 422)
+
+        cursor_key = (
+            self._decode_regular_chat_cursor(cursor) if cursor is not None else None
+        )
+
+        with self.connect() as db:
+            self._agent(db, key)
+            clauses = ["t.agent_key = ?"]
+            params: list[object] = [key]
+            if source_filter is not None:
+                clauses.append("t.external_source = ?")
+                params.append(source_filter)
+            if ext_id_filter is not None:
+                clauses.append("t.external_id = ?")
+                params.append(ext_id_filter)
+            expression = search_expression(query)
+            if query.strip() and not expression:
+                return RegularChatThreadPage(
+                    items=[], total=0, has_more=False, next_cursor=None
+                )
+            if expression:
+                clauses.append(
+                    "t.id IN ("
+                    "SELECT thread_id FROM regular_chat_search "
+                    "WHERE regular_chat_search MATCH ? AND agent_key = ?"
+                    ")"
+                )
+                params.extend([expression, key])
+
+            where_sql = " AND ".join(clauses)
+            total = int(
+                db.execute(
+                    f"SELECT count(*) FROM regular_chat_threads t WHERE {where_sql}",
+                    params,
+                ).fetchone()[0]
+            )
+
+            page_clauses = list(clauses)
+            page_params = list(params)
+            if cursor_key is not None:
+                cursor_updated, cursor_id = cursor_key
+                page_clauses.append(
+                    "(t.updated_at < ? OR (t.updated_at = ? AND t.id < ?))"
+                )
+                page_params.extend([cursor_updated, cursor_updated, cursor_id])
+                page_where_sql = " AND ".join(page_clauses)
+                rows = db.execute(
+                    f"SELECT t.data FROM regular_chat_threads t WHERE {page_where_sql} "
+                    "ORDER BY t.updated_at DESC, t.id DESC LIMIT ?",
+                    [*page_params, limit + 1],
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    f"SELECT t.data FROM regular_chat_threads t WHERE {where_sql} "
+                    "ORDER BY t.updated_at DESC, t.id DESC LIMIT ? OFFSET ?",
+                    [*page_params, limit + 1, offset],
+                ).fetchall()
+
+            has_more = len(rows) > limit
+            items = [
+                RegularChatThread.model_validate_json(row[0]) for row in rows[:limit]
+            ]
+            next_cursor = (
+                self._encode_regular_chat_cursor(items[-1])
+                if has_more and items
+                else None
+            )
+            return RegularChatThreadPage(
+                items=items,
+                total=total,
+                has_more=has_more,
+                next_cursor=next_cursor,
+            )
+
+    @traced("kadan.storage.rename_regular_chat_thread")
+    def rename_regular_chat_thread(
+        self, key: str, thread_id: UUID, value: RegularChatThreadUpdate
+    ) -> RegularChatThread:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            current = self._regular_chat_thread(db, key, thread_id)
+            if (
+                value.expected_version is not None
+                and current.version != value.expected_version
+            ):
+                raise StorageError(
+                    "This regular chat thread changed. Reload it before saving again.",
+                    409,
+                )
+            now = utc_now()
+            updated_at = (
+                current.updated_at
+                if value.preserve_updated_at
+                else max(current.updated_at, now)
+            )
+            updated = current.model_copy(
+                update={
+                    "title": value.title,
+                    "version": current.version + 1,
+                    "updated_at": updated_at,
+                }
+            )
+            self._save_regular_chat_thread(db, updated)
+            self._sync_regular_chat_search(db, updated)
+            return updated
+
+    @traced("kadan.storage.delete_regular_chat_thread")
+    def delete_regular_chat_thread(
+        self, key: str, thread_id: UUID, *, expected_version: int | None = None
+    ) -> None:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            current = self._regular_chat_thread(db, key, thread_id)
+            if expected_version is not None and current.version != expected_version:
+                raise StorageError(
+                    "This regular chat thread changed. Reload it before deleting.",
+                    409,
+                )
+            db.execute(
+                "DELETE FROM regular_chat_search WHERE thread_id = ?",
+                (str(thread_id),),
+            )
+            db.execute(
+                "DELETE FROM regular_chat_messages WHERE thread_id = ?",
+                (str(thread_id),),
+            )
+            db.execute(
+                "DELETE FROM regular_chat_threads WHERE agent_key = ? AND id = ?",
+                (key, str(thread_id)),
+            )
+
+    def list_regular_chat_messages(
+        self,
+        key: str,
+        thread_id: UUID,
+        *,
+        after_seq: int | None = None,
+        before_seq: int | None = None,
+        offset: int | None = None,
+        limit: int = 100,
+    ) -> RegularChatMessagesPage:
+        if limit < 1 or limit > 500:
+            raise StorageError("Limit must be between 1 and 500", 422)
+        if offset is not None:
+            if offset < 0 or offset > self.MAX_REGULAR_CHAT_OFFSET:
+                raise StorageError(
+                    f"Offset must be between 0 and {self.MAX_REGULAR_CHAT_OFFSET}",
+                    422,
+                )
+            if after_seq is not None or before_seq is not None:
+                raise StorageError(
+                    "Specify either offset or after_seq/before_seq, not both", 422
+                )
+        if after_seq is not None and after_seq < 0:
+            raise StorageError("after_seq must be at least 0", 422)
+        if before_seq is not None and before_seq < 1:
+            raise StorageError("before_seq must be at least 1", 422)
+
+        with self.connect() as db:
+            self._agent(db, key)
+            thread = self._regular_chat_thread(db, key, thread_id)
+            stats_row = db.execute(
+                "SELECT count(*), COALESCE(MAX(seq), 0) "
+                "FROM regular_chat_messages WHERE thread_id = ?",
+                (str(thread_id),),
+            ).fetchone()
+            total = int(stats_row[0]) if stats_row else 0
+            latest_seq = int(stats_row[1]) if stats_row else 0
+            fetch_limit = limit + 1
+            next_after_seq: int | None = None
+            next_before_seq: int | None = None
+
+            if offset is not None:
+                rows = db.execute(
+                    "SELECT data FROM regular_chat_messages "
+                    "WHERE thread_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?",
+                    (str(thread_id), fetch_limit, offset),
+                ).fetchall()
+                has_more = len(rows) > limit
+                messages = [
+                    RegularChatMessage.model_validate_json(row[0])
+                    for row in rows[:limit]
+                ]
+                if has_more and messages:
+                    next_after_seq = messages[-1].seq
+                if offset > 0 and messages:
+                    next_before_seq = messages[0].seq
+            elif after_seq is not None and before_seq is not None:
+                rows = db.execute(
+                    "SELECT data FROM regular_chat_messages "
+                    "WHERE thread_id = ? AND seq > ? AND seq < ? "
+                    "ORDER BY seq ASC LIMIT ?",
+                    (str(thread_id), after_seq, before_seq, fetch_limit),
+                ).fetchall()
+                has_more = len(rows) > limit
+                messages = [
+                    RegularChatMessage.model_validate_json(row[0])
+                    for row in rows[:limit]
+                ]
+                if has_more and messages:
+                    next_after_seq = messages[-1].seq
+            elif after_seq is not None:
+                rows = db.execute(
+                    "SELECT data FROM regular_chat_messages "
+                    "WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                    (str(thread_id), after_seq, fetch_limit),
+                ).fetchall()
+                has_more = len(rows) > limit
+                messages = [
+                    RegularChatMessage.model_validate_json(row[0])
+                    for row in rows[:limit]
+                ]
+                if has_more and messages:
+                    next_after_seq = messages[-1].seq
+            elif before_seq is not None:
+                rows = db.execute(
+                    "SELECT data FROM regular_chat_messages "
+                    "WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                    (str(thread_id), before_seq, fetch_limit),
+                ).fetchall()
+                has_more = len(rows) > limit
+                messages = [
+                    RegularChatMessage.model_validate_json(row[0])
+                    for row in reversed(rows[:limit])
+                ]
+                if has_more and messages:
+                    next_before_seq = messages[0].seq
+            else:
+                rows = db.execute(
+                    "SELECT data FROM regular_chat_messages "
+                    "WHERE thread_id = ? ORDER BY seq DESC LIMIT ?",
+                    (str(thread_id), fetch_limit),
+                ).fetchall()
+                has_more = len(rows) > limit
+                messages = [
+                    RegularChatMessage.model_validate_json(row[0])
+                    for row in reversed(rows[:limit])
+                ]
+                if has_more and messages:
+                    next_before_seq = messages[0].seq
+
+            return RegularChatMessagesPage(
+                thread=thread,
+                messages=messages,
+                total=total,
+                latest_seq=latest_seq,
+                has_more=has_more,
+                next_after_seq=next_after_seq,
+                next_before_seq=next_before_seq,
+            )
+
+    @staticmethod
+    def _regular_chat_message_matches(
+        existing: RegularChatMessage, value: RegularChatMessageInput
+    ) -> bool:
+        return (
+            existing.role == value.role
+            and existing.content == value.content
+            and existing.attachment_ids == value.attachment_ids
+            and existing.sources == value.sources
+            and (value.created_at is None or existing.created_at == value.created_at)
+        )
+
+    def _append_regular_chat_message_tx(
+        self,
+        db: sqlite3.Connection,
+        key: str,
+        thread: RegularChatThread,
+        value: RegularChatMessageInput,
+        *,
+        expected_version: int | None = None,
+        sync_search: bool = True,
+    ) -> tuple[RegularChatThread, RegularChatMessage, bool]:
+        if value.external_id is not None:
+            existing_row = db.execute(
+                "SELECT data FROM regular_chat_messages "
+                "WHERE thread_id = ? AND external_id = ?",
+                (str(thread.id), value.external_id),
+            ).fetchone()
+            if existing_row is not None:
+                existing = RegularChatMessage.model_validate_json(existing_row[0])
+                if value.id is not None and value.id != existing.id:
+                    raise StorageError(
+                        "This external_id already belongs to a different message ID",
+                        409,
+                        code="idempotency_conflict",
+                    )
+                if not self._regular_chat_message_matches(existing, value):
+                    raise StorageError(
+                        "This external_id was already used for a different message",
+                        409,
+                        code="idempotency_conflict",
+                    )
+                return thread, existing, False
+
+        if value.id is not None:
+            existing_id_row = db.execute(
+                "SELECT data FROM regular_chat_messages WHERE id = ?",
+                (str(value.id),),
+            ).fetchone()
+            if existing_id_row is not None:
+                existing = RegularChatMessage.model_validate_json(existing_id_row[0])
+                if (
+                    existing.thread_id == thread.id
+                    and existing.agent_key == key
+                    and existing.external_id == value.external_id
+                    and self._regular_chat_message_matches(existing, value)
+                ):
+                    return thread, existing, False
+                raise StorageError(
+                    "This message ID already exists",
+                    409,
+                    code="idempotency_conflict",
+                )
+
+        effective_expected = (
+            expected_version if expected_version is not None else value.expected_version
+        )
+        if effective_expected is not None and thread.version != effective_expected:
+            raise StorageError(
+                "This regular chat thread changed. Reload it before saving again.",
+                409,
+            )
+
+        for asset_id in value.attachment_ids:
+            asset = self._asset(db, key, asset_id)
+            if asset.deleted_at is not None:
+                raise StorageError("Restore attached assets before linking them")
+
+        seq_row = db.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM regular_chat_messages WHERE thread_id = ?",
+            (str(thread.id),),
+        ).fetchone()
+        next_seq = (int(seq_row[0]) if seq_row else 0) + 1
+        created_at = value.created_at or utc_now()
+        message = RegularChatMessage(
+            id=value.id or uuid4(),
+            thread_id=thread.id,
+            agent_key=key,
+            seq=next_seq,
+            role=value.role,
+            content=value.content,
+            created_at=created_at,
+            attachment_ids=list(value.attachment_ids),
+            sources=list(value.sources),
+            external_id=value.external_id,
+        )
+        db.execute(
+            """INSERT INTO regular_chat_messages (
+                id, thread_id, agent_key, seq, role, content,
+                external_id, created_at, data
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                str(message.id),
+                str(thread.id),
+                key,
+                message.seq,
+                message.role,
+                message.content,
+                message.external_id,
+                iso_utc(message.created_at),
+                message.model_dump_json(),
+            ),
+        )
+        last_message_at = (
+            message.created_at
+            if thread.last_message_at is None
+            else max(thread.last_message_at, message.created_at)
+        )
+        updated_thread = thread.model_copy(
+            update={
+                "message_count": thread.message_count + 1,
+                "last_message_at": last_message_at,
+                "updated_at": max(thread.updated_at, message.created_at),
+                "version": thread.version + 1,
+            }
+        )
+        self._save_regular_chat_thread(db, updated_thread)
+        if sync_search:
+            self._sync_regular_chat_search(db, updated_thread)
+        return updated_thread, message, True
+
+    @traced("kadan.storage.append_regular_chat_message")
+    def append_regular_chat_message(
+        self, key: str, thread_id: UUID, value: RegularChatMessageInput
+    ) -> RegularChatMessageWriteResult:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            thread = self._regular_chat_thread(db, key, thread_id)
+            updated_thread, message, created = self._append_regular_chat_message_tx(
+                db, key, thread, value, sync_search=True
+            )
+            return RegularChatMessageWriteResult(
+                thread=updated_thread, message=message, created=created
+            )
+
+    @traced("kadan.storage.append_regular_chat_messages_batch")
+    def append_regular_chat_messages_batch(
+        self, key: str, thread_id: UUID, value: RegularChatMessageBatchInput
+    ) -> RegularChatMessageBatchResult:
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            thread = self._regular_chat_thread(db, key, thread_id)
+            messages: list[RegularChatMessage] = []
+            created_count = 0
+            existing_count = 0
+            pending_expected_version = value.expected_version
+            for item in value.messages:
+                thread, message, created = self._append_regular_chat_message_tx(
+                    db,
+                    key,
+                    thread,
+                    item,
+                    expected_version=pending_expected_version,
+                    sync_search=False,
+                )
+                messages.append(message)
+                if created:
+                    created_count += 1
+                    # Batch expected_version applies once before the first new write.
+                    pending_expected_version = None
+                else:
+                    existing_count += 1
+            if created_count > 0:
+                self._sync_regular_chat_search(db, thread)
+            return RegularChatMessageBatchResult(
+                thread=thread,
+                messages=messages,
+                created_count=created_count,
+                existing_count=existing_count,
+            )
+
+    @traced("kadan.storage.update_regular_chat_memory_cursor")
+    def update_regular_chat_memory_cursor(
+        self,
+        key: str,
+        thread_id: UUID,
+        value: RegularChatMemoryCursorUpdate,
+    ) -> RegularChatThread:
+        """Advance a Regular Chat thread's Cognitive Memory v2 cursor in place."""
+        with self.connect(write=True) as db:
+            self._agent(db, key)
+            current = self._regular_chat_thread(db, key, thread_id)
+            if (
+                value.expected_version is not None
+                and current.version != value.expected_version
+            ):
+                raise StorageError(
+                    "This regular chat thread changed. Reload it before updating memory cursor.",
+                    409,
+                )
+            row = db.execute(
+                "SELECT seq FROM regular_chat_messages WHERE thread_id = ? AND id = ?",
+                (str(thread_id), str(value.memory_cursor)),
+            ).fetchone()
+            if row is None:
+                raise StorageError(
+                    "Memory cursor message was not found in this thread", 409
+                )
+            target_seq = int(row[0])
+            if target_seq < current.memory_cursor_seq:
+                raise StorageError(
+                    "Memory cursor cannot move backwards to an earlier message", 409
+                )
+            if (
+                current.memory_cursor == value.memory_cursor
+                and current.memory_cursor_seq == target_seq
+            ):
+                return current
+            updated = current.model_copy(
+                update={
+                    "memory_cursor": value.memory_cursor,
+                    "memory_cursor_seq": target_seq,
+                }
+            )
+            # Update internal tracking metadata in place without bumping thread
+            # version or updated_at so activity ordering and concurrent sends are unaffected.
+            db.execute(
+                "UPDATE regular_chat_threads SET memory_cursor = ?, data = ? WHERE id = ?",
+                (str(value.memory_cursor), updated.model_dump_json(), str(thread_id)),
+            )
+            return updated

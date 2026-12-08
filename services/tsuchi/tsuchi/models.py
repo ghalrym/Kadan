@@ -2757,6 +2757,233 @@ class ExportSite(Model):
     state: list[SiteStateItem] = Field(default_factory=list)
 
 
+RegularChatScope = Literal["regular_chat"]
+RegularChatRole = Literal["user", "assistant"]
+
+
+def _normalize_optional_identifier(value: str | None, label: str) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{label} cannot be blank")
+    return stripped
+
+
+class RegularChatThread(Model):
+    id: UUID
+    agent_key: AgentKey
+    conversation_scope: RegularChatScope = "regular_chat"
+    title: Title
+    external_source: str | None = Field(default=None, min_length=1, max_length=64)
+    external_id: str | None = Field(default=None, min_length=1, max_length=256)
+    memory_cursor: UUID | None = None
+    memory_cursor_seq: int = Field(default=0, ge=0)
+    message_count: int = Field(default=0, ge=0)
+    last_message_at: datetime | None = None
+    version: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_title(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Title cannot be blank")
+        return value.strip()
+
+    @field_validator("external_source")
+    @classmethod
+    def normalize_external_source(cls, value: str | None) -> str | None:
+        return _normalize_optional_identifier(value, "external_source")
+
+    @field_validator("external_id")
+    @classmethod
+    def normalize_external_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_identifier(value, "external_id")
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def aware_required_timestamps(cls, value: datetime) -> datetime:
+        result = _require_aware(value, "Regular chat timestamp")
+        assert result is not None
+        return result
+
+    @field_validator("last_message_at")
+    @classmethod
+    def aware_optional_timestamps(cls, value: datetime | None) -> datetime | None:
+        return _require_aware(value, "Regular chat timestamp")
+
+    @model_validator(mode="after")
+    def validate_thread_invariants(self) -> Self:
+        if (self.external_source is None) != (self.external_id is None):
+            raise ValueError("external_source and external_id must be set together")
+        if self.memory_cursor is None and self.memory_cursor_seq != 0:
+            raise ValueError("memory_cursor_seq must be 0 when memory_cursor is unset")
+        if self.memory_cursor is not None and self.memory_cursor_seq < 1:
+            raise ValueError(
+                "memory_cursor_seq must be at least 1 when memory_cursor is set"
+            )
+        return self
+
+
+class RegularChatThreadInput(Model):
+    id: UUID | None = None
+    title: Title = "New chat"
+    external_source: str | None = Field(default=None, min_length=1, max_length=64)
+    external_id: str | None = Field(default=None, min_length=1, max_length=256)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_title(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Title cannot be blank")
+        return value.strip()
+
+    @field_validator("external_source")
+    @classmethod
+    def normalize_external_source(cls, value: str | None) -> str | None:
+        return _normalize_optional_identifier(value, "external_source")
+
+    @field_validator("external_id")
+    @classmethod
+    def normalize_external_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_identifier(value, "external_id")
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def aware_optional_timestamps(cls, value: datetime | None) -> datetime | None:
+        return _require_aware(value, "Regular chat timestamp")
+
+    @model_validator(mode="after")
+    def validate_pair_and_order(self) -> Self:
+        if (self.external_source is None) != (self.external_id is None):
+            raise ValueError("external_source and external_id must be set together")
+        if (
+            self.created_at is not None
+            and self.updated_at is not None
+            and self.updated_at < self.created_at
+        ):
+            raise ValueError("updated_at cannot precede created_at")
+        return self
+
+
+class RegularChatThreadUpdate(Model):
+    title: Title
+    expected_version: int | None = Field(default=None, ge=1)
+    preserve_updated_at: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_title(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Title cannot be blank")
+        return value.strip()
+
+
+class RegularChatThreadWriteResult(Model):
+    thread: RegularChatThread
+    created: bool
+
+
+class RegularChatThreadPage(Model):
+    items: list[RegularChatThread]
+    total: int = Field(ge=0)
+    has_more: bool = False
+    next_cursor: str | None = None
+
+
+class RegularChatMessage(Model):
+    id: UUID
+    thread_id: UUID
+    agent_key: AgentKey
+    seq: int = Field(ge=1)
+    role: RegularChatRole
+    content: str = Field(max_length=1_000_000)
+    created_at: datetime
+    attachment_ids: list[UUID] = Field(default_factory=list, max_length=100)
+    sources: list[SourceLink] = Field(default_factory=list, max_length=100)
+    external_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("created_at")
+    @classmethod
+    def aware_created_at(cls, value: datetime) -> datetime:
+        result = _require_aware(value, "Regular chat message timestamp")
+        assert result is not None
+        return result
+
+    @field_validator("attachment_ids")
+    @classmethod
+    def unique_attachment_ids(cls, value: list[UUID]) -> list[UUID]:
+        return list(dict.fromkeys(value))
+
+    @field_validator("external_id")
+    @classmethod
+    def normalize_external_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_identifier(value, "external_id")
+
+
+class RegularChatMessageInput(Model):
+    id: UUID | None = None
+    role: RegularChatRole
+    content: str = Field(default="", max_length=1_000_000)
+    created_at: datetime | None = None
+    attachment_ids: list[UUID] = Field(default_factory=list, max_length=100)
+    sources: list[SourceLink] = Field(default_factory=list, max_length=100)
+    external_id: str | None = Field(default=None, min_length=1, max_length=256)
+    expected_version: int | None = Field(default=None, ge=1)
+
+    @field_validator("created_at")
+    @classmethod
+    def aware_created_at(cls, value: datetime | None) -> datetime | None:
+        return _require_aware(value, "Regular chat message timestamp")
+
+    @field_validator("attachment_ids")
+    @classmethod
+    def unique_attachment_ids(cls, value: list[UUID]) -> list[UUID]:
+        return list(dict.fromkeys(value))
+
+    @field_validator("external_id")
+    @classmethod
+    def normalize_external_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_identifier(value, "external_id")
+
+
+class RegularChatMessageWriteResult(Model):
+    thread: RegularChatThread
+    message: RegularChatMessage
+    created: bool
+
+
+class RegularChatMessageBatchInput(Model):
+    messages: list[RegularChatMessageInput] = Field(min_length=1, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class RegularChatMessageBatchResult(Model):
+    thread: RegularChatThread
+    messages: list[RegularChatMessage]
+    created_count: int = Field(ge=0)
+    existing_count: int = Field(ge=0)
+
+
+class RegularChatMessagesPage(Model):
+    thread: RegularChatThread
+    messages: list[RegularChatMessage]
+    total: int = Field(ge=0)
+    latest_seq: int = Field(default=0, ge=0)
+    has_more: bool = False
+    next_after_seq: int | None = None
+    next_before_seq: int | None = None
+
+
+class RegularChatMemoryCursorUpdate(Model):
+    memory_cursor: UUID
+    expected_version: int | None = Field(default=None, ge=1)
+
+
 class ExportManifest(Model):
     schema_version: Literal[1] = 1
     exported_at: datetime
@@ -2772,6 +2999,8 @@ class ExportManifest(Model):
     agent_routine_runs: list[RoutineRun] = Field(default_factory=list)
     heartbeat_state: AgentHeartbeatState | None = None
     sites: list[ExportSite] = Field(default_factory=list)
+    regular_chat_threads: list[RegularChatThread] = Field(default_factory=list)
+    regular_chat_messages: list[RegularChatMessage] = Field(default_factory=list)
 
 
 DEFAULT_GROUP_CHAT_ROOM_ID = UUID("00000000-0000-0000-0000-000000000001")
