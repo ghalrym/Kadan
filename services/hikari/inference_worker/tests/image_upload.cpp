@@ -3,9 +3,11 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <png.h>
 #include <source_location>
+#include <string_view>
 
 #include "kadan/preparation.hpp"
 
@@ -50,6 +52,44 @@ std::string png(unsigned width, unsigned height, std::array<unsigned char, 4> pi
     return "data:image/png;base64," + base64_encode(bytes);
 }
 
+std::string png_header(unsigned width, unsigned height) {
+    auto append_be = [](std::string& out, std::uint32_t value) {
+        for (int shift = 24; shift >= 0; shift -= 8)
+            out.push_back(static_cast<char>((value >> shift) & 0xffu));
+    };
+    auto crc32 = [](std::string_view data) -> std::uint32_t {
+        std::uint32_t crc = 0xffffffffu;
+        for (const char ch : data) {
+            crc ^= static_cast<unsigned char>(ch);
+            for (int bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }
+        return ~crc;
+    };
+    auto append_chunk = [&](std::string& out,
+                            std::string_view type,
+                            std::string_view payload) {
+        append_be(out, static_cast<std::uint32_t>(payload.size()));
+        const auto start = out.size();
+        out.append(type);
+        out.append(payload);
+        append_be(
+            out,
+            crc32(std::string_view(out.data() + start, type.size() + payload.size()))
+        );
+    };
+
+    std::string bytes("\x89PNG\r\n\x1a\n", 8);
+    std::string ihdr;
+    append_be(ihdr, width);
+    append_be(ihdr, height);
+    ihdr.append("\x08\x06\x00\x00\x00", 5);
+    append_chunk(bytes, "IHDR", ihdr);
+    append_chunk(bytes, "IDAT", std::string_view("\x78\x01", 2));
+    append_chunk(bytes, "IEND", {});
+    return "data:image/png;base64," + base64_encode(bytes);
+}
+
 void transport_bounds() {
     auto source = prepare_image_upload(png(64, 32, {255, 0, 127, 255}));
     check(source.width == 64 && source.height == 32);
@@ -60,6 +100,9 @@ void transport_bounds() {
     rejects([] {
         prepare_image_upload(std::string(image_upload_encoded_maximum + 1, 'A'));
     });
+    constexpr std::string_view kDimensionError =
+        "PNG dimensions must be multiples of 32 between 32 and 3072, up to 4718592 "
+        "pixels";
     for (const auto& size : std::array{
              std::array{31u, 32u},
              std::array{32u, 33u},
@@ -67,7 +110,9 @@ void transport_bounds() {
              std::array{32u, 3104u},
              std::array{3072u, 1568u}
          })
-        rejects([&] { prepare_image_upload(png(size[0], size[1], {0, 0, 0, 255})); });
+        rejects(
+            [&] { prepare_image_upload(png_header(size[0], size[1])); }, kDimensionError
+        );
     check(base64_decode("YWJj", 4) == "abc");
     rejects([] { base64_decode("YWJj", 3); });
     const std::string large(3 * 1024 * 1024 + 4, 'A');

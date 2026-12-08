@@ -328,14 +328,16 @@ def test_append_messages_beyond_former_capacity_preserves_history():
         )
 
     repository._update_resource.side_effect = update
+    appended: list[Message] = []
     for role in ("user", "assistant", "user"):
         message = Message(id=uuid4(), role=role, content="Next", created_at=now)
+        appended.append(message)
         conversation = Repository.append_message(
             repository, "alpha", conversation.id, message, conversation.version
         )
         assert conversation.messages[-1] == message
     assert len(conversation.messages) == 10002
-    assert conversation.messages[:9999] == history
+    assert conversation.messages == history + appended
 
 
 def test_export_manifest_includes_trash_and_revisions_only_for_selected_agent(

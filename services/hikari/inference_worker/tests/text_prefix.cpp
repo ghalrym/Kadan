@@ -142,16 +142,28 @@ int main() {
     assert(prefix.reason() == "static_prefix_hit");
 
     // Static-prefix eviction protection & find_exact() for suspended preemption.
-    CheckpointPool multi_pool(one_entry_bytes * 3);
+    // Measure exact budget for 3 entries so inserting sub-3 must evict sub-1.
+    CheckpointPool probe_pool(one_entry_bytes * 6);
+    assert(probe_pool.save("", true, sys_prefix, {}, dummy_state(16)));
+    assert(probe_pool.save("sub-1", false, chat_turn1, {}, dummy_state(16)));
+    assert(probe_pool.save("sub-2", false, comp_turn1, {}, dummy_state(16)));
+    const std::size_t exact_three_budget = probe_pool.used_bytes();
+
+    const std::array<unsigned, 5> sub3_turn{10, 11, 12, 40, 41};
+    CheckpointPool multi_pool(exact_three_budget);
     assert(multi_pool.save("", true, sys_prefix, {}, dummy_state(16)));
     assert(multi_pool.save("sub-1", false, chat_turn1, {}, dummy_state(16)));
     assert(multi_pool.save("sub-2", false, comp_turn1, {}, dummy_state(16)));
+    assert(multi_pool.size() == 3 && multi_pool.used_bytes() == exact_three_budget);
     // Saving sub-3 must evict sub-1 (oldest non-static), NOT the shared static prefix!
-    assert(multi_pool.save("sub-3", false, chat_turn2, {}, dummy_state(16)));
+    assert(multi_pool.save("sub-3", false, sub3_turn, {}, dummy_state(16)));
+    assert(multi_pool.size() == 3 && multi_pool.used_bytes() <= exact_three_budget);
+    assert(multi_pool.find_exact(chat_turn1, "sub-1", {}) == nullptr);
+    assert(multi_pool.find_exact(comp_turn1, "sub-2", {}) != nullptr);
     const auto* static_still_warm = multi_pool.find_best(fresh_chat, "sub-4", {});
     assert(static_still_warm && static_still_warm->is_static);
-    const auto* exact_hit = multi_pool.find_exact(chat_turn2, "sub-3", {});
-    assert(exact_hit && exact_hit->tokens.size() == chat_turn2.size());
+    const auto* exact_hit = multi_pool.find_exact(sub3_turn, "sub-3", {});
+    assert(exact_hit && exact_hit->tokens.size() == sub3_turn.size());
     assert(multi_pool.find_exact(chat_turn1, "sub-3", {}) == nullptr);
 
     std::cout << "Resident prefix and checkpoint pool units passed; no inference\n";

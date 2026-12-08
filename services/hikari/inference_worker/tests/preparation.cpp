@@ -15,7 +15,13 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <mutex>
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,7 +32,129 @@
 
 using namespace kadan::serving;
 
-#ifndef _WIN32
+#ifdef _WIN32
+namespace {
+struct MetadataReads;
+thread_local MetadataReads* metadata_reads = nullptr;
+
+using ReadFileFn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+ReadFileFn original_read_file = nullptr;
+
+BOOL WINAPI observed_read_file(
+    HANDLE file,
+    LPVOID buffer,
+    DWORD bytes_to_read,
+    LPDWORD bytes_read,
+    LPOVERLAPPED overlapped
+);
+
+struct MetadataReads {
+    std::size_t calls = 0;
+    BY_HANDLE_FILE_INFORMATION source{};
+    bool present = false;
+
+    static void install_read_file_hook() {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+            assert(base != nullptr);
+            auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+            assert(dos->e_magic == IMAGE_DOS_SIGNATURE);
+            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            assert(nt->Signature == IMAGE_NT_SIGNATURE);
+            const auto& dir =
+                nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+            assert(dir.VirtualAddress != 0);
+            auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
+                base + dir.VirtualAddress
+            );
+            std::size_t patched = 0;
+            for (; desc->Name != 0; ++desc) {
+                auto* lookup = reinterpret_cast<const IMAGE_THUNK_DATA*>(
+                    base
+                    + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk
+                                                : desc->FirstThunk)
+                );
+                auto* iat =
+                    reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->FirstThunk);
+                for (; lookup->u1.AddressOfData != 0; ++lookup, ++iat) {
+                    if (IMAGE_SNAP_BY_ORDINAL(lookup->u1.Ordinal))
+                        continue;
+                    auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                        base + lookup->u1.AddressOfData
+                    );
+                    if (std::strcmp(by_name->Name, "ReadFile") != 0)
+                        continue;
+                    DWORD old_protect = 0;
+                    assert(VirtualProtect(
+                        &iat->u1.Function,
+                        sizeof(iat->u1.Function),
+                        PAGE_READWRITE,
+                        &old_protect
+                    ));
+                    if (original_read_file == nullptr)
+                        original_read_file =
+                            reinterpret_cast<ReadFileFn>(iat->u1.Function);
+                    iat->u1.Function = reinterpret_cast<ULONG_PTR>(&observed_read_file);
+                    DWORD ignored = 0;
+                    assert(VirtualProtect(
+                        &iat->u1.Function,
+                        sizeof(iat->u1.Function),
+                        old_protect,
+                        &ignored
+                    ));
+                    ++patched;
+                }
+            }
+            assert(patched > 0 && original_read_file != nullptr);
+        });
+    }
+
+    explicit MetadataReads(const fs::path& path) {
+        install_read_file_hook();
+        const HANDLE handle = CreateFileW(
+            path.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        if (handle != INVALID_HANDLE_VALUE) {
+            present = GetFileInformationByHandle(handle, &source) != 0;
+            CloseHandle(handle);
+        }
+        assert(!metadata_reads);
+        metadata_reads = this;
+    }
+
+    ~MetadataReads() {
+        metadata_reads = nullptr;
+    }
+};
+
+BOOL WINAPI observed_read_file(
+    HANDLE file,
+    LPVOID buffer,
+    DWORD bytes_to_read,
+    LPDWORD bytes_read,
+    LPOVERLAPPED overlapped
+) {
+    if (metadata_reads && metadata_reads->present) {
+        const DWORD saved_error = GetLastError();
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileInformationByHandle(file, &info)
+            && info.dwVolumeSerialNumber == metadata_reads->source.dwVolumeSerialNumber
+            && info.nFileIndexHigh == metadata_reads->source.nFileIndexHigh
+            && info.nFileIndexLow == metadata_reads->source.nFileIndexLow)
+            ++metadata_reads->calls;
+        SetLastError(saved_error);
+    }
+    return original_read_file(file, buffer, bytes_to_read, bytes_read, overlapped);
+}
+}  // namespace
+#else
 namespace {
 struct MetadataReads;
 thread_local MetadataReads* metadata_reads = nullptr;
@@ -498,20 +626,75 @@ void shared_settings_units() {
         "inkling-2-mini-iq4-nl", "inkling-2-mini-q8-0"
     };
 #ifdef _WIN32
-    std::barrier start(static_cast<std::ptrdiff_t>(models.size()));
-    std::vector<std::future<void>> workers;
-    for (std::size_t index = 0; index < models.size(); ++index) {
-        workers.push_back(std::async(std::launch::async, [&, index] {
-            start.arrive_and_wait();
-            ModelStore worker(tmp.path, worker_data_directory());
-            const auto& model = models[index];
-            for (int repeat = 0; repeat < 10; ++repeat) {
-                worker.set_context(model, 4096 + index);
-            }
-        }));
+    static std::atomic<std::uint64_t> event_seq{0};
+    const auto seq = event_seq.fetch_add(1, std::memory_order_relaxed);
+    std::wstring exe_path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(
+            nullptr, exe_path.data(), static_cast<DWORD>(exe_path.size())
+        );
+        assert(len > 0);
+        if (len < exe_path.size()) {
+            exe_path.resize(len);
+            break;
+        }
+        assert(exe_path.size() < 32768);
+        exe_path.resize(exe_path.size() * 2);
     }
-    for (auto& worker : workers)
-        worker.get();
+    const std::wstring prefix = L"Local\\kadan-prep-shared-"
+                                + std::to_wstring(GetCurrentProcessId()) + L"-"
+                                + std::to_wstring(seq);
+    const std::wstring start_name = prefix + L"-start";
+    const HANDLE start_event = CreateEventW(nullptr, TRUE, FALSE, start_name.c_str());
+    assert(start_event != nullptr);
+    std::array<HANDLE, 2> ready_events{nullptr, nullptr};
+    std::vector<HANDLE> children;
+    for (std::size_t index = 0; index < models.size(); ++index) {
+        const std::wstring ready_name = prefix + L"-ready-" + std::to_wstring(index);
+        ready_events[index] = CreateEventW(nullptr, TRUE, FALSE, ready_name.c_str());
+        assert(ready_events[index] != nullptr);
+        const std::wstring model_w(models[index].begin(), models[index].end());
+        std::wstring cmd = L"\"" + exe_path + L"\" --shared-settings-worker \""
+                           + tmp.path.wstring() + L"\" " + model_w + L" "
+                           + std::to_wstring(index) + L" " + ready_name + L" "
+                           + start_name;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        assert(CreateProcessW(
+            exe_path.c_str(),
+            cmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            0,
+            nullptr,
+            nullptr,
+            &si,
+            &pi
+        ));
+        CloseHandle(pi.hThread);
+        children.push_back(pi.hProcess);
+    }
+    assert(
+        WaitForMultipleObjects(
+            static_cast<DWORD>(ready_events.size()), ready_events.data(), TRUE, 30000
+        )
+        == WAIT_OBJECT_0
+    );
+    assert(SetEvent(start_event));
+    bool succeeded = true;
+    for (const HANDLE child : children) {
+        const DWORD waited = WaitForSingleObject(child, 30000);
+        DWORD exit_code = 1;
+        succeeded &= waited == WAIT_OBJECT_0 && GetExitCodeProcess(child, &exit_code)
+                     && exit_code == 0;
+        CloseHandle(child);
+    }
+    for (const HANDLE ev : ready_events)
+        CloseHandle(ev);
+    CloseHandle(start_event);
+    assert(succeeded);
 #else
     int start[2];
     assert(pipe(start) == 0);
@@ -1452,29 +1635,16 @@ struct GgufAcquisitionFixture {
     }
 
     std::size_t acquire_reads(const std::atomic_bool& cancel = running) {
-#ifndef _WIN32
         MetadataReads reads(metadata);
-#endif
         assert(store->acquire("text", cancel) == root);
-#ifndef _WIN32
         return reads.calls;
-#else
-        return 0;
-#endif
     }
 };
 
 void gguf_validation_reuse_unit() {
     GgufAcquisitionFixture fixture;
-    const auto first = fixture.acquire_reads();
-    const auto second = fixture.acquire_reads();
-#ifndef _WIN32
-    assert(first > 0);
-    assert(second == 0);
-#else
-    (void)first;
-    (void)second;
-#endif
+    assert(fixture.acquire_reads() > 0);
+    assert(fixture.acquire_reads() == 0);
 }
 
 void gguf_validation_changed_metadata_unit() {
@@ -1518,42 +1688,39 @@ void gguf_validation_changed_metadata_unit() {
     rejects([&] { fixture.acquire_reads(); });
     // A failed validation must not prevent a corrected checkpoint from loading.
     bytes(fixture.metadata, fixture.valid_metadata);
-    const auto repaired = fixture.acquire_reads();
-    const auto cached = fixture.acquire_reads();
-#ifndef _WIN32
-    assert(repaired > 0);
-    assert(cached == 0);
-#else
-    (void)repaired;
-    (void)cached;
-#endif
+    assert(fixture.acquire_reads() > 0);
+    assert(fixture.acquire_reads() == 0);
 }
 
 void gguf_validation_replaced_metadata_unit() {
     GgufAcquisitionFixture fixture;
     fixture.acquire_reads();
+    const auto modified = fs::last_write_time(fixture.metadata);
 #ifndef _WIN32
     struct stat before{};
     assert(::stat(fixture.metadata.c_str(), &before) == 0);
 #endif
+    // Replacing the file with same-size invalid metadata and matching mtime must
+    // invalidate the cached validation and be rejected.
+    const auto invalid = inkling2_loop_metadata(false);
+    assert(invalid.size() == fixture.valid_metadata.size());
+    const auto bad_replacement = fixture.temporary.path / "bad-replacement.gguf";
+    bytes(bad_replacement, invalid);
+    fs::last_write_time(bad_replacement, modified);
+    fs::rename(bad_replacement, fixture.metadata);
+#ifndef _WIN32
+    struct stat after_bad{};
+    assert(::stat(fixture.metadata.c_str(), &after_bad) == 0);
+    assert(after_bad.st_ino != before.st_ino || after_bad.st_dev != before.st_dev);
+#endif
+    rejects([&] { fixture.acquire_reads(); });
+
     const auto replacement = fixture.temporary.path / "replacement.gguf";
     bytes(replacement, fixture.valid_metadata);
-    fs::last_write_time(replacement, fs::last_write_time(fixture.metadata));
+    fs::last_write_time(replacement, modified);
     fs::rename(replacement, fixture.metadata);
-#ifndef _WIN32
-    struct stat after{};
-    assert(::stat(fixture.metadata.c_str(), &after) == 0);
-    assert(after.st_ino != before.st_ino || after.st_dev != before.st_dev);
-#endif
-    const auto replaced = fixture.acquire_reads();
-    const auto cached = fixture.acquire_reads();
-#ifndef _WIN32
-    assert(replaced > 0);
-    assert(cached == 0);
-#else
-    (void)replaced;
-    (void)cached;
-#endif
+    assert(fixture.acquire_reads() > 0);
+    assert(fixture.acquire_reads() == 0);
 }
 
 void gguf_validation_metadata_path_units() {
@@ -1600,16 +1767,9 @@ void gguf_validation_missing_tokenizer_unit() {
     const auto tokenizer = fixture.root / "tokenizer.json";
     const auto expected = read_document(tokenizer);
     fs::remove(tokenizer);
-    const auto rebuilt = fixture.acquire_reads();
+    assert(fixture.acquire_reads() > 0);
     assert(read_document(tokenizer) == expected);
-    const auto cached = fixture.acquire_reads();
-#ifndef _WIN32
-    assert(rebuilt > 0);
-    assert(cached == 0);
-#else
-    (void)rebuilt;
-    (void)cached;
-#endif
+    assert(fixture.acquire_reads() == 0);
 }
 
 void gguf_validation_cancelled_unit() {
@@ -1622,12 +1782,7 @@ void gguf_validation_cancelled_unit() {
     } catch (const RequestError& error) {
         assert(error.status == 499);
     }
-    const auto cached = fixture.acquire_reads();
-#ifndef _WIN32
-    assert(cached == 0);
-#else
-    (void)cached;
-#endif
+    assert(fixture.acquire_reads() == 0);
 }
 
 void gguf_validation_concurrent_unit() {
@@ -1637,14 +1792,8 @@ void gguf_validation_concurrent_unit() {
     auto acquire = [&] {
         start.arrive_and_wait();
         fixture.acquire_reads();
-        for (unsigned i = 0; i < 8; ++i) {
-            const auto cached = fixture.acquire_reads();
-#ifndef _WIN32
-            assert(cached == 0);
-#else
-            (void)cached;
-#endif
-        }
+        for (unsigned i = 0; i < 8; ++i)
+            assert(fixture.acquire_reads() == 0);
     };
     auto first = std::async(std::launch::async, acquire);
     auto second = std::async(std::launch::async, acquire);
@@ -2466,7 +2615,40 @@ void qwen4_shared_file_dedup_and_selection_units() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 7 && std::string_view(argv[1]) == "--shared-settings-worker") {
+        const fs::path root(argv[2]);
+        const std::string model(argv[3]);
+        const std::size_t index = std::stoull(argv[4]);
+        const std::string ready_s(argv[5]);
+        const std::string start_s(argv[6]);
+        const std::wstring ready_w(ready_s.begin(), ready_s.end());
+        const std::wstring start_w(start_s.begin(), start_s.end());
+        const HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_w.c_str());
+        const HANDLE start = OpenEventW(SYNCHRONIZE, FALSE, start_w.c_str());
+        if (ready == nullptr || start == nullptr)
+            return 1;
+        const bool ok =
+            SetEvent(ready) && WaitForSingleObject(start, 30000) == WAIT_OBJECT_0;
+        CloseHandle(ready);
+        CloseHandle(start);
+        if (!ok)
+            return 1;
+        try {
+            ModelStore worker(root, worker_data_directory());
+            for (int repeat = 0; repeat < 10; ++repeat) {
+                worker.set_context(model, 4096 + index);
+            }
+            return 0;
+        } catch (const std::exception&) {
+            return 1;
+        }
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     manifest_model_units();
     runtime_weight_requirement_units();
     completed_checkpoint_size_units();

@@ -5,6 +5,7 @@ on:
       - master
     paths:
       - 'apps/kadan/src-tauri/**'
+      - '!apps/kadan/src-tauri/src/main.rs'
       - '!apps/kadan/src-tauri/Info.ios.plist'
       - '!apps/kadan/src-tauri/tauri.ios.conf.json'
       - '!apps/kadan/src-tauri/tauri.android.conf.json'
@@ -14,6 +15,7 @@ on:
   pull_request:
     paths:
       - 'apps/kadan/src-tauri/**'
+      - '!apps/kadan/src-tauri/src/main.rs'
       - '!apps/kadan/src-tauri/Info.ios.plist'
       - '!apps/kadan/src-tauri/tauri.ios.conf.json'
       - '!apps/kadan/src-tauri/tauri.android.conf.json'

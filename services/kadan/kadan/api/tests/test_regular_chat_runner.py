@@ -1076,16 +1076,58 @@ def test_auto_title_if_default_preserves_updated_at_retries_conflict_and_skips_m
             assert skipped is None
             assert put_bodies == []
 
-            # 3. Version conflict (409) retries against the latest thread version,
-            #    and aborts if the concurrent edit already set a manual title.
+            # 3a. Version-only conflict (409) retries with the incremented version,
+            #     preserves updated_at, and saves the generated title.
+            retried = await services.regular_chat.create_thread(
+                "kadan", RegularChatThreadCreate(title=DEFAULT_REGULAR_CHAT_TITLE)
+            )
+            retried_tid = str(retried.thread.id)
+            retried_initial_updated_at = retried.thread.updated_at
+            retry_put_bodies: list[dict[str, Any]] = []
+            bumped = False
+
+            async def bump_version_once(service, method, path, **kwargs):
+                nonlocal bumped
+                if method == "PUT" and path.endswith(retried_tid):
+                    retry_put_bodies.append(dict(kwargs.get("json") or {}))
+                    if not bumped:
+                        bumped = True
+                        tsuchi.threads[retried_tid]["version"] += 1
+                return await real_json_request(service, method, path, **kwargs)
+
+            services.json_request = bump_version_once  # type: ignore[method-assign]
+            retitled = await services.regular_chat.auto_title_if_default(
+                "kadan", retried.thread.id, "Retried Title"
+            )
+            assert retitled is not None
+            assert retitled.title == "Retried Title"
+            assert retitled.updated_at == retried_initial_updated_at
+            assert retry_put_bodies == [
+                {
+                    "title": "Retried Title",
+                    "expected_version": retried.thread.version,
+                    "preserve_updated_at": True,
+                },
+                {
+                    "title": "Retried Title",
+                    "expected_version": retried.thread.version + 1,
+                    "preserve_updated_at": True,
+                },
+            ]
+
+            # 3b. Conflict where the concurrent edit set a manual title: rereads the
+            #     thread after the 409 and aborts without issuing a second PUT.
             raced = await services.regular_chat.create_thread(
                 "kadan", RegularChatThreadCreate(title=DEFAULT_REGULAR_CHAT_TITLE)
             )
             raced_tid = str(raced.thread.id)
             conflict_injected = False
+            raced_methods: list[str] = []
 
             async def conflict_once(service, method, path, **kwargs):
                 nonlocal conflict_injected
+                if path.endswith(raced_tid):
+                    raced_methods.append(method)
                 if (
                     not conflict_injected
                     and method == "PUT"
@@ -1101,6 +1143,7 @@ def test_auto_title_if_default_preserves_updated_at_retries_conflict_and_skips_m
                 "kadan", raced.thread.id, "Auto Title Lost Race"
             )
             assert aborted is None
+            assert raced_methods == ["GET", "PUT", "GET"]
             reloaded = await services.regular_chat.get_thread("kadan", raced.thread.id)
             assert reloaded.title == "User Manual Rename"
         finally:

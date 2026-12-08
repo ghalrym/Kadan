@@ -98,18 +98,17 @@ def test_default_upload_limit_is_unlimited_and_streams_over_100mb():
             return position
 
         def read(self, size: int = -1) -> bytes:
+            assert 0 < size <= len(chunk)
             if self.offset >= total_bytes:
                 return b""
             remaining = total_bytes - self.offset
-            take = remaining if size < 0 else min(size, remaining)
+            take = min(size, remaining)
             self.offset += take
             if take == len(chunk):
                 return chunk
             if take == len(chunk_64k):
                 return chunk_64k
-            if take < len(chunk):
-                return chunk[:take]
-            return b"x" * take
+            return chunk[:take]
 
         def close(self) -> None:
             self.closed = True
