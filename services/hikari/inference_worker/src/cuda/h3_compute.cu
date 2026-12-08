@@ -1250,6 +1250,18 @@ public:
         }
     }
 
+    Bytes spare_vram_bytes() const {
+        const auto snapshot = ledger_.snapshot();
+        const auto at = std::size_t(device_) + 1;
+        const Bytes growth =
+            scratch_limit > scratch_bytes ? scratch_limit - scratch_bytes : 0;
+        const Bytes ledger_free =
+            snapshot.capacity[at] > snapshot.used[at] + growth
+                ? snapshot.capacity[at] - snapshot.used[at] - growth
+                : 0;
+        return std::min(ledger_free, physical_available_bytes());
+    }
+
     struct InklingGraphKey {
         const void* scratch = nullptr;
         std::uint64_t kv_gen = 0;

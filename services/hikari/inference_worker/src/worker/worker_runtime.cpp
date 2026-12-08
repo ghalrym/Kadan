@@ -325,10 +325,9 @@ int serve(const WorkerProgram& program, const WorkerConfig& config) {
     const auto workspace = models / "inference" / "jobs" / (name + "-" + instance);
     std::filesystem::create_directories(workspace.parent_path());
     platform::FileLock process_lock;
-    require(
-        process_lock.acquire(workspace.string() + ".lock", true),
-        "worker_already_running"
-    );
+    auto lock_path = workspace;
+    lock_path += ".lock";
+    require(process_lock.acquire(lock_path, true), "worker_already_running");
     JobWorkspace files(workspace);
     PhysicalMemory memory(program.uses_gpu, config.gpu_index);
     auto client = connect(url, token);

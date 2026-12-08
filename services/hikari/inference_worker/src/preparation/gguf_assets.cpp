@@ -150,7 +150,8 @@ void prepare_gguf_assets(
             );
             return;
         }
-        const auto temporary = fs::path(path.string() + ".worker.tmp");
+        auto temporary = path;
+        temporary += ".worker.tmp";
         preparation_check(
             !fs::is_symlink(temporary), "Derived GGUF asset temporary is a symlink"
         );

@@ -18,17 +18,24 @@ void preparation_cancel(const std::atomic_bool& cancel) {
     preparation_check(!cancel.load(), "Inference cancelled.", 499);
 }
 
+namespace {
+std::string utf8_path(const fs::path& path) {
+    const auto u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+}  // namespace
+
 std::string read_bytes(const fs::path& path, std::size_t maximum) {
-    preparation_check(
-        !fs::is_symlink(path) && fs::is_regular_file(path),
-        "Expected a regular file: " + path.string()
-    );
+    if (fs::is_symlink(path) || !fs::is_regular_file(path))
+        throw RequestError("Expected a regular file: " + utf8_path(path));
     const auto size = fs::file_size(path);
-    preparation_check(size <= maximum, "File exceeds size limit: " + path.string());
+    if (size > maximum)
+        throw RequestError("File exceeds size limit: " + utf8_path(path));
     std::ifstream input(path, std::ios::binary);
     std::string bytes(size, '\0');
     input.read(bytes.data(), static_cast<std::streamsize>(size));
-    preparation_check(bool(input), "File read failed: " + path.string());
+    if (!input)
+        throw RequestError("File read failed: " + utf8_path(path));
     return bytes;
 }
 
@@ -40,7 +47,8 @@ void write_document(const fs::path& path, const Json& value) {
     std::ofstream output(path, std::ios::binary);
     output << value.dump();
     output.close();
-    preparation_check(!output.fail(), "File write failed: " + path.string());
+    if (output.fail())
+        throw RequestError("File write failed: " + utf8_path(path));
 }
 
 std::string base64_encode(std::string_view bytes) {

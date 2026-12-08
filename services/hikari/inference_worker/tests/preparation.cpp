@@ -15,19 +15,20 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <thread>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <mutex>
 #include <windows.h>
 #else
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 #endif
 
+#include "kadan/gguf_checkpoint.hpp"
 #include "kadan/platform.hpp"
 #include "kadan/worker_compute.hpp"
 
@@ -635,7 +636,7 @@ void pinned_catalog_units() {
 
 void shared_settings_units() {
     Directory tmp;
-    const auto shared_root = tmp.path / fs::path(u8"shared-\u00e9");
+    const auto shared_root = tmp.path / fs::path(u8"shared-\u00e9-\u65e5\u672c");
     fs::create_directories(shared_root);
     ModelStore store(shared_root, worker_data_directory());
     const std::array<std::string, 2> models{
@@ -1667,7 +1668,10 @@ void gguf_validation_changed_metadata_unit() {
     GgufAcquisitionFixture fixture;
     fixture.acquire_reads();
     const auto modified = fs::last_write_time(fixture.metadata);
-#ifndef _WIN32
+#ifdef _WIN32
+    const auto before =
+        kadan::checkpoint::GgufMetadata::file_identity(fixture.metadata.string());
+#else
     struct stat before{};
     assert(::stat(fixture.metadata.c_str(), &before) == 0);
 #endif
@@ -1675,7 +1679,25 @@ void gguf_validation_changed_metadata_unit() {
     assert(invalid.size() == fixture.valid_metadata.size());
     bytes(fixture.metadata, invalid);
 #ifdef _WIN32
-    fs::last_write_time(fixture.metadata, modified + std::chrono::seconds(2));
+    auto after = before;
+    for (int attempt = 0; attempt < 250; ++attempt) {
+        fs::last_write_time(fixture.metadata, modified);
+        after =
+            kadan::checkpoint::GgufMetadata::file_identity(fixture.metadata.string());
+        if (after.changed_seconds != before.changed_seconds
+            || after.changed_nanoseconds != before.changed_nanoseconds)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(after.file_size == before.file_size);
+    assert(
+        after.modified_seconds == before.modified_seconds
+        && after.modified_nanoseconds == before.modified_nanoseconds
+    );
+    assert(
+        after.changed_seconds != before.changed_seconds
+        || after.changed_nanoseconds != before.changed_nanoseconds
+    );
 #else
     struct stat after{};
     const auto same_mtime = [&](const struct stat& st) {

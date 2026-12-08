@@ -92,7 +92,8 @@ void export_speech_tokenizer(
           {"merges", merges}}}
     };
     fs::create_directories(destination.parent_path());
-    const auto stage = fs::path(destination.string() + ".partial");
+    auto stage = destination;
+    stage += ".partial";
     fs::remove_all(stage);
     fs::create_directory(stage);
     try {
