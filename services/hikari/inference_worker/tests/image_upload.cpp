@@ -97,9 +97,12 @@ void transport_bounds() {
     rejects([] { prepare_image_upload("data:image/jpeg;base64,AAAA"); });
     rejects([] { prepare_image_upload("data:image/png;base64,@@@@"); });
     rejects([] { prepare_image_upload("data:image/png;base64,AAAA"); });
-    rejects([] {
-        prepare_image_upload(std::string(image_upload_encoded_maximum + 1, 'A'));
-    });
+    constexpr std::string_view kPrefix = "data:image/png;base64,";
+    std::string oversized(kPrefix);
+    oversized.append(image_upload_encoded_maximum + 1 - kPrefix.size(), 'A');
+    rejects(
+        [&] { prepare_image_upload(oversized); }, "Expected a PNG data URL up to 20 MiB"
+    );
     constexpr std::string_view kDimensionError =
         "PNG dimensions must be multiples of 32 between 32 and 3072, up to 4718592 "
         "pixels";

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from api.services import inference_worker
+from api.services.inference_errors import InferenceFailure
 from api.services.inference_worker import (
     InferenceJob,
     InferenceTask,
@@ -75,7 +76,7 @@ class RequestBoundTests(unittest.IsolatedAsyncioTestCase):
             )
 
         with patch.object(
-            inference_worker.json, "dumps", side_effect=fake_dumps(4 * 1024 * 1024)
+            inference_worker.json, "dumps", side_effect=fake_dumps(64 * 1024 * 1024)
         ):
             encode_request(payload)
         with (
@@ -84,9 +85,10 @@ class RequestBoundTests(unittest.IsolatedAsyncioTestCase):
                 "dumps",
                 side_effect=fake_dumps(64 * 1024 * 1024 + 1),
             ),
-            self.assertRaisesRegex(Exception, "transport limit"),
+            self.assertRaisesRegex(InferenceFailure, "transport limit") as caught,
         ):
             encode_request(payload)
+        self.assertEqual(caught.exception.status_code, 413)
 
     async def test_image_progress_is_initialized_with_the_job(self):
         job = InferenceJob(

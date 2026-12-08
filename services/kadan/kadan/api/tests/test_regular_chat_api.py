@@ -1223,16 +1223,21 @@ def test_stream_chat_message_forces_reply_and_streams_queued_turn():
             subscribed.append((agent_key, chat_id, turn_id, after_event_id))
             turn = broker.get_turn(agent_key, chat_id, turn_id)
             assert turn.status == "queued"
-            runner_task = asyncio.create_task(
-                drive_queued_turn(agent_key, chat_id, turn_id)
-            )
-            try:
-                async for chunk in real_subscribe(
-                    agent_key, chat_id, turn_id, after_event_id=after_event_id
-                ):
-                    yield chunk
-            finally:
-                await runner_task
+            chunks: list[str] = []
+
+            async def collect_stream() -> None:
+                async with asyncio.timeout(5.0):
+                    async for chunk in real_subscribe(
+                        agent_key, chat_id, turn_id, after_event_id=after_event_id
+                    ):
+                        chunks.append(chunk)
+
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(collect_stream())
+                tg.create_task(drive_queued_turn(agent_key, chat_id, turn_id))
+
+            for chunk in chunks:
+                yield chunk
 
         broker.subscribe = wrapped_subscribe  # type: ignore[method-assign]
 
@@ -1251,16 +1256,23 @@ def test_stream_chat_message_forces_reply_and_streams_queued_turn():
         assert subscribed == [("kadan", UUID(thread_id), user_msg_id, 0)]
 
         events = _parse_sse(resp.text)
+        assert [seq for seq, _, _ in events] == [1, 2, 3, 4]
         assert [name for _, name, _ in events] == [
             "message_saved",
             "turn_started",
             "delta",
             "turn_completed",
         ]
+        assert events[0][2]["turn_id"] == str(user_msg_id)
         assert events[0][2]["thread"]["id"] == thread_id
         assert events[0][2]["message"]["id"] == str(user_msg_id)
         assert events[0][2]["message"]["content"] == "Please stream this"
+        assert events[1][2]["turn_id"] == str(user_msg_id)
+        assert events[1][2]["thread_id"] == thread_id
+        assert events[2][2]["turn_id"] == str(user_msg_id)
         assert events[2][2]["delta"] == "Hello from stream"
+        assert events[3][2]["turn"]["id"] == str(user_msg_id)
+        assert events[3][2]["turn"]["status"] == "completed"
         assert events[3][2]["thread"]["id"] == thread_id
         assert events[3][2]["message"]["id"] == assistant_msg_id
         assert events[3][2]["message"]["role"] == "assistant"
