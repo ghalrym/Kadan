@@ -253,14 +253,22 @@ fn remove_record(path: &Path) {
 fn process_exists(pid: u32) -> bool {
     let pid = sysinfo::Pid::from_u32(pid);
     let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
     system.process(pid).is_some()
 }
 
 fn kill_process(pid: u32) {
     let pid = sysinfo::Pid::from_u32(pid);
     let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
     if let Some(process) = system.process(pid) {
         if !process.kill() {
             eprintln!("Could not stop the local Work process.");
@@ -1395,5 +1403,11 @@ mod tests {
         sidecar.shutdown(&client).await;
         assert_eq!(seen(&calls), ["upstream", "lease", "upstream", "stop"]);
         assert_eq!(read_record(&path), None);
+    }
+
+    #[test]
+    fn process_exists_checks_single_pid() {
+        assert!(process_exists(std::process::id()));
+        assert!(!process_exists(GONE_PID));
     }
 }

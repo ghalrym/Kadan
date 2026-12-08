@@ -1,6 +1,6 @@
 use crate::computer_config::ComputerConfig;
 use crate::config::{normalize_host, save_config, DesktopConfig, RunMode};
-use crate::hardware::collect_hardware;
+use crate::hardware::{collect_hardware, computer_name};
 use crate::host_config::{save_config as save_host_config, ServerConfig};
 use crate::host_updater::AppUpdater;
 use crate::supervisor::{AgentLinkConfig, ServerSupervisor, ServiceId};
@@ -148,12 +148,7 @@ impl ProxyState {
     }
 
     fn computer_name(&self) -> String {
-        let host = collect_hardware().hostname;
-        if host.trim().is_empty() {
-            "This computer".to_string()
-        } else {
-            host
-        }
+        computer_name()
     }
 
     pub fn build_agent_link(&self, device_token: Option<String>) -> AgentLinkConfig {
