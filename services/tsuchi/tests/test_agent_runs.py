@@ -13,6 +13,7 @@ from tsuchi.models import (
     ImageJobState,
     MarkdownContent,
     Message,
+    RequestReference,
     RunEvent,
     RunMessage,
     utc_now,
@@ -945,7 +946,27 @@ def codex_event(content='{"status": "completed"}'):
 def test_event_run_is_queued_once_with_the_origin_persona_and_references(
     repository,
 ):
-    origin = enqueue(repository)
+    persona = repository.create_resource(
+        "alpha",
+        MarkdownContent(kind="persona", title="Helper", markdown="Be brief."),
+    )
+    memory = repository.create_resource(
+        "alpha",
+        MarkdownContent(kind="memory", title="Notes", markdown="Key facts."),
+    )
+    chat = conversation(repository)
+    origin = repository.create_run(
+        "alpha",
+        chat.id,
+        message(),
+        chat.version,
+        persona_id=persona.id,
+        references=[
+            RequestReference(resource_id=memory.id, expected_version=memory.version)
+        ],
+    )
+    assert origin.persona_id == persona.id
+    assert len(origin.references) == 1
     run_id = uuid4()
     run = repository.create_event_run(
         "alpha", origin.conversation_id, run_id, origin.id, codex_event()

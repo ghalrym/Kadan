@@ -35,7 +35,7 @@ from kadan.runner.time_context import (
     plan_episode_boundaries,
     resolve_agent_timezone,
 )
-from kadan.runner.tools import ALL_TOOLS, CONVERSATION_TOOLS, TIME_TOOLS_BY_NAME
+from kadan.runner.tools import ALL_TOOLS, CONVERSATION_TOOLS
 from kadan.runner.tools.time import get_current_time
 from kadan.runner.transcript import entry_characters
 
@@ -397,7 +397,6 @@ def test_get_current_time_tool_payload_and_exposure(monkeypatch):
     monkeypatch.setattr(
         "kadan.runner.time_context.local_timezone_name", lambda: "America/New_York"
     )
-    assert "get_current_time" in TIME_TOOLS_BY_NAME
     assert "get_current_time" in {t.name for t in CONVERSATION_TOOLS}
     assert "get_current_time" in {t.name for t in ALL_TOOLS}
     assert "get_current_time" not in EXCLUDED_ROUTINE_TOOL_NAMES

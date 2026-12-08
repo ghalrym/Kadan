@@ -32,10 +32,19 @@ class ImageCancellationTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(requests, "inference", service):
             call = asyncio.create_task(requests.cancel_image_request(request_id))
-            await entered.wait()
-            self.assertFalse(call.done())
-            release.set()
-            self.assertEqual((await call).status, "cancelled")
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+                self.assertFalse(call.done())
+                release.set()
+                self.assertEqual(
+                    (await asyncio.wait_for(call, timeout=2.0)).status, "cancelled"
+                )
+            finally:
+                release.set()
+                if not call.done():
+                    call.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await call
 
     async def test_absent_request_is_not_reported_as_cancelled(self):
         service = SimpleNamespace(worker=SimpleNamespace(jobs={}), cancel=AsyncMock())

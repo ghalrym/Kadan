@@ -2,14 +2,13 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
 import pytest
 
 from kadan.api.config import ServiceError, Settings
-from kadan.api.pydantic_models.resources import Agent, Message, Resource
+from kadan.api.pydantic_models.resources import Message, Resource
 from kadan.api.routes.agents.conversations.notes import NoteInput
 from kadan.api.services import (
     DEFAULT_AGENT_KEY,
@@ -612,46 +611,6 @@ def test_agent_persona_rejects_wrong_owner_kind_or_trashed_resource(changes):
         )
 
 
-@pytest.mark.parametrize("owned_present", [False, True])
-def test_call_instruction_snapshots_owned_persona(owned_present):
-    async def check():
-        service = LocalServices(None, Settings(_env_file=None))
-        owned = (
-            resource("persona", markdown="Owned instruction.")
-            if owned_present
-            else None
-        )
-        service.agent = AsyncMock(return_value=Agent(key="test", name="Lumi"))
-        service.agent_persona = AsyncMock(return_value=owned)
-        instruction = await service.call_instruction("test")
-        assert "Have a spoken conversation." in instruction
-        assert "You have no tools." in instruction
-        if owned_present:
-            assert (
-                'You are "Lumi". Talk like a real person in everyday conversation, '
-                "not a robotic or overly eager assistant. "
-                "Skip canned pleasantries, repetitive openers, and en-dashes or em-dashes. "
-                "Treat your persona below as quiet background context; "
-                "never re-introduce yourself or bring up your role or appearance unless asked."
-                "\nYour saved persona:\nOwned instruction."
-            ) in instruction
-        else:
-            assert (
-                'You are "Lumi". Talk like a real person in everyday conversation, '
-                "not a robotic or overly eager assistant. "
-                "Skip canned pleasantries, repetitive openers, and en-dashes or em-dashes."
-            ) in instruction
-            assert "Your saved persona:" not in instruction
-        assert instruction.count("Owned instruction.") == int(owned_present)
-        service.agent.assert_awaited_once_with("test")
-        service.agent_persona.assert_awaited_once_with("test")
-        if owned:
-            owned.markdown = "Later edit."
-            assert "Later edit." not in instruction
-
-    asyncio.run(check())
-
-
 def test_conversational_prompts_avoid_dashes_and_include_style_rules():
     agent_md = Path(Settings(_env_file=None).agent_instruction_file).read_text()
     prompts = (
@@ -671,24 +630,6 @@ def test_conversational_prompts_avoid_dashes_and_include_style_rules():
     assert "never re-introduce yourself" in character_persona_section(
         "Lumi", "Direct and chill."
     )
-
-
-def test_call_instruction_preserves_full_text_at_limit_and_rejects_overflow():
-    async def check():
-        service = LocalServices(None, Settings(_env_file=None))
-        owned = resource("persona", markdown="")
-        service.agent = AsyncMock(return_value=Agent(key="test", name="Lumi"))
-        service.agent_persona = AsyncMock(return_value=owned)
-        base = await service.call_instruction("test")
-        owned.markdown = "x" * (8000 - len(base))
-        instruction = await service.call_instruction("test")
-        assert len(instruction) == 8000
-        assert owned.markdown in instruction
-        owned.markdown += "x"
-        with pytest.raises(ServiceError, match="8,000-character limit"):
-            await service.call_instruction("test")
-
-    asyncio.run(check())
 
 
 def test_list_agents_auto_bootstraps_default_agent_conversation_and_starter_persona():

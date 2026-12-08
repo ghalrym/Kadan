@@ -30,14 +30,10 @@ class BuildTests(unittest.TestCase):
         install = execute.call_args_list[1].args[0]
         self.assertEqual(install[install.index("--component") + 1], "kadan-worker-tts")
 
-    def test_unknown_worker_is_rejected(self):
-        with self.assertRaises(typer.BadParameter):
-            run.worker("gpu")
-
-    def test_retired_native_workers_are_rejected(self):
-        for retired in ("decision", "formatting", "video"):
-            with self.subTest(worker=retired), self.assertRaises(typer.BadParameter):
-                run.worker(retired)
+    def test_unknown_and_retired_workers_are_rejected(self):
+        for name in ("gpu", "decision", "formatting", "video"):
+            with self.subTest(worker=name), self.assertRaises(typer.BadParameter):
+                run.worker(name)
 
 
 class WorkerReloadTests(unittest.TestCase):

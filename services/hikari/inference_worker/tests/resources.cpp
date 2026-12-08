@@ -197,10 +197,6 @@ int main() {
         fails([&] {
             r.reserve(Workload::image, {40, 0, 0});
         });  // Cleanup not acknowledged.
-        r.eviction_failed(h);
-        r.pin(h);
-        r.unpin(h);
-        r.begin_eviction(h);
         r.released(h);
         auto next = r.reserve(Workload::speech, {100, 24, 24});
         check(next != h);

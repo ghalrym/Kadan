@@ -328,8 +328,8 @@ def test_plugin_jobs_executes_image_and_custom_3d_handler():
                 raise AssertionError(f"Unexpected {method} {path}")
 
         services = FakeServices()
-        runner = PluginJobs(services)
-        runner.register_handler(Fake3DHandler())
+        handler = Fake3DHandler()
+        runner = PluginJobs(services, handlers={handler.job_kind: handler})
         claimed = await runner.save(
             jobs[job_id],
             status="running",

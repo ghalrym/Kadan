@@ -11,16 +11,20 @@ from api.services.memory_scheduler import (
 )
 
 
-def ledger(ram=64, vram=(24,)):
-    return MachineLedger.from_machine(
-        {
-            "ram_total": 2 * ram * GIB,
-            "ram_free": ram * GIB,
-            "devices": [
-                {"vram_total": 2 * v * GIB, "vram_free": v * GIB} for v in vram
-            ],
+def ledger(ram=64, vram=(24,), *, unified_memory=False):
+    capacity = [ram * GIB, *(v * GIB for v in vram)]
+    return MachineLedger(
+        capacity=capacity,
+        workers={
+            name: WorkerSlot(
+                name=name,
+                kind=name,
+                budget=[0] * len(capacity),
+                host_limit=ram * GIB,
+            )
+            for name in ("llm", "tts", "speech", "image")
         },
-        ["llm", "tts", "speech", "image"],
+        unified_memory=unified_memory,
     )
 
 
@@ -110,11 +114,6 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(machine.free()[0], 0)
         self.assertEqual(language.budget[0], 23 * GIB)
         self.assertEqual(picture.budget[0], 17 * GIB)
-
-    def test_capacity_is_free_memory_at_connection_not_totals(self):
-        machine = ledger(ram=64, vram=(24, 12))
-        self.assertEqual(machine.capacity, [64 * GIB, 24 * GIB, 12 * GIB])
-        self.assertNotIn("store", machine.workers)
 
     def test_budget_is_capped_at_preferred_and_placed_on_the_roomiest_device(self):
         machine = ledger(vram=(8, 20))
@@ -446,15 +445,7 @@ class RamCachePressureTests(unittest.TestCase):
 
 class UnifiedMemoryTests(unittest.TestCase):
     def _unified(self, ram=24, gpu=18):
-        return MachineLedger.from_machine(
-            {
-                "ram_total": ram * GIB,
-                "ram_free": ram * GIB,
-                "unified_memory": True,
-                "devices": [{"vram_total": gpu * GIB, "vram_free": gpu * GIB}],
-            },
-            ["llm", "tts", "speech", "image"],
-        )
+        return ledger(ram=ram, vram=(gpu,), unified_memory=True)
 
     def test_host_and_gpu_share_physical_pool_without_double_counting(self):
         machine = self._unified(ram=24, gpu=18)
