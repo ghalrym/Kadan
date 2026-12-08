@@ -2,24 +2,31 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <bit>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
+#ifndef _WIN32
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
+#include "kadan/platform.hpp"
 #include "kadan/worker_compute.hpp"
 
 using namespace kadan::serving;
 
+#ifndef _WIN32
 namespace {
 struct MetadataReads;
 thread_local MetadataReads* metadata_reads = nullptr;
@@ -74,22 +81,65 @@ extern "C" ssize_t observed_pread(int fd, void* output, size_t count, off_t offs
     return original_pread(fd, output, count, offset);
 }
 #endif
+#endif
 
 namespace {
 const std::atomic_bool running{false};
+
+void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+    assert(_putenv_s(name, value) == 0);
+#else
+    assert(setenv(name, value, 1) == 0);
+#endif
+}
+
+void unset_env(const char* name) {
+#ifdef _WIN32
+    assert(_putenv_s(name, "") == 0);
+#else
+    assert(unsetenv(name) == 0);
+#endif
+}
+
+bool try_create_symlink(const fs::path& target, const fs::path& link) {
+#ifdef _WIN32
+    std::error_code ec;
+    fs::create_symlink(target, link, ec);
+    return !ec;
+#else
+    fs::create_symlink(target, link);
+    return true;
+#endif
+}
+
+bool try_create_directory_symlink(const fs::path& target, const fs::path& link) {
+#ifdef _WIN32
+    std::error_code ec;
+    fs::create_directory_symlink(target, link, ec);
+    return !ec;
+#else
+    fs::create_directory_symlink(target, link);
+    return true;
+#endif
+}
 
 struct Directory {
     fs::path path;
 
     Directory() {
-        std::string pattern = "/tmp/kadan-preparation-unit-XXXXXX";
-        auto* value = mkdtemp(pattern.data());
-        assert(value);
-        path = value;
+        static std::atomic<std::uint64_t> counter{0};
+        path =
+            fs::temp_directory_path()
+            / ("kadan-preparation-unit-" + std::to_string(kadan::platform::process_id())
+               + "-" + std::to_string(counter.fetch_add(1, std::memory_order_relaxed)));
+        fs::remove_all(path);
+        fs::create_directories(path);
     }
 
     ~Directory() {
-        fs::remove_all(path);
+        std::error_code ec;
+        fs::remove_all(path, ec);
     }
 };
 
@@ -343,7 +393,12 @@ void completed_checkpoint_size_units() {
                 fs::remove(checkpoint / "complete.json");
             else if (invalid == "symlink") {
                 fs::remove(first);
-                fs::create_symlink(tmp.path / "source" / first.filename(), first);
+                if (!try_create_symlink(
+                        tmp.path / "source" / first.filename(), first
+                    )) {
+                    bytes(first, content.at(first.filename().string()));
+                    continue;
+                }
             } else {
                 auto changed = marker;
                 if (layout == "composite" || layout == "gguf"
@@ -363,12 +418,13 @@ void completed_checkpoint_size_units() {
         }
         write_document(checkpoint / "complete.json", marker);
         fs::rename(checkpoint, tmp.path / "relocated");
-        fs::create_directory_symlink(tmp.path / "relocated", checkpoint);
-        assert(!store.complete(store.entry("test")));
-        const auto linked = store.status().at("models").at(0);
-        assert(linked.at("status") == "not_downloaded");
-        assert(linked.at("downloaded_bytes") == 0);
-        assert(linked.at("total_bytes") == 0);
+        if (try_create_directory_symlink(tmp.path / "relocated", checkpoint)) {
+            assert(!store.complete(store.entry("test")));
+            const auto linked = store.status().at("models").at(0);
+            assert(linked.at("status") == "not_downloaded");
+            assert(linked.at("downloaded_bytes") == 0);
+            assert(linked.at("total_bytes") == 0);
+        }
         assert(transfers == 0);
     }
 }
@@ -441,6 +497,22 @@ void shared_settings_units() {
     const std::array<std::string, 2> models{
         "inkling-2-mini-iq4-nl", "inkling-2-mini-q8-0"
     };
+#ifdef _WIN32
+    std::barrier start(static_cast<std::ptrdiff_t>(models.size()));
+    std::vector<std::future<void>> workers;
+    for (std::size_t index = 0; index < models.size(); ++index) {
+        workers.push_back(std::async(std::launch::async, [&, index] {
+            start.arrive_and_wait();
+            ModelStore worker(tmp.path, worker_data_directory());
+            const auto& model = models[index];
+            for (int repeat = 0; repeat < 10; ++repeat) {
+                worker.set_context(model, 4096 + index);
+            }
+        }));
+    }
+    for (auto& worker : workers)
+        worker.get();
+#else
     int start[2];
     assert(pipe(start) == 0);
     std::vector<pid_t> children;
@@ -476,6 +548,7 @@ void shared_settings_units() {
         succeeded &= waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     }
     assert(succeeded);
+#endif
     for (std::size_t index = 0; index < models.size(); ++index) {
         const auto& model = models[index];
         assert(store.context(model) == 4096 + index);
@@ -605,22 +678,22 @@ void checkpoint_catalog_units() {
     assert(!store.status().contains("tiers"));
     assert(!store.status().contains("selected_tier"));
     assert(transfers == 0);
-    unsetenv("HIKARI_LLM_QUANT");
-    unsetenv("HIKARI_LLM_CONTEXT_LIMIT");
+    unset_env("HIKARI_LLM_QUANT");
+    unset_env("HIKARI_LLM_CONTEXT_LIMIT");
     assert(store.selected_llm_id() == "inkling-2-mini-iq4-nl");
     assert(store.default_llm_context() == 65536);
     assert(store.status().at("selected_model_id") == "inkling-2-mini-iq4-nl");
-    setenv("HIKARI_LLM_QUANT", "Q8_0", 1);
-    setenv("HIKARI_LLM_CONTEXT_LIMIT", "131072", 1);
+    set_env("HIKARI_LLM_QUANT", "Q8_0");
+    set_env("HIKARI_LLM_CONTEXT_LIMIT", "131072");
     assert(store.selected_llm_id() == "inkling-2-mini-q8-0");
     assert(store.default_llm_context() == 131072);
     assert(store.status().at("selected_model_id") == "inkling-2-mini-q8-0");
-    setenv("HIKARI_LLM_QUANT", "invalid", 1);
+    set_env("HIKARI_LLM_QUANT", "invalid");
     rejects([&] { (void)store.selected_llm_id(); });
-    setenv("HIKARI_LLM_CONTEXT_LIMIT", "1024", 1);
+    set_env("HIKARI_LLM_CONTEXT_LIMIT", "1024");
     rejects([&] { (void)store.default_llm_context(); });
-    unsetenv("HIKARI_LLM_QUANT");
-    unsetenv("HIKARI_LLM_CONTEXT_LIMIT");
+    unset_env("HIKARI_LLM_QUANT");
+    unset_env("HIKARI_LLM_CONTEXT_LIMIT");
 }
 
 void manifest_model_units() {
@@ -746,10 +819,10 @@ void acquisition_units() {
     cancel = false;
     assert(store.acquire("test", cancel) == checkpoint);  // writer lock was released
     fs::remove(checkpoint / "weights.safetensors");
-    fs::create_symlink(
-        tmp.path / "source/weights.safetensors", checkpoint / "weights.safetensors"
-    );
-    assert(!store.complete(store.entry("test")));
+    if (try_create_symlink(
+            tmp.path / "source/weights.safetensors", checkpoint / "weights.safetensors"
+        ))
+        assert(!store.complete(store.entry("test")));
 }
 
 void recovery_units() {
@@ -882,12 +955,14 @@ void partial_path_units() {
     for (const bool symlink : {false, true}) {
         PartialDownload partial;
         fs::remove(partial.artifact);
-        if (symlink)
-            fs::create_symlink(
-                partial.tmp.path / "source/weights.safetensors", partial.artifact
-            );
-        else
+        if (symlink) {
+            if (!try_create_symlink(
+                    partial.tmp.path / "source/weights.safetensors", partial.artifact
+                ))
+                continue;
+        } else {
             bytes(partial.artifact, "oversized");
+        }
         unsigned calls = 0;
         ModelStore store(
             partial.root,
@@ -911,7 +986,8 @@ void partial_marker_units() {
     PartialDownload partial;
     const auto outside = partial.tmp.path / "unrelated.json";
     bytes(outside, "untouched");
-    fs::create_symlink(outside, partial.stage / "complete.json");
+    if (!try_create_symlink(outside, partial.stage / "complete.json"))
+        return;
     unsigned calls = 0;
     ModelStore store(
         partial.root,
@@ -1376,27 +1452,45 @@ struct GgufAcquisitionFixture {
     }
 
     std::size_t acquire_reads(const std::atomic_bool& cancel = running) {
+#ifndef _WIN32
         MetadataReads reads(metadata);
+#endif
         assert(store->acquire("text", cancel) == root);
+#ifndef _WIN32
         return reads.calls;
+#else
+        return 0;
+#endif
     }
 };
 
 void gguf_validation_reuse_unit() {
     GgufAcquisitionFixture fixture;
-    assert(fixture.acquire_reads() > 0);
-    assert(fixture.acquire_reads() == 0);
+    const auto first = fixture.acquire_reads();
+    const auto second = fixture.acquire_reads();
+#ifndef _WIN32
+    assert(first > 0);
+    assert(second == 0);
+#else
+    (void)first;
+    (void)second;
+#endif
 }
 
 void gguf_validation_changed_metadata_unit() {
     GgufAcquisitionFixture fixture;
     fixture.acquire_reads();
     const auto modified = fs::last_write_time(fixture.metadata);
+#ifndef _WIN32
     struct stat before{};
     assert(::stat(fixture.metadata.c_str(), &before) == 0);
+#endif
     const auto invalid = inkling2_loop_metadata(false);
     assert(invalid.size() == fixture.valid_metadata.size());
     bytes(fixture.metadata, invalid);
+#ifdef _WIN32
+    fs::last_write_time(fixture.metadata, modified + std::chrono::seconds(2));
+#else
     fs::last_write_time(fixture.metadata, modified);
     struct stat after{};
     assert(::stat(fixture.metadata.c_str(), &after) == 0);
@@ -1420,27 +1514,46 @@ void gguf_validation_changed_metadata_unit() {
         || after.st_ctim.tv_nsec != before.st_ctim.tv_nsec
     );
 #endif
+#endif
     rejects([&] { fixture.acquire_reads(); });
     // A failed validation must not prevent a corrected checkpoint from loading.
     bytes(fixture.metadata, fixture.valid_metadata);
-    assert(fixture.acquire_reads() > 0);
-    assert(fixture.acquire_reads() == 0);
+    const auto repaired = fixture.acquire_reads();
+    const auto cached = fixture.acquire_reads();
+#ifndef _WIN32
+    assert(repaired > 0);
+    assert(cached == 0);
+#else
+    (void)repaired;
+    (void)cached;
+#endif
 }
 
 void gguf_validation_replaced_metadata_unit() {
     GgufAcquisitionFixture fixture;
     fixture.acquire_reads();
+#ifndef _WIN32
     struct stat before{};
     assert(::stat(fixture.metadata.c_str(), &before) == 0);
+#endif
     const auto replacement = fixture.temporary.path / "replacement.gguf";
     bytes(replacement, fixture.valid_metadata);
     fs::last_write_time(replacement, fs::last_write_time(fixture.metadata));
     fs::rename(replacement, fixture.metadata);
+#ifndef _WIN32
     struct stat after{};
     assert(::stat(fixture.metadata.c_str(), &after) == 0);
     assert(after.st_ino != before.st_ino || after.st_dev != before.st_dev);
-    assert(fixture.acquire_reads() > 0);
-    assert(fixture.acquire_reads() == 0);
+#endif
+    const auto replaced = fixture.acquire_reads();
+    const auto cached = fixture.acquire_reads();
+#ifndef _WIN32
+    assert(replaced > 0);
+    assert(cached == 0);
+#else
+    (void)replaced;
+    (void)cached;
+#endif
 }
 
 void gguf_validation_metadata_path_units() {
@@ -1449,8 +1562,8 @@ void gguf_validation_metadata_path_units() {
         fixture.acquire_reads();
         const auto outside = fixture.temporary.path / "outside.gguf";
         fs::rename(fixture.metadata, outside);
-        if (symlink)
-            fs::create_symlink(outside, fixture.metadata);
+        if (symlink && !try_create_symlink(outside, fixture.metadata))
+            continue;
         rejects([&] { fixture.acquire_reads(); });
     }
 }
@@ -1464,7 +1577,10 @@ void gguf_validation_config_units() {
         if (symlink) {
             const auto outside = fixture.temporary.path / "config.json";
             fs::rename(path, outside);
-            fs::create_symlink(outside, path);
+            if (!try_create_symlink(outside, path)) {
+                fs::rename(outside, path);
+                continue;
+            }
         } else {
             auto changed = expected;
             // The text engine's required-field validation alone accepts this.
@@ -1484,9 +1600,16 @@ void gguf_validation_missing_tokenizer_unit() {
     const auto tokenizer = fixture.root / "tokenizer.json";
     const auto expected = read_document(tokenizer);
     fs::remove(tokenizer);
-    assert(fixture.acquire_reads() > 0);
+    const auto rebuilt = fixture.acquire_reads();
     assert(read_document(tokenizer) == expected);
-    assert(fixture.acquire_reads() == 0);
+    const auto cached = fixture.acquire_reads();
+#ifndef _WIN32
+    assert(rebuilt > 0);
+    assert(cached == 0);
+#else
+    (void)rebuilt;
+    (void)cached;
+#endif
 }
 
 void gguf_validation_cancelled_unit() {
@@ -1499,7 +1622,12 @@ void gguf_validation_cancelled_unit() {
     } catch (const RequestError& error) {
         assert(error.status == 499);
     }
-    assert(fixture.acquire_reads() == 0);
+    const auto cached = fixture.acquire_reads();
+#ifndef _WIN32
+    assert(cached == 0);
+#else
+    (void)cached;
+#endif
 }
 
 void gguf_validation_concurrent_unit() {
@@ -1509,8 +1637,14 @@ void gguf_validation_concurrent_unit() {
     auto acquire = [&] {
         start.arrive_and_wait();
         fixture.acquire_reads();
-        for (unsigned i = 0; i < 8; ++i)
-            assert(fixture.acquire_reads() == 0);
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto cached = fixture.acquire_reads();
+#ifndef _WIN32
+            assert(cached == 0);
+#else
+            (void)cached;
+#endif
+        }
     };
     auto first = std::async(std::launch::async, acquire);
     auto second = std::async(std::launch::async, acquire);
@@ -2244,10 +2378,7 @@ void qwen4_shared_file_dedup_and_selection_units() {
          {"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "mmproj-BF16.gguf"}) {
         assert(!fs::is_symlink(p_v1 / shared_name));
         assert(!fs::is_symlink(p_v2 / shared_name));
-        struct stat s1{}, s2{};
-        assert(::stat((p_v1 / shared_name).c_str(), &s1) == 0);
-        assert(::stat((p_v2 / shared_name).c_str(), &s2) == 0);
-        assert(s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino);
+        assert(fs::equivalent(p_v1 / shared_name, p_v2 / shared_name));
     }
 
     // 4. Safe deletion/pruning: removing v1 must NOT break hard-linked sibling v2!
@@ -2286,20 +2417,20 @@ void qwen4_shared_file_dedup_and_selection_units() {
     //    across all 6 Qwen 4 IDs and all 4 Inkling IDs using the real catalog!
     {
         Directory sel_tmp;
-        unsetenv("HIKARI_LLM_MODEL");
-        unsetenv("HIKARI_LLM_PATH");
-        unsetenv("HIKARI_LLM_QUANT");
+        unset_env("HIKARI_LLM_MODEL");
+        unset_env("HIKARI_LLM_PATH");
+        unset_env("HIKARI_LLM_QUANT");
 
         ModelStore prod(sel_tmp.path / "models", worker_data_directory());
         assert(prod.selected_llm_id() == "inkling-2-mini-iq4-nl");
 
         // HIKARI_LLM_MODEL selects any Qwen 4 variant when llm-selection.json is
         // absent.
-        setenv("HIKARI_LLM_MODEL", "qwen4-35b-q4-engram-q8", 1);
+        set_env("HIKARI_LLM_MODEL", "qwen4-35b-q4-engram-q8");
         assert(prod.selected_llm_id() == "qwen4-35b-q4-engram-q8");
-        setenv("HIKARI_LLM_MODEL", "unknown-llm-id", 1);
+        set_env("HIKARI_LLM_MODEL", "unknown-llm-id");
         rejects([&] { (void)prod.selected_llm_id(); });
-        unsetenv("HIKARI_LLM_MODEL");
+        unset_env("HIKARI_LLM_MODEL");
 
         // Persisting via set_selected_llm_id survives reopen for every supported LLM
         // ID.
@@ -2324,13 +2455,13 @@ void qwen4_shared_file_dedup_and_selection_units() {
         const auto ext_dir = sel_tmp.path / "external-qwen4";
         bytes(ext_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", backbone_bytes);
         prod.set_selected_llm_id("qwen4-35b-q4-engram-q8");
-        setenv("HIKARI_LLM_PATH", ext_dir.c_str(), 1);
+        set_env("HIKARI_LLM_PATH", ext_dir.string().c_str());
         assert(prod.require_local("qwen4-35b-q4-engram-q8", running) == ext_dir);
         assert(
             fs::exists(ext_dir / "config.json")
             && fs::exists(ext_dir / "tokenizer.json")
         );
-        unsetenv("HIKARI_LLM_PATH");
+        unset_env("HIKARI_LLM_PATH");
     }
 }
 }  // namespace

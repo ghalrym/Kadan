@@ -5,10 +5,20 @@ on:
       - master
     paths:
       - 'apps/kadan/src-tauri/**'
+      - '!apps/kadan/src-tauri/Info.ios.plist'
+      - '!apps/kadan/src-tauri/tauri.ios.conf.json'
+      - '!apps/kadan/src-tauri/tauri.android.conf.json'
+      - '!apps/kadan/src-tauri/icons/android/**'
+      - '!apps/kadan/src-tauri/icons/ios-source-1024.png'
       - '.github/workflows/desktop-rust.yml'
   pull_request:
     paths:
       - 'apps/kadan/src-tauri/**'
+      - '!apps/kadan/src-tauri/Info.ios.plist'
+      - '!apps/kadan/src-tauri/tauri.ios.conf.json'
+      - '!apps/kadan/src-tauri/tauri.android.conf.json'
+      - '!apps/kadan/src-tauri/icons/android/**'
+      - '!apps/kadan/src-tauri/icons/ios-source-1024.png'
       - '.github/workflows/desktop-rust.yml'
   workflow_dispatch:
 permissions:

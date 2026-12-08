@@ -281,6 +281,7 @@ public:
     ObserveMetadataReads(const ObserveMetadataReads&) = delete;
     ObserveMetadataReads& operator=(const ObserveMetadataReads&) = delete;
 };
+#endif
 
 struct LargeMetadata {
     Bytes header;
@@ -337,7 +338,10 @@ LargeMetadata large_metadata(bool has_tensor = true) {
 void buffered_metadata_boundaries() {
     Fixture fixture;
     const auto serialized = large_metadata();
+#ifndef _WIN32
     const auto header_end = serialized.header.size();
+#endif
+    const auto path = fixture.file(0).string();
     std::atomic_bool cancel = false;
     auto header_only = serialized.header;
     // GGUF seeks to the aligned data offset even with no payload allocation.
@@ -349,33 +353,35 @@ void buffered_metadata_boundaries() {
         if (payload_present)
             bytes.resize(bytes.size() + 128 * 1024, 0xa5);
         write_bytes(fixture.file(0), bytes);
+#ifndef _WIN32
         MetadataReads reads{.header_end = header_end};
         {
             ObserveMetadataReads observe(reads);
-            GgufMetadata metadata(fixture.file(0), cancel);
+#endif
+            GgufMetadata metadata(path, cancel);
             check(metadata.tensor_count() == 1);
             check(metadata.string("crossing") == serialized.large_string);
             check(metadata.integers("numbers") == serialized.integers);
             check(metadata.strings("strings") == serialized.strings);
+#ifndef _WIN32
         }
         // A real payload follows one variant, but even the final short refill
         // must stop exactly at the preflight header end rather than file EOF.
         check(!reads.crossed_header && reads.requested_end == header_end);
         check(reads.windows == (header_end + 65535) / 65536);
         check(reads.calls > reads.windows);
+#endif
     }
+#ifndef _WIN32
     write_bytes(fixture.file(0), header_only);
     MetadataReads cancelled{.header_end = header_end};
     cancelled.cancel_after_refill = &cancel;
     {
         ObserveMetadataReads observe(cancelled);
-        fails(
-            [&] { GgufMetadata metadata(fixture.file(0), cancel); }, "gguf_cancelled"
-        );
+        fails([&] { GgufMetadata metadata(path, cancel); }, "gguf_cancelled");
     }
     check(cancelled.triggered && cancelled.windows == 1 && !cancelled.crossed_header);
     cancel = false;
-    const auto path = fixture.file(0).string();
     MetadataReads changed{.header_end = header_end};
     changed.append_after_refill = path.c_str();
     {
@@ -383,6 +389,7 @@ void buffered_metadata_boundaries() {
         fails([&] { GgufMetadata metadata(path, cancel); }, "gguf_checkpoint_changed");
     }
     check(changed.triggered && !changed.mutation_error && !changed.crossed_header);
+#endif
     auto truncated = serialized.header;
     truncated.resize(65536 - 1);
     write_bytes(fixture.file(0), truncated);
@@ -392,18 +399,23 @@ void buffered_metadata_boundaries() {
 void zero_tensor_metadata_buffering() {
     Fixture fixture;
     const auto serialized = large_metadata(false);
+#ifndef _WIN32
     const auto header_end = serialized.header.size();
+#endif
     const auto path = fixture.file(0).string();
     write_bytes(path, serialized.header);
     std::atomic_bool cancel = false;
+#ifndef _WIN32
     MetadataReads reads{.header_end = header_end};
     {
         ObserveMetadataReads observe(reads);
+#endif
         GgufMetadata metadata(path, cancel);
         check(metadata.tensor_count() == 0);
         check(metadata.string("crossing") == serialized.large_string);
         check(metadata.integers("numbers") == serialized.integers);
         check(metadata.strings("strings") == serialized.strings);
+#ifndef _WIN32
     }
     // There is no tensor payload, and this file ends at its exact metadata end.
     // Four fixed preflight reads precede two independent bounded window passes.
@@ -430,8 +442,8 @@ void zero_tensor_metadata_buffering() {
     }
     check(changed.triggered && !changed.mutation_error && !changed.crossed_header);
     check(changed.maximum_request <= 65536);
-}
 #endif
+}
 
 void reader_rows() {
     Fixture f;
@@ -968,10 +980,8 @@ void packed_f32_payload() {
 
 int main() {
     try {
-#ifndef _WIN32
         buffered_metadata_boundaries();
         zero_tensor_metadata_buffering();
-#endif
         reader_rows();
         reader_batched_rows();
         packed_f32_payload();

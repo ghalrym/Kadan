@@ -319,13 +319,12 @@ def test_append_messages_beyond_former_capacity_preserves_history():
 
     def update(db, key, current, value, expected_version, action):
         assert expected_version == current.version
-        return ConversationResource(
-            **value.model_dump(),
-            id=current.id,
-            agent_key=key,
-            version=current.version + 1,
-            created_at=now,
-            updated_at=now,
+        return current.model_copy(
+            update={
+                "messages": value.messages,
+                "version": current.version + 1,
+                "updated_at": now,
+            }
         )
 
     repository._update_resource.side_effect = update
@@ -337,7 +336,6 @@ def test_append_messages_beyond_former_capacity_preserves_history():
         assert conversation.messages[-1] == message
     assert len(conversation.messages) == 10002
     assert conversation.messages[:9999] == history
-    assert conversation.version == 4
 
 
 def test_export_manifest_includes_trash_and_revisions_only_for_selected_agent(

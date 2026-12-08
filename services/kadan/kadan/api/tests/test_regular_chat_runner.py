@@ -1035,6 +1035,81 @@ def test_runner_completion_never_overwrites_manual_thread_title():
     asyncio.run(scenario())
 
 
+def test_auto_title_if_default_preserves_updated_at_retries_conflict_and_skips_manual():
+    async def scenario() -> None:
+        tsuchi = _FakeTsuchiBackend()
+        services, app, _, http_client = _make_harness(tsuchi)
+        try:
+            # 1. Default-titled thread: renames with preserve_updated_at=True.
+            created = await services.regular_chat.create_thread(
+                "kadan", RegularChatThreadCreate(title=DEFAULT_REGULAR_CHAT_TITLE)
+            )
+            initial_updated_at = created.thread.updated_at
+            put_bodies: list[dict[str, Any]] = []
+            real_json_request = services.json_request
+
+            async def spy_json_request(service, method, path, **kwargs):
+                if method == "PUT" and "/regular-chats/" in path:
+                    put_bodies.append(dict(kwargs.get("json") or {}))
+                return await real_json_request(service, method, path, **kwargs)
+
+            services.json_request = spy_json_request  # type: ignore[method-assign]
+            renamed = await services.regular_chat.auto_title_if_default(
+                "kadan", created.thread.id, "  SQLite WAL Mode  "
+            )
+            assert renamed is not None
+            assert renamed.title == "SQLite WAL Mode"
+            assert renamed.updated_at == initial_updated_at
+            assert put_bodies == [
+                {
+                    "title": "SQLite WAL Mode",
+                    "expected_version": created.thread.version,
+                    "preserve_updated_at": True,
+                }
+            ]
+
+            # 2. Manually titled thread: skips rename without issuing PUT.
+            put_bodies.clear()
+            skipped = await services.regular_chat.auto_title_if_default(
+                "kadan", created.thread.id, "Overwritten Title"
+            )
+            assert skipped is None
+            assert put_bodies == []
+
+            # 3. Version conflict (409) retries against the latest thread version,
+            #    and aborts if the concurrent edit already set a manual title.
+            raced = await services.regular_chat.create_thread(
+                "kadan", RegularChatThreadCreate(title=DEFAULT_REGULAR_CHAT_TITLE)
+            )
+            raced_tid = str(raced.thread.id)
+            conflict_injected = False
+
+            async def conflict_once(service, method, path, **kwargs):
+                nonlocal conflict_injected
+                if (
+                    not conflict_injected
+                    and method == "PUT"
+                    and path.endswith(raced_tid)
+                ):
+                    conflict_injected = True
+                    tsuchi.threads[raced_tid]["version"] += 1
+                    tsuchi.threads[raced_tid]["title"] = "User Manual Rename"
+                return await real_json_request(service, method, path, **kwargs)
+
+            services.json_request = conflict_once  # type: ignore[method-assign]
+            aborted = await services.regular_chat.auto_title_if_default(
+                "kadan", raced.thread.id, "Auto Title Lost Race"
+            )
+            assert aborted is None
+            reloaded = await services.regular_chat.get_thread("kadan", raced.thread.id)
+            assert reloaded.title == "User Manual Rename"
+        finally:
+            await app.state.services.regular_chat_turns.close()
+            await http_client.aclose()
+
+    asyncio.run(scenario())
+
+
 # ── Streaming Turn Lifecycle, Failure & Cancellation Tests ───────────────────
 
 

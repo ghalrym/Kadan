@@ -4,6 +4,7 @@ on:
     branches:
       - master
     paths:
+      - 'services/kadan/AGENT.md'
       - 'services/kadan/kadan/**'
       - '!services/kadan/kadan/api/tests/**'
       - 'services/kadan/kadan/api/tests/conftest.py'
@@ -11,6 +12,7 @@ on:
       - 'services/kadan/kadan/api/tests/test_group_chat_oauth_and_plugin.py'
       - 'services/kadan/kadan/api/tests/test_owner_auth.py'
       - 'services/kadan/kadan/api/tests/test_runner_main.py'
+      - 'services/kadan/kadan/api/tests/test_sites_tools.py'
       - 'services/kadan/kadan/api/tests/test_tailscale_remote_access.py'
       - 'services/kadan/kadan/api/tests/test_work_auth_windows.py'
       - 'services/kadan/kadan/api/tests/test_work_offline_store.py'
@@ -25,6 +27,7 @@ on:
       - '.github/workflows/kadan-windows.yml'
   pull_request:
     paths:
+      - 'services/kadan/AGENT.md'
       - 'services/kadan/kadan/**'
       - '!services/kadan/kadan/api/tests/**'
       - 'services/kadan/kadan/api/tests/conftest.py'
@@ -32,6 +35,7 @@ on:
       - 'services/kadan/kadan/api/tests/test_group_chat_oauth_and_plugin.py'
       - 'services/kadan/kadan/api/tests/test_owner_auth.py'
       - 'services/kadan/kadan/api/tests/test_runner_main.py'
+      - 'services/kadan/kadan/api/tests/test_sites_tools.py'
       - 'services/kadan/kadan/api/tests/test_tailscale_remote_access.py'
       - 'services/kadan/kadan/api/tests/test_work_auth_windows.py'
       - 'services/kadan/kadan/api/tests/test_work_offline_store.py'
@@ -68,4 +72,4 @@ jobs:
         shell: pwsh
         run: |
           $env:PYTHONPATH = "$PWD/services/kadan;$PWD/services/tsuchi;$PWD/services/tracing"
-          python -m pytest -q services/kadan/kadan/api/tests/test_cognitive_memory_v2.py services/kadan/kadan/api/tests/test_group_chat_oauth_and_plugin.py services/kadan/kadan/api/tests/test_owner_auth.py services/kadan/kadan/api/tests/test_runner_main.py services/kadan/kadan/api/tests/test_tailscale_remote_access.py services/kadan/kadan/api/tests/test_work_auth_windows.py services/kadan/kadan/api/tests/test_work_offline_store.py
+          python -m pytest -q services/kadan/kadan/api/tests/test_cognitive_memory_v2.py services/kadan/kadan/api/tests/test_group_chat_oauth_and_plugin.py services/kadan/kadan/api/tests/test_owner_auth.py services/kadan/kadan/api/tests/test_runner_main.py services/kadan/kadan/api/tests/test_sites_tools.py services/kadan/kadan/api/tests/test_tailscale_remote_access.py services/kadan/kadan/api/tests/test_work_auth_windows.py services/kadan/kadan/api/tests/test_work_offline_store.py

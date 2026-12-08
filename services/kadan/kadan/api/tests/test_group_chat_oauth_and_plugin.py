@@ -759,7 +759,6 @@ def test_chatgpt_plugin_zip_download_and_repo_bundle_schema():
             plugin_dir / "skills" / "kadan-group-chat" / "SKILL.md"
         ).read_text(encoding="utf-8")
         assert static_skill.strip() == _DEFAULT_SKILL_MD.strip()
-        assert hash_group_chat_token("x")  # sanity import check
     finally:
         client.__exit__(None, None, None)
 
