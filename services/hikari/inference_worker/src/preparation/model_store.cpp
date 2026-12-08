@@ -285,7 +285,8 @@ void download(
 }
 
 void atomic_document(const fs::path& destination, const Json& value) {
-    const auto temporary = destination.string() + ".worker.tmp";
+    auto temporary = destination;
+    temporary += ".worker.tmp";
     write_document(temporary, value);
     fs::rename(temporary, destination);
 }
@@ -367,7 +368,8 @@ bool materialize_shared_file(
     }
 
     // Hard link unsupported (e.g. EXDEV across volumes): atomic copy fallback.
-    const auto temporary = fs::path(target.string() + ".copy.tmp");
+    auto temporary = target;
+    temporary += ".copy.tmp";
     fs::remove(temporary, rm_ec);
     std::error_code copy_ec;
     fs::copy_file(source, temporary, fs::copy_options::overwrite_existing, copy_ec);

@@ -85,9 +85,16 @@ struct File {
         result.st_mtim = {
             info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime
         };
-        result.st_ctim = {
-            info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime
-        };
+        FILE_BASIC_INFO basic{};
+        if (GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))
+            && basic.ChangeTime.QuadPart != 0) {
+            const auto raw = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
+            result.st_ctim = {raw >> 32, raw & 0xffffffffULL};
+        } else {
+            result.st_ctim = {
+                info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime
+            };
+        }
         require(directory || result.st_size >= 24, "gguf_not_regular_file");
         return result;
     }
