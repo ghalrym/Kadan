@@ -100,9 +100,18 @@ ATTRIBUTION_WINDOW_BEFORE = 3
 ATTRIBUTION_WINDOW_AFTER = 2
 ATTRIBUTION_MSG_MAX_CHARS = 900
 ATTRIBUTION_CHECKPOINT_INTERVAL = 10
+ATTRIBUTION_BATCH_SIZE = 24
+ATTRIBUTION_BATCH_MAX_STATE_CHARS = 5_200
+ATTRIBUTION_BATCH_CONTEXT_BEFORE = 3
+ATTRIBUTION_BATCH_CONTEXT_AFTER = 2
+ATTRIBUTION_BATCH_MSG_MAX_CHARS = 450
+ATTRIBUTION_BATCH_CONTEXT_MAX_CHARS = 300
+ATTRIBUTION_SYMMETRIC_CONF_THRESHOLD = 0.97
 DOT_AUDIT_CHUNK_SIZE = 24
 DOT_AUDIT_CONTEXT_OVERLAP = 2
 DOT_AUDIT_EXCERPT_CHARS = 420
+DOT_AUDIT_LOW_CONF_THRESHOLD = 0.85
+DOT_AUDIT_PAIR_CONF_THRESHOLD = 0.95
 
 DOT_PERSONA_EVOLUTION_THRESHOLD = 0.55
 DREAM_EVERY_DOT_SLICES = 8
@@ -634,6 +643,17 @@ def dot_message_uuid(agent_key: str, source_id: str) -> UUID:
     )
 
 
+def _format_attribution_excerpt(content: str, max_chars: int) -> str:
+    text = " ".join(content.split()).strip()
+    if not text:
+        return "(Attachment)"
+    if len(text) > max_chars:
+        if max_chars <= 1:
+            return text[: max(0, max_chars)]
+        return text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
 def build_attribution_window(
     messages: Sequence[RawDotMessage],
     target_index: int,
@@ -649,13 +669,123 @@ def build_attribution_window(
     for idx in range(start, end):
         rel = idx - target_index
         label = "[TARGET]" if rel == 0 else f"[Turn {rel:+d}]"
-        text = " ".join(messages[idx].content.split()).strip()
-        if not text:
-            text = "(Attachment)"
-        if len(text) > max_msg_chars:
-            text = text[: max_msg_chars - 1].rstrip() + "…"
+        text = _format_attribution_excerpt(messages[idx].content, max_msg_chars)
         lines.append(f"{label}: {text}")
     return "\n".join(lines)
+
+
+def build_attribution_batch_window(
+    messages: Sequence[RawDotMessage],
+    target_indices: Sequence[int],
+    *,
+    before: int = ATTRIBUTION_BATCH_CONTEXT_BEFORE,
+    after: int = ATTRIBUTION_BATCH_CONTEXT_AFTER,
+    max_msg_chars: int = ATTRIBUTION_BATCH_MSG_MAX_CHARS,
+    max_context_chars: int = ATTRIBUTION_BATCH_CONTEXT_MAX_CHARS,
+) -> str:
+    """Format a neutral batched turn window (`[Context -k]`, `[M0..M{k-1}]`, `[Context +k]`)."""
+    if not target_indices:
+        return ""
+    first_idx = target_indices[0]
+    last_idx = target_indices[-1]
+    lines = ["Chronological conversation excerpt (speaker labels omitted):"]
+    ctx_before_start = max(0, first_idx - before)
+    for idx in range(ctx_before_start, first_idx):
+        rel = idx - first_idx
+        text = _format_attribution_excerpt(messages[idx].content, max_context_chars)
+        lines.append(f"[Context {rel:+d}]: {text}")
+    for local_i, msg_idx in enumerate(target_indices):
+        text = _format_attribution_excerpt(messages[msg_idx].content, max_msg_chars)
+        lines.append(f"[M{local_i}]: {text}")
+    ctx_after_end = min(len(messages), last_idx + 1 + after)
+    for offset, idx in enumerate(range(last_idx + 1, ctx_after_end), start=1):
+        text = _format_attribution_excerpt(messages[idx].content, max_context_chars)
+        lines.append(f"[Context +{offset}]: {text}")
+    return "\n".join(lines)
+
+
+def plan_attribution_batches(
+    messages: Sequence[RawDotMessage],
+    target_indices: Sequence[int],
+    *,
+    max_batch_size: int | None = None,
+    max_state_chars: int | None = None,
+    before: int = ATTRIBUTION_BATCH_CONTEXT_BEFORE,
+    after: int = ATTRIBUTION_BATCH_CONTEXT_AFTER,
+    max_msg_chars: int = ATTRIBUTION_BATCH_MSG_MAX_CHARS,
+    max_context_chars: int = ATTRIBUTION_BATCH_CONTEXT_MAX_CHARS,
+) -> list[list[int]]:
+    """Pack consecutive unattributed indices into batches bounded by turn count and state length."""
+    if not target_indices:
+        return []
+    batch_limit = max(
+        1, ATTRIBUTION_BATCH_SIZE if max_batch_size is None else max_batch_size
+    )
+    char_limit = max(
+        1,
+        ATTRIBUTION_BATCH_MAX_STATE_CHARS
+        if max_state_chars is None
+        else max_state_chars,
+    )
+
+    runs: list[list[int]] = []
+    for idx in target_indices:
+        if not runs or idx != runs[-1][-1] + 1:
+            runs.append([idx])
+        else:
+            runs[-1].append(idx)
+
+    batches: list[list[int]] = []
+    for run in runs:
+        pos = 0
+        run_len = len(run)
+        while pos < run_len:
+            end = pos + 1
+            max_end = min(run_len, pos + batch_limit)
+            while end < max_end:
+                candidate = run[pos : end + 1]
+                state = build_attribution_batch_window(
+                    messages,
+                    candidate,
+                    before=before,
+                    after=after,
+                    max_msg_chars=max_msg_chars,
+                    max_context_chars=max_context_chars,
+                )
+                if len(state) > char_limit:
+                    break
+                end += 1
+            batches.append(run[pos:end])
+            pos = end
+    return batches
+
+
+def build_batch_attribution_questions(
+    local_indices: Sequence[int],
+    *,
+    reverse: bool = False,
+) -> list[dict[str, Any]]:
+    """Build batched `[M{i}]` Choice questions with alternating `[user, assistant]` orderings."""
+    user_opt = {"key": "user", "description": "Message sent by the user"}
+    assistant_opt = {"key": "assistant", "description": "Message sent by the assistant"}
+    questions: list[dict[str, Any]] = []
+    for local_i in local_indices:
+        user_first = (local_i % 2 == 0) != reverse
+        questions.append(
+            {
+                "key": f"target_{local_i}",
+                "type": "Choice",
+                "instructions": (
+                    f"In this chronological conversation excerpt, who wrote the message marked [M{local_i}]?"
+                ),
+                "options": (
+                    [user_opt, assistant_opt]
+                    if user_first
+                    else [assistant_opt, user_opt]
+                ),
+            }
+        )
+    return questions
 
 
 def build_symmetric_attribution_questions() -> list[dict[str, Any]]:
@@ -777,6 +907,234 @@ async def attribute_dot_message(
         p_user=p_user,
         confidence=confidence,
     )
+
+
+async def _attribute_packed_dot_batch(
+    inference: AgentInference,
+    messages: Sequence[RawDotMessage],
+    batch_indices: Sequence[int],
+    *,
+    symmetric_conf_threshold: float,
+    before: int,
+    after: int,
+    max_msg_chars: int,
+    max_context_chars: int,
+) -> list[AttributionResult]:
+    if not batch_indices:
+        return []
+    state = build_attribution_batch_window(
+        messages,
+        batch_indices,
+        before=before,
+        after=after,
+        max_msg_chars=max_msg_chars,
+        max_context_chars=max_context_chars,
+    )
+    local_indices = list(range(len(batch_indices)))
+    pass1_questions = build_batch_attribution_questions(local_indices, reverse=False)
+    try:
+        pass1_answers = await inference.decision_answers(state, pass1_questions)
+        by_key1 = {
+            str(ans.get("key")): ans
+            for ans in pass1_answers
+            if isinstance(ans, Mapping) and ans.get("key")
+        }
+        pass1_probs: list[dict[str, float]] = []
+        borderline: list[int] = []
+        for local_i in local_indices:
+            key = f"target_{local_i}"
+            ans1 = by_key1.get(key)
+            if ans1 is None:
+                raise ServiceError(
+                    f"Hikari decisions did not return speaker answer for {key}.",
+                    502,
+                    "invalid_response",
+                )
+            probs1 = _extract_choice_probs(ans1)
+            pass1_probs.append(probs1)
+            if max(probs1["user"], probs1["assistant"]) < symmetric_conf_threshold:
+                borderline.append(local_i)
+
+        pass2_by_key: dict[str, Mapping[str, Any]] = {}
+        if borderline:
+            pass2_questions = build_batch_attribution_questions(
+                borderline, reverse=True
+            )
+            pass2_answers = await inference.decision_answers(state, pass2_questions)
+            pass2_by_key = {
+                str(ans.get("key")): ans
+                for ans in pass2_answers
+                if isinstance(ans, Mapping) and ans.get("key")
+            }
+    except ServiceError as err:
+        if err.status != 422:
+            raise
+        if len(batch_indices) == 1:
+            return [await attribute_dot_message(inference, messages, batch_indices[0])]
+        mid = len(batch_indices) // 2
+        left = await _attribute_packed_dot_batch(
+            inference,
+            messages,
+            batch_indices[:mid],
+            symmetric_conf_threshold=symmetric_conf_threshold,
+            before=before,
+            after=after,
+            max_msg_chars=max_msg_chars,
+            max_context_chars=max_context_chars,
+        )
+        right = await _attribute_packed_dot_batch(
+            inference,
+            messages,
+            batch_indices[mid:],
+            symmetric_conf_threshold=symmetric_conf_threshold,
+            before=before,
+            after=after,
+            max_msg_chars=max_msg_chars,
+            max_context_chars=max_context_chars,
+        )
+        return [*left, *right]
+
+    borderline_set = set(borderline)
+    results: list[AttributionResult] = []
+    eps = 1e-6
+    for local_i, msg_idx in enumerate(batch_indices):
+        probs1 = pass1_probs[local_i]
+        if local_i in borderline_set:
+            key = f"target_{local_i}"
+            ans2 = pass2_by_key.get(key)
+            if ans2 is None:
+                raise ServiceError(
+                    f"Hikari decisions did not return reverse speaker answer for {key}.",
+                    502,
+                    "invalid_response",
+                )
+            probs2 = _extract_choice_probs(ans2)
+            if local_i % 2 == 0:
+                fwd_probs, rev_probs = probs1, probs2
+            else:
+                fwd_probs, rev_probs = probs2, probs1
+            role, avg_ll, p_user = symmetric_debiased_log_odds(fwd_probs, rev_probs)
+            confidence = p_user if role == "user" else (1.0 - p_user)
+            results.append(
+                AttributionResult(
+                    source_id=messages[msg_idx].source_id,
+                    role=role,
+                    log_odds=avg_ll,
+                    p_user=p_user,
+                    confidence=confidence,
+                )
+            )
+        else:
+            p_u = min(1.0 - eps, max(eps, float(probs1.get("user", 0.5))))
+            p_a = min(1.0 - eps, max(eps, float(probs1.get("assistant", 1.0 - p_u))))
+            ll = math.log(p_u / p_a)
+            clamped = max(-50.0, min(50.0, ll))
+            p_user = 1.0 / (1.0 + math.exp(-clamped))
+            role = "user" if ll >= 0.0 else "assistant"
+            confidence = p_user if role == "user" else (1.0 - p_user)
+            results.append(
+                AttributionResult(
+                    source_id=messages[msg_idx].source_id,
+                    role=role,
+                    log_odds=ll,
+                    p_user=p_user,
+                    confidence=confidence,
+                )
+            )
+    return results
+
+
+async def attribute_dot_batch(
+    inference: AgentInference,
+    messages: Sequence[RawDotMessage],
+    target_indices: Sequence[int],
+    *,
+    max_batch_size: int | None = None,
+    max_state_chars: int | None = None,
+    symmetric_conf_threshold: float | None = None,
+    before: int = ATTRIBUTION_BATCH_CONTEXT_BEFORE,
+    after: int = ATTRIBUTION_BATCH_CONTEXT_AFTER,
+    max_msg_chars: int = ATTRIBUTION_BATCH_MSG_MAX_CHARS,
+    max_context_chars: int = ATTRIBUTION_BATCH_CONTEXT_MAX_CHARS,
+) -> list[AttributionResult]:
+    """Attribute a sequence of Dot Chat turns using KV-cached batched `/hikari/v1/decisions`."""
+    if not target_indices:
+        return []
+    conf_threshold = (
+        ATTRIBUTION_SYMMETRIC_CONF_THRESHOLD
+        if symmetric_conf_threshold is None
+        else symmetric_conf_threshold
+    )
+    planned = plan_attribution_batches(
+        messages,
+        target_indices,
+        max_batch_size=max_batch_size,
+        max_state_chars=max_state_chars,
+        before=before,
+        after=after,
+        max_msg_chars=max_msg_chars,
+        max_context_chars=max_context_chars,
+    )
+    results: list[AttributionResult] = []
+    for batch_indices in planned:
+        results.extend(
+            await _attribute_packed_dot_batch(
+                inference,
+                messages,
+                batch_indices,
+                symmetric_conf_threshold=conf_threshold,
+                before=before,
+                after=after,
+                max_msg_chars=max_msg_chars,
+                max_context_chars=max_context_chars,
+            )
+        )
+    return results
+
+
+def chunk_needs_audit(
+    chunk_roles: Sequence[Literal["user", "assistant"]],
+    chunk_confidences: Sequence[float],
+    *,
+    prev_role: Literal["user", "assistant"] | None = None,
+    low_conf_threshold: float = DOT_AUDIT_LOW_CONF_THRESHOLD,
+    pair_conf_threshold: float = DOT_AUDIT_PAIR_CONF_THRESHOLD,
+) -> bool:
+    """Return True only when a chunk has low confidence, >=3 identical roles, or an unsure pair."""
+    if not chunk_roles:
+        return False
+    if len(chunk_roles) != len(chunk_confidences):
+        raise ValueError("chunk_roles and chunk_confidences must have equal length")
+
+    if any(conf < low_conf_threshold for conf in chunk_confidences):
+        return True
+
+    run_role: Literal["user", "assistant"] | None = prev_role
+    run_len = 1 if prev_role is not None else 0
+    for role in chunk_roles:
+        if role == run_role:
+            run_len += 1
+            if run_len >= 3:
+                return True
+        else:
+            run_role = role
+            run_len = 1
+
+    if (
+        prev_role is not None
+        and chunk_roles[0] == prev_role
+        and chunk_confidences[0] < pair_conf_threshold
+    ):
+        return True
+
+    for idx in range(1, len(chunk_roles)):
+        if chunk_roles[idx] == chunk_roles[idx - 1] and (
+            chunk_confidences[idx - 1] < pair_conf_threshold
+            or chunk_confidences[idx] < pair_conf_threshold
+        ):
+            return True
+
+    return False
 
 
 def parse_audit_flips_json(raw: str, *, chunk_len: int) -> list[AuditFlip]:
@@ -1963,7 +2321,7 @@ class ChatGptImportWorker:
                 await persist(status="running")
                 return
 
-            # 2A.1 Symmetric-debiased speaker attribution for newly added messages only.
+            # 2A.1 Batched KV-cached speaker attribution for newly added messages only.
             progress.phase = "dot_attribution"
             progress.message = "Identifying speakers in your Dot chat…"
             attributed_roles: dict[str, str] = dict(
@@ -1973,29 +2331,32 @@ class ChatGptImportWorker:
                 str(k): float(v)
                 for k, v in (dot_state.get("attributed_confidences") or {}).items()
             }
-            since_checkpoint = 0
-
-            for idx in new_indices:
-                msg = all_messages[idx]
-                if msg.source_id in attributed_roles:
-                    continue
+            unattributed_indices = [
+                idx
+                for idx in new_indices
+                if all_messages[idx].source_id not in attributed_roles
+            ]
+            batches = plan_attribution_batches(all_messages, unattributed_indices)
+            for batch_indices in batches:
                 await self._yield_to_interactive()
-                result = await attribute_dot_message(self.inference, all_messages, idx)
-                attributed_roles[msg.source_id] = result.role
-                attributed_confs[msg.source_id] = round(result.confidence, 6)
-                since_checkpoint += 1
-                if since_checkpoint >= ATTRIBUTION_CHECKPOINT_INTERVAL:
-                    dot_state["attributed_roles"] = attributed_roles
-                    dot_state["attributed_confidences"] = attributed_confs
-                    dot_prog.detail = f"Attributed {len(attributed_roles):,} of {len(new_indices):,} new messages"
-                    await persist(status="running")
-                    since_checkpoint = 0
+                results = await attribute_dot_batch(
+                    self.inference, all_messages, batch_indices
+                )
+                for result in results:
+                    attributed_roles[result.source_id] = result.role
+                    attributed_confs[result.source_id] = round(result.confidence, 6)
+                dot_state["attributed_roles"] = attributed_roles
+                dot_state["attributed_confidences"] = attributed_confs
+                dot_prog.detail = f"Attributed {len(attributed_roles):,} of {len(new_indices):,} new messages"
+                await persist(status="running")
 
             dot_state["attributed_roles"] = attributed_roles
             dot_state["attributed_confidences"] = attributed_confs
-            await persist(status="running")
+            if not batches:
+                dot_prog.detail = f"Attributed {len(attributed_roles):,} of {len(new_indices):,} new messages"
+                await persist(status="running")
 
-            # 2A.2 Chunked post-pass audit over consecutive new turns.
+            # 2A.2 Selective chunked post-pass audit over consecutive new turns.
             progress.phase = "dot_audit"
             progress.message = "Auditing speaker labels in your Dot chat…"
             new_messages = [all_messages[idx] for idx in new_indices]
@@ -2029,35 +2390,39 @@ class ChatGptImportWorker:
                     )
                     for m in new_messages[ctx_start:audit_pos]
                 ]
-                try:
-                    flips = await audit_dot_attributions_chunk(
-                        self.inference,
-                        chunk_msgs,
-                        chunk_roles,
-                        chunk_confs,
-                        context_before=context_before,
-                        model_id=model_id,
-                    )
-                    for flip in flips:
-                        target_msg = chunk_msgs[flip.index]
-                        if attributed_roles.get(target_msg.source_id) != flip.role:
-                            attributed_roles[target_msg.source_id] = flip.role
-                except asyncio.CancelledError:
-                    raise
-                except ServiceError as err:
-                    if err.status in {409, 502, 503, 504}:
+                prev_role: Literal["user", "assistant"] | None = (
+                    context_before[-1][0] if context_before else None
+                )
+                if chunk_needs_audit(chunk_roles, chunk_confs, prev_role=prev_role):
+                    try:
+                        flips = await audit_dot_attributions_chunk(
+                            self.inference,
+                            chunk_msgs,
+                            chunk_roles,
+                            chunk_confs,
+                            context_before=context_before,
+                            model_id=model_id,
+                        )
+                        for flip in flips:
+                            target_msg = chunk_msgs[flip.index]
+                            if attributed_roles.get(target_msg.source_id) != flip.role:
+                                attributed_roles[target_msg.source_id] = flip.role
+                    except asyncio.CancelledError:
                         raise
-                    _append_capped(
-                        state["warnings"],
-                        f"Dot chat audit chunk {audit_pos}-{chunk_end} skipped: {err}",
-                        MAX_SUMMARY_WARNINGS,
-                    )
-                except (ValueError, TypeError, ValidationError) as err:
-                    _append_capped(
-                        state["warnings"],
-                        f"Dot chat audit chunk {audit_pos}-{chunk_end} returned invalid JSON: {err}",
-                        MAX_SUMMARY_WARNINGS,
-                    )
+                    except ServiceError as err:
+                        if err.status in {409, 502, 503, 504}:
+                            raise
+                        _append_capped(
+                            state["warnings"],
+                            f"Dot chat audit chunk {audit_pos}-{chunk_end} skipped: {err}",
+                            MAX_SUMMARY_WARNINGS,
+                        )
+                    except (ValueError, TypeError, ValidationError) as err:
+                        _append_capped(
+                            state["warnings"],
+                            f"Dot chat audit chunk {audit_pos}-{chunk_end} returned invalid JSON: {err}",
+                            MAX_SUMMARY_WARNINGS,
+                        )
 
                 audit_pos = chunk_end
                 dot_state["attributed_roles"] = attributed_roles

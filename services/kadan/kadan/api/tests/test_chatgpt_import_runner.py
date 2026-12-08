@@ -68,11 +68,17 @@ from kadan.api.pydantic_models.space import SpaceItem
 from kadan.api.routes.status import InferenceState
 from kadan.api.services import DEFAULT_AGENT_NAME, STARTER_PERSONA_MARKDOWN
 from kadan.runner.chatgpt_import import (
+    ATTRIBUTION_BATCH_MAX_STATE_CHARS,
+    ATTRIBUTION_BATCH_SIZE,
+    ATTRIBUTION_SYMMETRIC_CONF_THRESHOLD,
     ChatGptImportWorker,
     RawDotMessage,
+    attribute_dot_batch,
     attribute_dot_message,
     audit_dot_attributions_chunk,
+    build_attribution_batch_window,
     chunk_document_text,
+    chunk_needs_audit,
     dot_message_uuid,
     extract_dot_room_messages,
     format_site_for_memory,
@@ -82,6 +88,7 @@ from kadan.runner.chatgpt_import import (
     merge_messages_chronologically,
     name_library_folder,
     parse_audit_flips_json,
+    plan_attribution_batches,
     sanitize_folder_name,
     seed_persona_gap_onboarding,
     symmetric_debiased_log_odds,
@@ -131,11 +138,19 @@ class FakeInference:
         answers: list[dict[str, Any]] = []
         for q in questions:
             if q["type"] == "Choice":
-                # Default heuristic for tests: messages starting with "AI:" or containing "happy to help" -> assistant
-                target_line = next(
-                    (ln for ln in state.splitlines() if ln.startswith("[TARGET]:")),
-                    state,
-                )
+                # Default heuristic for tests: messages containing assistant-like phrases -> assistant
+                q_key = str(q.get("key") or "")
+                if q_key.startswith("target_"):
+                    marker = f"[M{q_key.removeprefix('target_')}]:"
+                    target_line = next(
+                        (ln for ln in state.splitlines() if ln.startswith(marker)),
+                        state,
+                    )
+                else:
+                    target_line = next(
+                        (ln for ln in state.splitlines() if ln.startswith("[TARGET]:")),
+                        state,
+                    )
                 is_assistant = any(
                     tok in target_line.lower()
                     for tok in ("here's", "sure!", "i can help", "got it,")
@@ -1912,13 +1927,19 @@ def test_full_corpus_import_progressive_persona_and_idempotent_monthly_reimport(
         # Dot Chat skipped 4 existing messages and ONLY attributed + interleaved the 2 new messages!
         assert done2.summary.categories["dot_chat"].skipped == 4
         assert done2.summary.categories["dot_chat"].imported == 2
-        # 2 attribution calls + 1 replay slice gate call = 3 total new decision calls (not 6!).
+        # Batched attribution targeted ONLY the 2 new messages (Pass 1 + Pass 2 over 2 targets, not 6!).
         dot_attr_calls_m2 = [
             c
             for c in inf.decision_calls[decisions_before_m2:]
-            if any(q["key"] == "speaker_user_first" for q in c[1])
+            if any(
+                q["key"] == "speaker_user_first" or q["key"].startswith("target_")
+                for q in c[1]
+            )
         ]
         assert len(dot_attr_calls_m2) == 2
+        assert all(len(c[1]) == 2 for c in dot_attr_calls_m2)
+        assert "[M0]: Early September note" in dot_attr_calls_m2[0][0]
+        assert "[M1]: Here's an October follow-up!" in dot_attr_calls_m2[0][0]
 
         # Chronological interleave placed d5 BEFORE live_msg and d6 AFTER live_msg!
         contents = [m.content for m in backend.primary_conversation.messages]
@@ -2016,8 +2037,12 @@ def test_crash_resumable_checkpoint_recovery_across_attribution_and_space_learni
         attr_calls_before_resume = sum(
             1
             for _, qs in inf.decision_calls
-            if any(q["key"] == "speaker_user_first" for q in qs)
+            if any(
+                q["key"] == "speaker_user_first" or q["key"].startswith("target_")
+                for q in qs
+            )
         )
+        assert attr_calls_before_resume > 0
         worker2 = ChatGptImportWorker(backend, inference=inf, yield_seconds=0.0)
         processed = await worker2.poll_once()
         assert processed == 1
@@ -2030,7 +2055,10 @@ def test_crash_resumable_checkpoint_recovery_across_attribution_and_space_learni
         attr_calls_after_resume = sum(
             1
             for _, qs in inf.decision_calls
-            if any(q["key"] == "speaker_user_first" for q in qs)
+            if any(
+                q["key"] == "speaker_user_first" or q["key"].startswith("target_")
+                for q in qs
+            )
         )
         assert attr_calls_after_resume == attr_calls_before_resume
         # Space learning ran item 1 once, failed item 2 once, retried ONLY item 2 once -> 3 calls total (not 4).
@@ -2311,9 +2339,9 @@ def test_progressive_multi_slice_persona_evolution_and_mid_dot_crash_recovery(
     async def scenario():
         import kadan.runner.chatgpt_import as runner_mod
 
-        # Force checkpointing every 2 attribution messages and 2 messages per replay slice
+        # Force batches of 2 attribution messages (checkpointed after each batch) and 2 messages per replay slice
         # so we exercise multi-slice progressive persona evolution AND mid-attribution/mid-replay recovery!
-        monkeypatch.setattr(runner_mod, "ATTRIBUTION_CHECKPOINT_INTERVAL", 2)
+        monkeypatch.setattr(runner_mod, "ATTRIBUTION_BATCH_SIZE", 2)
         orig_select = runner_mod.select_turn_slice
         monkeypatch.setattr(
             runner_mod,
@@ -2368,9 +2396,9 @@ def test_progressive_multi_slice_persona_evolution_and_mid_dot_crash_recovery(
         backend = FakeRunnerServices(staging_dir)
         inf = FakeInference()
 
-        # Crash once during attribution on the 3rd message (after checkpointing first 2!),
+        # Crash once during attribution on the 2nd batch (after checkpointing first 2 messages!),
         # and once during replay on the 2nd slice!
-        attr_calls = 0
+        attr_batch_states: list[str] = []
         crashed_attr = False
         persona_slices_seen: list[str] = []
         crashed_replay = False
@@ -2378,10 +2406,15 @@ def test_progressive_multi_slice_persona_evolution_and_mid_dot_crash_recovery(
         orig_decisions = inf.decision_answers
 
         async def _crashing_decisions(state: str, questions: list[dict[str, Any]]):
-            nonlocal attr_calls, crashed_attr
-            if any(q["key"] == "speaker_user_first" for q in questions):
-                attr_calls += 1
-                if attr_calls == 3 and not crashed_attr:
+            nonlocal crashed_attr
+            is_pass1 = bool(
+                questions
+                and questions[0]["key"] == "target_0"
+                and questions[0]["options"][0]["key"] == "user"
+            )
+            if is_pass1:
+                attr_batch_states.append(state)
+                if len(attr_batch_states) == 2 and not crashed_attr:
                     crashed_attr = True
                     raise ServiceError("Temporary Hikari pause", 503)
             return await orig_decisions(state, questions)
@@ -2491,8 +2524,11 @@ def test_progressive_multi_slice_persona_evolution_and_mid_dot_crash_recovery(
         done = await worker3.process_job(mid2)
         assert done.status == "completed"
         assert not zip_path.exists()
-        # Total attribution decision calls: 2 (checkpointed) + 1 (failed #3) + 4 (remaining #3..#6) = 7 (never re-attributed #1-#2!).
-        assert attr_calls == 7
+        # Total Pass-1 attribution batch attempts: batch1 (m1-m2) + failed batch2 (m3-m4) + resumed batch2 (m3-m4) + batch3 (m5-m6) = 4 (never re-attributed m1-m2!).
+        assert len(attr_batch_states) == 4
+        assert (
+            sum(1 for st in attr_batch_states if "[M0]: Call yourself Echo" in st) == 1
+        )
         assert backend.persona_resource is not None
         assert "**Name:** Echo" in backend.persona_resource.markdown
         assert "**Role:** Writing partner" in backend.persona_resource.markdown
@@ -2541,5 +2577,537 @@ def test_site_minimal_fallback_memory_when_llm_returns_empty_candidates(tmp_path
         assert saved[0].title == "Site: Minimal App"
         assert "minimal-app" in saved[0].markdown
         assert saved[0].profile_slot is None
+
+    asyncio.run(scenario())
+
+
+# ── 8. Batched KV-Cached Dot Attribution & Selective Post-Pass Audit Tests ────
+
+
+def test_attribute_dot_batch_packs_24_turns_alternates_orderings_and_debias_borderline_only():
+    async def scenario():
+        # 30 messages total; attribute indices 3..26 (24 consecutive targets) with 3 before + 2 after context.
+        msgs = [
+            RawDotMessage(
+                f"r:{i}",
+                "r",
+                (
+                    f"User turn number {i} asking about topic {i}."
+                    if i % 2 == 0
+                    else f"Assistant reply number {i} explaining topic {i}."
+                ),
+                NOW + timedelta(seconds=i * 10),
+                i,
+            )
+            for i in range(30)
+        ]
+
+        def _sigmoid(x: float) -> float:
+            return 1.0 / (1.0 + math.exp(-x))
+
+        # Apply strong additive first-option bias (+1.8) on two borderline targets:
+        # - local_i = 4 (even): Pass 1 is [user, assistant], true log-odds = -0.9 (assistant)
+        # - local_i = 7 (odd):  Pass 1 is [assistant, user], true log-odds = +0.6 (user)
+        # All other 22 targets are rock-solid (>= 0.97) in Pass 1 and must NOT enter Pass 2!
+        pos_bias = 1.8
+        borderline_true_ll = {4: -0.9, 7: 0.6}
+        calls: list[tuple[str, list[dict[str, Any]]]] = []
+
+        inf = FakeInference()
+
+        def _handler(state: str, questions: list[dict[str, Any]]):
+            calls.append((state, [dict(q) for q in questions]))
+            # Verify strictly neutral formatting with zero identity hints.
+            lower_state = state.lower()
+            for forbidden in ("chatgpt", "dot", "kadan", "andrew", "persona"):
+                assert forbidden not in lower_state
+            assert len(state) <= ATTRIBUTION_BATCH_MAX_STATE_CHARS
+
+            answers: list[dict[str, Any]] = []
+            for q in questions:
+                local_i = int(q["key"].removeprefix("target_"))
+                assert f"[M{local_i}]" in q["instructions"]
+                first_opt = q["options"][0]["key"]
+                if local_i in borderline_true_ll:
+                    true_ll = borderline_true_ll[local_i]
+                    signed_bias = pos_bias if first_opt == "user" else -pos_bias
+                    p_u = _sigmoid(true_ll + signed_bias)
+                    p_a = 1.0 - p_u
+                else:
+                    # Global index = 3 + local_i: even global -> user (0.99), odd global -> assistant (0.985)
+                    global_i = 3 + local_i
+                    if global_i % 2 == 0:
+                        p_u, p_a = 0.99, 0.01
+                    else:
+                        p_u, p_a = 0.015, 0.985
+                winner = "user" if p_u >= p_a else "assistant"
+                answers.append(
+                    {
+                        "key": q["key"],
+                        "type": "Choice",
+                        "value": winner,
+                        "confidence": max(p_u, p_a),
+                        "probabilities": {"user": p_u, "assistant": p_a},
+                    }
+                )
+            return answers
+
+        inf.decision_handler = _handler
+        results = await attribute_dot_batch(inf, msgs, list(range(3, 27)))
+        assert len(results) == ATTRIBUTION_BATCH_SIZE == 24
+        assert [r.source_id for r in results] == [f"r:{i}" for i in range(3, 27)]
+
+        # Exactly 2 decision calls: Pass 1 (all 24 targets) + Pass 2 (only borderline 4 & 7).
+        assert len(calls) == 2
+        pass1_state, pass1_qs = calls[0]
+        pass2_state, pass2_qs = calls[1]
+
+        # Pass 2 MUST reuse the exact identical `state` string for Inkling GPU KV prefix cache hit!
+        assert pass2_state == pass1_state
+        for ctx_label in (
+            "[Context -3]:",
+            "[Context -2]:",
+            "[Context -1]:",
+            "[Context +1]:",
+            "[Context +2]:",
+        ):
+            assert ctx_label in pass1_state
+        for local_i in range(24):
+            assert f"[M{local_i}]:" in pass1_state
+
+        # Pass 1 alternates [user, assistant] on even indices and [assistant, user] on odd indices.
+        assert [q["key"] for q in pass1_qs] == [f"target_{i}" for i in range(24)]
+        for i, q in enumerate(pass1_qs):
+            expected_opts = (
+                ["user", "assistant"] if i % 2 == 0 else ["assistant", "user"]
+            )
+            assert [o["key"] for o in q["options"]] == expected_opts
+
+        # Pass 2 asks ONLY the borderline targets (< 0.97) with reversed option orderings!
+        assert [q["key"] for q in pass2_qs] == ["target_4", "target_7"]
+        assert [o["key"] for o in pass2_qs[0]["options"]] == ["assistant", "user"]
+        assert [o["key"] for o in pass2_qs[1]["options"]] == ["user", "assistant"]
+
+        # Verify exact symmetric_debiased_log_odds on both borderline targets (bias cancelled!).
+        assert results[4].role == "assistant"
+        assert math.isclose(results[4].log_odds, -0.9, abs_tol=1e-5)
+        assert math.isclose(results[4].p_user, _sigmoid(-0.9), abs_tol=1e-5)
+
+        assert results[7].role == "user"
+        assert math.isclose(results[7].log_odds, 0.6, abs_tol=1e-5)
+        assert math.isclose(results[7].p_user, _sigmoid(0.6), abs_tol=1e-5)
+
+        # Verify rock-solid targets (>= 0.97) accepted Pass 1 directly with exact log-odds.
+        assert results[0].role == "assistant"  # global idx 3 (odd)
+        assert math.isclose(results[0].log_odds, math.log(0.015 / 0.985), abs_tol=1e-6)
+        assert results[1].role == "user"  # global idx 4 (even)
+        assert math.isclose(results[1].log_odds, math.log(0.99 / 0.01), abs_tol=1e-6)
+        assert results[1].confidence >= ATTRIBUTION_SYMMETRIC_CONF_THRESHOLD
+
+        # When every target has Pass 1 conf >= 0.97, Pass 2 is skipped completely (1 call total).
+        calls.clear()
+        borderline_true_ll.clear()
+        rock_solid = await attribute_dot_batch(inf, msgs, list(range(3, 15)))
+        assert len(rock_solid) == 12
+        assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_attribute_dot_batch_respects_5200_char_budget_and_allows_single_long_message():
+    async def scenario():
+        # 24 long messages (700 chars each, truncated to 450 per target / 300 per context).
+        long_msgs = [
+            RawDotMessage(
+                f"r:{i}",
+                "r",
+                f"Turn {i} " + ("alpha beta gamma delta " * 32),
+                NOW + timedelta(seconds=i),
+                i,
+            )
+            for i in range(24)
+        ]
+
+        # Verify plan_attribution_batches splits into multiple batches all <= 5,200 chars.
+        planned = plan_attribution_batches(long_msgs, list(range(24)))
+        assert len(planned) > 1
+        assert [idx for batch in planned for idx in batch] == list(range(24))
+        for batch in planned:
+            assert 1 <= len(batch) <= ATTRIBUTION_BATCH_SIZE
+            state = build_attribution_batch_window(long_msgs, batch)
+            assert len(state) <= ATTRIBUTION_BATCH_MAX_STATE_CHARS
+
+        inf = FakeInference()
+        seen_states: list[str] = []
+
+        def _solid_handler(state: str, questions: list[dict[str, Any]]):
+            seen_states.append(state)
+            return [
+                {
+                    "key": q["key"],
+                    "type": "Choice",
+                    "value": "user",
+                    "confidence": 0.99,
+                    "probabilities": {"user": 0.99, "assistant": 0.01},
+                }
+                for q in questions
+            ]
+
+        inf.decision_handler = _solid_handler
+        results = await attribute_dot_batch(inf, long_msgs, list(range(24)))
+        assert len(results) == 24
+        assert [r.source_id for r in results] == [f"r:{i}" for i in range(24)]
+        assert len(seen_states) == len(planned)
+        assert all(len(s) <= ATTRIBUTION_BATCH_MAX_STATE_CHARS for s in seen_states)
+
+        # Even if a single message exceeds a tiny custom budget, always allow at least 1 target!
+        tiny_planned = plan_attribution_batches(long_msgs, [0, 1], max_state_chars=120)
+        assert tiny_planned == [[0], [1]]
+
+        # Non-contiguous target indices never merge across gaps (zero index-drift risk).
+        gapped = plan_attribution_batches(long_msgs[:10], [0, 1, 5, 6, 7])
+        assert gapped == [[0, 1], [5, 6, 7]]
+
+    asyncio.run(scenario())
+
+
+def test_attribute_dot_batch_422_recursive_halving_and_single_message_fallback():
+    async def scenario():
+        msgs = [
+            RawDotMessage(
+                f"r:{i}",
+                "r",
+                f"Message {i}: {'Sure! Here is help.' if i % 2 else 'Can you help me?'}",
+                NOW + timedelta(seconds=i),
+                i,
+            )
+            for i in range(12)
+        ]
+
+        # Case A: Older worker rejects > 4 questions with HTTP 422 -> recursively splits 12 -> 6 -> 3.
+        inf_cap = FakeInference()
+        seen_q_counts: list[int] = []
+
+        def _cap_handler(state: str, questions: list[dict[str, Any]]):
+            seen_q_counts.append(len(questions))
+            if len(questions) > 4:
+                raise ServiceError("Too many questions", 422, "decision_error")
+            out: list[dict[str, Any]] = []
+            for q in questions:
+                local_i = int(q["key"].removeprefix("target_"))
+                marker = f"[M{local_i}]:"
+                line = next(ln for ln in state.splitlines() if ln.startswith(marker))
+                is_assistant = "sure!" in line.lower()
+                probs = (
+                    {"user": 0.01, "assistant": 0.99}
+                    if is_assistant
+                    else {"user": 0.99, "assistant": 0.01}
+                )
+                out.append(
+                    {
+                        "key": q["key"],
+                        "type": "Choice",
+                        "value": "assistant" if is_assistant else "user",
+                        "confidence": 0.99,
+                        "probabilities": probs,
+                    }
+                )
+            return out
+
+        inf_cap.decision_handler = _cap_handler
+        results_cap = await attribute_dot_batch(inf_cap, msgs, list(range(12)))
+        assert [r.source_id for r in results_cap] == [f"r:{i}" for i in range(12)]
+        assert [r.role for r in results_cap] == [
+            "assistant" if i % 2 else "user" for i in range(12)
+        ]
+        # Saw 12 (422), halved to 6 (422), halved to 3 (succeeded 4 times).
+        assert 12 in seen_q_counts
+        assert 6 in seen_q_counts
+        assert seen_q_counts.count(3) == 4
+
+        # Case B: Batch format rejected even for size 1 with 422 -> falls back to `attribute_dot_message()`.
+        inf_fallback = FakeInference()
+        single_fallback_calls = 0
+
+        def _fallback_handler(state: str, questions: list[dict[str, Any]]):
+            nonlocal single_fallback_calls
+            if any(q["key"].startswith("target_") for q in questions):
+                raise ServiceError("Batch unsupported", 422, "decision_error")
+            single_fallback_calls += 1
+            assert [q["key"] for q in questions] == [
+                "speaker_user_first",
+                "speaker_assistant_first",
+            ]
+            target_line = next(
+                ln for ln in state.splitlines() if ln.startswith("[TARGET]:")
+            )
+            is_assistant = "sure!" in target_line.lower()
+            probs = (
+                {"user": 0.1, "assistant": 0.9}
+                if is_assistant
+                else {"user": 0.9, "assistant": 0.1}
+            )
+            return [
+                {
+                    "key": q["key"],
+                    "type": "Choice",
+                    "value": "assistant" if is_assistant else "user",
+                    "confidence": 0.9,
+                    "probabilities": probs,
+                }
+                for q in questions
+            ]
+
+        inf_fallback.decision_handler = _fallback_handler
+        results_fb = await attribute_dot_batch(inf_fallback, msgs, [0, 1, 2])
+        assert single_fallback_calls == 3
+        assert [r.source_id for r in results_fb] == ["r:0", "r:1", "r:2"]
+        assert [r.role for r in results_fb] == ["user", "assistant", "user"]
+
+    asyncio.run(scenario())
+
+
+def test_chunk_needs_audit_rules_and_boundary_handling():
+    # Empty chunk never needs audit.
+    assert chunk_needs_audit([], []) is False
+
+    # Clean high-confidence alternating chunk -> skip audit!
+    assert (
+        chunk_needs_audit(
+            ["user", "assistant", "user", "assistant"],
+            [0.88, 0.91, 0.85, 0.90],
+            prev_role="assistant",
+        )
+        is False
+    )
+
+    # High-confidence 2-message burst (>= 0.95 on both turns) -> skip audit!
+    assert (
+        chunk_needs_audit(
+            ["user", "user", "assistant"],
+            [0.95, 0.98, 0.88],
+            prev_role="assistant",
+        )
+        is False
+    )
+
+    # High-confidence 2-message burst across boundary (prev_role == chunk_roles[0], conf >= 0.95) -> skip audit!
+    assert (
+        chunk_needs_audit(
+            ["user", "assistant", "user"],
+            [0.95, 0.89, 0.92],
+            prev_role="user",
+        )
+        is False
+    )
+
+    # Trigger 1: Any message below low_conf_threshold (0.85) triggers audit.
+    assert (
+        chunk_needs_audit(
+            ["user", "assistant", "user"],
+            [0.99, 0.84, 0.99],
+            prev_role="assistant",
+        )
+        is True
+    )
+
+    # Trigger 2a: >= 3 consecutive identical roles inside chunk triggers audit even at 0.99 confidence.
+    assert (
+        chunk_needs_audit(
+            ["assistant", "assistant", "assistant"],
+            [0.99, 0.99, 0.99],
+            prev_role="user",
+        )
+        is True
+    )
+
+    # Trigger 2b: >= 3 consecutive identical roles counting prev_role at chunk boundary triggers audit!
+    assert (
+        chunk_needs_audit(
+            ["user", "user", "assistant"],
+            [0.99, 0.99, 0.99],
+            prev_role="user",
+        )
+        is True
+    )
+
+    # Trigger 3a: 2-turn same-speaker pair inside chunk where either turn has conf < 0.95 triggers audit.
+    assert (
+        chunk_needs_audit(
+            ["user", "user", "assistant"],
+            [0.94, 0.99, 0.99],
+            prev_role="assistant",
+        )
+        is True
+    )
+    assert (
+        chunk_needs_audit(
+            ["user", "user", "assistant"],
+            [0.99, 0.94, 0.99],
+            prev_role="assistant",
+        )
+        is True
+    )
+
+    # Trigger 3b: 2-turn same-speaker pair across prev_role boundary with chunk_roles[0] < 0.95 triggers audit.
+    assert (
+        chunk_needs_audit(
+            ["assistant", "user"],
+            [0.94, 0.99],
+            prev_role="assistant",
+        )
+        is True
+    )
+
+
+def test_dot_chat_pipeline_resumes_from_partial_checkpoint_and_skips_clean_audit_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    async def scenario():
+        import kadan.runner.chatgpt_import as runner_mod
+
+        monkeypatch.setattr(runner_mod, "DOT_AUDIT_CHUNK_SIZE", 4)
+        t0 = datetime(2026, 9, 1, 10, 0, tzinfo=UTC).timestamp()
+
+        # 8 alternating messages; m0..m3 already attributed in existing Tsuchi checkpoint!
+        dot_msgs = [
+            {
+                "id": f"m{i}",
+                "text": (
+                    f"Question {i} from user."
+                    if i % 2 == 0
+                    else f"Sure! Answer {i} from assistant."
+                ),
+                "create_time": t0 + i * 30,
+            }
+            for i in range(8)
+        ]
+        staging_dir = tmp_path / "staging"
+        zip_path = _write_zip(
+            staging_dir / "kadan" / f"{uuid4()}.zip",
+            {
+                "group_chats.json": json.dumps(
+                    [{"id": "room-dot", "title": "Dot", "messages": dot_msgs}]
+                )
+            },
+        )
+        backend = FakeRunnerServices(staging_dir)
+        inf = FakeInference()
+
+        def _high_conf_decisions(state: str, questions: list[dict[str, Any]]):
+            answers: list[dict[str, Any]] = []
+            for q in questions:
+                if q["type"] != "Choice":
+                    answers.append({"key": q["key"], "type": "Noul", "value": 0.1})
+                    continue
+                local_i = int(q["key"].removeprefix("target_"))
+                marker = f"[M{local_i}]:"
+                line = next(ln for ln in state.splitlines() if ln.startswith(marker))
+                is_assistant = "sure!" in line.lower()
+                # Make m6 borderline low-conf (0.78) to verify selective audit runs ONLY on chunk 2 (m4..m7),
+                # while chunk 1 (m0..m3, all >= 0.98 alternating) skips the audit LLM call!
+                if "Question 6" in line:
+                    probs = {"user": 0.78, "assistant": 0.22}
+                elif is_assistant:
+                    probs = {"user": 0.01, "assistant": 0.99}
+                else:
+                    probs = {"user": 0.99, "assistant": 0.01}
+                winner = "user" if probs["user"] >= probs["assistant"] else "assistant"
+                answers.append(
+                    {
+                        "key": q["key"],
+                        "type": "Choice",
+                        "value": winner,
+                        "confidence": max(probs.values()),
+                        "probabilities": probs,
+                    }
+                )
+            return answers
+
+        inf.decision_handler = _high_conf_decisions
+
+        audit_chunks_seen: list[str] = []
+
+        def _audit_complete(
+            sys_text: str, user_text: str, kwargs: dict[str, Any]
+        ) -> str:
+            if "audit tentative speaker role labels" in sys_text.lower():
+                audit_chunks_seen.append(user_text)
+                return json.dumps({"flips": []})
+            return json.dumps({"persona_markdown": None, "agent_name": None})
+
+        inf.complete_handler = _audit_complete
+
+        # Simulate resuming from an existing Tsuchi checkpoint with m0..m3 already attributed!
+        pre_attributed_roles = {
+            f"room-dot:m{i}": ("assistant" if i % 2 else "user") for i in range(4)
+        }
+        pre_attributed_confs = {f"room-dot:m{i}": 0.99 for i in range(4)}
+
+        job = await backend.chatgpt_imports.create_job(
+            "kadan",
+            ChatGptImportJobCreate(
+                selected_categories=["dot_chat"],
+                selected_dot_room_id="room-dot",
+                staged_zip_path=str(zip_path),
+                source_filename="resume-dot.zip",
+                checkpoint={
+                    "dot_chat": {
+                        "room_id": "room-dot",
+                        "attributed_roles": pre_attributed_roles,
+                        "attributed_confidences": pre_attributed_confs,
+                        "audit_completed_through": 0,
+                        "merged": False,
+                    }
+                },
+            ),
+        )
+
+        worker = ChatGptImportWorker(backend, inference=inf, yield_seconds=0.0)
+        done = await worker.process_job(job)
+        assert done.status == "completed"
+
+        # Attribution ran ONLY on m4..m7 (Pass 1 for 4 targets, Pass 2 for borderline m6 only)!
+        attr_calls = [
+            (st, qs)
+            for st, qs in inf.decision_calls
+            if any(q["key"].startswith("target_") for q in qs)
+        ]
+        assert len(attr_calls) == 2
+        assert [q["key"] for q in attr_calls[0][1]] == [
+            "target_0",
+            "target_1",
+            "target_2",
+            "target_3",
+        ]
+        # Context before includes m1..m3 from the already-attributed prefix!
+        assert "[Context -3]: Sure! Answer 1 from assistant." in attr_calls[0][0]
+        assert "[Context -1]: Sure! Answer 3 from assistant." in attr_calls[0][0]
+        assert "[M0]: Question 4 from user." in attr_calls[0][0]
+        assert "[M3]: Sure! Answer 7 from assistant." in attr_calls[0][0]
+        # Pass 2 re-evaluates ONLY target_2 (m6, conf=0.78 < 0.97) with identical state!
+        assert attr_calls[1][0] == attr_calls[0][0]
+        assert [q["key"] for q in attr_calls[1][1]] == ["target_2"]
+
+        # Progress detail reported updated attribution total.
+        assert any(
+            (u.progress.categories.get("dot_chat").detail or "")
+            == "Attributed 8 of 8 new messages"
+            for u in backend.chatgpt_imports.update_history
+            if u.progress.categories.get("dot_chat") is not None
+        )
+
+        # Selective audit: chunk 1 (m0..m3, clean alternating 0.99) SKIPPED LLM call;
+        # chunk 2 (m4..m7, contains m6 conf 0.78 < 0.85) RAN LLM call!
+        assert len(audit_chunks_seen) == 1
+        assert "Question 4 from user." in audit_chunks_seen[0]
+        assert "Question 0 from user." not in audit_chunks_seen[0]
+
+        # Both chunks still advanced audit_completed_through cleanly to 8.
+        assert done.checkpoint["dot_chat"]["audit_completed_through"] == 8
+        assert len(backend.primary_conversation.messages) == 8
+        assert [m.role for m in backend.primary_conversation.messages] == [
+            "assistant" if i % 2 else "user" for i in range(8)
+        ]
 
     asyncio.run(scenario())
