@@ -606,15 +606,15 @@ class AgentInference:
         if not cleaned_state or not questions:
             return []
         payload_questions = [dict(q) for q in questions]
-        # Hikari /v1/decisions enforces state <= 8000 chars and total JSON <= 16000 chars.
-        trimmed_state = cleaned_state[:7500]
+        # Hikari /v1/decisions enforces state <= 24000 chars and total JSON <= 65536 chars.
+        trimmed_state = cleaned_state[:23500]
         body: dict[str, Any] = {
             "state": trimmed_state,
             "questions": payload_questions,
         }
         serialized_len = len(json.dumps(body, ensure_ascii=False))
-        if serialized_len > 15800:
-            overflow = serialized_len - 15800
+        if serialized_len > 65000:
+            overflow = serialized_len - 65000
             trimmed_state = trimmed_state[
                 : max(100, len(trimmed_state) - overflow - 64)
             ].rstrip()
@@ -632,8 +632,22 @@ class AgentInference:
                 "inference_unavailable",
             ) from error
         if not response.is_success:
+            detail = ""
+            try:
+                err_body = response.json()
+                if isinstance(err_body, dict) and isinstance(
+                    err_body.get("detail"), str
+                ):
+                    detail = err_body["detail"].strip()
+            except ValueError:
+                detail = ""
+            message = (
+                f"Hikari decisions returned HTTP {response.status_code}: {detail}"
+                if detail
+                else f"Hikari decisions returned HTTP {response.status_code}."
+            )
             raise ServiceError(
-                f"Hikari decisions returned HTTP {response.status_code}.",
+                message,
                 response.status_code,
                 "decision_error",
             )
