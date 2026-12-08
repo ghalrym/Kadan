@@ -16,6 +16,12 @@ export interface SettingsSectionProps {
   onServerConnected?: (nextHost: string) => void;
   /** Shows another Settings section. */
   onOpenSection: (id: SettingsSectionId) => void;
+  /** Opens Regular Chat (Chats sidebar mode + Regular Chat view). */
+  onOpenChats?: () => void;
+  /** Opens Space. */
+  onOpenSpace?: () => void;
+  /** Opens Sites. */
+  onOpenSites?: () => void;
   /** Tells the app that tasks or folders changed. */
   onChanged: () => void;
 }

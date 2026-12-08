@@ -140,10 +140,17 @@ test("the Settings page lists every section and shows only the chosen one", () =
   assert.deepEqual(opened, ["remote-access"]);
 });
 
-test("the Settings page opens at Your agent and passes direct links and Group Chat return to the section", () => {
+test("the Settings page opens at Your agent and passes direct links, destination handoffs, and Group Chat return to the section", () => {
   const back = () => {};
-  const first = elements(renderSettings({})).find(node => node.type === "Section:your-agent");
+  const openChats = () => {};
+  const openSpace = () => {};
+  const openSites = () => {};
+  const first = elements(renderSettings({ onOpenChats: openChats, onOpenSpace: openSpace, onOpenSites: openSites }))
+    .find(node => node.type === "Section:your-agent");
   assert.equal(first.props.linked, false);
+  assert.equal(first.props.onOpenChats, openChats);
+  assert.equal(first.props.onOpenSpace, openSpace);
+  assert.equal(first.props.onOpenSites, openSites);
   const linked = elements(renderSettings({ section: "remote-access", linked: true, onBackToGroupChat: back }))
     .find(node => node.type === "Section:remote-access");
   assert.equal(linked.props.linked, true);

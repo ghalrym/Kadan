@@ -742,3 +742,52 @@ test("switching to Chats loads Regular Chats, opens RegularChat view, and promot
   assert.deepEqual(sidebar().props.regularChats.map(c => c.id), ["rc-1"]);
   assert.equal(view.findAll(node => node.type === "RegularChatView")[0].props.threadId, null);
 });
+
+test("Settings destination handoffs open Chats, Space, and Sites directly in Kadan", async () => {
+  const importedThread = {
+    id: "rc-imported-1",
+    agent_key: "guide",
+    conversation_scope: "regular_chat",
+    title: "Imported ChatGPT thread",
+    external_source: "chatgpt",
+    external_id: "conv-1",
+    memory_cursor: null,
+    memory_cursor_seq: 0,
+    message_count: 6,
+    last_message_at: "2026-12-07T12:00:00Z",
+    version: 1,
+    created_at: "2026-12-07T11:00:00Z",
+    updated_at: "2026-12-07T12:00:00Z",
+  };
+  const view = await app({
+    regularChatsPage: { items: [importedThread], total: 1, has_more: false, next_cursor: null },
+  });
+  const sidebar = () => view.findAll(node => node.type === "Sidebar")[0];
+
+  // Open Settings › Your agent and trigger Open Chats.
+  sidebar().props.onOpenSettings("your-agent");
+  view.render();
+  const settingsForChats = view.findAll(node => node.type === "SettingsPage")[0];
+  assert.ok(settingsForChats);
+  settingsForChats.props.onOpenChats();
+  view.render();
+  await settle();
+  view.render();
+  assert.equal(sidebar().props.sidebarMode, "chats");
+  assert.equal(view.findAll(node => node.type === "RegularChatView").length, 1);
+  assert.deepEqual(sidebar().props.regularChats.map(c => c.id), ["rc-imported-1"]);
+
+  // Return to Settings and trigger Open Space.
+  sidebar().props.onOpenSettings("your-agent");
+  view.render();
+  view.findAll(node => node.type === "SettingsPage")[0].props.onOpenSpace();
+  view.render();
+  assert.equal(view.findAll(node => node.type === "SpaceLibrary").length, 1);
+
+  // Return to Settings and trigger Open Sites.
+  sidebar().props.onOpenSettings("your-agent");
+  view.render();
+  view.findAll(node => node.type === "SettingsPage")[0].props.onOpenSites();
+  view.render();
+  assert.equal(view.findAll(node => node.type === "SitesLibrary").length, 1);
+});

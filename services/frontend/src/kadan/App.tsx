@@ -1453,6 +1453,28 @@ export default function App() {
               void refreshAgent();
               void refreshStatus();
             } : undefined}
+            onOpenChats={() => {
+              if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
+                window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
+              }
+              setRegularChatQuery("");
+              setSidebarMode("chats");
+              setRegularChatInstance((n) => n + 1);
+              show({ name: "regular-chat", threadId: null });
+            }}
+            onOpenSpace={() => {
+              if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
+                window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
+              }
+              show({ name: "space" });
+            }}
+            onOpenSites={() => {
+              if (typeof window !== "undefined" && window.location?.hash?.startsWith("#work/")) {
+                window.history?.replaceState?.(null, "", window.location.pathname + window.location.search);
+              }
+              setSitesPreviewOverride(null);
+              show({ name: "sites" });
+            }}
             onChanged={() => {
               void refreshWorkThreads();
               void refreshNetworkAgents();
