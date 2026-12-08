@@ -9,6 +9,7 @@ from pydantic_core import from_json
 from ..work.client import WorkClient
 from ..work.command_broker import WorkCommandBroker
 from .builtin_plugins import BuiltinPluginClient
+from .chatgpt_import import ChatGptImportClient
 from .config import ServiceError, Settings
 from .conversation_client import DEFAULT_CONVERSATION_TITLE, ConversationClient
 from .group_chat_client import GroupChatClient
@@ -110,6 +111,7 @@ class LocalServices:
         self.conversations = ConversationClient(self)
         self.regular_chat = RegularChatClient(self)
         self.regular_chat_turns = RegularChatTurnBroker()
+        self.chatgpt_imports = ChatGptImportClient(self)
         self.sites = SitesClient(self)
         self.space = SpaceClient(self)
         self.updates = UpdateClient(self)

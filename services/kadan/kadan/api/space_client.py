@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from .config import ServiceError
 from .conversation_client import PAGE_SIZE, WRITE_ATTEMPTS, content, parse
 from .pydantic_models.assets import Asset
-from .pydantic_models.resources import Resource, ResourceKind
+from .pydantic_models.resources import Deck, Resource, ResourceKind, Slide
 from .pydantic_models.space import SpaceItem, SpacePage, SpaceSlides
 
 if TYPE_CHECKING:
@@ -319,25 +319,64 @@ class SpaceClient:
         return resource_item(folder)
 
     async def create_page(
-        self, key: str, title: str, markdown: str, parent_id: UUID | None
+        self,
+        key: str,
+        title: str,
+        markdown: str,
+        parent_id: UUID | None,
+        *,
+        attachment_ids: list[UUID] | None = None,
     ) -> SpaceItem:
         if parent_id is not None:
             await self._require_parent(key, parent_id, FOLDERS_AND_PAGES)
-        page = await self._create(
-            key,
-            {
-                "kind": ResourceKind.SPACE.value,
-                "title": title,
-                "markdown": markdown,
-                "parent_id": str(parent_id) if parent_id else None,
-            },
-        )
+        body: dict[str, Any] = {
+            "kind": ResourceKind.SPACE.value,
+            "title": title,
+            "markdown": markdown,
+            "parent_id": str(parent_id) if parent_id else None,
+        }
+        if attachment_ids:
+            body["attachment_ids"] = [str(item) for item in attachment_ids]
+        page = await self._create(key, body)
         return resource_item(page)
 
+    async def create_slides(
+        self,
+        key: str,
+        title: str,
+        slides: list[Slide],
+        parent_id: UUID | None = None,
+        *,
+        attachment_ids: list[UUID] | None = None,
+    ) -> SpaceItem:
+        if parent_id is not None:
+            await self._require_parent(key, parent_id, FOLDERS_AND_PAGES)
+        deck = Deck(schema_version=1, width=1920, height=1080, slides=slides)
+        body: dict[str, Any] = {
+            "kind": ResourceKind.DECK.value,
+            "title": title,
+            "deck": deck.model_dump(mode="json"),
+            "parent_id": str(parent_id) if parent_id else None,
+        }
+        if attachment_ids:
+            body["attachment_ids"] = [str(item) for item in attachment_ids]
+        resource = await self._create(key, body)
+        return resource_item(resource)
+
     async def update_page(
-        self, key: str, page_id: UUID, title: str, markdown: str, expected_version: int
+        self,
+        key: str,
+        page_id: UUID,
+        title: str,
+        markdown: str,
+        expected_version: int,
+        *,
+        attachment_ids: list[UUID] | None = None,
     ) -> SpacePage:
         _, raw = await self._of_kind(key, page_id, ResourceKind.SPACE)
+        extra: dict[str, Any] = {}
+        if attachment_ids is not None:
+            extra["attachment_ids"] = [str(item) for item in attachment_ids]
         # Tsuchi checks the version and reports a conflict in its own words.
         updated = parse(
             await self.request(
@@ -348,6 +387,7 @@ class SpaceClient:
                     title=title,
                     markdown=markdown,
                     expected_version=expected_version,
+                    **extra,
                 ),
             )
         )
