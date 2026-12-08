@@ -6,7 +6,8 @@ Saved work can continue after the browser closes. A queued message does not prom
 
 | Feature | What to expect |
 | --- | --- |
-| [Navigation and the agent card](navigation.md) | Move between chats, Group Chat, Space, Sites, Plugins, tasks, routines and Settings from the sidebar, and open the agent's settings from its card in chat. |
+| [Navigation and the agent card](navigation.md) | Move between agents, Chats, tasks, routines, Group Chat, Space, Sites, Plugins and Settings from the sidebar, and open the agent's settings from its card in chat. |
+| [Chats](regular-chat.md) | Start separate topic-focused chats with a direct, neutral assistant while letting your agent remember helpful facts without cluttering its main chat. |
 | [Tasks and coding tools](work.md) | Run, supervise and organize tasks with Codex, Claude Code, Antigravity and Grok directly in chosen folders, grouped into In progress, Later and Done. |
 | [Routines and automatic check-ins](routines.md) | Schedule one-time reminders, timers and repeating or approximate routines with quiet background records, plus an always-on one-minute automatic check-in. |
 | [Agent conversations](agent-conversations.md) | Hatch agents, start, rename, move and delete chats, and return to saved history within bounded response context. |

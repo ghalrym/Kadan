@@ -48,4 +48,4 @@ Trashing or restoring conversations can change which chat opens after refreshing
 
 An unsent message with no recorded chat shows the same banner. Because its chat was never saved, **Try again** sends its text in the current chat as a new message, and **Edit** copies it into the draft without sending anything, keeping any text already there. Check saved history before trying again to avoid a duplicate.
 
-See [Conversation architecture](../../architecture/kadan/agent-conversations.md) for ownership, context and recovery.
+See [Chats](regular-chat.md) for separate topic-focused threads without your agent's personality, and [Conversation architecture](../../architecture/kadan/agent-conversations.md) for ownership, context and recovery.

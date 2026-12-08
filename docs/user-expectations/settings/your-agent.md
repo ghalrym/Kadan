@@ -44,4 +44,4 @@ Choose **Download backup** to save a copy of everything your agent has stored. D
 
 ## Deleting the agent
 
-Choosing **Delete** asks you to type the agent's name (capitalization does not matter) before permanently deleting the agent along with all of its memories, chat history, personality, Space items, sites, and pets. This cannot be undone. Afterward, Kadan starts fresh with a new agent.
+Choosing **Delete** asks you to type the agent's name (capitalization does not matter) before permanently deleting the agent along with all of its memories, chat history, [Chats](../kadan/regular-chat.md), personality, Space items, sites, and pets. This cannot be undone. Afterward, Kadan starts fresh with a new agent.

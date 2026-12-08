@@ -1,6 +1,6 @@
 # Backup
 
-A complete Tsuchi backup preserves its entire data store, including all agents, saved resources, revision history, trash, uploaded files, and [Sites](../kadan/sites.md) (metadata, retained version bundles, and saved interactive data). It differs from a selected agent's [export](export.md). The current website has no automatic backup scheduler or restore wizard; operators create and keep backups themselves.
+A complete Tsuchi backup preserves its entire data store, including all agents, saved resources, revision history, trash, uploaded files, [Chats](../kadan/regular-chat.md), and [Sites](../kadan/sites.md) (metadata, retained version bundles, and saved interactive data). It differs from a selected agent's [export](export.md). The current website has no automatic backup scheduler or restore wizard; operators create and keep backups themselves.
 
 Stop Tsuchi and keep it stopped while copying the store so that records and files cannot change partway through the backup. Saving and retrieving content are unavailable during that period, and Kadan work depending on Tsuchi can wait or fail. A partial or unreadable archive is not a usable backup.
 

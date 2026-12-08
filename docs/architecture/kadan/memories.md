@@ -32,9 +32,11 @@ Waits `MEMORY_QUEUE_IDLE_DELAY` (25s) after the latest message, then for unproce
 3. **Stage 2 — Retrieve-Then-Reconcile:** For each candidate, queries Tsuchi `/memories/recall` for only the top 5 matching active memories (scaling independently of total memory count). Distinct new facts with no close matches create directly with zero extra LLM calls; candidates with matching neighbors or `state_change`/`resolution` kinds run one batched reconciliation call choosing `add`, `update`, `supersede` (`POST /memories/{id}/supersede` retiring the old record with `valid_until` and linking the replacement), `resolve` (retiring completed/cancelled plans without a replacement), or `noop`.
 4. **Decoupled Persona Pass:** Runs separately when `should_update_persona` fires, rewriting answered onboarding `TODO`s into clean statements and removing `# Onboarding` once complete.
 
+`MemoryQueue` also sweeps [Regular Chat](regular-chat.md) threads whose `message_count > memory_cursor_seq` after `MEMORY_QUEUE_IDLE_DELAY`, running `distill_regular_chat_slice()` with `build_decision_questions(include_persona_gate=False)` so facts and episodes are learned without ever triggering persona updates or touching primary conversation cursors.
+
 ### `MemoryDreamer` (periodic idle consolidation)
 
-During quiet idle windows (≥15 min after last activity, at least 20 min between cycles):
+During quiet idle windows (≥15 min after last activity across both primary conversations and [Regular Chat](regular-chat.md) threads, at least 20 min between cycles):
 
 1. **Observation reflection:** When uncompacted Tier 2 observations reach 24, condenses the oldest entries into compact dated milestone summaries via `POST /api/agents/{key}/memory-observations/reflect` while keeping the 8 most recent verbatim.
 2. **Duplicate consolidation:** Queries `GET /api/agents/{key}/memories/duplicates` (vector cosine ≥ 0.76) and merges or retires confirmed duplicate/contradictory pairs.
