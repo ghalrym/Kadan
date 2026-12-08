@@ -196,7 +196,10 @@ async def test_inkling_reports_not_connected_when_offline_or_models_stopped():
 
 
 @pytest.mark.anyio
-async def test_offline_work_runs_locally_and_syncs_on_reconnect(tmp_path):
+async def test_offline_work_runs_locally_and_syncs_on_reconnect(tmp_path, monkeypatch):
+    import kadan.work.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "RECONCILE_SECONDS", 0.02)
     machine_id = uuid4()
     local_repo = tmp_path / "my-project"
     local_repo.mkdir()

@@ -265,8 +265,12 @@ def test_orchestrator_cross_harness_delegation_permissions_and_depth(tmp_path):
 
 
 def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
+    import kadan.work.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "PENDING_POLL_SECONDS", 0.01)
+
     async def scenario():
         parent_prompts: list[str] = []
         child_release = asyncio.Event()
@@ -379,14 +383,14 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 )
                 assert ans["action"] == "answered_question"
 
-                # Wait for c1's full task (including wakeup check) to finish while c2 is still running.
+                # Await c1's full task (including wakeup check) while c2 is still running.
                 c1_tid = UUID(c1["thread_id"])
-                for _ in range(60):
-                    if (
-                        await services.work.get_thread(c1_tid)
-                    ).run_status == "completed" and c1_tid not in runner._active:
-                        break
-                    await asyncio.sleep(0.05)
+                c1_active = runner._active[c1_tid]
+                assert c1_active.task is not None
+                await asyncio.wait_for(c1_active.task, timeout=3.0)
+                assert (
+                    await services.work.get_thread(c1_tid)
+                ).run_status == "completed"
                 assert child_answers == [{"answer": "Inspect README.md"}]
                 parent_runs_mid = await services.json_request(
                     "Tsuchi", "GET", f"/api/work/threads/{parent.id}/runs"
@@ -402,13 +406,13 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
 
                 # Now release c2 -> both siblings settled -> ONE coalesced wakeup queued on parent!
                 c2_tid = UUID(c2["thread_id"])
+                c2_active = runner._active[c2_tid]
+                assert c2_active.task is not None
                 child_release.set()
-                for _ in range(60):
-                    if (
-                        await services.work.get_thread(c2_tid)
-                    ).run_status == "completed" and c2_tid not in runner._active:
-                        break
-                    await asyncio.sleep(0.05)
+                await asyncio.wait_for(c2_active.task, timeout=3.0)
+                assert (
+                    await services.work.get_thread(c2_tid)
+                ).run_status == "completed"
 
                 parent_runs_after = await services.json_request(
                     "Tsuchi", "GET", f"/api/work/threads/{parent.id}/runs"

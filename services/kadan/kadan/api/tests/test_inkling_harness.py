@@ -1830,7 +1830,7 @@ async def test_inkling_works_out_of_the_box_and_auto_titles(
             return httpx.Response(
                 200,
                 json={
-                    "selected_model_id": "inkling-2-mini-iq4-nl",
+                    "selected_model_id": "inkling-2-mini-q8-0",
                     "models": [
                         {
                             "id": "inkling-2-mini-iq4-nl",
@@ -1838,7 +1838,14 @@ async def test_inkling_works_out_of_the_box_and_auto_titles(
                             "status": "complete",
                             "inference_available": True,
                             "context_limit": 65536,
-                        }
+                        },
+                        {
+                            "id": "inkling-2-mini-q8-0",
+                            "kind": "llm",
+                            "status": "complete",
+                            "inference_available": True,
+                            "context_limit": 65536,
+                        },
                     ],
                 },
             )
@@ -1894,7 +1901,7 @@ async def test_inkling_works_out_of_the_box_and_auto_titles(
         await runner.close()
 
     assert detail.thread.run_status == "completed"
-    assert seen_models == ["inkling-2-mini-iq4-nl"]
+    assert seen_models == ["inkling-2-mini-q8-0"]
     assert seen_variants == [None]
 
 

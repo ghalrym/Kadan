@@ -132,7 +132,12 @@ class ScriptedHarnessAdapter(HarnessAdapter):
 
 
 @pytest.mark.anyio
-async def test_work_runner_pending_approval_and_event_driven_chat_wakeups(tmp_path):
+async def test_work_runner_pending_approval_and_event_driven_chat_wakeups(
+    tmp_path, monkeypatch
+):
+    import kadan.work.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "PENDING_POLL_SECONDS", 0.01)
     tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
     transport = httpx.ASGITransport(app=tsuchi_app)
     project_dir = tmp_path / "repo"
@@ -454,7 +459,12 @@ class ReasoningHarnessAdapter(ScriptedHarnessAdapter):
 
 
 @pytest.mark.anyio
-async def test_work_runner_streams_reasoning_in_place_and_finalizes_on_answer(tmp_path):
+async def test_work_runner_streams_reasoning_in_place_and_finalizes_on_answer(
+    tmp_path, monkeypatch
+):
+    import kadan.work.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "REASONING_FLUSH_INTERVAL_SECONDS", 0.02)
     tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
     transport = httpx.ASGITransport(app=tsuchi_app)
     project_dir = tmp_path / "repo"
