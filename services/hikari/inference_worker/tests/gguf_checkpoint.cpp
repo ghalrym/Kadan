@@ -510,7 +510,7 @@ void buffered_metadata_boundaries() {
         // must stop exactly at the preflight header end rather than file EOF.
         check(!reads.crossed_header && reads.requested_end == header_end);
         check(reads.windows == (header_end + 65535) / 65536);
-        check(reads.calls > reads.windows);
+        check(reads.calls > reads.windows && reads.calls <= reads.windows + 36);
     }
     write_bytes(fixture.file(0), header_only);
     MetadataReads cancelled{.header_end = header_end};

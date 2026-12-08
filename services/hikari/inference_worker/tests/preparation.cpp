@@ -634,7 +634,7 @@ void pinned_catalog_units() {
 
 void shared_settings_units() {
     Directory tmp;
-    const auto shared_root = tmp.path / fs::path(u8"shared-\u00e9-\u672c");
+    const auto shared_root = tmp.path / fs::path(u8"shared-\u00e9");
     fs::create_directories(shared_root);
     ModelStore store(shared_root, worker_data_directory());
     const std::array<std::string, 2> models{

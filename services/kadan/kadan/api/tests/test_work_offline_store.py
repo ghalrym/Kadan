@@ -41,7 +41,7 @@ from kadan.work.contract import (
     NormalizedEvent,
     SessionConfig,
 )
-from kadan.work.desktop_server import create_desktop_work_app
+from kadan.work.desktop_server import DesktopWorkPresence, create_desktop_work_app
 from kadan.work.inkling_adapter import InklingHarnessAdapter
 from kadan.work.local_store import normalize_server_key
 from kadan.work.registry import HarnessRegistry
@@ -161,7 +161,7 @@ class _FakeUpstreamTransport(httpx.AsyncBaseTransport):
                     machine_id=payload.machine_id,
                     title=p.title,
                     root_path=p.root_path,
-                    version=1,
+                    version=2,
                     created_at=p.created_at,
                     updated_at=p.updated_at,
                 )
@@ -171,7 +171,7 @@ class _FakeUpstreamTransport(httpx.AsyncBaseTransport):
                 WorkThread(
                     **t.model_dump(),
                     machine_id=payload.machine_id,
-                    version=1,
+                    version=2,
                 )
                 for t in payload.threads
             ]
@@ -179,13 +179,32 @@ class _FakeUpstreamTransport(httpx.AsyncBaseTransport):
                 WorkRun(
                     **r.model_dump(),
                     machine_id=payload.machine_id,
-                    version=1,
+                    version=2,
                 )
                 for r in payload.runs
             ]
             self.activity = [
                 WorkActivityItem(**a.model_dump()) for a in payload.activity
             ]
+            for thread in payload.threads:
+                next_pos = (
+                    max(
+                        (a.position for a in self.activity if a.thread_id == thread.id),
+                        default=0,
+                    )
+                    + 1
+                )
+                self.activity.append(
+                    WorkActivityItem(
+                        id=f"server-sync-{thread.id}",
+                        thread_id=thread.id,
+                        position=next_pos,
+                        run_id=None,
+                        kind="status",
+                        text="Synced from server",
+                        created_at=now,
+                    )
+                )
             resp = WorkSyncResponse(
                 synced_project_ids=[p.id for p in payload.projects],
                 synced_thread_ids=[t.id for t in payload.threads],
@@ -402,7 +421,10 @@ async def test_offline_work_runs_locally_and_rejects_inkling(tmp_path, monkeypat
 
 
 @pytest.mark.anyio
-async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(tmp_path):
+async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(DesktopWorkPresence, "start", lambda self: None)
     machine_id = uuid4()
     local_repo = tmp_path / "my-project"
     local_repo.mkdir()
@@ -550,7 +572,8 @@ async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(tm
                 for item in replayed.activity
             )
 
-            # Confirm the local mirror still serves the synced records after refresh.
+            # Confirm the local mirror reflects the server-acknowledged snapshot
+            # (server-assigned version 2 plus the new server-side activity item).
             mirrored_projects = (
                 await api.get(
                     "/api/work/projects",
@@ -558,6 +581,7 @@ async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(tm
                 )
             ).json()
             assert [p["id"] for p in mirrored_projects] == [str(project_id)]
+            assert mirrored_projects[0]["version"] == 2
 
             mirrored_detail = (
                 await api.get(
@@ -566,15 +590,23 @@ async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(tm
                 )
             ).json()
             assert mirrored_detail["thread"]["id"] == str(thread_id)
+            assert mirrored_detail["thread"]["version"] == 2
             assert (
                 mirrored_detail["thread"]["harness_session_id"]
                 == "stub-codex-session-1"
             )
             assert mirrored_detail["thread"]["run_status"] == "completed"
             assert [r["id"] for r in mirrored_detail["runs"]] == [str(run_id)]
+            assert mirrored_detail["runs"][0]["version"] == 2
             assert any(
                 item["kind"] == "assistant_message"
                 and "Handled locally: Fix offline bug" in item["text"]
+                for item in mirrored_detail["activity"]
+            )
+            assert any(
+                item["id"] == f"server-sync-{thread_id}"
+                and item["kind"] == "status"
+                and item["text"] == "Synced from server"
                 for item in mirrored_detail["activity"]
             )
 

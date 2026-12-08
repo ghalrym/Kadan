@@ -100,6 +100,12 @@ def test_traceparent_propagates_without_baggage(recording):
             "tracestate": "vendor=private",
         }
         with span("kadan.parent", parent=incoming) as parent:
+            assert (
+                f"{parent.get_span_context().trace_id:032x}"
+                == "4bf92f3577b34da6a3ce929d0e0e4736"
+            )
+            assert parent.get_span_context().trace_state.get("vendor") == "private"
+            assert baggage.get_baggage("secret") == "private-prompt"
             saved = carrier()
     finally:
         context.detach(token)
