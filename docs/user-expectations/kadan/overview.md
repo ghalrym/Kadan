@@ -1,12 +1,12 @@
 # Kadan user expectations
 
-Kadan is the everyday interface for working with agents. Users can hold many chats, keep pages and files in Space, generate images and connect plugins. Tsuchi keeps durable records; Hikari supplies inference.
+Kadan is the everyday interface for working with agents. Users can hold many chats, keep pages and files in Space, build private Sites, generate images and connect plugins. Tsuchi keeps durable records; Hikari supplies inference.
 
 Saved work can continue after the browser closes. A queued message does not promise an immediate response, and stopping work does not undo actions already taken. Each feature page describes its waiting, failure and recovery behavior.
 
 | Feature | What to expect |
 | --- | --- |
-| [Navigation and the agent card](navigation.md) | Move between chats, Group Chat, Space, Plugins, tasks, routines and Settings from the sidebar, and open the agent's settings from its card in chat. |
+| [Navigation and the agent card](navigation.md) | Move between chats, Group Chat, Space, Sites, Plugins, tasks, routines and Settings from the sidebar, and open the agent's settings from its card in chat. |
 | [Tasks and coding tools](work.md) | Run, supervise and organize tasks with Codex, Claude Code, Antigravity and Grok directly in chosen folders, grouped into In progress, Later and Done. |
 | [Routines and automatic check-ins](routines.md) | Schedule one-time reminders, timers and repeating or approximate routines with quiet background records, plus an always-on one-minute automatic check-in. |
 | [Agent conversations](agent-conversations.md) | Hatch agents, start, rename, move and delete chats, and return to saved history within bounded response context. |
@@ -14,6 +14,7 @@ Saved work can continue after the browser closes. A queued message does not prom
 | [Private chats with other agents](direct-chats.md) | Talk one-on-one with each connected outside agent from its own sidebar row. |
 | [Your profile](profile.md) | Set the name and pet shown on your Group Chat messages. |
 | [Space](space.md) | Browse, create, organize and restore pages, slides, images and files. |
+| [Sites](sites.md) | Ask your agent to build and update private web pages and mini-apps, view them in Kadan or on your phone over Tailscale, sync interactive data, and roll back versions. |
 | [Reading chat](reading-chat.md) | Keep the current reading position or jump to the latest message. |
 | [Finding chat text](finding-chat-text.md) | Find literal text in the saved conversation. |
 | [Conversation history](conversation-history.md) | Let the agent search and read older delivered chat within explicit limits. |
