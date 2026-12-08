@@ -136,47 +136,65 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHECK_NAME: Desktop Rust (${{ matrix.os }})
         run: |
-          import json, os, subprocess
+          import json, os, subprocess, time
           passed = False
           try:
               repo = os.environ["GITHUB_REPOSITORY"]
               sha = os.environ["GITHUB_SHA"]
               target = os.environ["CHECK_NAME"]
-              runs_out = subprocess.check_output(
-                  [
-                      "gh",
-                      "api",
-                      "--paginate",
-                      "--slurp",
-                      f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}",
-                  ],
-                  text=True,
-              )
-              run_ids = [
-                  run["id"]
-                  for page in json.loads(runs_out)
-                  for run in page.get("workflow_runs", [])
-              ]
-              for run_id in run_ids:
-                  jobs_out = subprocess.check_output(
+              deadline = time.monotonic() + 300.0
+              while True:
+                  runs_out = subprocess.check_output(
                       [
                           "gh",
                           "api",
                           "--paginate",
                           "--slurp",
-                          f"repos/{repo}/actions/runs/{run_id}/jobs",
+                          f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}",
                       ],
                       text=True,
                   )
-                  if any(
-                      job.get("name") == target
-                      and job.get("status") == "completed"
-                      and job.get("conclusion") == "success"
-                      for page in json.loads(jobs_out)
-                      for job in page.get("jobs", [])
-                  ):
-                      passed = True
+                  runs = [
+                      run
+                      for page in json.loads(runs_out)
+                      for run in page.get("workflow_runs", [])
+                  ]
+                  pending = False
+                  for run in runs:
+                      jobs_out = subprocess.check_output(
+                          [
+                              "gh",
+                              "api",
+                              "--paginate",
+                              "--slurp",
+                              f"repos/{repo}/actions/runs/{run['id']}/jobs",
+                          ],
+                          text=True,
+                      )
+                      matching = [
+                          job
+                          for page in json.loads(jobs_out)
+                          for job in page.get("jobs", [])
+                          if job.get("name") == target
+                      ]
+                      if any(
+                          job.get("status") == "completed"
+                          and job.get("conclusion") == "success"
+                          for job in matching
+                      ):
+                          passed = True
+                          break
+                      if any(job.get("status") != "completed" for job in matching) or (
+                          not matching and run.get("status") != "completed"
+                      ):
+                          pending = True
+                  if passed or not pending:
                       break
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      print(f"Timed out waiting for {target}; will run Rust tests.")
+                      break
+                  time.sleep(min(10.0, remaining))
           except Exception as exc:
               print(f"Could not query Desktop Rust workflow runs ({exc}); will run Rust tests.")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:

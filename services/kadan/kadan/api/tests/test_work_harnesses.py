@@ -944,12 +944,19 @@ async def test_model_catalog_cache_coalesces_and_reloads_on_key_change():
             await release_first.wait()
         return [HarnessModelInfo(id=f"m-{calls}", label=f"Model {calls}")], f"m-{calls}"
 
-    t1 = asyncio.create_task(cache.get_or_load("k1", loader))
-    await first_started.wait()
-    t2 = asyncio.create_task(cache.get_or_load("k1", loader))
-    await asyncio.sleep(0)
-    release_first.set()
-    r1, r2 = await asyncio.gather(t1, t2)
+    async with asyncio.timeout(5.0):
+        async with asyncio.TaskGroup() as tg:
+            t1 = tg.create_task(cache.get_or_load("k1", loader))
+
+            async def join_and_release():
+                await first_started.wait()
+                t2 = tg.create_task(cache.get_or_load("k1", loader))
+                await asyncio.sleep(0)
+                release_first.set()
+                return await t2
+
+            t2_result = tg.create_task(join_and_release())
+    r1, r2 = t1.result(), t2_result.result()
     assert calls == 1
     assert r1 == r2
 

@@ -19,35 +19,40 @@ class _SizedPayload:
         return self._size
 
 
+def _fake_dumps(size: int):
+    return lambda *_args, **_kwargs: SimpleNamespace(encode=lambda: _SizedPayload(size))
+
+
 class RequestBoundTests(unittest.IsolatedAsyncioTestCase):
     def test_image_upload_has_a_larger_bounded_transport(self):
-        def fake_dumps(size: int):
-            return lambda *_args, **_kwargs: SimpleNamespace(
-                encode=lambda: _SizedPayload(size)
-            )
-
         with patch.object(
-            inference_worker.json, "dumps", side_effect=fake_dumps(4 * 1024 * 1024)
+            inference_worker.json, "dumps", side_effect=_fake_dumps(64 * 1024 * 1024)
         ):
             encode_request({"input": {"feature": "image", "image": "data"}})
         with (
             patch.object(
                 inference_worker.json,
                 "dumps",
-                side_effect=fake_dumps(64 * 1024 * 1024 + 1),
+                side_effect=_fake_dumps(64 * 1024 * 1024 + 1),
             ),
-            self.assertRaisesRegex(Exception, "transport limit"),
+            self.assertRaisesRegex(InferenceFailure, "transport limit") as caught,
         ):
             encode_request({"input": {"feature": "image", "image": "data"}})
-        with (
-            patch.object(
-                inference_worker.json,
-                "dumps",
-                side_effect=fake_dumps(3 * 1024 * 1024 + 1),
-            ),
-            self.assertRaisesRegex(Exception, "transport limit"),
+        self.assertEqual(caught.exception.status_code, 413)
+        with patch.object(
+            inference_worker.json, "dumps", side_effect=_fake_dumps(3 * 1024 * 1024)
         ):
             encode_request({"input": {"feature": "llm", "text": "data"}})
+        with (
+            patch.object(
+                inference_worker.json,
+                "dumps",
+                side_effect=_fake_dumps(3 * 1024 * 1024 + 1),
+            ),
+            self.assertRaisesRegex(InferenceFailure, "transport limit") as caught,
+        ):
+            encode_request({"input": {"feature": "llm", "text": "data"}})
+        self.assertEqual(caught.exception.status_code, 413)
 
     def test_ordered_chat_image_gets_media_transport_limit(self):
         payload = {
@@ -70,20 +75,15 @@ class RequestBoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'"image_url"', encoded)
         self.assertIn(b"data:image/png;base64,AA==", encoded)
 
-        def fake_dumps(size: int):
-            return lambda *_args, **_kwargs: SimpleNamespace(
-                encode=lambda: _SizedPayload(size)
-            )
-
         with patch.object(
-            inference_worker.json, "dumps", side_effect=fake_dumps(64 * 1024 * 1024)
+            inference_worker.json, "dumps", side_effect=_fake_dumps(64 * 1024 * 1024)
         ):
             encode_request(payload)
         with (
             patch.object(
                 inference_worker.json,
                 "dumps",
-                side_effect=fake_dumps(64 * 1024 * 1024 + 1),
+                side_effect=_fake_dumps(64 * 1024 * 1024 + 1),
             ),
             self.assertRaisesRegex(InferenceFailure, "transport limit") as caught,
         ):

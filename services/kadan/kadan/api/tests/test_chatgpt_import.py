@@ -1697,7 +1697,7 @@ def test_chatgpt_import_client_chunks_large_ledger_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(chatgpt_import_mod, "LEDGER_BATCH_SIZE", 5)
-    calls: list[tuple[str, str, int]] = []
+    calls: list[tuple[str, str, list[str]]] = []
 
     class StubServices:
         def __init__(self) -> None:
@@ -1707,7 +1707,7 @@ def test_chatgpt_import_client_chunks_large_ledger_requests(
             payload = kwargs.get("json", {})
             if path.endswith("/lookup"):
                 items = payload["items"]
-                calls.append((method, path, len(items)))
+                calls.append((method, path, [item["source_id"] for item in items]))
                 return {"entries": [], "missing": items}
             raise AssertionError(f"Unexpected call: {method} {path}")
 
@@ -1717,8 +1717,12 @@ def test_chatgpt_import_client_chunks_large_ledger_requests(
         for i in range(12)
     ]
     resp = asyncio.run(client.lookup_ledger("kadan", items=keys))
-    assert len(resp.missing) == 12
-    assert [count for _, _, count in calls] == [5, 5, 2]
+    assert resp.missing == keys
+    assert [batch for _, _, batch in calls] == [
+        [f"f-{i}" for i in range(0, 5)],
+        [f"f-{i}" for i in range(5, 10)],
+        [f"f-{i}" for i in range(10, 12)],
+    ]
 
 
 def test_yjs_decoder_respects_delete_set_and_overwritten_map_entries():

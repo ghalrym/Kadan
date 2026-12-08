@@ -42,8 +42,10 @@ test("cell positions address the atlas corners", () => {
 test("agent hues are bounded integers and distinguish different keys", () => {
   const research = agentHue("research");
   const writer = agentHue("writer");
-  assert.ok(Number.isInteger(research) && research >= 0 && research < 360);
-  assert.ok(Number.isInteger(agentHue("")));
+  const empty = agentHue("");
+  for (const hue of [research, writer, empty]) {
+    assert.ok(Number.isInteger(hue) && hue >= 0 && hue < 360);
+  }
   assert.notEqual(research, writer);
 });
 

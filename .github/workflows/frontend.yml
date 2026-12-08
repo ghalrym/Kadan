@@ -71,6 +71,9 @@ jobs:
           if ! grep -qvE '^services/frontend/\.oxlintrc\.json$' <<< "$changed"; then
             echo "run_tests=false" >> "$GITHUB_OUTPUT"
             echo "run_build=false" >> "$GITHUB_OUTPUT"
+          elif ! grep -qvE '^services/frontend/(\.oxlintrc\.json|openapi-ts\.config\.ts)$' <<< "$changed"; then
+            echo "run_tests=false" >> "$GITHUB_OUTPUT"
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
           elif ! grep -qvE '^(services/frontend/\.oxlintrc\.json|services/frontend/src/.*\.test\.mjs)$' <<< "$changed"; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
             echo "run_build=false" >> "$GITHUB_OUTPUT"

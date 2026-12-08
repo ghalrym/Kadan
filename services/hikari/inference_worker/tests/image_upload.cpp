@@ -97,9 +97,14 @@ void transport_bounds() {
     rejects([] { prepare_image_upload("data:image/jpeg;base64,AAAA"); });
     rejects([] { prepare_image_upload("data:image/png;base64,@@@@"); });
     rejects([] { prepare_image_upload("data:image/png;base64,AAAA"); });
+    constexpr std::size_t kDecodedMaximum = 20 * 1024 * 1024;
     constexpr std::string_view kPrefix = "data:image/png;base64,";
+    constexpr std::size_t kEncodedMaximum =
+        4 * ((kDecodedMaximum + 2) / 3) + kPrefix.size();
     std::string oversized(kPrefix);
-    oversized.append(image_upload_encoded_maximum + 1 - kPrefix.size(), 'A');
+    oversized.append(kEncodedMaximum - kPrefix.size(), 'A');
+    rejects([&] { prepare_image_upload(oversized); }, "PNG image exceeds 20 MiB");
+    oversized.push_back('A');
     rejects(
         [&] { prepare_image_upload(oversized); }, "Expected a PNG data URL up to 20 MiB"
     );
