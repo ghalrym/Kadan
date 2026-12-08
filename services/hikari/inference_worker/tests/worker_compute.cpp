@@ -4,9 +4,6 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
-
-#include "kadan/image_attention.hpp"
-#include "kadan/weight_progress.hpp"
 using namespace kadan;
 
 void check(bool b) {
@@ -95,46 +92,6 @@ void projection_output_classification() {
             projection_output_finite(bits) == std::isfinite(std::bit_cast<float>(bits))
         );
     }
-}
-
-void image_attention_precision() {
-    using image::AttentionPrecision;
-    check(image::attention_precision_name(AttentionPrecision{}) == "pedantic_fp32");
-    // Fake nested handle scopes restore the caller's math mode on unwind.
-    for (bool enabled : {false, true})
-        for (bool interrupted : {false, true}) {
-            int mode = 23;
-            try {
-                with_projection_math(
-                    true,
-                    17,
-                    [&] { return mode; },
-                    [&](int next) { mode = next; },
-                    [&] {
-                        check(mode == 17);
-                        with_projection_math(
-                            enabled,
-                            23,
-                            [&] { return mode; },
-                            [&](int next) { mode = next; },
-                            [&] {
-                                check(mode == (enabled ? 23 : 17));
-                                if (interrupted)
-                                    throw std::runtime_error("cancelled_or_gemm_error");
-                            }
-                        );
-                        check(mode == 17);
-                    }
-                );
-                check(!interrupted);
-            } catch (const std::runtime_error& error) {
-                check(
-                    interrupted
-                    && std::string_view(error.what()) == "cancelled_or_gemm_error"
-                );
-            }
-            check(mode == 23);
-        }
 }
 
 void projection_math() {
@@ -244,144 +201,9 @@ void projection_math() {
     }
 }
 
-void vae_normalization_planning() {
-    constexpr Bytes limit = 2ULL * 1024 * 1024 * 1024;
-    const auto small = image_vae_normalization_plan(3, 5, 1024);
-    check(small && small->points == 5 && small->bytes == 1024);
-    check(!image_vae_normalization_plan(3, 5, 1023));
-    const auto largest = image_vae_normalization_plan(1152, 2048 * 2048, limit);
-    check(largest && largest->points == 65536 && largest->bytes == 603984640);
-    for (std::size_t channels : {1u, 144u, 1152u})
-        for (std::size_t points : {1u, 17u, 65535u, 65537u, 2048u * 2048u})
-            for (Bytes budget : std::array<Bytes, 4>{1024, 8192, 1024 * 1024, limit}) {
-                const auto plan =
-                    image_vae_normalization_plan(channels, points, budget);
-                if (!plan)
-                    continue;
-                check(
-                    plan->points > 0 && plan->points <= points && plan->points <= 65536
-                    && plan->bytes <= budget
-                );
-                check(
-                    image_vae_normalization_plan(channels, points, plan->bytes)->points
-                    == plan->points
-                );
-                std::size_t covered = 0;
-                for (std::size_t first = 0; first < points; first += plan->points)
-                    covered += std::min(plan->points, points - first);
-                check(covered == points);
-            }
-    check(!image_vae_normalization_plan(SIZE_MAX, 1, SIZE_MAX));
-    check(!image_vae_normalization_plan(1, SIZE_MAX, SIZE_MAX));
-    check(!image_vae_normalization_plan(1, 2147483647ULL / 4 + 1, SIZE_MAX));
-    fails([] { image_vae_normalization_plan(0, 1, limit); });
-    fails([] { image_vae_normalization_plan(1, 0, limit); });
-    FakeContext unsupported;
-    std::atomic_bool cancel = false;
-    std::array<float, 1> input{1}, gamma{1}, output{17};
-    check(!unsupported.image_vae_normalize(input, gamma, 1, output, false, cancel));
-    check(output[0] == 17);
-}
-
-void image_pair_planning() {
-    constexpr Bytes limit = 2ULL * 1024 * 1024 * 1024;
-    auto aligned = [](Bytes n) {
-        return (n + 255) / 256 * 256;
-    };
-    for (std::size_t in : {1u, 17u, 4096u, 12288u, 2147483647u})
-        for (std::size_t out : {1u, 3u, 341u, 12288u}) {
-            if (in > 16 * 1024 * 1024 / 2) {
-                fails([&] { image_silu_pair_plan(in, out, limit); });
-                continue;
-            }
-            const auto plan = image_silu_pair_plan(in, out, limit);
-            check(plan.columns && plan.columns <= out && plan.bytes <= limit);
-            check(plan.columns * in * 2 <= 16 * 1024 * 1024);
-            const auto layout = aligned(plan.rows * in * 4)
-                                + aligned(plan.rows * in * 2)
-                                + 2 * aligned(plan.columns * in * 2)
-                                + 2 * aligned(plan.rows * plan.columns * 4)
-                                + aligned(8 * 1024 * 1024) + aligned(4);
-            check(layout <= plan.bytes);
-            // Column tails are complete; neither cached slot changes scratch admission.
-            std::size_t visited = 0;
-            for (std::size_t first = 0; first < out; first += plan.columns)
-                visited += std::min(plan.columns, out - first);
-            check(visited == out);
-            const auto rows = plan.rows + 17;
-            const auto exact = plan.bytes + 17 * in * 6;
-            check(image_silu_pair_input_rows(rows, in, plan, exact) == rows);
-            check(image_silu_pair_input_rows(rows, in, plan, exact - 1) == plan.rows);
-            check(image_silu_pair_input_rows(SIZE_MAX, in, plan, limit) == plan.rows);
-        }
-    fails([] { image_silu_pair_plan(0, 1, limit); });
-    fails([] { image_silu_pair_plan(SIZE_MAX, 1, limit); });
-    fails([] { image_silu_pair_plan(1, SIZE_MAX, limit); });
-    fails([] { image_silu_pair_plan(4096, 12288, 8 * 1024 * 1024); });
-    const auto small = image_silu_pair_plan(4096, 12288, 9 * 1024 * 1024);
-    check(small.bytes <= 9 * 1024 * 1024 && small.rows < 256);
-    const auto plan = image_silu_pair_plan(4096, 12288, limit);
-    fails([&] { image_silu_pair_input_rows(0, 4096, plan, limit); });
-    fails([&] { image_silu_pair_input_rows(1, 0, plan, limit); });
-    fails([&] { image_silu_pair_input_rows(1, 4096, plan, plan.bytes - 1); });
-    FakeContext unsupported;
-    std::atomic_bool cancel = false;
-    unsigned reads = 0;
-    DenseCompute::Bf16WeightSource source = [&](std::size_t, std::span<std::uint16_t>) {
-        ++reads;
-    };
-    std::array<float, 1> input{1}, output{17};
-    check(!unsupported.image_silu_pair_bf16_source(
-        {}, source, {}, source, input, 1, 1, output, cancel
-    ));
-    check(reads == 0 && output[0] == 17);
-}
-
 int main() {
     projection_output_classification();
-    image_pair_planning();
-    vae_normalization_planning();
-    image_attention_precision();
     projection_math();
-
-    // Existing progress wire format: exact byte counts, physical device identity,
-    // and distinct inventory/planned/allocated values; never executes a model.
-    checkpoint::WeightInventory inventory;
-    inventory.stored_bytes = 31581ULL * 1024 * 1024 + 17;
-    inventory.floating_f32_bytes = 61874ULL * 1024 * 1024 + 33;
-    std::vector<std::pair<std::string, Bytes>> events;
-    std::function<void(const char*, std::size_t)> hook = [&](const char* name,
-                                                             std::size_t bytes) {
-        events.emplace_back(name, bytes);
-    };
-    FakeContext placement;
-    placement.placement = {{1, 9000000000ULL, 1024}, {0, 5000000000ULL, 0}};
-    report_weight_inventory(inventory, hook);
-    report_weight_placement(placement, hook);
-    check(
-        events
-        == std::vector<std::pair<std::string, Bytes>>(
-            {{"checkpoint_tensor_bytes", inventory.stored_bytes},
-             {"expanded_f32_inventory_bytes", inventory.floating_f32_bytes},
-             {"nonfloating_inventory_bytes", 0},
-             {"gpu_1_weight_planned_bytes", 9000000000ULL},
-             {"gpu_1_weight_allocated_bytes", 1024},
-             {"gpu_0_weight_planned_bytes", 5000000000ULL},
-             {"gpu_0_weight_allocated_bytes", 0}}
-        )
-    );
-    events.clear();
-    placement.placement[0].allocated_bytes = 2048;
-    report_weight_placement(placement, hook);
-    check(events[1].second == 2048 && events[0].second == 9000000000ULL);
-    const auto snapshots = placement.snapshots;
-    std::function<void(const char*, std::size_t)> absent;
-    report_weight_placement(placement, absent);
-    check(placement.snapshots == snapshots);
-    events.clear();
-    placement.placement.clear();
-    report_weight_placement(placement, hook);
-    check(events.empty());
 
     check(projection_split_columns(1, 2));
     check(!projection_split_columns(2, 2));

@@ -118,8 +118,11 @@ void dispatch(std::span<const Bytes> capacities) {
     };
     // Mixed jobs, uneven partitions and a job narrower than the device count.
     for (auto rows : {1u, 8u}) {
-        for (auto out : {1u, 19u, 10003u}) {
+        for (auto out : {1u, 19u, 131u, 10003u}) {
             for (auto encoding : encodings) {
+                if (out == 10003u && encoding != std::nullopt
+                    && encoding != gguf::Encoding::q4_k)
+                    continue;
                 constexpr std::size_t in = 256;
                 std::vector<float> output(rows * out, -1);
                 std::vector<unsigned> owners(out);

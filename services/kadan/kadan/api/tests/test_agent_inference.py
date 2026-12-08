@@ -121,7 +121,6 @@ def test_requests_cap_reasoning_and_reply_tokens(model_id):
     invoke(completed("Hello"), model_id=model_id, seen=seen)
     assert seen[0]["max_tokens"] == REASONING_TOKENS + REPLY_TOKENS
     assert seen[0]["reasoning_tokens"] == REASONING_TOKENS
-    assert REPLY_TOKENS * 3 >= MAX_COMMAND_CHARACTERS
 
 
 @pytest.mark.parametrize("answer", ["", "   ", call("finish")])

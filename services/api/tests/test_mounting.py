@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 
+import pytest
 from combined.mounting import create_app
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -68,10 +69,8 @@ def test_a_failed_start_stops_services_already_started():
         async with app.router.lifespan_context(app):
             pass
 
-    try:
+    with pytest.raises(RuntimeError, match="cannot start"):
         asyncio.run(run())
-    except RuntimeError:
-        pass
     assert events == ["start tsuchi", "stop tsuchi"]
 
 

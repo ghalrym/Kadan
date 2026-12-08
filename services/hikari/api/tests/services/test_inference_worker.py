@@ -1,5 +1,8 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from api.services import inference_worker
 from api.services.inference_worker import (
     InferenceJob,
     InferenceTask,
@@ -7,19 +10,43 @@ from api.services.inference_worker import (
 )
 
 
+class _SizedPayload:
+    def __init__(self, size: int) -> None:
+        self._size = size
+
+    def __len__(self) -> int:
+        return self._size
+
+
 class RequestBoundTests(unittest.IsolatedAsyncioTestCase):
     def test_image_upload_has_a_larger_bounded_transport(self):
-        encode_request(
-            {"input": {"feature": "image", "image": "x" * (4 * 1024 * 1024)}}
-        )
-        with self.assertRaisesRegex(Exception, "transport limit"):
-            encode_request(
-                {"input": {"feature": "image", "image": "x" * (64 * 1024 * 1024)}}
+        def fake_dumps(size: int):
+            return lambda *_args, **_kwargs: SimpleNamespace(
+                encode=lambda: _SizedPayload(size)
             )
-        with self.assertRaisesRegex(Exception, "transport limit"):
-            encode_request(
-                {"input": {"feature": "llm", "text": "x" * (4 * 1024 * 1024)}}
-            )
+
+        with patch.object(
+            inference_worker.json, "dumps", side_effect=fake_dumps(4 * 1024 * 1024)
+        ):
+            encode_request({"input": {"feature": "image", "image": "data"}})
+        with (
+            patch.object(
+                inference_worker.json,
+                "dumps",
+                side_effect=fake_dumps(64 * 1024 * 1024 + 1),
+            ),
+            self.assertRaisesRegex(Exception, "transport limit"),
+        ):
+            encode_request({"input": {"feature": "image", "image": "data"}})
+        with (
+            patch.object(
+                inference_worker.json,
+                "dumps",
+                side_effect=fake_dumps(3 * 1024 * 1024 + 1),
+            ),
+            self.assertRaisesRegex(Exception, "transport limit"),
+        ):
+            encode_request({"input": {"feature": "llm", "text": "data"}})
 
     def test_ordered_chat_image_gets_media_transport_limit(self):
         parts = [{"type": "image_url", "image_url": {"url": "x" * (4 * 1024 * 1024)}}]

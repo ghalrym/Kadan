@@ -2430,3 +2430,40 @@ class LoadContextTests(HubTestCase):
         discrete_worker = SimpleNamespace(control=AsyncMock())
         await self.hub._refresh_unified_capacity(discrete, discrete_worker)
         discrete_worker.control.assert_not_awaited()
+
+
+class RecommendedParallelSlotsTests(unittest.TestCase):
+    def test_recommended_parallel_slots_scales_by_vram_and_model(self):
+        from api.services.worker_hub import recommended_llm_parallel_slots
+
+        def fake_worker(vram_gib: int):
+            return SimpleNamespace(
+                devices=[1],
+                computer=SimpleNamespace(
+                    ledger=SimpleNamespace(capacity=[64 * GIB, vram_gib * GIB])
+                ),
+            )
+
+        self.assertEqual(
+            recommended_llm_parallel_slots("inkling-2-mini-iq4-nl", [fake_worker(24)]),
+            (3, 4),
+        )
+        self.assertEqual(
+            recommended_llm_parallel_slots("qwen4-35b-q4-engram-q4", [fake_worker(24)]),
+            (2, 3),
+        )
+        self.assertEqual(
+            recommended_llm_parallel_slots("qwen4-35b-q2-engram-q4", [fake_worker(24)]),
+            (3, 4),
+        )
+        self.assertEqual(
+            recommended_llm_parallel_slots("qwen4-35b-q2-engram-q4", [fake_worker(8)]),
+            (1, 2),
+        )
+        self.assertEqual(
+            recommended_llm_parallel_slots("qwen4-35b-q8-engram-q8", [fake_worker(48)]),
+            (3, 4),
+        )
+        self.assertEqual(
+            recommended_llm_parallel_slots("inkling-2-mini-iq4-nl", []), (None, None)
+        )

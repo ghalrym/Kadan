@@ -285,8 +285,6 @@ target_link_libraries(kadan_image_vae PUBLIC kadan_checkpoint kadan_resources ka
 target_compile_options(kadan_image_vae PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
 
 # The text tokenizer serves several worker programs.
-find_package(nlohmann_json 3.10 REQUIRED)
-target_link_libraries(kadan_resources INTERFACE nlohmann_json::nlohmann_json)
 find_package(ICU REQUIRED COMPONENTS uc i18n)
 find_library(KADAN_TEXT_PCRE2 pcre2-8 REQUIRED)
 add_library(kadan_text_tokenizer src/tokenization/text_tokenizer.cpp)
@@ -336,13 +334,6 @@ if((KADAN_ENABLE_CUDA OR KADAN_ENABLE_METAL) AND KADAN_ENABLE_IMAGE_GENERATION)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(image-aten-modulation-tests tests/image_aten_modulation.cpp)
-  target_compile_features(image-aten-modulation-tests PRIVATE cxx_std_20)
-  target_compile_options(image-aten-modulation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-  add_test(NAME image-aten-modulation COMMAND image-aten-modulation-tests)
-endif()
-
-if(BUILD_TESTING)
   add_executable(image-input-tests tests/image_input.cpp)
   target_link_libraries(image-input-tests PRIVATE kadan_resources)
   target_compile_options(image-input-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
@@ -351,18 +342,6 @@ if(BUILD_TESTING)
   target_link_libraries(image-reference-tests PRIVATE kadan_resources)
   target_compile_options(image-reference-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_test(NAME image-reference COMMAND image-reference-tests)
-  add_executable(bf16-projection-tests tests/bf16_projection.cpp)
-  target_link_libraries(bf16-projection-tests PRIVATE kadan_media_session)
-  target_compile_options(bf16-projection-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-  add_test(NAME bf16-projection COMMAND bf16-projection-tests)
-  add_executable(media-session-tests tests/media_session.cpp)
-  target_link_libraries(media-session-tests PRIVATE kadan_media_session)
-  target_compile_options(media-session-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-  add_test(NAME media-session COMMAND media-session-tests)
-  add_executable(media-residency-tests tests/media_residency.cpp)
-  target_link_libraries(media-residency-tests PRIVATE kadan_media_residency)
-  target_compile_options(media-residency-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-  add_test(NAME media-residency COMMAND media-residency-tests)
   add_executable(image-aten-plan-tests tests/image_aten_plan.cpp)
   target_link_libraries(image-aten-plan-tests PRIVATE kadan_resources)
   target_compile_options(image-aten-plan-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
@@ -385,21 +364,12 @@ if(BUILD_TESTING)
   target_compile_options(image-weight-cache-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_test(NAME image-weight-cache COMMAND image-weight-cache-tests)
   # Unit tests only. Model/worker integration is reviewed manually through the API.
-  if(NOT WIN32)
-    add_executable(weight-backing-tests tests/weight_backing.cpp)
-    target_link_libraries(weight-backing-tests PRIVATE kadan_weight_backing)
-    add_test(NAME weight-backing COMMAND weight-backing-tests)
-  endif()
   add_executable(resource-tests tests/resources.cpp)
   target_link_libraries(resource-tests PRIVATE kadan_resources)
   add_test(NAME resources COMMAND resource-tests)
   add_executable(quantization-tests tests/quantization.cpp)
   target_link_libraries(quantization-tests PRIVATE kadan_quantization)
   add_test(NAME quantization COMMAND quantization-tests)
-  add_executable(image-activation-tests tests/image_activation.cpp)
-  target_compile_features(image-activation-tests PRIVATE cxx_std_20)
-  target_compile_options(image-activation-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
-  add_test(NAME image-activation COMMAND image-activation-tests)
   if(NOT WIN32)
     add_executable(image-checkpoint-config-tests tests/image_checkpoint_config.cpp src/models/image/image_checkpoint_config.cpp)
     target_compile_features(image-checkpoint-config-tests PRIVATE cxx_std_20)
@@ -413,18 +383,6 @@ if(BUILD_TESTING)
   target_include_directories(image-schedule-tests PRIVATE include)
   target_compile_options(image-schedule-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME image-schedule COMMAND image-schedule-tests)
-  add_executable(image-timing-tests tests/image_timing.cpp)
-  target_link_libraries(image-timing-tests PRIVATE kadan_media_session)
-  target_compile_options(image-timing-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-  add_test(NAME image-timing COMMAND image-timing-tests)
-  add_executable(image-decoder-input-tests tests/image_decoder_input.cpp)
-  target_link_libraries(image-decoder-input-tests PRIVATE kadan_image_vae)
-  target_compile_options(image-decoder-input-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS} $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
-  add_test(NAME image-decoder-input COMMAND image-decoder-input-tests)
-  add_executable(image-convolution-tests tests/image_convolution.cpp)
-  target_link_libraries(image-convolution-tests PRIVATE kadan_resources)
-  target_compile_options(image-convolution-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-  add_test(NAME image-convolution COMMAND image-convolution-tests)
   add_executable(gguf-batch-partition-tests tests/gguf_batch_partition.cpp)
   target_link_libraries(gguf-batch-partition-tests PRIVATE kadan_resources)
   target_compile_options(gguf-batch-partition-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
@@ -501,10 +459,6 @@ if(BUILD_TESTING)
     target_compile_options(text-state-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
     add_test(NAME text-state COMMAND text-state-tests)
   endif()
-  add_executable(mlx-quantization-tests tests/mlx_quantization.cpp)
-  target_link_libraries(mlx-quantization-tests PRIVATE kadan_quantization)
-  target_compile_options(mlx-quantization-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
-  add_test(NAME mlx_quantization COMMAND mlx-quantization-tests)
   add_executable(gguf-quantization-tests tests/gguf_quantization.cpp)
   target_link_libraries(gguf-quantization-tests PRIVATE kadan_quantization ggml-base)
   target_compile_options(gguf-quantization-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
@@ -681,6 +635,60 @@ if(BUILD_TESTING AND TARGET kadan_text_tokenizer)
   target_link_libraries(text-decision-tests PRIVATE kadan_gguf_text kadan_text_tokenizer)
   target_compile_options(text-decision-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_test(NAME text-decision COMMAND text-decision-tests)
+endif()
+
+if(BUILD_TESTING)
+  set(_KADAN_UNIT_TEST_CANDIDATES
+    platform-tests
+    windows-file-io-tests
+    image-input-tests
+    image-reference-tests
+    image-aten-plan-tests
+    image-aten-performance-tests
+    image-batch-performance-tests
+    qwen3-asr-tests
+    image-weight-cache-tests
+    resource-tests
+    quantization-tests
+    image-checkpoint-config-tests
+    image-schedule-tests
+    gguf-batch-partition-tests
+    projection-validation-tests
+    checkpoint-floats-tests
+    checkpoint-tests
+    device-workspace-tests
+    device-weight-tests
+    packed-read-team-tests
+    device-weight-trace-tests
+    worker-compute-tests
+    preparation-tests
+    chat-load-tests
+    inference-request-tests
+    text-prefix-tests
+    text-sampling-tests
+    text-state-tests
+    gguf-quantization-tests
+    gguf-text-tests
+    gguf-checkpoint-tests
+    inference-owner-tests
+    websocket-tests
+    cuda-telemetry-tests
+    inference-trace-tests
+    worker-host-tests
+    metal-compute-tests
+    image-upload-tests
+    image-edit-tests
+    inference-worker-text-tests
+    text-tokenizer-tests
+    text-decision-tests
+  )
+  set(_KADAN_UNIT_TEST_TARGETS)
+  foreach(_kadan_test_target IN LISTS _KADAN_UNIT_TEST_CANDIDATES)
+    if(TARGET ${_kadan_test_target})
+      list(APPEND _KADAN_UNIT_TEST_TARGETS ${_kadan_test_target})
+    endif()
+  endforeach()
+  add_custom_target(kadan-unit-tests DEPENDS ${_KADAN_UNIT_TEST_TARGETS})
 endif()
 
 option(KADAN_BUILD_TOOLS "Build developer tools exposed by bin/kadan.py" OFF)

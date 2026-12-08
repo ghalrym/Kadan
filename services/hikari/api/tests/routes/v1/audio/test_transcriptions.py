@@ -1,11 +1,15 @@
+import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
-from api.pydantic_models.inference_task import InferenceTask
 from api.routes.v1.audio import transcriptions
 from api.routes.v1.audio.transcriptions import TranscriptionRequest
+from api.services import transcription as transcription_service
+from api.services.inference import InferenceService
 
 
 class TranscriptionTests(unittest.TestCase):
@@ -19,35 +23,54 @@ class TranscriptionTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             TranscriptionRequest(audio="data:audio/wav;base64,AAAA", model="medium")
 
-    def test_task_serializes_audio_and_optional_language(self):
-        body = TranscriptionRequest(audio="data:audio/wav;base64,AAAA", language="en")
-        task = InferenceTask(
-            input={"feature": "stt", **body.model_dump(exclude_unset=True)}
-        )
-        serialized = task.model_dump()["input"]
-        self.assertEqual(serialized["audio"], "data:audio/wav;base64,AAAA")
-        self.assertEqual(serialized["language"], "en")
 
+class TranscriptionRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_non_wav_data_url_is_rejected_with_422(self):
+        body = TranscriptionRequest(audio="https://example.com/audio.wav")
+        with self.assertRaises(HTTPException) as caught:
+            await transcriptions.transcribe_audio(body, object())
+        self.assertEqual(caught.exception.status_code, 422)
 
-class TranscriptionResponseTests(unittest.IsolatedAsyncioTestCase):
-    async def test_worker_transcript_is_returned(self):
+    async def test_route_submits_stt_task_with_and_without_language(self):
         async def infer(_request, submission):
             return await submission
 
-        result = {
-            "text": "Pay $1.25, not $125.",
-            "language": "en",
-            "model": "qwen3-asr-1.7b",
-        }
-        body = TranscriptionRequest(audio="data:audio/wav;base64,AAAA")
+        service = InferenceService()
+        captured = []
+
+        async def fake_submit(task, *, streaming=False):
+            captured.append((task, streaming))
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(
+                {
+                    "text": "Pay $1.25, not $125.",
+                    "language": task.input.language,
+                    "model": "qwen3-asr-1.7b",
+                }
+            )
+            return SimpleNamespace(request=task, result=future)
+
         with (
-            patch.object(
-                transcriptions,
-                "transcribe",
-                new=AsyncMock(return_value=result),
-            ) as submit,
             patch.object(transcriptions, "infer", new=infer),
+            patch.object(transcription_service, "inference", service),
+            patch.object(
+                service.worker, "submit", new=AsyncMock(side_effect=fake_submit)
+            ),
         ):
-            response = await transcriptions.transcribe_audio(body, object())
-        self.assertEqual(response.model_dump(), result)
-        submit.assert_awaited_once_with(body)
+            with_lang = await transcriptions.transcribe_audio(
+                TranscriptionRequest(audio="data:audio/wav;base64,AAAA", language="en"),
+                object(),
+            )
+            without_lang = await transcriptions.transcribe_audio(
+                TranscriptionRequest(audio="data:audio/wav;base64,BBBB"),
+                object(),
+            )
+
+        self.assertEqual(with_lang.text, "Pay $1.25, not $125.")
+        self.assertEqual(with_lang.language, "en")
+        self.assertIsNone(without_lang.language)
+        self.assertEqual(captured[0][0].input.feature, "stt")
+        self.assertEqual(captured[0][0].input.audio, "data:audio/wav;base64,AAAA")
+        self.assertEqual(captured[0][0].input.language, "en")
+        self.assertEqual(captured[1][0].input.audio, "data:audio/wav;base64,BBBB")
+        self.assertNotIn("language", captured[1][0].input.model_fields_set)

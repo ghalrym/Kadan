@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ROWS } from "./pet.ts";
-import { animationGroups, animationLabel, isConnectionHiccup, lookLabel, partLabel, PET_STATUS, playlist } from "./petLabels.ts";
+import { animationGroups, animationLabel, isConnectionHiccup, lookLabel, partLabel, playlist } from "./petLabels.ts";
 
 test("playlists match what each sheet version can play", () => {
   assert.equal(playlist(1).length, 9);
@@ -27,11 +27,6 @@ test("parts to redraw have plain names without degrees", () => {
   assert.equal(partLabel("waving"), "Waving");
   assert.equal(partLabel("idle/0"), "Resting · pose 1");
   assert.equal(partLabel("look-1/2"), "Looking down and left · pose 3");
-});
-
-test("creation states use plain words", () => {
-  assert.equal(PET_STATUS.queued, "Waiting to start");
-  assert.equal(PET_STATUS.interrupted, "Paused");
 });
 
 test("only lost connections count as hiccups", () => {

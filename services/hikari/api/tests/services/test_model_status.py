@@ -322,15 +322,3 @@ class ModelStatusTests(unittest.IsolatedAsyncioTestCase):
         self.service._observe(retry, WorkerEvent(state="succeeded"))
         retry.result.set_result({})
         await asyncio.gather(*self.service.tasks.values())
-
-
-class SettingsTaskTests(unittest.TestCase):
-    def test_all_settings_tasks_round_trip(self):
-        for body in (
-            {"feature": "model_context", "model_id": "small", "context_limit": None},
-            {"feature": "llm_selection", "model_id": "inkling-2-mini-q8-0"},
-        ):
-            task = InferenceTask(operation="configure", input=body)
-            self.assertEqual(
-                InferenceTask.model_validate_json(task.model_dump_json()), task
-            )

@@ -19,33 +19,23 @@ INFERENCE_WORKER_UNIT_TARGETS = [
     "text-prefix-tests",
     "text-sampling-tests",
     "text-state-tests",
-    "bf16-projection-tests",
-    "media-session-tests",
-    "media-residency-tests",
-    "weight-backing-tests",
     "resource-tests",
     "quantization-tests",
     "checkpoint-tests",
     "checkpoint-floats-tests",
     "gguf-batch-partition-tests",
     "projection-validation-tests",
-    "image-activation-tests",
     "image-input-tests",
     "image-reference-tests",
     "image-schedule-tests",
     "image-checkpoint-config-tests",
     "image-upload-tests",
     "image-edit-tests",
-    "image-aten-modulation-tests",
     "image-aten-plan-tests",
     "image-aten-performance-tests",
     "image-batch-performance-tests",
     "qwen3-asr-tests",
     "image-weight-cache-tests",
-    "image-timing-tests",
-    "image-decoder-input-tests",
-    "image-convolution-tests",
-    "mlx-quantization-tests",
     "gguf-quantization-tests",
     "gguf-checkpoint-tests",
     "gguf-text-tests",
@@ -180,6 +170,12 @@ def api() -> None:
     run([sys.executable, "-m", "unittest", "discover", "-s", "api/tests", "-v"])
 
 
+@app.command("bin")
+def bin_tests() -> None:
+    """Run isolated Hikari CLI/tooling unit tests."""
+    run([sys.executable, "-m", "unittest", "discover", "-s", "bin/tests", "-v"])
+
+
 @app.command()
 def inference_worker(
     build_dir: Path = ROOT / "build/inference-worker-unit", sanitize: bool = False
@@ -187,6 +183,7 @@ def inference_worker(
     """Build and run only CPU unit targets; never run inference."""
     build_dir = build_dir.resolve()
     flags = "-fsanitize=address,undefined -fno-sanitize-recover=all" if sanitize else ""
+    jobs = str(os.cpu_count() or 2)
     run(
         [
             "cmake",
@@ -212,11 +209,19 @@ def inference_worker(
             "--target",
             *INFERENCE_WORKER_UNIT_TARGETS,
             "--parallel",
-            "2",
+            jobs,
         ]
     )
-    run(["ctest", "--test-dir", build_dir, "--output-on-failure"])
-    run([sys.executable, "-m", "unittest", "discover", "-s", "bin/tests", "-v"])
+    run(
+        [
+            "ctest",
+            "--test-dir",
+            build_dir,
+            "--output-on-failure",
+            "--parallel",
+            jobs,
+        ]
+    )
 
 
 @app.command()

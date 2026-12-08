@@ -3123,6 +3123,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(while_dirty[0]["source"], "local");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !sync_called.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reconnected request should trigger background dirty sync");
 
         // Once dirty_sync_pending clears, Work requests route back to Kadan Server.
         dirty.store(false, Ordering::Relaxed);

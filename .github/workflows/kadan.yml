@@ -1,14 +1,20 @@
 name: Kadan
 on:
   push:
+    branches:
+      - master
     paths:
       - 'services/kadan/**'
-      - 'services/tracing/**'
+      - 'services/tsuchi/tsuchi/**'
+      - 'services/tracing/kadan_tracing/**'
+      - 'services/tracing/pyproject.toml'
       - '.github/workflows/kadan.yml'
   pull_request:
     paths:
       - 'services/kadan/**'
-      - 'services/tracing/**'
+      - 'services/tsuchi/tsuchi/**'
+      - 'services/tracing/kadan_tracing/**'
+      - 'services/tracing/pyproject.toml'
       - '.github/workflows/kadan.yml'
   workflow_dispatch:
 permissions:
@@ -35,3 +41,21 @@ jobs:
       - run: python -m pip install ../tracing
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pytest
+  windows-unit:
+    name: API unit tests (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12.15'
+          cache: pip
+          cache-dependency-path: services/kadan/requirements*.txt
+      - run: python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
+      - run: python -m pip install ./services/tracing -r services/kadan/requirements-dev.txt
+      - name: Windows startup, sign-in and storage unit tests
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "$PWD/services/kadan;$PWD/services/tsuchi;$PWD/services/tracing"
+          python -m pytest -q services/kadan/kadan/api/tests/test_cognitive_memory_v2.py services/kadan/kadan/api/tests/test_group_chat_oauth_and_plugin.py services/kadan/kadan/api/tests/test_owner_auth.py services/kadan/kadan/api/tests/test_runner_main.py services/kadan/kadan/api/tests/test_tailscale_remote_access.py services/kadan/kadan/api/tests/test_work_auth_windows.py services/kadan/kadan/api/tests/test_work_offline_store.py

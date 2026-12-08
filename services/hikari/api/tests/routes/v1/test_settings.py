@@ -92,27 +92,13 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_llm_model_variant_saves_and_rejects_unknown_ids(self):
         with self.assertRaises(ValidationError):
             settings.SettingsRequest(llm_model="qwen-7b")
-        for model_id in (
-            "inkling-2-mini-iq4-nl",
-            "inkling-2-mini-q8-0",
-            "qwen4-35b-q2-engram-q4",
-            "qwen4-35b-q2-engram-q8",
-            "qwen4-35b-q4-engram-q4",
-            "qwen4-35b-q4-engram-q8",
-            "qwen4-35b-q8-engram-q4",
-            "qwen4-35b-q8-engram-q8",
-        ):
+        for model_id in ("inkling-2-mini-q8-0", "qwen4-35b-q4-engram-q4"):
             status = snapshot()
-            status.selected_model_id = model_id
-            status.defaults.llm = model_id
-            status.defaults.decisions = model_id
-            status.models[0].id = model_id
-            status.models[0].remaining_download_bytes = 12
             with (
                 patch.object(settings.inference, "models_status", return_value=status),
                 patch.object(settings.inference, "submit", new=AsyncMock()) as submit,
             ):
-                result = await settings.update_settings(
+                await settings.update_settings(
                     settings.SettingsRequest(llm_model=model_id)
                 )
             submit.assert_awaited_once_with(
@@ -120,6 +106,3 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                 feature="llm_selection",
                 operation="configure",
             )
-            self.assertEqual(result.defaults.llm, model_id)
-            self.assertEqual(result.defaults.decisions, model_id)
-            self.assertEqual(result.models[0].remaining_download_bytes, 12)

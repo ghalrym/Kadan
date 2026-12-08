@@ -1,44 +1,34 @@
-name: Hikari
+name: Hikari Worker
 on:
   push:
+    branches:
+      - master
     paths:
-      - 'services/hikari/**'
-      - 'services/tracing/**'
-      - '.github/workflows/hikari.yml'
+      - 'services/hikari/inference_worker/**'
+      - 'services/hikari/bin/cpp/**'
+      - 'services/hikari/bin/checks.py'
+      - 'services/hikari/bin/process.py'
+      - 'services/hikari/bin/hikari.py'
+      - 'services/hikari/bin/requirements.txt'
+      - 'services/hikari/requirements-dev.txt'
+      - '.github/workflows/hikari-worker.yml'
   pull_request:
     paths:
-      - 'services/hikari/**'
-      - 'services/tracing/**'
-      - '.github/workflows/hikari.yml'
+      - 'services/hikari/inference_worker/**'
+      - 'services/hikari/bin/cpp/**'
+      - 'services/hikari/bin/checks.py'
+      - 'services/hikari/bin/process.py'
+      - 'services/hikari/bin/hikari.py'
+      - 'services/hikari/bin/requirements.txt'
+      - 'services/hikari/requirements-dev.txt'
+      - '.github/workflows/hikari-worker.yml'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: hikari-${{ github.workflow }}-${{ github.ref }}
+  group: hikari-worker-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  backend:
-    name: API unit tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      OMP_NUM_THREADS: '1'
-      MKL_NUM_THREADS: '1'
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12.15'
-          cache: pip
-          cache-dependency-path: services/hikari/api/requirements*.txt
-      - run: python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
-      - name: Install unit-test dependencies
-        run: |
-          python -m pip install services/tracing
-          python -m pip install -r services/hikari/api/requirements.txt -r services/hikari/bin/requirements.txt
-      - name: Run isolated unit tests
-        run: |
-          python services/hikari/bin/hikari.py check api
   inference-worker:
     name: C++ unit tests
     runs-on: ubuntu-latest
@@ -50,7 +40,7 @@ jobs:
           python-version: '3.12.15'
       - run: python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
       - name: Install worker preparation headers
-        run: sudo apt-get update && sudo apt-get install -y nlohmann-json3-dev libcurl4-openssl-dev libssl-dev libarchive-dev libpng-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nlohmann-json3-dev libcurl4-openssl-dev libssl-dev libarchive-dev libpng-dev libicu-dev libpcre2-dev
       - name: Install tooling dependencies
         run: python3 -m pip install -r services/hikari/bin/requirements.txt
       - name: Run inference worker unit checks
@@ -127,10 +117,10 @@ jobs:
             '-DKADAN_ENABLE_TTS_WORKER=OFF' `
             '-DKADAN_ENABLE_IMAGE_GENERATION=OFF'
           if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
-          & $cmake --build $buildDir --parallel
-          if ($LASTEXITCODE) { throw 'Windows native worker build failed.' }
+          & $cmake --build $buildDir --target kadan-unit-tests --parallel
+          if ($LASTEXITCODE) { throw 'Windows native worker unit build failed.' }
           $env:PATH = "$vcpkgRoot\installed\x64-windows-release\bin;$env:PATH"
-          & $ctest --test-dir $buildDir --output-on-failure
+          & $ctest --test-dir $buildDir --output-on-failure --parallel ([Environment]::ProcessorCount)
           if ($LASTEXITCODE) { throw 'Windows C++ unit tests failed.' }
   inference-worker-macos:
     name: C++ unit tests (macOS Metal)
@@ -153,8 +143,8 @@ jobs:
             -DKADAN_ENABLE_METAL=ON \
             -DKADAN_ENABLE_TTS_WORKER=ON \
             -DKADAN_ENABLE_IMAGE_GENERATION=ON
-          cmake --build /tmp/kadan-inference-worker-mac --parallel
-          ctest --test-dir /tmp/kadan-inference-worker-mac --output-on-failure
+          cmake --build /tmp/kadan-inference-worker-mac --target kadan-unit-tests kadan-worker --parallel
+          ctest --test-dir /tmp/kadan-inference-worker-mac --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
           /tmp/kadan-inference-worker-mac/kadan-worker --list-workloads | python3 -c '
           import json, sys
           caps = json.load(sys.stdin)
@@ -172,10 +162,12 @@ jobs:
         with:
           python-version: '3.12.15'
           cache: pip
-          cache-dependency-path: services/hikari/requirements-dev.txt
+          cache-dependency-path: |
+            services/hikari/requirements-dev.txt
+            services/hikari/bin/requirements.txt
       - run: python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
-      - name: Install pinned LLVM tools
-        run: python -m pip install -r services/hikari/requirements-dev.txt
+      - name: Install pinned clang-format
+        run: python -m pip install clang-format==22.1.8 -r services/hikari/bin/requirements.txt
       - name: Check C++ formatting
         run: python services/hikari/bin/hikari.py check cpp-format
   cpp-lint:
@@ -185,18 +177,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install inference worker component headers
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nlohmann-json3-dev libicu-dev libopenblas-dev libpcre2-dev libcurl4-openssl-dev libssl-dev libarchive-dev libpng-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nlohmann-json3-dev libicu-dev libpcre2-dev libcurl4-openssl-dev libssl-dev libarchive-dev libpng-dev
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12.15'
           cache: pip
-          cache-dependency-path: services/hikari/requirements-dev.txt
+          cache-dependency-path: |
+            services/hikari/requirements-dev.txt
+            services/hikari/bin/requirements.txt
       - run: python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
-      - name: Install pinned LLVM tools
-        run: python -m pip install -r services/hikari/requirements-dev.txt
+      - name: Install pinned clang-tidy
+        run: python -m pip install clang-tidy==22.1.8 -r services/hikari/bin/requirements.txt
       - name: Run clang-tidy
         run: python services/hikari/bin/hikari.py check cpp-lint --build-dir /tmp/kadan-lint
-      - name: Run tokenizer unit tests
-        run: |
-          cmake --build /tmp/kadan-lint --target text-tokenizer-tests --parallel 2
-          ctest --test-dir /tmp/kadan-lint -R '^text-tokenizer$' --output-on-failure

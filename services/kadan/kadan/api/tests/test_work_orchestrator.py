@@ -604,19 +604,6 @@ def test_external_adapters_inject_kadan_mcp_and_preference_prompt(tmp_path):
         # Verify Codex passes MCP server via -c overrides and keeps token in env, not argv.
         captured_codex: dict = {}
 
-        class _DummyTransport:
-            async def write_json(self, obj):
-                pass
-
-            async def readline(self):
-                return b""
-
-            async def close(self):
-                pass
-
-            async def error_summary(self):
-                return ""
-
         async def fake_factory(cmd, cwd, env):
             captured_codex["cmd"] = list(cmd)
             captured_codex["env"] = dict(env)

@@ -97,18 +97,6 @@ def test_extract_recall_terms_ignores_stop_words_and_greetings():
     assert "blueprint" in terms
 
 
-def test_starter_persona_includes_users_name_and_single_call_onboarding():
-    assert "- **User's Name:** TODO" in STARTER_PERSONA_MARKDOWN
-    assert "Core Memories" in STARTER_PERSONA_MARKDOWN
-    assert '"core"' in STARTER_PERSONA_MARKDOWN
-    assert "only once" in STARTER_PERSONA_MARKDOWN
-    assert "Do **not** call `create_memory` on every turn" in STARTER_PERSONA_MARKDOWN
-    assert (
-        "Do **not** call `update_persona` on every individual onboarding turn"
-        in STARTER_PERSONA_MARKDOWN
-    )
-
-
 def test_single_call_update_persona_resolves_current_version_when_omitted():
     args = UpdatePersonaArguments.model_validate({"markdown": "Updated persona."})
     assert args.expected_version is None

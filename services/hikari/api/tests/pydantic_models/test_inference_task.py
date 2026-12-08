@@ -31,6 +31,15 @@ class InferenceTaskTests(unittest.TestCase):
                 self.assertEqual(
                     InferenceTask.model_validate_json(task.model_dump_json()), task
                 )
+        for body in (
+            {"feature": "model_context", "model_id": "small", "context_limit": None},
+            {"feature": "llm_selection", "model_id": "inkling-2-mini-q8-0"},
+        ):
+            with self.subTest(configure=body["feature"]):
+                task = InferenceTask(operation="configure", input=body)
+                self.assertEqual(
+                    InferenceTask.model_validate_json(task.model_dump_json()), task
+                )
 
     def test_download_round_trips(self):
         task = InferenceTask(

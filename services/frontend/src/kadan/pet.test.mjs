@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ROWS, resolvePetState, petSleepIndicator, sheetRows, agentHue, cellPosition, cycleLength, lookAngle, lookCell } from "./pet.ts";
-import { ATLAS_ROWS, GRID_HEIGHT, GRID_WIDTH, atlasCells, renderAtlas } from "./hatchling.ts";
 
 test("animation rows follow the Codex atlas contract", () => {
   assert.deepEqual(
@@ -40,35 +39,12 @@ test("cell positions address the atlas corners", () => {
   assert.equal(cellPosition(8, 7, 1), "100% 100%");
 });
 
-test("agent hues are stable per key", () => {
-  assert.equal(agentHue("research"), agentHue("research"));
+test("agent hues are bounded integers and distinguish different keys", () => {
+  const research = agentHue("research");
+  const writer = agentHue("writer");
+  assert.ok(Number.isInteger(research) && research >= 0 && research < 360);
   assert.ok(Number.isInteger(agentHue("")));
-});
-
-test("hatchlings fill every used cell and leave the rest transparent", () => {
-  const cells = atlasCells();
-  const used = new Set(cells.map(({ row, column }) => `${row}:${column}`));
-  for (const { row, durations } of Object.values(ROWS).filter(({ row }) => row < 9))
-    for (let column = 0; column < 8; column++)
-      assert.equal(used.has(`${row}:${column}`), column < durations.length);
-  for (let column = 0; column < 8; column++) {
-    assert.ok(used.has(`9:${column}`));
-    assert.ok(used.has(`10:${column}`));
-  }
-  for (const { grid } of cells) assert.ok(grid.some((pixel) => pixel !== 0));
-
-  const { width, height, data } = renderAtlas(200);
-  assert.equal(width, GRID_WIDTH * 8);
-  assert.equal(height, GRID_HEIGHT * ATLAS_ROWS);
-  const alpha = (row, column) => {
-    let total = 0;
-    for (let y = 0; y < GRID_HEIGHT; y++)
-      for (let x = 0; x < GRID_WIDTH; x++)
-        total += data[((row * GRID_HEIGHT + y) * width + column * GRID_WIDTH + x) * 4 + 3];
-    return total;
-  };
-  assert.equal(alpha(ROWS.waving.row, 4), 0);
-  assert.ok(alpha(ROWS.waving.row, 3) > 0);
+  assert.notEqual(research, writer);
 });
 
 test("expressive rows and legacy fallbacks cover the full sheet", () => {

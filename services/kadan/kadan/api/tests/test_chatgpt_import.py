@@ -22,7 +22,7 @@ import pytest
 from fastapi import UploadFile
 from fastapi.testclient import TestClient
 
-from kadan.api import asset_uploads
+from kadan.api import chatgpt_import as chatgpt_import_mod
 from kadan.api.chatgpt_import import (
     LEDGER_LIBRARY_DIRECTORY,
     LEDGER_LIBRARY_FILE,
@@ -560,10 +560,6 @@ def _make_git_bundle(
 
 
 # ── 1. Streaming .zip Staging, Cleanup & Upload Cap Tests ─────────────────────
-
-
-def test_no_hardcoded_100mb_upload_cap_in_asset_uploads():
-    assert asset_uploads.MAX_UPLOAD_BYTES is None
 
 
 def test_streaming_zip_staging_chunks_and_cleanup_on_terminal_job(tmp_path: Path):
@@ -1726,7 +1722,10 @@ def test_full_import_job_and_monthly_reimport_idempotency_and_windows_paths(
     assert res3.summary.failed_count == 0
 
 
-def test_chatgpt_import_client_chunks_large_ledger_requests(tmp_path: Path):
+def test_chatgpt_import_client_chunks_large_ledger_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(chatgpt_import_mod, "LEDGER_BATCH_SIZE", 5)
     calls: list[tuple[str, str, int]] = []
 
     class StubServices:
@@ -1739,21 +1738,16 @@ def test_chatgpt_import_client_chunks_large_ledger_requests(tmp_path: Path):
                 items = payload["items"]
                 calls.append((method, path, len(items)))
                 return {"entries": [], "missing": items}
-            if method == "PUT" and path.endswith("/ledger"):
-                entries = payload["entries"]
-                calls.append((method, path, len(entries)))
-                return {"entries": [], "inserted": len(entries), "updated": 0}
             raise AssertionError(f"Unexpected call: {method} {path}")
 
     client = ChatGptImportClient(StubServices())  # type: ignore[arg-type]
     keys = [
         ChatGptImportLedgerKey(source_type=LEDGER_LIBRARY_FILE, source_id=f"f-{i}")
-        for i in range(4500)
+        for i in range(12)
     ]
     resp = asyncio.run(client.lookup_ledger("kadan", items=keys))
-    assert len(resp.missing) == 4500
-    # 4500 keys split into batches of 2000, 2000, 500
-    assert [count for _, _, count in calls] == [2000, 2000, 500]
+    assert len(resp.missing) == 12
+    assert [count for _, _, count in calls] == [5, 5, 2]
 
 
 def test_yjs_decoder_respects_delete_set_and_overwritten_map_entries():

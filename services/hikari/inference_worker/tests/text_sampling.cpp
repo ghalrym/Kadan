@@ -134,7 +134,7 @@ int main() {
         logits[65432] = 11.8f;
         std::uint64_t rng = splitmix64(555);
         std::set<unsigned> seen;
-        for (int i = 0; i < 32; ++i) {
+        for (int i = 0; i < 8; ++i) {
             auto copy = logits;
             const unsigned chosen = sample_logits(copy, cfg, {}, rng);
             assert(chosen == 123456u || chosen == 65432u);

@@ -345,17 +345,30 @@ async def test_toolset_read_find_search_write_append_edit_view_image_and_contain
 
 
 @pytest.mark.anyio
-async def test_run_command_bounded_head_tail_timeout_and_git_inspect(tmp_path):
+async def test_run_command_bounded_head_tail_timeout_and_git_inspect(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
     toolset = InklingToolset(tmp_path, max_output_chars=400)
+
+    async def fake_subprocess(command, *, cwd, timeout_seconds, shell=False):
+        if isinstance(command, str) and "HEAD_MARKER" in command:
+            return f"HEAD_MARKER\n{'x' * 2000}\nTAIL_MARKER\n", "", 0
+        if isinstance(command, str) and "sleep" in command:
+            raise TimeoutError()
+        if isinstance(command, list) and command[:1] == ["git"]:
+            if "status" in command:
+                return " M README.md\n", "", 0
+            if "diff" in command:
+                return "@@ -1 +1 @@\n-hello\n+hello world\n", "", 0
+            if "log" in command:
+                return "abc1234 init\n", "", 0
+        raise AssertionError(f"Unexpected subprocess command: {command!r}")
+
+    monkeypatch.setattr(toolset, "_run_subprocess", fake_subprocess)
 
     cmd_res = await toolset.execute(
         "run_command",
-        RunCommandArgs(
-            command=(
-                f"{sys.executable} -c \"print('HEAD_MARKER'); "
-                "print('x' * 2000); print('TAIL_MARKER')\""
-            )
-        ),
+        RunCommandArgs(command="echo HEAD_MARKER"),
     )
     assert cmd_res.ok is True
     assert cmd_res.truncated is True
@@ -365,30 +378,10 @@ async def test_run_command_bounded_head_tail_timeout_and_git_inspect(tmp_path):
 
     timeout_res = await toolset.execute(
         "run_command",
-        RunCommandArgs(
-            command=f'{sys.executable} -c "import time; time.sleep(5)"',
-            timeout_seconds=1,
-        ),
+        RunCommandArgs(command="sleep 5", timeout_seconds=1),
     )
     assert timeout_res.ok is False
     assert "timed out" in timeout_res.output
-
-    def _init_git_repo() -> None:
-        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-        subprocess.run(
-            ["git", "config", "user.email", "test@example.com"],
-            cwd=tmp_path,
-            check=True,
-        )
-        subprocess.run(
-            ["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True
-        )
-        (tmp_path / "README.md").write_text("hello\n")
-        subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
-        (tmp_path / "README.md").write_text("hello world\n")
-
-    await asyncio.to_thread(_init_git_repo)
 
     st = await toolset.execute("git_inspect", GitInspectArgs(mode="status"))
     assert st.ok is True
@@ -1796,14 +1789,15 @@ async def test_work_runner_queues_image_followup_instead_of_text_only_steer(tmp_
 
 
 @pytest.mark.anyio
-async def test_inkling_works_out_of_the_box_with_abliterated_server_and_auto_titles(
+async def test_inkling_works_out_of_the_box_and_auto_titles(
     tmp_path,
 ):
-    """When Kadan Server only serves the abliterated Inkling checkpoint, Work uses it cleanly and auto-names threads."""
+    """Work uses the selected Inkling checkpoint cleanly and auto-names threads."""
     tsuchi_app = create_tsuchi_app(TsuchiSettings(data_dir=tmp_path / "tsuchi"))
     tsuchi_transport = httpx.ASGITransport(app=tsuchi_app)
     project_dir = tmp_path / "repo"
     project_dir.mkdir()
+    seen_models: list[str | None] = []
     seen_variants: list[str | None] = []
 
     def hikari_handler(request: httpx.Request) -> httpx.Response:
@@ -1811,10 +1805,10 @@ async def test_inkling_works_out_of_the_box_with_abliterated_server_and_auto_tit
             return httpx.Response(
                 200,
                 json={
-                    "selected_model_id": "inkling-2-mini-abliterated-iq4-nl",
+                    "selected_model_id": "inkling-2-mini-iq4-nl",
                     "models": [
                         {
-                            "id": "inkling-2-mini-abliterated-iq4-nl",
+                            "id": "inkling-2-mini-iq4-nl",
                             "kind": "llm",
                             "status": "complete",
                             "inference_available": True,
@@ -1825,6 +1819,7 @@ async def test_inkling_works_out_of_the_box_with_abliterated_server_and_auto_tit
             )
         if request.url.path == "/v1/chat/completions":
             body = json.loads(request.content.decode())
+            seen_models.append(body.get("model"))
             seen_variants.append(body.get("weight_variant"))
             return httpx.Response(
                 200,
@@ -1874,6 +1869,7 @@ async def test_inkling_works_out_of_the_box_with_abliterated_server_and_auto_tit
         await runner.close()
 
     assert detail.thread.run_status == "completed"
+    assert seen_models == ["inkling-2-mini-iq4-nl"]
     assert seen_variants == [None]
 
 

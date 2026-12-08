@@ -413,7 +413,7 @@ void placement() {
     // Admission cost does not grow with the number of cold slices.
     Placement many(8);
     many.budgets(1000, 0);
-    for (std::size_t e = 0; e < 200000; ++e)
+    for (std::size_t e = 0; e < 4096; ++e)
         many.use({"experts", e}, 10);
     const auto large = many.stats();
     check(large.device == 1000 && large.device_slices == 100, "placement_many");

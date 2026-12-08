@@ -286,7 +286,8 @@ test("renders sandboxed iframe with exact sandbox flags, no-referrer policy, and
   assert.equal(openLink.props.target, "_blank");
 });
 
-test("Copy link copies the Tailscale URL when enabled, or opens the friendly Access settings nudge when disabled", async () => {
+test("Copy link copies the Tailscale URL when enabled, or opens the friendly Access settings nudge when disabled", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const copied = [];
   Object.defineProperty(globalThis, "navigator", {
     configurable: true,
