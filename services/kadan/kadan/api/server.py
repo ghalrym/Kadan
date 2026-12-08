@@ -33,6 +33,7 @@ from .routes import (
 )
 from .routes.agents import (
     assets,
+    chatgpt_imports,
     chats,
     conversations,
     memories,
@@ -123,6 +124,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         workspace.router,
         memories.router,
         chats.router,
+        chatgpt_imports.router,
         conversations.router,
         pets.router,
         assets.router,

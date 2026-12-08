@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from typing import TYPE_CHECKING
+import json
+from typing import TYPE_CHECKING, BinaryIO
 from uuid import UUID
 
 from fastapi import UploadFile
@@ -102,6 +103,79 @@ async def upload_asset(
         or asset.size_bytes != size
         or asset.sha256 != digest.hexdigest()
         or asset.filename != filename
+    ):
+        raise ServiceError(
+            "Tsuchi did not confirm the uploaded file. Check its asset ID before retrying.",
+            502,
+            "unconfirmed_upload",
+        )
+    return asset
+
+
+async def upload_asset_stream(
+    services: LocalServices,
+    key: str,
+    asset_id: UUID,
+    source: BinaryIO,
+    filename: str | None,
+    title: str | None = None,
+    folder_id: UUID | None = None,
+    *,
+    tags: list[str] | None = None,
+) -> Asset:
+    """Stream a seekable binary file object into Tsuchi with SHA-256 confirmation."""
+    size = 0
+    digest = hashlib.sha256()
+    try:
+        source.seek(0)
+        while chunk := source.read(64 * 1024):
+            size += len(chunk)
+            if MAX_UPLOAD_BYTES is not None and size > MAX_UPLOAD_BYTES:
+                raise _size_limit_error(MAX_UPLOAD_BYTES)
+            digest.update(chunk)
+        source.seek(0)
+    except OSError as error:
+        raise ServiceError("Kadan could not read the uploaded file.", 503) from error
+    safe_name = upload_filename(filename)
+    data: dict[str, str] = {"asset_id": str(asset_id), "title": title or safe_name}
+    if folder_id is not None:
+        data["folder_id"] = str(folder_id)
+    if tags:
+        data["tags"] = json.dumps(tags)
+    try:
+        async with asyncio.timeout(UPLOAD_SECONDS):
+            value = await services.json_request(
+                "Tsuchi",
+                "POST",
+                f"/api/agents/{key}/assets",
+                timeout=UPLOAD_SECONDS,
+                files={"file": (safe_name, source, "application/octet-stream")},
+                data=data,
+            )
+        asset = Asset.model_validate(value)
+    except ServiceError as error:
+        if (
+            folder_id is not None
+            and error.status == 400
+            and "Folder must" in str(error)
+        ):
+            raise ServiceError(
+                "The folder you chose no longer exists.", 404, "not_found"
+            ) from error
+        raise
+    except (TimeoutError, OSError, ValidationError) as error:
+        raise ServiceError(
+            "The upload could not be confirmed. Check its asset ID before retrying.",
+            502,
+            "unconfirmed_upload",
+        ) from error
+    if (
+        asset.id != asset_id
+        or asset.agent_key != key
+        or asset.deleted_at is not None
+        or asset.size_bytes != size
+        or asset.sha256 != digest.hexdigest()
+        or asset.filename != safe_name
     ):
         raise ServiceError(
             "Tsuchi did not confirm the uploaded file. Check its asset ID before retrying.",
