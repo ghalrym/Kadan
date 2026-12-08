@@ -407,7 +407,9 @@ async def test_inkling_toolset_run_subprocess_enforces_timeout_and_cleans_up(
 ):
     import os
     import signal
+    from kadan.work import inkling_tools
 
+    monkeypatch.setattr(inkling_tools, "_is_windows", lambda: False)
     toolset = InklingToolset(tmp_path)
 
     class _StalledProcess:
@@ -484,6 +486,110 @@ async def test_inkling_toolset_run_subprocess_enforces_timeout_and_cleans_up(
         assert proc.wait_calls == 1
         assert proc.returncode == -signal.SIGTERM
         assert toolset._active_procs == set()
+
+
+@pytest.mark.anyio
+async def test_inkling_toolset_windows_subprocess_timeout_and_cancel(
+    tmp_path, monkeypatch
+):
+    import os
+    import subprocess
+    from kadan.work import inkling_tools
+
+    monkeypatch.setattr(inkling_tools, "_is_windows", lambda: True)
+    monkeypatch.delattr(os, "killpg", raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
+
+    toolset = InklingToolset(tmp_path)
+
+    class _FakeKiller:
+        def __init__(self, returncode: int, on_wait) -> None:
+            self.returncode = returncode
+            self._on_wait = on_wait
+
+        async def wait(self) -> int:
+            self._on_wait()
+            return self.returncode
+
+    class _StalledWinProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+            self.terminated = False
+            self.killed = False
+            self.wait_calls = 0
+            self._done = asyncio.Event()
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await self._done.wait()
+            return b"", b""
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.returncode = 1
+            self._done.set()
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = 1
+            self._done.set()
+
+        async def wait(self) -> int:
+            self.wait_calls += 1
+            await self._done.wait()
+            if self.returncode is None:
+                self.returncode = 1
+            return self.returncode
+
+    proc = _StalledWinProcess(9001)
+    spawned: list[tuple[object, dict]] = []
+    taskkill_calls: list[list[str]] = []
+
+    async def fake_shell(cmd, **kwargs):
+        spawned.append((cmd, kwargs))
+        return proc
+
+    async def fake_exec(*args, **kwargs):
+        if args and args[0] == "taskkill":
+            taskkill_calls.append(list(args))
+
+            def _mark_exited() -> None:
+                proc.returncode = 1
+                proc._done.set()
+
+            return _FakeKiller(0, _mark_exited)
+        spawned.append((list(args), kwargs))
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_shell)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    with pytest.raises(TimeoutError):
+        await toolset._run_subprocess(
+            "ping 127.0.0.1",
+            cwd=tmp_path,
+            timeout_seconds=0.02,
+            shell=True,
+        )
+
+    assert len(spawned) == 1
+    assert spawned[0][1]["creationflags"] == 512
+    assert "start_new_session" not in spawned[0][1]
+    assert taskkill_calls == [["taskkill", "/PID", "9001", "/T", "/F"]]
+    assert proc.wait_calls == 1
+    assert toolset._active_procs == set()
+
+    # cancel_running() falls back to proc.terminate() if taskkill is unavailable.
+    proc2 = _StalledWinProcess(9002)
+    toolset._active_procs.add(proc2)
+
+    async def failing_exec(*args, **kwargs):
+        raise FileNotFoundError("taskkill missing")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", failing_exec)
+    await toolset.cancel_running()
+    assert proc2.terminated is True
+    assert proc2.wait_calls == 1
 
 
 def test_guided_argument_validation_null_coercion_and_cap_tool_output():
