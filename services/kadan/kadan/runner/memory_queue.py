@@ -734,9 +734,17 @@ class MemoryQueue:
         self._next_idle_wait: float | None = None
         # Per-conversation backoff after repeated extraction failures on the same cursor.
         self._failure_backoff: dict[UUID, tuple[UUID, int, datetime]] = {}
+        # Pending Regular Chat threads flagged post-turn for background learning.
+        self._pending_regular_chat_threads: dict[tuple[str, UUID], None] = {}
+        self._regular_chat_backoff: dict[UUID, tuple[int, int, datetime]] = {}
 
     def set_agent_keys_provider(self, provider: Callable[[], Sequence[str]]) -> None:
         self._agent_keys = provider
+
+    def schedule_regular_chat_thread(self, agent_key: str, thread_id: UUID) -> None:
+        """Mark a Regular Chat thread for background Cognitive Memory v2 learning."""
+        self._pending_regular_chat_threads[(agent_key, thread_id)] = None
+        self.wakeup.set()
 
     def preempt(self) -> bool:
         """Cancel any in-flight background work so higher-priority work gets the GPU."""
@@ -794,8 +802,14 @@ class MemoryQueue:
             if isinstance(raw_runs, list)
             else []
         )
+        active_agents = {run.agent_key for run in active_runs}
+        regular_chat_runner = getattr(self.services, "regular_chat_runner", None)
+        if regular_chat_runner is not None and hasattr(
+            regular_chat_runner, "active_agent_keys"
+        ):
+            active_agents.update(regular_chat_runner.active_agent_keys())
         return (
-            {run.agent_key for run in active_runs},
+            active_agents,
             {run.conversation_id for run in active_runs},
         )
 
@@ -838,7 +852,7 @@ class MemoryQueue:
                     agent_key,
                     error,
                 )
-                continue
+                conversations = []
             for conversation in conversations:
                 if (
                     conversation.id in active_conversation_ids
@@ -943,8 +957,300 @@ class MemoryQueue:
                 finally:
                     if self._active_work is work:
                         self._active_work = None
+
+            rc_processed, rc_wait, rc_preempted = await self._poll_regular_chat_agent(
+                agent_key=agent_key,
+                current_time=current_time,
+                model_id=status.model_id,
+            )
+            processed_count += rc_processed
+            if rc_wait is not None:
+                soonest_wait = (
+                    rc_wait if soonest_wait is None else min(soonest_wait, rc_wait)
+                )
+            if rc_preempted:
+                self._next_idle_wait = soonest_wait
+                return processed_count
         self._next_idle_wait = soonest_wait
         return processed_count
+
+    async def _poll_regular_chat_agent(
+        self,
+        *,
+        agent_key: str,
+        current_time: datetime,
+        model_id: str | None,
+    ) -> tuple[int, float | None, bool]:
+        """Sweep idle Regular Chat threads past their `memory_cursor` for Cognitive Memory v2 learning."""
+        regular_chat = getattr(self.services, "regular_chat", None)
+        if regular_chat is None or not hasattr(regular_chat, "list_threads"):
+            return 0, None, False
+
+        from .regular_chat import learn_from_regular_chat_thread
+
+        candidates = []
+        seen_ids: set[UUID] = set()
+        pending_for_agent = [
+            tid
+            for (key, tid) in list(self._pending_regular_chat_threads)
+            if key == agent_key
+        ]
+        for tid in pending_for_agent:
+            try:
+                thread = await regular_chat.get_thread(agent_key, tid)
+            except ServiceError as error:
+                if error.status == 404:
+                    self._pending_regular_chat_threads.pop((agent_key, tid), None)
+                continue
+            seen_ids.add(thread.id)
+            candidates.append(thread)
+
+        try:
+            page = await regular_chat.list_threads(agent_key, limit=50)
+        except ServiceError as error:
+            logger.debug(
+                "Memory queue could not list Regular Chat threads for %s: %s",
+                agent_key,
+                error,
+            )
+            page = None
+        if page is not None:
+            for thread in page.items:
+                if thread.id not in seen_ids:
+                    seen_ids.add(thread.id)
+                    candidates.append(thread)
+
+        processed_count = 0
+        soonest_wait: float | None = None
+        regular_chat_runner = getattr(self.services, "regular_chat_runner", None)
+        kadan_api_url = (
+            regular_chat_runner.kadan_api_url()
+            if regular_chat_runner is not None
+            and hasattr(regular_chat_runner, "kadan_api_url")
+            else None
+        )
+
+        for thread in candidates:
+            if thread.message_count <= thread.memory_cursor_seq:
+                self._pending_regular_chat_threads.pop((agent_key, thread.id), None)
+                self._regular_chat_backoff.pop(thread.id, None)
+                continue
+            latest_at = thread.last_message_at or thread.updated_at
+            age = current_time - latest_at
+            if age < self.idle_delay:
+                remaining = (self.idle_delay - age).total_seconds()
+                soonest_wait = (
+                    remaining if soonest_wait is None else min(soonest_wait, remaining)
+                )
+                continue
+            backoff_entry = self._regular_chat_backoff.get(thread.id)
+            if backoff_entry is not None:
+                failed_count, _, retry_at = backoff_entry
+                if failed_count != thread.message_count:
+                    self._regular_chat_backoff.pop(thread.id, None)
+                elif current_time < retry_at:
+                    remaining = (retry_at - current_time).total_seconds()
+                    soonest_wait = (
+                        remaining
+                        if soonest_wait is None
+                        else min(soonest_wait, remaining)
+                    )
+                    continue
+            if await self._has_active_image_jobs():
+                return processed_count, soonest_wait, True
+
+            work = asyncio.create_task(
+                learn_from_regular_chat_thread(
+                    self.services,
+                    agent_key,
+                    thread.id,
+                    memory_queue=self,
+                    kadan_api_url=kadan_api_url,
+                    model_id=model_id,
+                    max_slices=1,
+                    use_decision_gate=True,
+                    respect_active_runs=True,
+                    check_readiness=False,
+                ),
+                name=f"memory-queue-regular-chat-{agent_key}",
+            )
+            self._active_work = work
+            try:
+                result = await work
+                if result.slices_processed > 0:
+                    processed_count += 1
+                    if result.has_more:
+                        soonest_wait = (
+                            0.25 if soonest_wait is None else min(soonest_wait, 0.25)
+                        )
+                    else:
+                        self._pending_regular_chat_threads.pop(
+                            (agent_key, thread.id), None
+                        )
+                self._regular_chat_backoff.pop(thread.id, None)
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling():
+                    if not work.done():
+                        work.cancel()
+                        await asyncio.gather(work, return_exceptions=True)
+                    raise
+                logger.info(
+                    "Regular Chat memory extraction preempted for agent=%s thread=%s; will retry when idle",
+                    agent_key,
+                    thread.id,
+                )
+                return processed_count, soonest_wait, True
+            except ServiceError as error:
+                if error.status == 409:
+                    logger.info(
+                        "Skipped Regular Chat memory extraction for agent=%s thread=%s due to active run or conflict",
+                        agent_key,
+                        thread.id,
+                    )
+                else:
+                    self._record_regular_chat_failure_backoff(
+                        thread.id, thread.message_count, current_time
+                    )
+                    logger.warning(
+                        "Regular Chat memory extraction failed for agent=%s thread=%s: %s",
+                        agent_key,
+                        thread.id,
+                        error,
+                    )
+            except (ValidationError, ValueError, OSError) as error:
+                self._record_regular_chat_failure_backoff(
+                    thread.id, thread.message_count, current_time
+                )
+                logger.warning(
+                    "Regular Chat memory extraction failed for agent=%s thread=%s: %s",
+                    agent_key,
+                    thread.id,
+                    error,
+                )
+            finally:
+                if self._active_work is work:
+                    self._active_work = None
+        return processed_count, soonest_wait, False
+
+    async def distill_regular_chat_slice(
+        self,
+        *,
+        agent_key: str,
+        thread_id: UUID,
+        slice_messages: list[Message],
+        model_id: str | None,
+        use_decision_gate: bool = True,
+        respect_active_runs: bool = False,
+    ) -> tuple[int, bool, int]:
+        """Distill a Regular Chat slice into Cognitive Memory v2 without touching persona or primary chat.
+
+        Returns `(applied_memories_count, episode_recorded, processed_message_count)`.
+        """
+        if not slice_messages:
+            return 0, False, 0
+
+        last_message = slice_messages[-1]
+        user_messages = [m for m in slice_messages if m.role == "user"]
+        if not user_messages:
+            return 0, False, len(slice_messages)
+
+        slice_text = format_turn_slice(slice_messages)
+        save_memory = True
+        if use_decision_gate:
+            questions = build_decision_questions(include_persona_gate=False)
+            scores = await self.inference.evaluate_decisions(slice_text, questions)
+            user_chars = sum(len(m.content.strip()) for m in user_messages)
+            dense_slice = (
+                len(user_messages) >= DENSE_SLICE_USER_MESSAGES
+                or user_chars >= DENSE_SLICE_USER_CHARS
+            )
+            save_memory = (
+                scores.get("should_save_memory", 0.0) >= self.decision_threshold
+                or scores.get("should_record_episode", 0.0) >= self.decision_threshold
+                or dense_slice
+            )
+            if not save_memory:
+                logger.info(
+                    "Regular Chat memory gate NO agent=%s thread=%s scores=%s",
+                    agent_key,
+                    thread_id,
+                    {k: round(v, 3) for k, v in scores.items()},
+                )
+                return 0, False, len(slice_messages)
+
+        try:
+            extraction = await self._extract_candidates(
+                slice_text=slice_text,
+                model_id=model_id,
+            )
+        except (ServiceError, ValidationError, ValueError, TypeError) as error:
+            if (isinstance(error, ServiceError) and error.status in {409, 503}) or len(
+                slice_messages
+            ) <= 2:
+                raise
+            mid = max(2, len(slice_messages) // 2)
+            logger.info(
+                "Halving Regular Chat memory slice (%d -> %d msgs) for agent=%s thread=%s after extraction error: %s",
+                len(slice_messages),
+                mid,
+                agent_key,
+                thread_id,
+                error,
+            )
+            return await self.distill_regular_chat_slice(
+                agent_key=agent_key,
+                thread_id=thread_id,
+                slice_messages=slice_messages[:mid],
+                model_id=model_id,
+                use_decision_gate=use_decision_gate,
+                respect_active_runs=respect_active_runs,
+            )
+
+        if respect_active_runs:
+            active_agents, _ = await self._active_run_sets()
+            if agent_key in active_agents:
+                raise ServiceError(
+                    "Agent became active during Regular Chat memory extraction.",
+                    409,
+                    "active_run",
+                )
+
+        applied_count = 0
+        if extraction.candidates:
+            applied_count = await self._reconcile_and_apply(
+                agent_key=agent_key,
+                conversation_id=thread_id,
+                source_message_id=last_message.id,
+                observed_at=last_message.created_at,
+                candidates=extraction.candidates[:MAX_EXTRACTED_MEMORIES_PER_BATCH],
+                model_id=model_id,
+            )
+
+        episode_recorded = False
+        if extraction.episode:
+            await self._record_episode(
+                agent_key=agent_key,
+                conversation_id=thread_id,
+                source_message_id=last_message.id,
+                observed_date=last_message.created_at.astimezone(UTC).strftime(
+                    "%Y-%m-%d"
+                ),
+                content=extraction.episode,
+                entities=extraction.episode_entities,
+                importance=extraction.episode_importance,
+            )
+            episode_recorded = True
+
+        logger.info(
+            "Regular Chat memory extraction completed agent=%s thread=%s applied=%d episode=%s messages=%d",
+            agent_key,
+            thread_id,
+            applied_count,
+            episode_recorded,
+            len(slice_messages),
+        )
+        return applied_count, episode_recorded, len(slice_messages)
 
     async def _process_conversation(
         self,
@@ -1721,6 +2027,18 @@ class MemoryQueue:
         delay_seconds = min(600.0, 60.0 * (3 ** (failures - 1)))
         self._failure_backoff[conversation_id] = (
             last_message_id,
+            failures,
+            now + timedelta(seconds=delay_seconds),
+        )
+
+    def _record_regular_chat_failure_backoff(
+        self, thread_id: UUID, message_count: int, now: datetime
+    ) -> None:
+        prev = self._regular_chat_backoff.get(thread_id)
+        failures = prev[1] + 1 if prev is not None and prev[0] == message_count else 1
+        delay_seconds = min(600.0, 60.0 * (3 ** (failures - 1)))
+        self._regular_chat_backoff[thread_id] = (
+            message_count,
             failures,
             now + timedelta(seconds=delay_seconds),
         )

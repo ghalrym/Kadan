@@ -350,9 +350,17 @@ class MemoryDreamer:
 
     async def _active_agent_keys(self) -> set[str]:
         raw_runs = await self.services.json_request("Tsuchi", "GET", "/api/agent-runs")
-        if not isinstance(raw_runs, list):
-            return set()
-        return {AgentRun.model_validate(item).agent_key for item in raw_runs}
+        active = (
+            {AgentRun.model_validate(item).agent_key for item in raw_runs}
+            if isinstance(raw_runs, list)
+            else set()
+        )
+        regular_chat_runner = getattr(self.services, "regular_chat_runner", None)
+        if regular_chat_runner is not None and hasattr(
+            regular_chat_runner, "active_agent_keys"
+        ):
+            active.update(regular_chat_runner.active_agent_keys())
+        return active
 
     async def poll_once(self, now: datetime | None = None) -> int:
         current_time = now or datetime.now(UTC)
@@ -389,6 +397,18 @@ class MemoryDreamer:
                 ),
                 default=None,
             )
+            regular_chat = getattr(self.services, "regular_chat", None)
+            if regular_chat is not None and hasattr(regular_chat, "list_threads"):
+                try:
+                    rc_page = await regular_chat.list_threads(agent_key, limit=1)
+                except ServiceError:
+                    rc_page = None
+                if rc_page is not None and rc_page.items:
+                    rc_latest = rc_page.items[0].last_message_at
+                    if rc_latest is not None and (
+                        latest_activity is None or rc_latest > latest_activity
+                    ):
+                        latest_activity = rc_latest
             if (
                 latest_activity is not None
                 and (current_time - latest_activity) < self.idle_delay
