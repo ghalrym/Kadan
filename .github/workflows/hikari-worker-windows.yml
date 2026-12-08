@@ -177,6 +177,16 @@ jobs:
           if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
           & $cmake --build $buildDir --target kadan-unit-tests kadan-worker --parallel
           if ($LASTEXITCODE) { throw 'Windows native worker unit build failed.' }
+          $symlinkProbe = Join-Path $env:RUNNER_TEMP "kadan-symlink-probe-$PID"
+          New-Item -ItemType Directory -Force -Path (Join-Path $symlinkProbe 'dir-target') | Out-Null
+          Set-Content -Path (Join-Path $symlinkProbe 'file-target') -Value 'ok' -Encoding ascii
+          try {
+            New-Item -ItemType SymbolicLink -Path (Join-Path $symlinkProbe 'file-link') -Target (Join-Path $symlinkProbe 'file-target') | Out-Null
+            New-Item -ItemType SymbolicLink -Path (Join-Path $symlinkProbe 'dir-link') -Target (Join-Path $symlinkProbe 'dir-target') | Out-Null
+          } finally {
+            Remove-Item -Recurse -Force $symlinkProbe -ErrorAction SilentlyContinue
+          }
+          $env:KADAN_REQUIRE_SYMLINKS = '1'
           $env:PATH = "$vcpkgRoot\installed\x64-windows-release\bin;$env:PATH"
           & $ctest --test-dir $buildDir --output-on-failure --parallel ([Environment]::ProcessorCount)
           if ($LASTEXITCODE) { throw 'Windows C++ unit tests failed.' }

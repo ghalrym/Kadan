@@ -230,11 +230,21 @@ void unset_env(const char* name) {
 #endif
 }
 
+#ifdef _WIN32
+bool symlinks_required() {
+    const char* value = std::getenv("KADAN_REQUIRE_SYMLINKS");
+    return value != nullptr && std::string_view(value) == "1";
+}
+#endif
+
 bool try_create_symlink(const fs::path& target, const fs::path& link) {
 #ifdef _WIN32
     std::error_code ec;
     fs::create_symlink(target, link, ec);
-    return !ec;
+    if (!ec)
+        return true;
+    assert(!symlinks_required() && ec.value() == ERROR_PRIVILEGE_NOT_HELD);
+    return false;
 #else
     fs::create_symlink(target, link);
     return true;
@@ -245,7 +255,10 @@ bool try_create_directory_symlink(const fs::path& target, const fs::path& link) 
 #ifdef _WIN32
     std::error_code ec;
     fs::create_directory_symlink(target, link, ec);
-    return !ec;
+    if (!ec)
+        return true;
+    assert(!symlinks_required() && ec.value() == ERROR_PRIVILEGE_NOT_HELD);
+    return false;
 #else
     fs::create_directory_symlink(target, link);
     return true;
@@ -621,7 +634,9 @@ void pinned_catalog_units() {
 
 void shared_settings_units() {
     Directory tmp;
-    ModelStore store(tmp.path, worker_data_directory());
+    const auto shared_root = tmp.path / fs::path(u8"shared-\u00e9-\u672c");
+    fs::create_directories(shared_root);
+    ModelStore store(shared_root, worker_data_directory());
     const std::array<std::string, 2> models{
         "inkling-2-mini-iq4-nl", "inkling-2-mini-q8-0"
     };
@@ -655,7 +670,7 @@ void shared_settings_units() {
         assert(ready_events[index] != nullptr);
         const std::wstring model_w(models[index].begin(), models[index].end());
         std::wstring cmd = L"\"" + exe_path + L"\" --shared-settings-worker \""
-                           + tmp.path.wstring() + L"\" " + model_w + L" "
+                           + shared_root.wstring() + L"\" " + model_w + L" "
                            + std::to_wstring(index) + L" " + ready_name + L" "
                            + start_name;
         STARTUPINFOW si{};
@@ -709,7 +724,7 @@ void shared_settings_units() {
                 _exit(1);
             close(start[0]);
             try {
-                ModelStore worker(tmp.path, worker_data_directory());
+                ModelStore worker(shared_root, worker_data_directory());
                 const auto& model = models[index];
                 for (int repeat = 0; repeat < 10; ++repeat) {
                     worker.set_context(model, 4096 + index);
@@ -1685,7 +1700,21 @@ void gguf_validation_changed_metadata_unit() {
     );
 #endif
 #endif
-    rejects([&] { fixture.acquire_reads(); });
+    {
+        MetadataReads reads(fixture.metadata);
+        bool rejected = false;
+        try {
+            (void)fixture.store->acquire("text", running);
+        } catch (const RequestError& error) {
+            assert(error.status == 422);
+            assert(
+                std::string(error.what()).find("gguf_text_metadata")
+                != std::string::npos
+            );
+            rejected = true;
+        }
+        assert(rejected && reads.calls > 0);
+    }
     // A failed validation must not prevent a corrected checkpoint from loading.
     bytes(fixture.metadata, fixture.valid_metadata);
     assert(fixture.acquire_reads() > 0);
@@ -1713,7 +1742,21 @@ void gguf_validation_replaced_metadata_unit() {
     assert(::stat(fixture.metadata.c_str(), &after_bad) == 0);
     assert(after_bad.st_ino != before.st_ino || after_bad.st_dev != before.st_dev);
 #endif
-    rejects([&] { fixture.acquire_reads(); });
+    {
+        MetadataReads reads(fixture.metadata);
+        bool rejected = false;
+        try {
+            (void)fixture.store->acquire("text", running);
+        } catch (const RequestError& error) {
+            assert(error.status == 422);
+            assert(
+                std::string(error.what()).find("gguf_text_metadata")
+                != std::string::npos
+            );
+            rejected = true;
+        }
+        assert(rejected && reads.calls > 0);
+    }
 
     const auto replacement = fixture.temporary.path / "replacement.gguf";
     bytes(replacement, fixture.valid_metadata);
@@ -2615,18 +2658,15 @@ void qwen4_shared_file_dedup_and_selection_units() {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
 #ifdef _WIN32
-    if (argc == 7 && std::string_view(argv[1]) == "--shared-settings-worker") {
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 7 && std::wstring_view(argv[1]) == L"--shared-settings-worker") {
         const fs::path root(argv[2]);
-        const std::string model(argv[3]);
+        const std::wstring model_w(argv[3]);
+        const std::string model(model_w.begin(), model_w.end());
         const std::size_t index = std::stoull(argv[4]);
-        const std::string ready_s(argv[5]);
-        const std::string start_s(argv[6]);
-        const std::wstring ready_w(ready_s.begin(), ready_s.end());
-        const std::wstring start_w(start_s.begin(), start_s.end());
-        const HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_w.c_str());
-        const HANDLE start = OpenEventW(SYNCHRONIZE, FALSE, start_w.c_str());
+        const HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[5]);
+        const HANDLE start = OpenEventW(SYNCHRONIZE, FALSE, argv[6]);
         if (ready == nullptr || start == nullptr)
             return 1;
         const bool ok =
@@ -2646,8 +2686,7 @@ int main(int argc, char** argv) {
         }
     }
 #else
-    (void)argc;
-    (void)argv;
+int main() {
 #endif
     manifest_model_units();
     runtime_weight_requirement_units();

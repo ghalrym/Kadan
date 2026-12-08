@@ -13,6 +13,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  pull-requests: read
 concurrency:
   group: frontend-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -30,6 +31,26 @@ jobs:
         working-directory: services/frontend
     steps:
       - uses: actions/checkout@v7
+      - name: Determine whether application build inputs changed
+        id: build_scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! files="$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[].filename')"; then
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          relevant="$(printf '%s\n' "$files" | grep -E '^(services/frontend/|\.github/workflows/frontend\.yml$)' || true)"
+          if [ -z "$relevant" ] || printf '%s\n' "$relevant" | grep -qvE '^services/frontend/src/.*\.test\.mjs$'; then
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_build=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v7
         with:
           node-version: '24.22.1'
@@ -39,4 +60,5 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: npm run lint
       - run: npm test
-      - run: npm run build
+      - if: steps.build_scope.outputs.run_build == 'true'
+        run: npm run build

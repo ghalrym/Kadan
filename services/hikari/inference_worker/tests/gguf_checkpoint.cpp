@@ -13,6 +13,11 @@
 #include <tuple>
 #include <utility>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <cstring>
+#include <mutex>
 #include <windows.h>
 #else
 #include <cerrno>
@@ -22,21 +27,146 @@
 
 #include "kadan/platform.hpp"
 
-#ifndef _WIN32
 namespace {
 struct MetadataReads {
     std::uint64_t header_end = 0, requested_end = 0;
     std::size_t calls = 0, windows = 0, maximum_request = 0;
-    off_t trigger_offset = 0;
+    std::uint64_t trigger_offset = 0;
     bool crossed_header = false, triggered = false;
     std::atomic_bool* cancel_after_refill = nullptr;
     const char* append_after_refill = nullptr;
     int mutation_error = 0;
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION target{};
+    bool has_target = false;
+    std::filesystem::path append_path;
+    bool sharing_denied = false;
+#endif
 };
 
 thread_local MetadataReads* active_metadata_reads = nullptr;
 }  // namespace
 
+#ifdef _WIN32
+namespace {
+using ReadFileFn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+ReadFileFn original_read_file = nullptr;
+
+BOOL WINAPI observed_read_file(
+    HANDLE file,
+    LPVOID buffer,
+    DWORD bytes_to_read,
+    LPDWORD bytes_read,
+    LPOVERLAPPED overlapped
+) {
+    auto* observed = active_metadata_reads;
+    bool matches = false;
+    if (observed && observed->has_target && overlapped != nullptr) {
+        const DWORD saved_error = GetLastError();
+        BY_HANDLE_FILE_INFORMATION info{};
+        matches = GetFileInformationByHandle(file, &info)
+                  && info.dwVolumeSerialNumber == observed->target.dwVolumeSerialNumber
+                  && info.nFileIndexHigh == observed->target.nFileIndexHigh
+                  && info.nFileIndexLow == observed->target.nFileIndexLow;
+        SetLastError(saved_error);
+    }
+    if (!matches)
+        return original_read_file(file, buffer, bytes_to_read, bytes_read, overlapped);
+    const std::uint64_t offset =
+        (std::uint64_t(overlapped->OffsetHigh) << 32) | overlapped->Offset;
+    const std::size_t count = bytes_to_read;
+    ++observed->calls;
+    observed->maximum_request = std::max(observed->maximum_request, count);
+    if (offset > observed->header_end || count > observed->header_end - offset) {
+        observed->crossed_header = true;
+    } else {
+        observed->requested_end = std::max(observed->requested_end, offset + count);
+        if (offset % 65536 == 0 && count > 0
+            && count == std::min<std::uint64_t>(65536, observed->header_end - offset))
+            ++observed->windows;
+    }
+    const BOOL result =
+        original_read_file(file, buffer, bytes_to_read, bytes_read, overlapped);
+    const DWORD saved_error = GetLastError();
+    if ((result || saved_error == ERROR_IO_PENDING)
+        && offset == observed->trigger_offset && count == 65536
+        && !observed->triggered) {
+        observed->triggered = true;
+        if (observed->cancel_after_refill)
+            observed->cancel_after_refill->store(true);
+        if (!observed->append_path.empty()) {
+            const HANDLE writer = CreateFileW(
+                observed->append_path.c_str(),
+                FILE_APPEND_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr
+            );
+            const DWORD open_error = GetLastError();
+            if (writer != INVALID_HANDLE_VALUE)
+                CloseHandle(writer);
+            observed->sharing_denied =
+                writer == INVALID_HANDLE_VALUE && open_error == ERROR_SHARING_VIOLATION;
+        }
+    }
+    SetLastError(saved_error);
+    return result;
+}
+
+void install_read_file_hook() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+        if (base == nullptr)
+            throw std::runtime_error("win_module_handle");
+        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        const auto& dir =
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        auto* desc =
+            reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+        std::size_t patched = 0;
+        for (; desc->Name != 0; ++desc) {
+            auto* lookup = reinterpret_cast<const IMAGE_THUNK_DATA*>(
+                base
+                + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk
+                                            : desc->FirstThunk)
+            );
+            auto* iat = reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->FirstThunk);
+            for (; lookup->u1.AddressOfData != 0; ++lookup, ++iat) {
+                if (IMAGE_SNAP_BY_ORDINAL(lookup->u1.Ordinal))
+                    continue;
+                auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                    base + lookup->u1.AddressOfData
+                );
+                if (std::strcmp(by_name->Name, "ReadFile") != 0)
+                    continue;
+                DWORD old_protect = 0;
+                if (!VirtualProtect(
+                        &iat->u1.Function,
+                        sizeof(iat->u1.Function),
+                        PAGE_READWRITE,
+                        &old_protect
+                    ))
+                    throw std::runtime_error("win_iat_protect");
+                if (original_read_file == nullptr)
+                    original_read_file = reinterpret_cast<ReadFileFn>(iat->u1.Function);
+                iat->u1.Function = reinterpret_cast<ULONG_PTR>(&observed_read_file);
+                DWORD ignored = 0;
+                VirtualProtect(
+                    &iat->u1.Function, sizeof(iat->u1.Function), old_protect, &ignored
+                );
+                ++patched;
+            }
+        }
+        if (patched == 0 || original_read_file == nullptr)
+            throw std::runtime_error("win_iat_readfile");
+    });
+}
+}  // namespace
+#else
 #ifdef __APPLE__
 #include <dlfcn.h>
 
@@ -71,8 +201,8 @@ extern "C" ssize_t observed_pread(int fd, void* output, size_t count, off_t offs
     }
     const auto result = original_pread(fd, output, count, offset);
     const int saved_errno = errno;
-    if (result > 0 && offset == observed->trigger_offset && count == 65536
-        && !observed->triggered) {
+    if (result > 0 && offset >= 0 && std::uint64_t(offset) == observed->trigger_offset
+        && count == 65536 && !observed->triggered) {
         observed->triggered = true;
         if (observed->cancel_after_refill)
             observed->cancel_after_refill->store(true);
@@ -266,11 +396,28 @@ void write_bytes(const std::filesystem::path& path, const Bytes& bytes) {
     check(bool(output));
 }
 
-#ifndef _WIN32
 class ObserveMetadataReads {
 public:
-    explicit ObserveMetadataReads(MetadataReads& reads) {
+    ObserveMetadataReads(MetadataReads& reads, const std::filesystem::path& target) {
         check(active_metadata_reads == nullptr);
+#ifdef _WIN32
+        install_read_file_hook();
+        const HANDLE handle = CreateFileW(
+            target.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        check(handle != INVALID_HANDLE_VALUE);
+        reads.has_target = GetFileInformationByHandle(handle, &reads.target) != 0;
+        CloseHandle(handle);
+        check(reads.has_target);
+#else
+        (void)target;
+#endif
         active_metadata_reads = &reads;
     }
 
@@ -281,7 +428,6 @@ public:
     ObserveMetadataReads(const ObserveMetadataReads&) = delete;
     ObserveMetadataReads& operator=(const ObserveMetadataReads&) = delete;
 };
-#endif
 
 struct LargeMetadata {
     Bytes header;
@@ -338,9 +484,7 @@ LargeMetadata large_metadata(bool has_tensor = true) {
 void buffered_metadata_boundaries() {
     Fixture fixture;
     const auto serialized = large_metadata();
-#ifndef _WIN32
     const auto header_end = serialized.header.size();
-#endif
     const auto path = fixture.file(0).string();
     std::atomic_bool cancel = false;
     auto header_only = serialized.header;
@@ -353,39 +497,43 @@ void buffered_metadata_boundaries() {
         if (payload_present)
             bytes.resize(bytes.size() + 128 * 1024, 0xa5);
         write_bytes(fixture.file(0), bytes);
-#ifndef _WIN32
         MetadataReads reads{.header_end = header_end};
         {
-            ObserveMetadataReads observe(reads);
-#endif
+            ObserveMetadataReads observe(reads, fixture.file(0));
             GgufMetadata metadata(path, cancel);
             check(metadata.tensor_count() == 1);
             check(metadata.string("crossing") == serialized.large_string);
             check(metadata.integers("numbers") == serialized.integers);
             check(metadata.strings("strings") == serialized.strings);
-#ifndef _WIN32
         }
         // A real payload follows one variant, but even the final short refill
         // must stop exactly at the preflight header end rather than file EOF.
         check(!reads.crossed_header && reads.requested_end == header_end);
         check(reads.windows == (header_end + 65535) / 65536);
         check(reads.calls > reads.windows);
-#endif
     }
-#ifndef _WIN32
     write_bytes(fixture.file(0), header_only);
     MetadataReads cancelled{.header_end = header_end};
     cancelled.cancel_after_refill = &cancel;
     {
-        ObserveMetadataReads observe(cancelled);
+        ObserveMetadataReads observe(cancelled, fixture.file(0));
         fails([&] { GgufMetadata metadata(path, cancel); }, "gguf_cancelled");
     }
     check(cancelled.triggered && cancelled.windows == 1 && !cancelled.crossed_header);
     cancel = false;
     MetadataReads changed{.header_end = header_end};
+#ifdef _WIN32
+    changed.append_path = fixture.file(0);
+    {
+        ObserveMetadataReads observe(changed, fixture.file(0));
+        GgufMetadata metadata(path, cancel);
+        check(metadata.tensor_count() == 1);
+    }
+    check(changed.triggered && changed.sharing_denied && !changed.crossed_header);
+#else
     changed.append_after_refill = path.c_str();
     {
-        ObserveMetadataReads observe(changed);
+        ObserveMetadataReads observe(changed, fixture.file(0));
         fails([&] { GgufMetadata metadata(path, cancel); }, "gguf_checkpoint_changed");
     }
     check(changed.triggered && !changed.mutation_error && !changed.crossed_header);
@@ -399,23 +547,18 @@ void buffered_metadata_boundaries() {
 void zero_tensor_metadata_buffering() {
     Fixture fixture;
     const auto serialized = large_metadata(false);
-#ifndef _WIN32
     const auto header_end = serialized.header.size();
-#endif
     const auto path = fixture.file(0).string();
     write_bytes(path, serialized.header);
     std::atomic_bool cancel = false;
-#ifndef _WIN32
     MetadataReads reads{.header_end = header_end};
     {
-        ObserveMetadataReads observe(reads);
-#endif
+        ObserveMetadataReads observe(reads, fixture.file(0));
         GgufMetadata metadata(path, cancel);
         check(metadata.tensor_count() == 0);
         check(metadata.string("crossing") == serialized.large_string);
         check(metadata.integers("numbers") == serialized.integers);
         check(metadata.strings("strings") == serialized.strings);
-#ifndef _WIN32
     }
     // There is no tensor payload, and this file ends at its exact metadata end.
     // Four fixed preflight reads precede two independent bounded window passes.
@@ -428,16 +571,26 @@ void zero_tensor_metadata_buffering() {
     cancelled.trigger_offset = 24;
     cancelled.cancel_after_refill = &cancel;
     {
-        ObserveMetadataReads observe(cancelled);
+        ObserveMetadataReads observe(cancelled, fixture.file(0));
         fails([&] { GgufMetadata metadata(path, cancel); }, "gguf_cancelled");
     }
     check(cancelled.triggered && cancelled.calls == 5 && !cancelled.crossed_header);
     cancel = false;
     MetadataReads changed{.header_end = header_end};
     changed.trigger_offset = 24;
+#ifdef _WIN32
+    changed.append_path = fixture.file(0);
+    {
+        ObserveMetadataReads observe(changed, fixture.file(0));
+        GgufMetadata metadata(path, cancel);
+        check(metadata.tensor_count() == 0);
+    }
+    check(changed.triggered && changed.sharing_denied && !changed.crossed_header);
+    check(changed.maximum_request <= 65536);
+#else
     changed.append_after_refill = path.c_str();
     {
-        ObserveMetadataReads observe(changed);
+        ObserveMetadataReads observe(changed, fixture.file(0));
         fails([&] { GgufMetadata metadata(path, cancel); }, "gguf_checkpoint_changed");
     }
     check(changed.triggered && !changed.mutation_error && !changed.crossed_header);

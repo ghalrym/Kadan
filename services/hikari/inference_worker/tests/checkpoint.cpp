@@ -336,11 +336,17 @@ void filesystem_cases() {
         std::filesystem::create_symlink(
             f.root / "model.safetensors", f.root / "link.safetensors", ec
         );
-        if (!ec)
+        if (ec) {
+            const char* required = std::getenv("KADAN_REQUIRE_SYMLINKS");
+            const bool must_succeed =
+                required != nullptr && std::string(required) == "1";
+            check(!must_succeed && ec.value() == ERROR_PRIVILEGE_NOT_HELD);
+        } else {
             fails(
                 [&] { Shard s(f.root_str.c_str(), "link.safetensors", q); },
                 "not_safetensors_file"
             );
+        }
     }
     std::filesystem::create_directory(f.root / "directory");
     fails([&] { Shard s(f.root_str.c_str(), "directory", q); }, "open_failed");

@@ -21,11 +21,16 @@ for extra in (ROOT / "services" / "tsuchi", ROOT / "services" / "kadan"):
 
 from kadan.api.config import Settings as KadanSettings
 from kadan.api.pydantic_models.work import (
+    WorkActivityItem,
     WorkMachine,
     WorkMachineRegister,
+    WorkProject,
+    WorkRun,
+    WorkSyncImportRequest,
     WorkSyncRequest,
     WorkSyncResponse,
     WorkSyncSnapshot,
+    WorkThread,
 )
 from kadan.work.contract import (
     HarnessAdapter,
@@ -123,6 +128,10 @@ class _FakeUpstreamTransport(httpx.AsyncBaseTransport):
         self.online = False
         self.machine: WorkMachine | None = None
         self.sync_requests: list[WorkSyncRequest] = []
+        self.projects: list[WorkProject] = []
+        self.threads: list[WorkThread] = []
+        self.runs: list[WorkRun] = []
+        self.activity: list[WorkActivityItem] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if not self.online:
@@ -146,6 +155,37 @@ class _FakeUpstreamTransport(httpx.AsyncBaseTransport):
         if request.method == "POST" and path == "/kadan/api/work/sync":
             payload = WorkSyncRequest.model_validate(json.loads(request.content))
             self.sync_requests.append(payload)
+            self.projects = [
+                WorkProject(
+                    id=p.id,
+                    machine_id=payload.machine_id,
+                    title=p.title,
+                    root_path=p.root_path,
+                    version=1,
+                    created_at=p.created_at,
+                    updated_at=p.updated_at,
+                )
+                for p in payload.projects
+            ]
+            self.threads = [
+                WorkThread(
+                    **t.model_dump(),
+                    machine_id=payload.machine_id,
+                    version=1,
+                )
+                for t in payload.threads
+            ]
+            self.runs = [
+                WorkRun(
+                    **r.model_dump(),
+                    machine_id=payload.machine_id,
+                    version=1,
+                )
+                for r in payload.runs
+            ]
+            self.activity = [
+                WorkActivityItem(**a.model_dump()) for a in payload.activity
+            ]
             resp = WorkSyncResponse(
                 synced_project_ids=[p.id for p in payload.projects],
                 synced_thread_ids=[t.id for t in payload.threads],
@@ -158,10 +198,10 @@ class _FakeUpstreamTransport(httpx.AsyncBaseTransport):
         if request.method == "GET" and path == "/kadan/api/work/sync/snapshot":
             snap = WorkSyncSnapshot(
                 machine=self.machine,
-                projects=[],
-                threads=[],
-                runs=[],
-                activity=[],
+                projects=list(self.projects),
+                threads=list(self.threads),
+                runs=list(self.runs),
+                activity=list(self.activity),
                 snapshot_at=now,
             )
             return httpx.Response(200, json=snap.model_dump(mode="json"))
@@ -362,12 +402,7 @@ async def test_offline_work_runs_locally_and_rejects_inkling(tmp_path, monkeypat
 
 
 @pytest.mark.anyio
-async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(
-    tmp_path, monkeypatch
-):
-    import kadan.work.runner as runner_mod
-
-    monkeypatch.setattr(runner_mod, "RECONCILE_SECONDS", 0.02)
+async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(tmp_path):
     machine_id = uuid4()
     local_repo = tmp_path / "my-project"
     local_repo.mkdir()
@@ -385,7 +420,7 @@ async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(
                 machine_hostname="work-laptop",
                 machine_os="linux",
             ),
-            start_runner=True,
+            start_runner=False,
             http_client=upstream_client,
             local_work_dir=local_work_dir,
         )
@@ -396,38 +431,101 @@ async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(
                 base_url="http://desktop-work",
             ) as api,
         ):
-            desktop_app.state.local_store.services.work.registry = _stub_registry()
-            project_id, thread_id = await _run_local_codex_turn(
-                desktop_app, api, local_repo
+            # Seed completed offline project, thread, run, and assistant activity directly.
+            now = datetime.now(UTC)
+            project_id = uuid4()
+            thread_id = uuid4()
+            run_id = uuid4()
+            local_store = desktop_app.state.local_store
+            seeded = WorkSyncSnapshot(
+                machine=None,
+                projects=[
+                    WorkProject(
+                        id=project_id,
+                        machine_id=machine_id,
+                        title="My Project",
+                        root_path=str(local_repo),
+                        version=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                ],
+                threads=[
+                    WorkThread(
+                        id=thread_id,
+                        project_id=project_id,
+                        machine_id=machine_id,
+                        title="Fix offline bug",
+                        harness="codex",
+                        model="gpt-5-codex",
+                        run_status="completed",
+                        harness_session_id="stub-codex-session-1",
+                        version=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                ],
+                runs=[
+                    WorkRun(
+                        id=run_id,
+                        machine_id=machine_id,
+                        thread_id=thread_id,
+                        ordinal=1,
+                        prompt="Fix offline bug",
+                        status="completed",
+                        final_message="Handled locally: Fix offline bug",
+                        version=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                ],
+                activity=[
+                    WorkActivityItem(
+                        id=f"run-{run_id}-assistant",
+                        thread_id=thread_id,
+                        position=1,
+                        run_id=run_id,
+                        kind="assistant_message",
+                        text="Handled locally: Fix offline bug",
+                        created_at=now,
+                    )
+                ],
+                snapshot_at=now,
             )
+            await local_store.services.work.import_sync_snapshot(
+                WorkSyncImportRequest(snapshot=seeded)
+            )
+            local_store.journal.mark_project(project_id)
+            local_store.journal.mark_thread(thread_id)
+            assert (await api.get("/api/work/health")).json()[
+                "dirty_sync_pending"
+            ] is True
 
             # While a local turn is active, sync defers and sends no upstream payload.
-            local_runner = desktop_app.state.local_store.runner
-            busy_tid = uuid4()
-            local_runner._active[busy_tid] = SimpleNamespace(
-                run=SimpleNamespace(id=uuid4()),
-                cancelled=False,
-                session=None,
-                task=None,
-            )
-            upstream.online = True
-            await desktop_app.state.services.work.register_machine(
-                WorkMachineRegister(
-                    id=machine_id,
-                    role="remote",
-                    os="linux",
-                    hostname="work-laptop",
-                ),
-                upstream=True,
-            )
-            blocked_sync = (await api.post("/api/work/sync/now")).json()
-            assert blocked_sync["synced"] is False
-            assert blocked_sync["local_active_runs"] == 1
-            assert upstream.sync_requests == []
+            busy_runner = SimpleNamespace(active_runs=1)
+            local_store.runner = busy_runner
+            try:
+                upstream.online = True
+                await desktop_app.state.services.work.register_machine(
+                    WorkMachineRegister(
+                        id=machine_id,
+                        role="remote",
+                        os="linux",
+                        hostname="work-laptop",
+                    ),
+                    upstream=True,
+                )
+                blocked_sync = (await api.post("/api/work/sync/now")).json()
+                assert blocked_sync["synced"] is False
+                assert blocked_sync["local_active_runs"] == 1
+                assert upstream.sync_requests == []
 
-            # Once the active local turn finishes, sync replays offline state upstream.
-            local_runner._active.pop(busy_tid, None)
-            done_sync = (await api.post("/api/work/sync/now")).json()
+                # Once the active local turn finishes, sync replays offline state upstream
+                # and refreshes the local mirror from the acknowledged upstream snapshot.
+                busy_runner.active_runs = 0
+                done_sync = (await api.post("/api/work/sync/now")).json()
+            finally:
+                local_store.runner = None
             assert done_sync["synced"] is True
             assert done_sync["mirrored"] is True
             assert (await api.get("/api/work/health")).json()[
@@ -437,18 +535,47 @@ async def test_sync_defers_while_local_run_is_active_and_replays_on_reconnect(
             assert len(upstream.sync_requests) == 1
             replayed = upstream.sync_requests[0]
             assert replayed.machine_id == machine_id
-            assert [str(p.id) for p in replayed.projects] == [project_id]
+            assert [p.id for p in replayed.projects] == [project_id]
             assert len(replayed.threads) == 1
-            assert str(replayed.threads[0].id) == thread_id
+            assert replayed.threads[0].id == thread_id
             assert replayed.threads[0].harness_session_id == "stub-codex-session-1"
             assert replayed.threads[0].run_status == "completed"
             assert len(replayed.runs) == 1
-            assert str(replayed.runs[0].thread_id) == thread_id
+            assert replayed.runs[0].id == run_id
+            assert replayed.runs[0].thread_id == thread_id
             assert replayed.runs[0].status == "completed"
             assert any(
                 item.kind == "assistant_message"
                 and "Handled locally: Fix offline bug" in item.text
                 for item in replayed.activity
+            )
+
+            # Confirm the local mirror still serves the synced records after refresh.
+            mirrored_projects = (
+                await api.get(
+                    "/api/work/projects",
+                    headers={"X-Kadan-Work-Mode": "local"},
+                )
+            ).json()
+            assert [p["id"] for p in mirrored_projects] == [str(project_id)]
+
+            mirrored_detail = (
+                await api.get(
+                    f"/api/work/threads/{thread_id}",
+                    headers={"X-Kadan-Work-Mode": "local"},
+                )
+            ).json()
+            assert mirrored_detail["thread"]["id"] == str(thread_id)
+            assert (
+                mirrored_detail["thread"]["harness_session_id"]
+                == "stub-codex-session-1"
+            )
+            assert mirrored_detail["thread"]["run_status"] == "completed"
+            assert [r["id"] for r in mirrored_detail["runs"]] == [str(run_id)]
+            assert any(
+                item["kind"] == "assistant_message"
+                and "Handled locally: Fix offline bug" in item["text"]
+                for item in mirrored_detail["activity"]
             )
 
 
