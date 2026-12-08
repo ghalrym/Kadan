@@ -257,23 +257,21 @@ async def test_work_runner_pending_approval_and_event_driven_chat_wakeups(
         assert "error" not in resp
 
         # Wait for the run to complete and deliver the terminal chat wakeup.
-        settled: list[dict] = []
-        for _ in range(80):
-            detail = await services.work.get_thread_detail(UUID(first["thread_id"]))
-            agent_runs = await services.json_request(
-                "Tsuchi",
-                "GET",
-                f"/api/agents/kadan/resources/{convo['id']}/runs",
-            )
-            work_events = [
-                json.loads(r["trigger_event"]["content"])
-                for r in agent_runs
-                if r.get("trigger_event") and r["trigger_event"]["kind"] == "work"
-            ]
-            settled = [ev for ev in work_events if ev["event_type"] == "thread_settled"]
-            if detail.thread.run_status == "completed" and settled:
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(
+            runner._active[UUID(first["thread_id"])].task, timeout=3.0
+        )
+        detail = await services.work.get_thread_detail(UUID(first["thread_id"]))
+        agent_runs = await services.json_request(
+            "Tsuchi",
+            "GET",
+            f"/api/agents/kadan/resources/{convo['id']}/runs",
+        )
+        work_events = [
+            json.loads(r["trigger_event"]["content"])
+            for r in agent_runs
+            if r.get("trigger_event") and r["trigger_event"]["kind"] == "work"
+        ]
+        settled = [ev for ev in work_events if ev["event_type"] == "thread_settled"]
 
         assert detail.thread.run_status == "completed"
         assert detail.thread.harness_session_id == "scripted-sess-1"
@@ -512,11 +510,8 @@ async def test_work_runner_streams_reasoning_in_place_and_finalizes_on_answer(
         assert live_reasoning[0].data.get("streaming") is True
 
         release_finish.set()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
         final_reasoning = [item for item in detail.activity if item.kind == "reasoning"]
@@ -667,11 +662,8 @@ async def test_work_runner_streams_long_markdown_assistant_text_in_place_and_fin
         assert full_text.startswith(live_text)
 
         release_finish.set()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
         final_assistant = [
@@ -767,11 +759,8 @@ async def test_work_runner_splits_assistant_messages_across_tool_calls(tmp_path)
 
         runner = WorkRunner(services)
         await runner.reconcile_once()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
 
@@ -871,11 +860,8 @@ async def test_work_runner_reconciles_streamed_text_delta_with_final_assistant_m
 
         runner = WorkRunner(services)
         await runner.reconcile_once()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
 
@@ -963,11 +949,8 @@ async def test_work_runner_finalizes_assistant_message_before_interleaved_reason
 
         runner = WorkRunner(services)
         await runner.reconcile_once()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "completed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "completed"
 
@@ -1054,11 +1037,8 @@ async def test_work_runner_flushes_partial_assistant_text_before_error_row(tmp_p
 
         runner = WorkRunner(services)
         await runner.reconcile_once()
-        for _ in range(60):
-            detail = await services.work.get_thread_detail(thread.id)
-            if detail.thread.run_status == "failed":
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(runner._active[thread.id].task, timeout=3.0)
+        detail = await services.work.get_thread_detail(thread.id)
 
         assert detail.thread.run_status == "failed"
 

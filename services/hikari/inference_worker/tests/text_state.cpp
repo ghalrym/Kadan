@@ -1016,8 +1016,8 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         }
     }
 
-    // 3. Engram 3-gram Qwen4TokenHistoryState rollback parity across partial MTP
-    // accept.
+    // 3. Engram 3-gram Qwen4TokenHistoryState batched-vs-sequential parity
+    // (including replaying a shorter prefix from a saved history snapshot).
     {
         Qwen4PleHashSpec spec{};
         spec.ngram_size = 3;
@@ -1033,7 +1033,7 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         Qwen4TokenHistoryState saved_hist{};
         (void)qwen4exp_ple_row_indices(spec, prefix, {}, &saved_hist);
 
-        // Speculative verify batch: [input=44, d1=55, d2=66].
+        // Batched 3-token advance: [44, 55, 66].
         const std::array<unsigned, 3> batch{44u, 55u, 66u};
         Qwen4TokenHistoryState batch_hist = saved_hist;
         const auto batch_rows = qwen4exp_ple_row_indices(spec, batch, {}, &batch_hist);
@@ -1048,9 +1048,9 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         }
         check(batch_rows == seq_rows, "qwen4_mtp_ple_batch_matches_sequential");
 
-        // Partial acceptance = 1 (committed [44, 55], rejected 66 -> correction 77):
-        // rolling back to saved_hist + advancing by [44, 55] must match sequential
-        // history before feeding 77!
+        // Replaying a shorter prefix [44, 55] from saved_hist before feeding 77
+        // must match advancing sequentially through 44, 55, 77 (note: forward_mtp
+        // itself selects which tokens are committed).
         Qwen4TokenHistoryState committed_hist = saved_hist;
         const std::array<unsigned, 2> committed{44u, 55u};
         (void)qwen4exp_ple_row_indices(spec, committed, {}, &committed_hist);
@@ -1059,10 +1059,13 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         const std::array<unsigned, 1> t0{44u}, t1{55u}, t2{77u};
         (void)qwen4exp_ple_row_indices(spec, t0, {}, &ref_hist);
         (void)qwen4exp_ple_row_indices(spec, t1, {}, &ref_hist);
-        const auto rows_after_rollback =
+        const auto rows_after_prefix =
             qwen4exp_ple_row_indices(spec, t2, {}, &committed_hist);
         const auto rows_ref = qwen4exp_ple_row_indices(spec, t2, {}, &ref_hist);
-        check(rows_after_rollback == rows_ref, "qwen4_mtp_ple_rollback_exact");
+        check(
+            rows_after_prefix == rows_ref,
+            "qwen4_ple_saved_history_prefix_matches_sequential"
+        );
     }
 }
 
