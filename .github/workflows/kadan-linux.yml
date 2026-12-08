@@ -1,4 +1,4 @@
-name: Kadan
+name: Kadan (Linux)
 on:
   push:
     branches:
@@ -11,7 +11,7 @@ on:
       - 'plugins/kadan-group-chat/plugin.json'
       - 'plugins/kadan-group-chat/mcp.json'
       - 'plugins/kadan-group-chat/skills/kadan-group-chat/SKILL.md'
-      - '.github/workflows/kadan.yml'
+      - '.github/workflows/kadan-linux.yml'
   pull_request:
     paths:
       - 'services/kadan/**'
@@ -21,16 +21,16 @@ on:
       - 'plugins/kadan-group-chat/plugin.json'
       - 'plugins/kadan-group-chat/mcp.json'
       - 'plugins/kadan-group-chat/skills/kadan-group-chat/SKILL.md'
-      - '.github/workflows/kadan.yml'
+      - '.github/workflows/kadan-linux.yml'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: kadan-${{ github.workflow }}-${{ github.ref }}
+  group: kadan-linux-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   unit:
-    name: API unit tests
+    name: API unit tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     defaults:

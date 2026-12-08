@@ -1,4 +1,4 @@
-name: Tsuchi
+name: Tsuchi (Linux)
 on:
   push:
     branches:
@@ -7,22 +7,22 @@ on:
       - 'services/tsuchi/**'
       - 'services/tracing/kadan_tracing/**'
       - 'services/tracing/pyproject.toml'
-      - '.github/workflows/tsuchi.yml'
+      - '.github/workflows/tsuchi-linux.yml'
   pull_request:
     paths:
       - 'services/tsuchi/**'
       - 'services/tracing/kadan_tracing/**'
       - 'services/tracing/pyproject.toml'
-      - '.github/workflows/tsuchi.yml'
+      - '.github/workflows/tsuchi-linux.yml'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: tsuchi-${{ github.workflow }}-${{ github.ref }}
+  group: tsuchi-linux-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   unit:
-    name: API unit tests
+    name: API unit tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     defaults:

@@ -162,6 +162,7 @@ jobs:
                           f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}"
                       )
                       for run in page.get("workflow_runs", [])
+                      if run.get("event") != "pull_request"
                   ]
                   pending = False
                   for run in runs:

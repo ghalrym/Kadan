@@ -1,4 +1,4 @@
-name: Hikari API
+name: Hikari API (Linux)
 on:
   push:
     branches:
@@ -7,22 +7,22 @@ on:
       - 'services/hikari/api/**'
       - 'services/tracing/kadan_tracing/**'
       - 'services/tracing/pyproject.toml'
-      - '.github/workflows/hikari-api.yml'
+      - '.github/workflows/hikari-api-linux.yml'
   pull_request:
     paths:
       - 'services/hikari/api/**'
       - 'services/tracing/kadan_tracing/**'
       - 'services/tracing/pyproject.toml'
-      - '.github/workflows/hikari-api.yml'
+      - '.github/workflows/hikari-api-linux.yml'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: hikari-api-${{ github.workflow }}-${{ github.ref }}
+  group: hikari-api-linux-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   backend:
-    name: API unit tests
+    name: API unit tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

@@ -1,4 +1,4 @@
-name: Hikari Worker
+name: Hikari Worker (Linux)
 on:
   push:
     branches:
@@ -48,7 +48,7 @@ on:
       - '!services/hikari/inference_worker/third_party/ggml/LICENSE'
       - '!services/hikari/inference_worker/third_party/ggml/src/ggml-cpu/arch/arm/quants.c'
       - '!services/hikari/inference_worker/workers/**'
-      - '.github/workflows/hikari-worker.yml'
+      - '.github/workflows/hikari-worker-linux.yml'
   pull_request:
     paths:
       - 'services/hikari/inference_worker/**'
@@ -95,16 +95,16 @@ on:
       - '!services/hikari/inference_worker/third_party/ggml/LICENSE'
       - '!services/hikari/inference_worker/third_party/ggml/src/ggml-cpu/arch/arm/quants.c'
       - '!services/hikari/inference_worker/workers/**'
-      - '.github/workflows/hikari-worker.yml'
+      - '.github/workflows/hikari-worker-linux.yml'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: hikari-worker-${{ github.workflow }}-${{ github.ref }}
+  group: hikari-worker-linux-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   inference-worker:
-    name: C++ unit tests
+    name: C++ unit tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
