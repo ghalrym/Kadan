@@ -132,13 +132,6 @@ export function moveTargets(items: SpaceItem[], moving: SpaceItem): SpaceItem[] 
     .sort((a, b) => a.title.localeCompare(b.title));
 }
 
-export function recentItems(items: SpaceItem[], count = 5): SpaceItem[] {
-  return [...items]
-    .filter((item) => item.type !== "folder")
-    .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-    .slice(0, count);
-}
-
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const units = ["KB", "MB", "GB"];
