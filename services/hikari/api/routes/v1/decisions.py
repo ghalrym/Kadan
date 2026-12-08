@@ -16,8 +16,8 @@ router = APIRouter(prefix="/v1/decisions", tags=["Decisions"])
 
 class DecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    state: str = Field(min_length=1, max_length=8000)
-    questions: list[DecisionQuestion] = Field(min_length=1, max_length=8)
+    state: str = Field(min_length=1, max_length=24000)
+    questions: list[DecisionQuestion] = Field(min_length=1, max_length=64)
 
     @model_validator(mode="after")
     def validate_questions(self):
@@ -69,9 +69,9 @@ class DecisionRequest(BaseModel):
                 )
         if not self.state.strip():
             raise PydanticCustomError("blank_state", "State must not be blank")
-        if len(self.model_dump_json()) > 16000:
+        if len(self.model_dump_json()) > 65536:
             raise PydanticCustomError(
-                "request_too_large", "The total request must fit 16000 characters"
+                "request_too_large", "The total request must fit 65536 characters"
             )
         return self
 
