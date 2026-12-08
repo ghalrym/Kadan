@@ -11,6 +11,10 @@ class Settings(BaseSettings):
 
     data_dir: Path = Path("data")
     max_upload_bytes: int | None = Field(default=None, gt=0)
+    site_max_file_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    site_max_total_bytes: int = Field(default=50 * 1024 * 1024, gt=0)
+    site_max_file_count: int = Field(default=500, gt=0)
+    site_max_retained_versions: int = Field(default=20, ge=1)
 
     @field_validator("max_upload_bytes", mode="before")
     @classmethod

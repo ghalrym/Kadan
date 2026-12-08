@@ -12,6 +12,7 @@ from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
 from kadan_tracing import carrier, traced
+from pydantic import JsonValue, TypeAdapter
 
 from .config import StorageError
 from .memory_index import (
@@ -31,6 +32,10 @@ from .memory_index import (
 from .models import (
     DEFAULT_GROUP_CHAT_ROOM_ID,
     PET_FRAME_COUNTS,
+    SITE_STATE_MAX_KEY_LENGTH,
+    SITE_STATE_MAX_KEYS,
+    SITE_STATE_MAX_TOTAL_BYTES,
+    SITE_STATE_MAX_VALUE_BYTES,
     Activity,
     Agent,
     AgentHeartbeatState,
@@ -65,6 +70,7 @@ from .models import (
     ConversationTaskStatus,
     ExportManifest,
     ExportRevision,
+    ExportSite,
     GroupChatDeliveryStatus,
     GroupChatDirectRoomSummary,
     GroupChatEventSubscription,
@@ -170,6 +176,20 @@ from .models import (
     RoutineTriggerResult,
     RunEvent,
     Runner,
+    Site,
+    SiteFileEntry,
+    SiteRollback,
+    SiteSource,
+    SiteStateEntry,
+    SiteStateItem,
+    SiteStateKeyDeleteResult,
+    SiteStateKeyPut,
+    SiteStatePatch,
+    SiteStatePut,
+    SiteStateSnapshot,
+    SiteUpdate,
+    SiteVersion,
+    SiteVersionDetail,
     Stats,
     T3ThreadWatch,
     T3ThreadWatchInput,
@@ -215,6 +235,7 @@ from .models import (
 )
 from .owner_passwords import hash_password, verify_password
 from .routine_schedules import compute_next_run_at, iso_utc
+from .site_storage import DEFAULT_SITE_MAX_RETAINED_VERSIONS
 from .transcript_migration import upgrade_transcripts
 from .work_schema import (
     LEGACY_HOST_MACHINE_ID,
@@ -280,6 +301,50 @@ def parent_kinds(kind: ResourceKind) -> frozenset[ResourceKind]:
     if kind in {ResourceKind.SPACE, ResourceKind.DECK}:
         return PAGE_PARENTS
     return SPACE_PARENTS
+
+
+site_files_adapter = TypeAdapter(list[SiteFileEntry])
+
+
+class DeletedAgentAssets(list[UUID]):
+    """Asset IDs removed on agent deletion, also carrying deleted site IDs."""
+
+    def __init__(self, asset_ids: list[UUID], site_ids: list[UUID]):
+        super().__init__(asset_ids)
+        self.site_ids = site_ids
+
+
+def _validate_site_state_key(key: str) -> str:
+    if not isinstance(key, str) or not key or not key.strip():
+        raise StorageError("Site state key cannot be empty", 422)
+    if len(key) > SITE_STATE_MAX_KEY_LENGTH:
+        raise StorageError(
+            f"Site state key exceeds the {SITE_STATE_MAX_KEY_LENGTH}-character limit",
+            422,
+        )
+    if "\x00" in key or any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+        raise StorageError(
+            "Site state key cannot contain NUL bytes or control characters", 422
+        )
+    return key
+
+
+def _serialize_site_state_value(key: str, value: JsonValue) -> tuple[str, int]:
+    try:
+        serialized = json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError) as error:
+        raise StorageError(
+            f"State value for key '{key}' must be valid JSON", 422
+        ) from error
+    size_bytes = len(serialized.encode("utf-8"))
+    if size_bytes > SITE_STATE_MAX_VALUE_BYTES:
+        raise StorageError(
+            f"State value for key '{key}' exceeds the {SITE_STATE_MAX_VALUE_BYTES}-byte limit",
+            413,
+        )
+    return serialized, size_bytes
 
 
 class Repository:
@@ -713,6 +778,49 @@ class Repository:
                     ON chatgpt_import_ledger(agent_key, kadan_id);
                 CREATE INDEX IF NOT EXISTS chatgpt_import_ledger_type_updated
                     ON chatgpt_import_ledger(agent_key, source_type, updated_at DESC);
+                CREATE TABLE IF NOT EXISTS sites (
+                    id TEXT PRIMARY KEY,
+                    agent_key TEXT NOT NULL REFERENCES agents(key),
+                    slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    current_version_id TEXT,
+                    latest_version_number INTEGER NOT NULL DEFAULT 0 CHECK(latest_version_number >= 0),
+                    state_revision INTEGER NOT NULL DEFAULT 0 CHECK(state_revision >= 0),
+                    state_updated_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(agent_key, slug)
+                );
+                CREATE INDEX IF NOT EXISTS sites_agent_updated
+                    ON sites(agent_key, updated_at DESC, id);
+                CREATE INDEX IF NOT EXISTS sites_slug
+                    ON sites(slug);
+                CREATE TABLE IF NOT EXISTS site_versions (
+                    id TEXT PRIMARY KEY,
+                    site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+                    version_number INTEGER NOT NULL CHECK(version_number >= 1),
+                    summary TEXT NOT NULL DEFAULT '',
+                    entry_file TEXT NOT NULL DEFAULT 'index.html',
+                    file_count INTEGER NOT NULL CHECK(file_count >= 0),
+                    total_bytes INTEGER NOT NULL CHECK(total_bytes >= 0),
+                    source TEXT NOT NULL CHECK(source IN ('agent', 'work', 'import', 'manual')),
+                    files_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(site_id, version_number)
+                );
+                CREATE INDEX IF NOT EXISTS site_versions_site_number
+                    ON site_versions(site_id, version_number DESC);
+                CREATE TABLE IF NOT EXISTS site_state (
+                    site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+                    key TEXT NOT NULL,
+                    value_json TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (site_id, key)
+                );
+                CREATE INDEX IF NOT EXISTS site_state_site_updated
+                    ON site_state(site_id, updated_at DESC);
             """)
             # Serialize migrations for existing storage volumes.
             db.execute("BEGIN IMMEDIATE")
@@ -2050,11 +2158,26 @@ class Repository:
                     "SELECT id FROM assets WHERE agent_key = ?", (key,)
                 ).fetchall()
             ]
+            site_ids = [
+                UUID(row[0])
+                for row in db.execute(
+                    "SELECT id FROM sites WHERE agent_key = ?", (key,)
+                ).fetchall()
+            ]
             # Clear optional pointers on agents before removing referenced rows.
             db.execute(
                 "UPDATE agents SET persona_id = NULL, selected_pet_id = NULL WHERE key = ?",
                 (key,),
             )
+            db.execute(
+                "DELETE FROM site_state WHERE site_id IN (SELECT id FROM sites WHERE agent_key = ?)",
+                (key,),
+            )
+            db.execute(
+                "DELETE FROM site_versions WHERE site_id IN (SELECT id FROM sites WHERE agent_key = ?)",
+                (key,),
+            )
+            db.execute("DELETE FROM sites WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM image_jobs WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM plugin_jobs WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agent_runs WHERE agent_key = ?", (key,))
@@ -2084,7 +2207,7 @@ class Repository:
             db.execute("DELETE FROM assets WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM activity WHERE agent_key = ?", (key,))
             db.execute("DELETE FROM agents WHERE key = ?", (key,))
-            return asset_ids
+            return DeletedAgentAssets(asset_ids, site_ids)
 
     @staticmethod
     def _pet(db: sqlite3.Connection, key: str, pet_id: UUID) -> PetJob:
@@ -4105,6 +4228,7 @@ class Repository:
                 )
             ],
             heartbeat_state=self._heartbeat_row(db, key),
+            sites=self._export_sites(db, key),
         )
 
     def list_mcp_servers(self) -> list[McpServer]:
@@ -10888,3 +11012,913 @@ class Repository:
                 inserted=inserted,
                 updated=updated,
             )
+
+    # ── Sites, Versions, and Scoped Site State ────────────────────────────────
+
+    @staticmethod
+    def _site_version_from_row(
+        row: sqlite3.Row, *, include_files: bool = False
+    ) -> SiteVersion | SiteVersionDetail:
+        base = {
+            "id": UUID(row["id"]),
+            "site_id": UUID(row["site_id"]),
+            "version_number": row["version_number"],
+            "summary": row["summary"],
+            "entry_file": row["entry_file"],
+            "file_count": row["file_count"],
+            "total_bytes": row["total_bytes"],
+            "source": row["source"],
+            "created_at": datetime.fromisoformat(row["created_at"]).astimezone(UTC),
+        }
+        if include_files:
+            files = site_files_adapter.validate_json(row["files_json"])
+            return SiteVersionDetail(**base, files=files)
+        return SiteVersion(**base)
+
+    @classmethod
+    def _site_from_row(cls, db: sqlite3.Connection, row: sqlite3.Row) -> Site:
+        current_version_id = (
+            UUID(row["current_version_id"]) if row["current_version_id"] else None
+        )
+        current_version: SiteVersion | None = None
+        if current_version_id is not None:
+            version_row = db.execute(
+                "SELECT * FROM site_versions WHERE site_id = ? AND id = ?",
+                (row["id"], str(current_version_id)),
+            ).fetchone()
+            if version_row is not None:
+                parsed = cls._site_version_from_row(version_row, include_files=False)
+                assert isinstance(parsed, SiteVersion)
+                current_version = parsed
+        return Site(
+            id=UUID(row["id"]),
+            agent_key=row["agent_key"],
+            slug=row["slug"],
+            title=row["title"],
+            description=row["description"],
+            current_version_id=current_version_id,
+            current_version=current_version,
+            state_revision=row["state_revision"],
+            created_at=datetime.fromisoformat(row["created_at"]).astimezone(UTC),
+            updated_at=datetime.fromisoformat(row["updated_at"]).astimezone(UTC),
+        )
+
+    @classmethod
+    def _site_row(
+        cls,
+        db: sqlite3.Connection,
+        site_id: UUID,
+        agent_key: str | None = None,
+    ) -> sqlite3.Row:
+        if agent_key is not None:
+            cls._agent(db, agent_key)
+            row = db.execute(
+                "SELECT * FROM sites WHERE id = ? AND agent_key = ?",
+                (str(site_id), agent_key),
+            ).fetchone()
+        else:
+            row = db.execute(
+                "SELECT * FROM sites WHERE id = ?",
+                (str(site_id),),
+            ).fetchone()
+        if row is None:
+            raise StorageError("Site not found", 404)
+        return row
+
+    @classmethod
+    def _prune_site_versions_in_tx(
+        cls,
+        db: sqlite3.Connection,
+        site_id: str,
+        current_version_id: str | None,
+        max_retained_versions: int,
+    ) -> list[UUID]:
+        if max_retained_versions < 1:
+            raise StorageError("max_retained_versions must be at least 1", 422)
+        rows = db.execute(
+            "SELECT id FROM site_versions WHERE site_id = ? ORDER BY version_number DESC",
+            (site_id,),
+        ).fetchall()
+        all_ids = [row["id"] for row in rows]
+        if len(all_ids) <= max_retained_versions:
+            return []
+
+        keep: set[str] = set()
+        if current_version_id is not None and current_version_id in all_ids:
+            keep.add(current_version_id)
+        for vid in all_ids:
+            if len(keep) >= max_retained_versions:
+                break
+            keep.add(vid)
+
+        pruned_ids = [UUID(vid) for vid in all_ids if vid not in keep]
+        if pruned_ids:
+            db.executemany(
+                "DELETE FROM site_versions WHERE site_id = ? AND id = ?",
+                [(site_id, str(vid)) for vid in pruned_ids],
+            )
+        return pruned_ids
+
+    def list_sites(
+        self, agent_key: str | None = None, *, query: str = ""
+    ) -> list[Site]:
+        with self.connect() as db:
+            if agent_key is not None:
+                self._agent(db, agent_key)
+                rows = db.execute(
+                    "SELECT * FROM sites WHERE agent_key = ? ORDER BY updated_at DESC, id ASC",
+                    (agent_key,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM sites ORDER BY updated_at DESC, id ASC"
+                ).fetchall()
+            sites = [self._site_from_row(db, row) for row in rows]
+            needle = query.strip().casefold()
+            if needle:
+                sites = [
+                    site
+                    for site in sites
+                    if needle in site.slug.casefold()
+                    or needle in site.title.casefold()
+                    or needle in site.description.casefold()
+                ]
+            return sites
+
+    def get_site(self, site_id: UUID, *, agent_key: str | None = None) -> Site:
+        with self.connect() as db:
+            row = self._site_row(db, site_id, agent_key)
+            return self._site_from_row(db, row)
+
+    def get_site_by_slug(self, slug: str, *, agent_key: str | None = None) -> Site:
+        with self.connect() as db:
+            if agent_key is not None:
+                self._agent(db, agent_key)
+                row = db.execute(
+                    "SELECT * FROM sites WHERE agent_key = ? AND slug = ?",
+                    (agent_key, slug),
+                ).fetchone()
+                if row is None:
+                    raise StorageError("Site not found", 404)
+                return self._site_from_row(db, row)
+            rows = db.execute(
+                "SELECT * FROM sites WHERE slug = ? ORDER BY created_at ASC, id ASC",
+                (slug,),
+            ).fetchall()
+            if not rows:
+                raise StorageError("Site not found", 404)
+            if len(rows) > 1:
+                raise StorageError(
+                    f"Multiple agents have a site with slug '{slug}'; specify agent_key",
+                    409,
+                )
+            return self._site_from_row(db, rows[0])
+
+    def create_site(
+        self,
+        agent_key: str,
+        *,
+        slug: str,
+        title: str,
+        description: str = "",
+        site_id: UUID | None = None,
+        initial_version: tuple[UUID, str, str, SiteSource, list[SiteFileEntry], int]
+        | None = None,
+    ) -> Site:
+        site_uuid = site_id or uuid4()
+        now = utc_now()
+        now_iso = iso_utc(now)
+        with self.connect(write=True) as db:
+            self._agent(db, agent_key)
+            if db.execute(
+                "SELECT 1 FROM sites WHERE agent_key = ? AND slug = ?",
+                (agent_key, slug),
+            ).fetchone():
+                raise StorageError(
+                    f"A site with slug '{slug}' already exists for this agent", 409
+                )
+            if db.execute(
+                "SELECT 1 FROM sites WHERE id = ?", (str(site_uuid),)
+            ).fetchone():
+                raise StorageError("A site with this ID already exists", 409)
+
+            current_version_id: str | None = None
+            latest_version_number = 0
+            if initial_version is not None:
+                (
+                    version_id,
+                    summary,
+                    entry_file,
+                    source,
+                    files,
+                    total_bytes,
+                ) = initial_version
+                current_version_id = str(version_id)
+                latest_version_number = 1
+
+            db.execute(
+                """INSERT INTO sites (
+                    id, agent_key, slug, title, description, current_version_id,
+                    latest_version_number, state_revision, state_updated_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)""",
+                (
+                    str(site_uuid),
+                    agent_key,
+                    slug,
+                    title,
+                    description,
+                    current_version_id,
+                    latest_version_number,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            if initial_version is not None:
+                (
+                    version_id,
+                    summary,
+                    entry_file,
+                    source,
+                    files,
+                    total_bytes,
+                ) = initial_version
+                db.execute(
+                    """INSERT INTO site_versions (
+                        id, site_id, version_number, summary, entry_file,
+                        file_count, total_bytes, source, files_json, created_at
+                    ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        str(version_id),
+                        str(site_uuid),
+                        summary,
+                        entry_file,
+                        len(files),
+                        total_bytes,
+                        source,
+                        site_files_adapter.dump_json(files).decode("utf-8"),
+                        now_iso,
+                    ),
+                )
+            row = self._site_row(db, site_uuid, agent_key)
+            return self._site_from_row(db, row)
+
+    def update_site(
+        self,
+        site_id: UUID,
+        value: SiteUpdate,
+        *,
+        agent_key: str | None = None,
+    ) -> Site:
+        with self.connect(write=True) as db:
+            row = self._site_row(db, site_id, agent_key)
+            owner_key = row["agent_key"]
+            new_slug = value.slug if value.slug is not None else row["slug"]
+            new_title = value.title if value.title is not None else row["title"]
+            new_description = (
+                value.description
+                if value.description is not None
+                else row["description"]
+            )
+            if (
+                new_slug != row["slug"]
+                and db.execute(
+                    "SELECT 1 FROM sites WHERE agent_key = ? AND slug = ? AND id != ?",
+                    (owner_key, new_slug, str(site_id)),
+                ).fetchone()
+            ):
+                raise StorageError(
+                    f"A site with slug '{new_slug}' already exists for this agent",
+                    409,
+                )
+            now_iso = iso_utc(utc_now())
+            db.execute(
+                """UPDATE sites
+                SET slug = ?, title = ?, description = ?, updated_at = ?
+                WHERE id = ?""",
+                (new_slug, new_title, new_description, now_iso, str(site_id)),
+            )
+            updated = self._site_row(db, site_id, owner_key)
+            return self._site_from_row(db, updated)
+
+    def publish_site_version(
+        self,
+        site_id: UUID,
+        *,
+        version_id: UUID,
+        summary: str,
+        entry_file: str,
+        source: SiteSource,
+        files: list[SiteFileEntry],
+        total_bytes: int,
+        activate: bool = True,
+        max_retained_versions: int = DEFAULT_SITE_MAX_RETAINED_VERSIONS,
+        agent_key: str | None = None,
+    ) -> tuple[Site, SiteVersionDetail, list[UUID]]:
+        now = utc_now()
+        now_iso = iso_utc(now)
+        with self.connect(write=True) as db:
+            row = self._site_row(db, site_id, agent_key)
+            owner_key = row["agent_key"]
+            max_existing = db.execute(
+                "SELECT COALESCE(MAX(version_number), 0) FROM site_versions WHERE site_id = ?",
+                (str(site_id),),
+            ).fetchone()[0]
+            next_number = max(int(row["latest_version_number"]), int(max_existing)) + 1
+
+            db.execute(
+                """INSERT INTO site_versions (
+                    id, site_id, version_number, summary, entry_file,
+                    file_count, total_bytes, source, files_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(version_id),
+                    str(site_id),
+                    next_number,
+                    summary,
+                    entry_file,
+                    len(files),
+                    total_bytes,
+                    source,
+                    site_files_adapter.dump_json(files).decode("utf-8"),
+                    now_iso,
+                ),
+            )
+
+            new_current_id = str(version_id) if activate else row["current_version_id"]
+            db.execute(
+                """UPDATE sites
+                SET current_version_id = ?, latest_version_number = ?, updated_at = ?
+                WHERE id = ?""",
+                (new_current_id, next_number, now_iso, str(site_id)),
+            )
+            pruned_ids = self._prune_site_versions_in_tx(
+                db, str(site_id), new_current_id, max_retained_versions
+            )
+
+            site_row = self._site_row(db, site_id, owner_key)
+            version_row = db.execute(
+                "SELECT * FROM site_versions WHERE site_id = ? AND id = ?",
+                (str(site_id), str(version_id)),
+            ).fetchone()
+            assert version_row is not None
+            version_detail = self._site_version_from_row(
+                version_row, include_files=True
+            )
+            assert isinstance(version_detail, SiteVersionDetail)
+            return self._site_from_row(db, site_row), version_detail, pruned_ids
+
+    def list_site_versions(
+        self, site_id: UUID, *, agent_key: str | None = None
+    ) -> list[SiteVersion]:
+        with self.connect() as db:
+            self._site_row(db, site_id, agent_key)
+            rows = db.execute(
+                "SELECT * FROM site_versions WHERE site_id = ? ORDER BY version_number DESC",
+                (str(site_id),),
+            ).fetchall()
+            result: list[SiteVersion] = []
+            for row in rows:
+                parsed = self._site_version_from_row(row, include_files=False)
+                assert isinstance(parsed, SiteVersion)
+                result.append(parsed)
+            return result
+
+    def get_site_version(
+        self,
+        site_id: UUID,
+        version_id: UUID,
+        *,
+        agent_key: str | None = None,
+    ) -> SiteVersionDetail:
+        with self.connect() as db:
+            self._site_row(db, site_id, agent_key)
+            row = db.execute(
+                "SELECT * FROM site_versions WHERE site_id = ? AND id = ?",
+                (str(site_id), str(version_id)),
+            ).fetchone()
+            if row is None:
+                raise StorageError("Site version not found", 404)
+            parsed = self._site_version_from_row(row, include_files=True)
+            assert isinstance(parsed, SiteVersionDetail)
+            return parsed
+
+    def rollback_site(
+        self,
+        site_id: UUID,
+        value: SiteRollback,
+        *,
+        agent_key: str | None = None,
+    ) -> Site:
+        with self.connect(write=True) as db:
+            row = self._site_row(db, site_id, agent_key)
+            owner_key = row["agent_key"]
+            if value.version_id is not None:
+                target = db.execute(
+                    "SELECT id FROM site_versions WHERE site_id = ? AND id = ?",
+                    (str(site_id), str(value.version_id)),
+                ).fetchone()
+            else:
+                target = db.execute(
+                    "SELECT id FROM site_versions WHERE site_id = ? AND version_number = ?",
+                    (str(site_id), value.version_number),
+                ).fetchone()
+            if target is None:
+                raise StorageError("Site version not found", 404)
+            now_iso = iso_utc(utc_now())
+            db.execute(
+                "UPDATE sites SET current_version_id = ?, updated_at = ? WHERE id = ?",
+                (target["id"], now_iso, str(site_id)),
+            )
+            updated = self._site_row(db, site_id, owner_key)
+            return self._site_from_row(db, updated)
+
+    def prune_site_versions(
+        self,
+        site_id: UUID,
+        max_retained_versions: int,
+        *,
+        agent_key: str | None = None,
+    ) -> list[UUID]:
+        with self.connect(write=True) as db:
+            row = self._site_row(db, site_id, agent_key)
+            return self._prune_site_versions_in_tx(
+                db,
+                str(site_id),
+                row["current_version_id"],
+                max_retained_versions,
+            )
+
+    def delete_site(self, site_id: UUID, *, agent_key: str | None = None) -> UUID:
+        with self.connect(write=True) as db:
+            self._site_row(db, site_id, agent_key)
+            db.execute("DELETE FROM site_state WHERE site_id = ?", (str(site_id),))
+            db.execute("DELETE FROM site_versions WHERE site_id = ?", (str(site_id),))
+            db.execute("DELETE FROM sites WHERE id = ?", (str(site_id),))
+            return site_id
+
+    @staticmethod
+    def _site_state_snapshot_from_db(
+        db: sqlite3.Connection, site_row: sqlite3.Row
+    ) -> SiteStateSnapshot:
+        site_id = UUID(site_row["id"])
+        rows = db.execute(
+            "SELECT key, value_json, size_bytes, updated_at FROM site_state WHERE site_id = ? ORDER BY key ASC",
+            (site_row["id"],),
+        ).fetchall()
+        values: dict[str, JsonValue] = {}
+        entries: list[SiteStateItem] = []
+        total_bytes = 0
+        for row in rows:
+            decoded = json.loads(row["value_json"])
+            size = int(row["size_bytes"])
+            total_bytes += size
+            updated_at = datetime.fromisoformat(row["updated_at"]).astimezone(UTC)
+            values[row["key"]] = decoded
+            entries.append(
+                SiteStateItem(
+                    key=row["key"],
+                    value=decoded,
+                    size_bytes=size,
+                    updated_at=updated_at,
+                )
+            )
+        state_updated_at = (
+            datetime.fromisoformat(site_row["state_updated_at"]).astimezone(UTC)
+            if site_row["state_updated_at"]
+            else None
+        )
+        return SiteStateSnapshot(
+            site_id=site_id,
+            revision=int(site_row["state_revision"]),
+            updated_at=state_updated_at,
+            values=values,
+            entries=entries,
+            key_count=len(entries),
+            total_bytes=total_bytes,
+        )
+
+    @staticmethod
+    def _check_expected_state_revision(
+        site_row: sqlite3.Row, expected_revision: int | None
+    ) -> None:
+        if (
+            expected_revision is not None
+            and int(site_row["state_revision"]) != expected_revision
+        ):
+            raise StorageError(
+                f"Site state revision conflict: expected {expected_revision}, current is {site_row['state_revision']}",
+                409,
+            )
+
+    def get_site_state(
+        self, site_id: UUID, *, agent_key: str | None = None
+    ) -> SiteStateSnapshot:
+        with self.connect() as db:
+            site_row = self._site_row(db, site_id, agent_key)
+            return self._site_state_snapshot_from_db(db, site_row)
+
+    def get_site_state_key(
+        self,
+        site_id: UUID,
+        state_key: str,
+        *,
+        agent_key: str | None = None,
+    ) -> SiteStateEntry:
+        validated_key = _validate_site_state_key(state_key)
+        with self.connect() as db:
+            site_row = self._site_row(db, site_id, agent_key)
+            row = db.execute(
+                "SELECT key, value_json, size_bytes, updated_at FROM site_state WHERE site_id = ? AND key = ?",
+                (str(site_id), validated_key),
+            ).fetchone()
+            if row is None:
+                raise StorageError(f"Site state key '{validated_key}' not found", 404)
+            return SiteStateEntry(
+                site_id=site_id,
+                key=row["key"],
+                value=json.loads(row["value_json"]),
+                size_bytes=int(row["size_bytes"]),
+                revision=int(site_row["state_revision"]),
+                updated_at=datetime.fromisoformat(row["updated_at"]).astimezone(UTC),
+            )
+
+    def put_site_state(
+        self,
+        site_id: UUID,
+        value: SiteStatePut,
+        *,
+        agent_key: str | None = None,
+    ) -> SiteStateSnapshot:
+        if len(value.values) > SITE_STATE_MAX_KEYS:
+            raise StorageError(
+                f"Site state cannot exceed {SITE_STATE_MAX_KEYS} keys", 413
+            )
+        encoded_items: list[tuple[str, str, int]] = []
+        total_bytes = 0
+        for raw_key, raw_val in value.values.items():
+            clean_key = _validate_site_state_key(raw_key)
+            serialized, size_bytes = _serialize_site_state_value(clean_key, raw_val)
+            total_bytes += size_bytes
+            if total_bytes > SITE_STATE_MAX_TOTAL_BYTES:
+                raise StorageError(
+                    f"Site state exceeds the {SITE_STATE_MAX_TOTAL_BYTES}-byte per-site limit",
+                    413,
+                )
+            encoded_items.append((clean_key, serialized, size_bytes))
+
+        now_iso = iso_utc(utc_now())
+        with self.connect(write=True) as db:
+            site_row = self._site_row(db, site_id, agent_key)
+            self._check_expected_state_revision(site_row, value.expected_revision)
+            new_revision = int(site_row["state_revision"]) + 1
+            db.execute("DELETE FROM site_state WHERE site_id = ?", (str(site_id),))
+            db.executemany(
+                """INSERT INTO site_state (site_id, key, value_json, size_bytes, updated_at)
+                VALUES (?, ?, ?, ?, ?)""",
+                [
+                    (str(site_id), key, serialized, size_bytes, now_iso)
+                    for key, serialized, size_bytes in encoded_items
+                ],
+            )
+            db.execute(
+                "UPDATE sites SET state_revision = ?, state_updated_at = ? WHERE id = ?",
+                (new_revision, now_iso, str(site_id)),
+            )
+            updated_row = self._site_row(db, site_id, site_row["agent_key"])
+            return self._site_state_snapshot_from_db(db, updated_row)
+
+    def put_site_state_key(
+        self,
+        site_id: UUID,
+        state_key: str,
+        value: SiteStateKeyPut,
+        *,
+        agent_key: str | None = None,
+    ) -> SiteStateEntry:
+        clean_key = _validate_site_state_key(state_key)
+        serialized, size_bytes = _serialize_site_state_value(clean_key, value.value)
+        now = utc_now()
+        now_iso = iso_utc(now)
+        with self.connect(write=True) as db:
+            site_row = self._site_row(db, site_id, agent_key)
+            self._check_expected_state_revision(site_row, value.expected_revision)
+
+            existing_rows = db.execute(
+                "SELECT key, size_bytes FROM site_state WHERE site_id = ?",
+                (str(site_id),),
+            ).fetchall()
+            sizes = {row["key"]: int(row["size_bytes"]) for row in existing_rows}
+            sizes[clean_key] = size_bytes
+            if len(sizes) > SITE_STATE_MAX_KEYS:
+                raise StorageError(
+                    f"Site state cannot exceed {SITE_STATE_MAX_KEYS} keys", 413
+                )
+            if sum(sizes.values()) > SITE_STATE_MAX_TOTAL_BYTES:
+                raise StorageError(
+                    f"Site state exceeds the {SITE_STATE_MAX_TOTAL_BYTES}-byte per-site limit",
+                    413,
+                )
+
+            new_revision = int(site_row["state_revision"]) + 1
+            db.execute(
+                """INSERT INTO site_state (site_id, key, value_json, size_bytes, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(site_id, key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    size_bytes = excluded.size_bytes,
+                    updated_at = excluded.updated_at""",
+                (str(site_id), clean_key, serialized, size_bytes, now_iso),
+            )
+            db.execute(
+                "UPDATE sites SET state_revision = ?, state_updated_at = ? WHERE id = ?",
+                (new_revision, now_iso, str(site_id)),
+            )
+            return SiteStateEntry(
+                site_id=site_id,
+                key=clean_key,
+                value=json.loads(serialized),
+                size_bytes=size_bytes,
+                revision=new_revision,
+                updated_at=now,
+            )
+
+    def patch_site_state(
+        self,
+        site_id: UUID,
+        value: SiteStatePatch,
+        *,
+        agent_key: str | None = None,
+    ) -> SiteStateSnapshot:
+        encoded_updates: dict[str, tuple[str, int]] = {}
+        for raw_key, raw_val in value.values.items():
+            clean_key = _validate_site_state_key(raw_key)
+            encoded_updates[clean_key] = _serialize_site_state_value(clean_key, raw_val)
+        delete_keys = [_validate_site_state_key(k) for k in value.delete_keys]
+
+        now_iso = iso_utc(utc_now())
+        with self.connect(write=True) as db:
+            site_row = self._site_row(db, site_id, agent_key)
+            self._check_expected_state_revision(site_row, value.expected_revision)
+
+            existing_rows = db.execute(
+                "SELECT key, size_bytes FROM site_state WHERE site_id = ?",
+                (str(site_id),),
+            ).fetchall()
+            sizes = {row["key"]: int(row["size_bytes"]) for row in existing_rows}
+
+            deleted_any = False
+            for key in delete_keys:
+                if key in sizes:
+                    del sizes[key]
+                    deleted_any = True
+            for key, (_, size_bytes) in encoded_updates.items():
+                sizes[key] = size_bytes
+
+            if len(sizes) > SITE_STATE_MAX_KEYS:
+                raise StorageError(
+                    f"Site state cannot exceed {SITE_STATE_MAX_KEYS} keys", 413
+                )
+            if sum(sizes.values()) > SITE_STATE_MAX_TOTAL_BYTES:
+                raise StorageError(
+                    f"Site state exceeds the {SITE_STATE_MAX_TOTAL_BYTES}-byte per-site limit",
+                    413,
+                )
+
+            if not encoded_updates and not deleted_any:
+                return self._site_state_snapshot_from_db(db, site_row)
+
+            if delete_keys:
+                db.executemany(
+                    "DELETE FROM site_state WHERE site_id = ? AND key = ?",
+                    [(str(site_id), key) for key in delete_keys],
+                )
+            if encoded_updates:
+                db.executemany(
+                    """INSERT INTO site_state (site_id, key, value_json, size_bytes, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(site_id, key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        size_bytes = excluded.size_bytes,
+                        updated_at = excluded.updated_at""",
+                    [
+                        (str(site_id), key, serialized, size_bytes, now_iso)
+                        for key, (serialized, size_bytes) in encoded_updates.items()
+                    ],
+                )
+            new_revision = int(site_row["state_revision"]) + 1
+            db.execute(
+                "UPDATE sites SET state_revision = ?, state_updated_at = ? WHERE id = ?",
+                (new_revision, now_iso, str(site_id)),
+            )
+            updated_row = self._site_row(db, site_id, site_row["agent_key"])
+            return self._site_state_snapshot_from_db(db, updated_row)
+
+    def delete_site_state_key(
+        self,
+        site_id: UUID,
+        state_key: str,
+        *,
+        expected_revision: int | None = None,
+        agent_key: str | None = None,
+    ) -> SiteStateKeyDeleteResult:
+        clean_key = _validate_site_state_key(state_key)
+        now = utc_now()
+        now_iso = iso_utc(now)
+        with self.connect(write=True) as db:
+            site_row = self._site_row(db, site_id, agent_key)
+            self._check_expected_state_revision(site_row, expected_revision)
+            cursor = db.execute(
+                "DELETE FROM site_state WHERE site_id = ? AND key = ?",
+                (str(site_id), clean_key),
+            )
+            if cursor.rowcount == 0:
+                existing_updated_at = (
+                    datetime.fromisoformat(site_row["state_updated_at"]).astimezone(UTC)
+                    if site_row["state_updated_at"]
+                    else None
+                )
+                return SiteStateKeyDeleteResult(
+                    site_id=site_id,
+                    key=clean_key,
+                    deleted=False,
+                    revision=int(site_row["state_revision"]),
+                    updated_at=existing_updated_at,
+                )
+            new_revision = int(site_row["state_revision"]) + 1
+            db.execute(
+                "UPDATE sites SET state_revision = ?, state_updated_at = ? WHERE id = ?",
+                (new_revision, now_iso, str(site_id)),
+            )
+            return SiteStateKeyDeleteResult(
+                site_id=site_id,
+                key=clean_key,
+                deleted=True,
+                revision=new_revision,
+                updated_at=now,
+            )
+
+    def clear_site_state(
+        self,
+        site_id: UUID,
+        *,
+        expected_revision: int | None = None,
+        agent_key: str | None = None,
+    ) -> SiteStateSnapshot:
+        now_iso = iso_utc(utc_now())
+        with self.connect(write=True) as db:
+            site_row = self._site_row(db, site_id, agent_key)
+            self._check_expected_state_revision(site_row, expected_revision)
+            cursor = db.execute(
+                "DELETE FROM site_state WHERE site_id = ?", (str(site_id),)
+            )
+            if cursor.rowcount > 0:
+                new_revision = int(site_row["state_revision"]) + 1
+                db.execute(
+                    "UPDATE sites SET state_revision = ?, state_updated_at = ? WHERE id = ?",
+                    (new_revision, now_iso, str(site_id)),
+                )
+                site_row = self._site_row(db, site_id, site_row["agent_key"])
+            return self._site_state_snapshot_from_db(db, site_row)
+
+    def _export_sites(self, db: sqlite3.Connection, key: str) -> list[ExportSite]:
+        site_rows = db.execute(
+            "SELECT * FROM sites WHERE agent_key = ? ORDER BY created_at ASC, id ASC",
+            (key,),
+        ).fetchall()
+        exported: list[ExportSite] = []
+        for site_row in site_rows:
+            site = self._site_from_row(db, site_row)
+            version_rows = db.execute(
+                "SELECT * FROM site_versions WHERE site_id = ? ORDER BY version_number ASC",
+                (site_row["id"],),
+            ).fetchall()
+            versions: list[SiteVersionDetail] = []
+            for version_row in version_rows:
+                parsed = self._site_version_from_row(version_row, include_files=True)
+                assert isinstance(parsed, SiteVersionDetail)
+                versions.append(parsed)
+            state_snapshot = self._site_state_snapshot_from_db(db, site_row)
+            exported.append(
+                ExportSite(
+                    site=site,
+                    versions=versions,
+                    state_revision=state_snapshot.revision,
+                    state_updated_at=state_snapshot.updated_at,
+                    state=state_snapshot.entries,
+                )
+            )
+        return exported
+
+    def restore_exported_site(self, agent_key: str, exported: ExportSite) -> Site:
+        """Persist a restored ExportSite (metadata, versions, and state) atomically."""
+        if len(exported.state) > SITE_STATE_MAX_KEYS:
+            raise StorageError(
+                f"Restored site state exceeds {SITE_STATE_MAX_KEYS} keys", 413
+            )
+        encoded_state: list[tuple[str, str, int, str]] = []
+        total_state_bytes = 0
+        seen_state_keys: set[str] = set()
+        for item in exported.state:
+            clean_key = _validate_site_state_key(item.key)
+            if clean_key in seen_state_keys:
+                raise StorageError(
+                    f"Duplicate state key '{clean_key}' in restored site", 422
+                )
+            seen_state_keys.add(clean_key)
+            serialized, size_bytes = _serialize_site_state_value(clean_key, item.value)
+            total_state_bytes += size_bytes
+            if total_state_bytes > SITE_STATE_MAX_TOTAL_BYTES:
+                raise StorageError(
+                    f"Restored site state exceeds {SITE_STATE_MAX_TOTAL_BYTES} bytes",
+                    413,
+                )
+            encoded_state.append(
+                (clean_key, serialized, size_bytes, iso_utc(item.updated_at))
+            )
+
+        site_meta = exported.site
+        version_ids = {v.id for v in exported.versions}
+        if (
+            site_meta.current_version_id is not None
+            and site_meta.current_version_id not in version_ids
+        ):
+            raise StorageError(
+                "Restored site current_version_id does not match any exported version",
+                422,
+            )
+        latest_version_number = max(
+            (v.version_number for v in exported.versions), default=0
+        )
+
+        with self.connect(write=True) as db:
+            self._agent(db, agent_key)
+            if db.execute(
+                "SELECT 1 FROM sites WHERE id = ?", (str(site_meta.id),)
+            ).fetchone():
+                raise StorageError(f"Site '{site_meta.id}' already exists", 409)
+            if db.execute(
+                "SELECT 1 FROM sites WHERE agent_key = ? AND slug = ?",
+                (agent_key, site_meta.slug),
+            ).fetchone():
+                raise StorageError(
+                    f"A site with slug '{site_meta.slug}' already exists for this agent",
+                    409,
+                )
+            db.execute(
+                """INSERT INTO sites (
+                    id, agent_key, slug, title, description, current_version_id,
+                    latest_version_number, state_revision, state_updated_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(site_meta.id),
+                    agent_key,
+                    site_meta.slug,
+                    site_meta.title,
+                    site_meta.description,
+                    str(site_meta.current_version_id)
+                    if site_meta.current_version_id is not None
+                    else None,
+                    latest_version_number,
+                    exported.state_revision,
+                    iso_utc(exported.state_updated_at)
+                    if exported.state_updated_at is not None
+                    else None,
+                    iso_utc(site_meta.created_at),
+                    iso_utc(site_meta.updated_at),
+                ),
+            )
+            for version in exported.versions:
+                if version.site_id != site_meta.id:
+                    raise StorageError(
+                        "Restored site version site_id does not match site", 422
+                    )
+                db.execute(
+                    """INSERT INTO site_versions (
+                        id, site_id, version_number, summary, entry_file,
+                        file_count, total_bytes, source, files_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        str(version.id),
+                        str(site_meta.id),
+                        version.version_number,
+                        version.summary,
+                        version.entry_file,
+                        len(version.files),
+                        sum(entry.size_bytes for entry in version.files),
+                        version.source,
+                        site_files_adapter.dump_json(version.files).decode("utf-8"),
+                        iso_utc(version.created_at),
+                    ),
+                )
+            db.executemany(
+                """INSERT INTO site_state (site_id, key, value_json, size_bytes, updated_at)
+                VALUES (?, ?, ?, ?, ?)""",
+                [
+                    (str(site_meta.id), k, val_json, size_bytes, updated_iso)
+                    for k, val_json, size_bytes, updated_iso in encoded_state
+                ],
+            )
+            row = self._site_row(db, site_meta.id, agent_key)
+            return self._site_from_row(db, row)

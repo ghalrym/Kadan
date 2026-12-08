@@ -23,8 +23,27 @@ from kadan_tracing import traced
 from PIL import Image, UnidentifiedImageError
 
 from .config import StorageError
-from .models import Asset, ImageJob, Metadata, PluginJob, utc_now
+from .models import (
+    Asset,
+    ExportManifest,
+    ImageJob,
+    Metadata,
+    PluginJob,
+    Site,
+    SiteCreate,
+    SiteFileEntry,
+    SiteVersionCreate,
+    SiteVersionDetail,
+    utc_now,
+)
 from .repository import Repository
+from .site_storage import (
+    DEFAULT_SITE_MAX_FILE_BYTES,
+    DEFAULT_SITE_MAX_FILE_COUNT,
+    DEFAULT_SITE_MAX_RETAINED_VERSIONS,
+    DEFAULT_SITE_MAX_TOTAL_BYTES,
+    SiteBundleStorage,
+)
 
 RASTER_MEDIA_TYPES = {
     "PNG": "image/png",
@@ -83,15 +102,32 @@ def inline_media(asset: Asset) -> bool:
 
 
 class FileStorage:
-    def __init__(self, repository: Repository, max_upload_bytes: int | None = None):
+    def __init__(
+        self,
+        repository: Repository,
+        max_upload_bytes: int | None = None,
+        *,
+        site_max_file_bytes: int = DEFAULT_SITE_MAX_FILE_BYTES,
+        site_max_total_bytes: int = DEFAULT_SITE_MAX_TOTAL_BYTES,
+        site_max_file_count: int = DEFAULT_SITE_MAX_FILE_COUNT,
+        site_max_retained_versions: int = DEFAULT_SITE_MAX_RETAINED_VERSIONS,
+    ):
         self.repository = repository
         self.max_upload_bytes = max_upload_bytes
         self.blob_dir = repository.data_dir / "files"
         self.temp_dir = repository.data_dir / "temporary"
+        self.site_max_retained_versions = site_max_retained_versions
+        self.sites = SiteBundleStorage(
+            repository.data_dir,
+            max_file_bytes=site_max_file_bytes,
+            max_total_bytes=site_max_total_bytes,
+            max_file_count=site_max_file_count,
+        )
 
     def initialize(self) -> None:
         self.blob_dir.mkdir(parents=True, exist_ok=True)
         self.temp_dir.mkdir(parents=True, exist_ok=True)
+        self.sites.initialize()
 
     def blob_path(self, asset_id: UUID) -> Path:
         return self.blob_dir / str(UUID(str(asset_id)))
@@ -288,6 +324,194 @@ class FileStorage:
         asset_ids = self.repository.delete_agent(key)
         for asset_id in asset_ids:
             self.blob_path(asset_id).unlink(missing_ok=True)
+        for site_id in getattr(asset_ids, "site_ids", ()):
+            self.sites.delete_site_bundles(site_id)
+
+    def create_site(self, agent_key: str, value: SiteCreate) -> Site:
+        if value.files is None:
+            return self.repository.create_site(
+                agent_key,
+                slug=value.slug,
+                title=value.title,
+                description=value.description,
+            )
+        self.repository.get_agent(agent_key)
+        entry_file, prepared, total_bytes = self.sites.prepare_bundle(
+            value.files, value.entry_file
+        )
+        site_id = uuid4()
+        version_id = uuid4()
+        self.sites.write_version_bundle(site_id, version_id, prepared)
+        try:
+            return self.repository.create_site(
+                agent_key,
+                site_id=site_id,
+                slug=value.slug,
+                title=value.title,
+                description=value.description,
+                initial_version=(
+                    version_id,
+                    value.summary,
+                    entry_file,
+                    value.source,
+                    [entry for entry, _ in prepared],
+                    total_bytes,
+                ),
+            )
+        except Exception:
+            self.sites.delete_site_bundles(site_id)
+            raise
+
+    def publish_site_version(
+        self,
+        site_id: UUID,
+        value: SiteVersionCreate,
+        *,
+        agent_key: str | None = None,
+        max_retained_versions: int | None = None,
+    ) -> SiteVersionDetail:
+        self.repository.get_site(site_id, agent_key=agent_key)
+        entry_file, prepared, total_bytes = self.sites.prepare_bundle(
+            value.files, value.entry_file
+        )
+        version_id = uuid4()
+        self.sites.write_version_bundle(site_id, version_id, prepared)
+        retention_limit = (
+            max_retained_versions
+            if max_retained_versions is not None
+            else self.site_max_retained_versions
+        )
+        try:
+            _, version_detail, pruned_ids = self.repository.publish_site_version(
+                site_id,
+                version_id=version_id,
+                summary=value.summary,
+                entry_file=entry_file,
+                source=value.source,
+                files=[entry for entry, _ in prepared],
+                total_bytes=total_bytes,
+                activate=value.activate,
+                max_retained_versions=retention_limit,
+                agent_key=agent_key,
+            )
+        except Exception:
+            self.sites.delete_version_bundle(site_id, version_id)
+            raise
+        for pruned_id in pruned_ids:
+            self.sites.delete_version_bundle(site_id, pruned_id)
+        return version_detail
+
+    def prune_site_versions(
+        self,
+        site_id: UUID,
+        max_retained_versions: int,
+        *,
+        agent_key: str | None = None,
+    ) -> list[UUID]:
+        pruned_ids = self.repository.prune_site_versions(
+            site_id, max_retained_versions, agent_key=agent_key
+        )
+        for pruned_id in pruned_ids:
+            self.sites.delete_version_bundle(site_id, pruned_id)
+        return pruned_ids
+
+    def read_site_file(
+        self,
+        site_id: UUID,
+        rel_path: str,
+        *,
+        version_id: UUID | None = None,
+        agent_key: str | None = None,
+    ) -> tuple[bytes, str]:
+        if version_id is None:
+            site = self.repository.get_site(site_id, agent_key=agent_key)
+            if site.current_version_id is None:
+                raise StorageError("Site has no active version", 404)
+            resolved_version_id = site.current_version_id
+        else:
+            version = self.repository.get_site_version(
+                site_id, version_id, agent_key=agent_key
+            )
+            resolved_version_id = version.id
+        return self.sites.read_version_file(site_id, resolved_version_id, rel_path)
+
+    def delete_site(self, site_id: UUID, *, agent_key: str | None = None) -> None:
+        deleted_id = self.repository.delete_site(site_id, agent_key=agent_key)
+        self.sites.delete_site_bundles(deleted_id)
+
+    def restore_sites_from_archive(
+        self, agent_key: str, archive_path: Path
+    ) -> list[Site]:
+        """Validate and restore all Sites (metadata, version bundles, state) from a backup ZIP."""
+        self.repository.get_agent(agent_key)
+        try:
+            with zipfile.ZipFile(archive_path, "r") as archive:
+                try:
+                    raw_manifest = archive.read("manifest.json")
+                except KeyError as error:
+                    raise StorageError(
+                        "Backup archive is missing manifest.json", 422
+                    ) from error
+                manifest = ExportManifest.model_validate_json(raw_manifest)
+                extracted_bundles: list[
+                    tuple[UUID, UUID, list[tuple[SiteFileEntry, bytes]]]
+                ] = []
+                for exported_site in manifest.sites:
+                    site_id = exported_site.site.id
+                    for version in exported_site.versions:
+                        prepared = self.sites.extract_version_from_zip(
+                            archive, site_id, version
+                        )
+                        extracted_bundles.append((site_id, version.id, prepared))
+        except zipfile.BadZipFile as error:
+            raise StorageError("Backup archive is not a valid ZIP file", 422) from error
+
+        # Check for existing site ID / slug conflicts before writing any files to disk.
+        existing_sites = self.repository.list_sites(agent_key)
+        existing_slugs = {s.slug for s in existing_sites}
+        for exported_site in manifest.sites:
+            if exported_site.site.slug in existing_slugs:
+                raise StorageError(
+                    f"A site with slug '{exported_site.site.slug}' already exists for this agent",
+                    409,
+                )
+            try:
+                self.repository.get_site(exported_site.site.id)
+            except StorageError as err:
+                if err.status_code != 404:
+                    raise
+            else:
+                raise StorageError(
+                    f"Site '{exported_site.site.id}' already exists", 409
+                )
+
+        written_versions: list[tuple[UUID, UUID]] = []
+        created_site_dirs: list[UUID] = []
+        restored_sites: list[Site] = []
+        try:
+            for site_id, version_id, prepared in extracted_bundles:
+                site_dir_existed = self.sites.site_dir(site_id).exists()
+                self.sites.write_version_bundle(site_id, version_id, prepared)
+                written_versions.append((site_id, version_id))
+                if not site_dir_existed and site_id not in created_site_dirs:
+                    created_site_dirs.append(site_id)
+            for exported_site in manifest.sites:
+                restored = self.repository.restore_exported_site(
+                    agent_key, exported_site
+                )
+                restored_sites.append(restored)
+            return restored_sites
+        except Exception:
+            for restored in restored_sites:
+                try:
+                    self.repository.delete_site(restored.id, agent_key=agent_key)
+                except StorageError:
+                    pass
+            for site_id, version_id in written_versions:
+                self.sites.delete_version_bundle(site_id, version_id)
+            for site_id in created_site_dirs:
+                self.sites.delete_site_bundles(site_id)
+            raise
 
     @traced("kadan.storage.export")
     def export(self, key: str) -> Path:
@@ -320,6 +544,11 @@ class FileStorage:
                                 500,
                             )
                         archive.write(blob, f"files/{asset_id}")
+                    for exported_site in manifest.sites:
+                        for version in exported_site.versions:
+                            self.sites.export_version_to_zip(
+                                archive, exported_site.site.id, version
+                            )
             return path
         except Exception:
             path.unlink(missing_ok=True)

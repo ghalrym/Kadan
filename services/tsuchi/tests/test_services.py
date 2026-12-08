@@ -358,3 +358,61 @@ def test_registration_failure_keeps_pending_if_storage_cannot_confirm_failure(
     assert files.blob_path(uuid5(job.id, "image")).read_bytes() == raw.getvalue()
     restarted = FileStorage(repository, max_upload_bytes=1000)
     assert restarted.resolve_image_upload("alpha", job.id).upload_status == "failed"
+
+
+def test_site_bundle_storage_cross_platform_safety_and_export_restore(tmp_path):
+    from tsuchi.models import AgentInput, SiteCreate, SiteFileInput, SiteStateKeyPut
+    from tsuchi.repository import Repository
+    from tsuchi.site_storage import validate_site_file_path
+
+    for unsafe in (
+        "../escape.txt",
+        "/abs.html",
+        "assets\\win.js",
+        "C:/Windows/win.ini",
+        "CON.html",
+        "assets/nul.txt",
+        "file\x00.html",
+        "trailing.",
+    ):
+        with pytest.raises(StorageError):
+            validate_site_file_path(unsafe)
+
+    src_dir = tmp_path / "src"
+    repo = Repository(src_dir)
+    repo.initialize()
+    files = FileStorage(repo, max_upload_bytes=1024 * 1024)
+    files.initialize()
+    repo.create_agent(AgentInput(key="alpha", name="Alpha"))
+
+    site = files.create_site(
+        "alpha",
+        SiteCreate(
+            slug="win-parity",
+            title="Win Parity",
+            files=[
+                SiteFileInput(path="index.html", content="<h1>Hello</h1>"),
+                SiteFileInput(path="assets/app.js", content="export default 1;"),
+            ],
+        ),
+    )
+    repo.put_site_state_key(site.id, "counter", SiteStateKeyPut(value=3))
+    data, media_type = files.read_site_file(site.id, "assets/app.js")
+    assert data == b"export default 1;"
+    assert media_type == "application/javascript"
+
+    archive = files.export("alpha")
+    try:
+        dst_dir = tmp_path / "dst"
+        dst_repo = Repository(dst_dir)
+        dst_repo.initialize()
+        dst_files = FileStorage(dst_repo, max_upload_bytes=1024 * 1024)
+        dst_files.initialize()
+        dst_repo.create_agent(AgentInput(key="alpha", name="Alpha"))
+
+        restored = dst_files.restore_sites_from_archive("alpha", archive)
+        assert [item.slug for item in restored] == ["win-parity"]
+        assert dst_files.read_site_file(site.id, "index.html")[0] == b"<h1>Hello</h1>"
+        assert dst_repo.get_site_state(site.id).values == {"counter": 3}
+    finally:
+        archive.unlink(missing_ok=True)

@@ -188,6 +188,7 @@ from .models import (
 from .pet_expression import PetExpressionName, PetExpressionSource, PetExpressionState
 from .repository import Repository
 from .services import FileStorage, inline_media, safe_filename
+from .site_routes import register_site_routes
 
 logger = logging.getLogger(__name__)
 
@@ -2050,5 +2051,7 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         key: AgentKey, job_id: UUID, value: ChatGptImportJobUpdate
     ):
         return repository.update_chatgpt_import_job(key, job_id, value)
+
+    register_site_routes(router, repository, files)
 
     return router

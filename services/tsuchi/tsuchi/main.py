@@ -14,7 +14,14 @@ from .services import FileStorage
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     repository = Repository(settings.data_dir)
-    files = FileStorage(repository, settings.max_upload_bytes)
+    files = FileStorage(
+        repository,
+        settings.max_upload_bytes,
+        site_max_file_bytes=settings.site_max_file_bytes,
+        site_max_total_bytes=settings.site_max_total_bytes,
+        site_max_file_count=settings.site_max_file_count,
+        site_max_retained_versions=settings.site_max_retained_versions,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
