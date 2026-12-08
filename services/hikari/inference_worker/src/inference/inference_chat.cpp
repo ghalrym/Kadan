@@ -1220,13 +1220,13 @@ private:
         const std::atomic_bool& cancel
     ) {
         preparation_check(
-            !input.state.empty() && input.state.size() <= 8000,
-            "Decision state must fit 8000 characters.",
+            !input.state.empty() && input.state.size() <= 24000,
+            "Decision state must fit 24000 characters.",
             422
         );
         preparation_check(
-            !input.questions.empty() && input.questions.size() <= 8,
-            "Decisions require one to eight questions.",
+            !input.questions.empty() && input.questions.size() <= 64,
+            "Decisions require 1 to 64 questions.",
             422
         );
         const Bytes scratch = 16 * 1024 * 1024 + input.questions.size() * 256 * 1024;

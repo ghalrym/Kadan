@@ -122,8 +122,9 @@ Json score_decision_subset_logits(
 std::size_t
 shared_token_prefix_length(std::span<const PreparedDecisionQuestion> questions);
 
-// Renders, tokenizes, and resolves readout groups for 1..8 decision questions.
-// Rejects any sequence exceeding `max_context_tokens` or combined total exceeding
+// Renders, tokenizes, and resolves readout groups for 1..64 decision questions.
+// Rejects any sequence exceeding `max_context_tokens` or effective encoded token count
+// (counting the shared prefix once plus each question's unique suffix) exceeding
 // `max_total_tokens` without truncation.
 std::vector<PreparedDecisionQuestion> prepare_inkling_decisions(
     std::string_view state,

@@ -516,12 +516,11 @@ std::vector<PreparedDecisionQuestion> prepare_decisions_with(
     const std::atomic_bool& cancel,
     RenderFn render
 ) {
-    check(!questions.empty() && questions.size() <= 8, "decision_question_count");
+    check(!questions.empty() && questions.size() <= 64, "decision_question_count");
     check(max_context_tokens > 0 && max_total_tokens > 0, "decision_context_limit");
 
     std::vector<PreparedDecisionQuestion> prepared;
     prepared.reserve(questions.size());
-    std::size_t total_tokens = 0;
 
     for (const auto& q : questions) {
         check_cancel(cancel);
@@ -550,14 +549,17 @@ std::vector<PreparedDecisionQuestion> prepare_decisions_with(
             "truncated."
         );
         tokens.resize(count);
-        total_tokens += count;
-        check(
-            total_tokens <= max_total_tokens,
-            "Decision input exceeds 65,536 encoded tokens; nothing was truncated."
-        );
         auto groups = decision_readout_groups(tokenizer, q, aliases, cancel);
         prepared.push_back({std::move(tokens), std::move(groups)});
     }
+    const std::size_t shared = shared_token_prefix_length(prepared);
+    std::size_t effective_tokens = shared;
+    for (const auto& item : prepared)
+        effective_tokens += item.tokens.size() - shared;
+    check(
+        effective_tokens <= max_total_tokens,
+        "Decision input exceeds 65,536 encoded tokens; nothing was truncated."
+    );
     return prepared;
 }
 }  // namespace
