@@ -39,5 +39,4 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: npm run lint
       - run: npm test
-      - if: matrix.os == 'ubuntu-latest'
-        run: npm run build
+      - run: npm run build

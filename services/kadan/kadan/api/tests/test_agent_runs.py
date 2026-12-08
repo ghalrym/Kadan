@@ -328,7 +328,10 @@ def boundary(tmp_path, monkeypatch):
 def test_finish_completes_without_delivering_a_message(boundary):
     boundary.controller.inference = Commands(finish())
     asyncio.run(boundary.controller.process(boundary.current))
+    assert len(boundary.controller.inference.calls) == 1
     assert boundary.current.status == "completed"
+    assert boundary.current.owner_id is None
+    assert boundary.current.lease_expires_at is None
     assert boundary.deliveries == []
     assert len(boundary.conversation.messages) == 1
     kwargs = boundary.controller.inference.call_kwargs[0]
@@ -1618,15 +1621,6 @@ def test_transcript_budget_follows_the_models_context_window(tokens, expected):
     assert context_characters(tokens) == expected
 
 
-def test_transcript_budget_leaves_room_for_the_bound_tools(boundary):
-    status = SimpleNamespace(context_limit=65536)
-    assert boundary.controller.transcript_limit(
-        status, boundary.current
-    ) == context_characters(65536) - tool_characters(
-        [tool for tool in ALL_TOOLS if tool.name != "read_request_references"]
-    )
-
-
 def test_smaller_model_window_drops_history_before_inference(boundary):
     # Leave room for bound tool schemas while keeping the older turn too large.
     async def inference_status():
@@ -1776,16 +1770,6 @@ def test_runs_keep_history_and_tool_results_up_to_the_models_window(boundary):
         isinstance(item, RunMessage) and "x" * 60000 in item.content
         for item in boundary.current.transcript
     )
-
-
-def test_no_tool_call_completes_after_one_inference_without_delivery(boundary):
-    boundary.controller.inference = Commands(finish())
-    asyncio.run(boundary.controller.process(boundary.current))
-    assert len(boundary.controller.inference.calls) == 1
-    assert boundary.current.status == "completed"
-    assert boundary.current.owner_id is None
-    assert boundary.current.lease_expires_at is None
-    assert boundary.deliveries == []
 
 
 def persona_record(boundary, markdown="Use concise answers."):

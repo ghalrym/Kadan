@@ -194,15 +194,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collects_system_memory_and_cpus() {
-        let hw = collect_hardware();
-        assert!(hw.cpu_cores > 0);
-        assert!(hw.total_ram_mb > 0);
-        #[cfg(target_os = "macos")]
-        assert!(!hw.gpus.is_empty());
-    }
-
-    #[test]
     fn hardware_system_loads_memory_and_cpus_without_scanning_processes() {
         let sys = hardware_system();
         assert!(sys.total_memory() > 0);

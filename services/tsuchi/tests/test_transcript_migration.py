@@ -125,7 +125,7 @@ def test_old_writers_cannot_append_ambiguous_entries_after_storage_upgrade():
 
 
 def test_upgrade_writes_each_journal_once_and_preserves_ownership_and_versions():
-    from unittest.mock import MagicMock
+    import sqlite3
 
     from tsuchi.models import AgentRunState
     from tsuchi.transcript_migration import upgrade_transcripts
@@ -141,26 +141,47 @@ def test_upgrade_writes_each_journal_once_and_preserves_ownership_and_versions()
             old("assistant", '{"tool":"finish"}'),
         ],
     }
-    db = MagicMock()
-    db.execute.side_effect = [
-        MagicMock(fetchone=lambda: (0,)),
-        MagicMock(fetchall=lambda: [("run", "chat")]),
-        MagicMock(fetchone=lambda: (json.dumps({"messages": []}),)),
-        MagicMock(fetchone=lambda: (json.dumps(source),)),
-        None,  # journal write
-        None,  # mark upgraded
-        MagicMock(fetchone=lambda: (1,)),
-    ]
-    upgrade_transcripts(db)
-    args = db.execute.call_args_list[4].args
-    assert args[1][1] == "run"
-    updated = json.loads(args[1][0])
-    assert updated["version"] == source["version"]
-    assert updated["owner_id"] == source["owner_id"]
-    transcript = AgentRunState(transcript=updated["transcript"]).transcript
-    assert [item.role for item in transcript] == ["user", "retired", "call"]
-    assert transcript[0].content == "Actual text"
-    assert transcript[-1].command.tool == "finish"
-    upgrade_transcripts(db)
-    assert db.execute.call_args.args == ("PRAGMA user_version",)
-    assert db.execute.call_count == 7
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE TABLE resources (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        db.execute(
+            "CREATE TABLE agent_runs (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, data TEXT NOT NULL)"
+        )
+        db.execute("CREATE TABLE audit (writes INTEGER NOT NULL)")
+        db.execute("INSERT INTO audit VALUES (0)")
+        db.execute(
+            "CREATE TRIGGER count_writes AFTER UPDATE ON agent_runs BEGIN UPDATE audit SET writes = writes + 1; END"
+        )
+        db.execute(
+            "INSERT INTO resources (id, data) VALUES (?, ?)",
+            ("chat", json.dumps({"messages": []})),
+        )
+        db.execute(
+            "INSERT INTO agent_runs (id, conversation_id, data) VALUES (?, ?, ?)",
+            ("run", "chat", json.dumps(source)),
+        )
+        db.execute(
+            "INSERT INTO agent_runs (id, conversation_id, data) VALUES (?, ?, ?)",
+            ("empty-run", "chat", json.dumps({"version": 1, "transcript": []})),
+        )
+
+        upgrade_transcripts(db)
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("SELECT writes FROM audit").fetchone()[0] == 1
+
+        updated = json.loads(
+            db.execute("SELECT data FROM agent_runs WHERE id = ?", ("run",)).fetchone()[
+                0
+            ]
+        )
+        assert updated["version"] == source["version"]
+        assert updated["owner_id"] == source["owner_id"]
+        transcript = AgentRunState(transcript=updated["transcript"]).transcript
+        assert [item.role for item in transcript] == ["user", "retired", "call"]
+        assert transcript[0].content == "Actual text"
+        assert transcript[-1].command.tool == "finish"
+
+        upgrade_transcripts(db)
+        assert db.execute("SELECT writes FROM audit").fetchone()[0] == 1
+    finally:
+        db.close()

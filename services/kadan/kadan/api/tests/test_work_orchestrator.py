@@ -428,13 +428,59 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
     asyncio.run(scenario())
 
 
-def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path):
+def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
+    import io
+    import json
+    import sys
+    import urllib.error
+    import urllib.request
+    from types import SimpleNamespace
+
+    from kadan.work import mcp_stdio
+    from kadan.work.mcp_bridge import WorkMcpBridge, build_stdio_mcp_spec
+
+    class _MemoryWriter:
+        def __init__(self) -> None:
+            self.buffer = bytearray()
+
+        def write(self, data: bytes) -> None:
+            self.buffer.extend(data)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def send_http(
+        bridge: WorkMcpBridge,
+        payload: dict,
+        *,
+        token: str,
+        path: str = "/mcp",
+    ) -> tuple[int, bytes]:
+        raw = json.dumps(payload).encode("utf-8")
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            (
+                f"POST {path} HTTP/1.1\r\n"
+                f"Authorization: Bearer {token}\r\n"
+                f"Content-Length: {len(raw)}\r\n"
+                "\r\n"
+            ).encode("latin1")
+            + raw
+        )
+        reader.feed_eof()
+        writer = _MemoryWriter()
+        await bridge._handle_connection(reader, writer)  # type: ignore[arg-type]
+        head, _, body = bytes(writer.buffer).partition(b"\r\n\r\n")
+        status_code = int(head.split(b" ", 2)[1])
+        return status_code, body
+
     async def scenario():
-        import json
-        import os
-
-        from kadan.work.mcp_bridge import WorkMcpBridge, build_stdio_mcp_spec
-
         claude = FakeAdapter("claude", "Claude Code", ["claude-sonnet-4-6"])
         kadan = FakeAdapter(
             "kadan", "Kadan", ["qwen4-35b-q4-engram-q8", "inkling-2-mini-iq4-nl"]
@@ -453,103 +499,150 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path):
                 )
             )
             bridge = WorkMcpBridge(services)
-            try:
-                caller = OrchestratorCaller(
-                    thread_id=parent.id,
-                    run_id=parent_run.id if parent_run else None,
-                    project_id=project.id,
-                    machine_id=machine_id,
-                    harness="claude",
-                    model="claude-sonnet-4-6",
-                    permission_mode="full_auto",
-                    depth=0,
+            caller = OrchestratorCaller(
+                thread_id=parent.id,
+                run_id=parent_run.id if parent_run else None,
+                project_id=project.id,
+                machine_id=machine_id,
+                harness="claude",
+                model="claude-sonnet-4-6",
+                permission_mode="full_auto",
+                depth=0,
+            )
+            url = "http://127.0.0.1:45123/mcp"
+            token = "test-bridge-token"
+            bridge._tokens[token] = caller
+            spec = build_stdio_mcp_spec(url, token)
+            assert spec["args"] == ["-m", "kadan.work.mcp_stdio"]
+            assert spec["env"]["KADAN_WORK_MCP_URL"] == url
+            assert spec["env"]["KADAN_WORK_MCP_TOKEN"] == token
+
+            # Invalid token is rejected with HTTP 401.
+            denied_status, _ = await send_http(
+                bridge,
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                token="wrong-token",
+            )
+            assert denied_status == 401
+
+            # Exercise JSON-RPC methods through the bridge HTTP connection handler.
+            status, init_body = await send_http(
+                bridge,
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                token=token,
+            )
+            assert status == 200
+            init = json.loads(init_body.decode("utf-8"))
+            assert init["result"]["serverInfo"]["name"] == "kadan_work"
+
+            status, listed_body = await send_http(
+                bridge,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                token=token,
+            )
+            assert status == 200
+            listed = json.loads(listed_body.decode("utf-8"))
+            assert [t["name"] for t in listed["result"]["tools"]] == [
+                "list_capabilities",
+                "delegate_task",
+                "task_status",
+                "message_task",
+                "cancel_task",
+            ]
+
+            delegate_req = {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "delegate_task",
+                    "arguments": {
+                        "title": "Inkling greeter",
+                        "task": "Say hi",
+                        "role": "research",
+                        "harness": "kadan",
+                        "model": "inkling-2-mini-iq4-nl",
+                    },
+                },
+            }
+            status, delegated_body = await send_http(bridge, delegate_req, token=token)
+            assert status == 200
+            delegated = json.loads(delegated_body.decode("utf-8"))
+            assert delegated["result"]["isError"] is False
+            created_payload = json.loads(delegated["result"]["content"][0]["text"])
+            assert created_payload["harness"] == "kadan"
+            assert created_payload["model"] == "inkling-2-mini-iq4-nl"
+
+            # Revoking token denies subsequent requests.
+            bridge.unregister_token(token)
+            revoked_status, _ = await send_http(
+                bridge,
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+                token=token,
+            )
+            assert revoked_status == 401
+            return init_body, listed_body, delegated_body
+
+    init_body, listed_body, delegated_body = asyncio.run(scenario())
+
+    # Exercise the stdlib stdio shim in-process for both newline and Content-Length framing.
+    responses = [init_body, listed_body, delegated_body]
+    seen_auth: list[str] = []
+
+    class _FakeResponse:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status = status
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: urllib.request.Request, timeout: int = 600):
+            seen_auth.append(req.get_header("Authorization") or "")
+            if not responses:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    401,
+                    "Unauthorized",
+                    {},
+                    io.BytesIO(b'{"error":"Unauthorized"}'),
                 )
-                url, token = await bridge.register_caller(caller)
-                spec = build_stdio_mcp_spec(url, token)
+            return _FakeResponse(200, responses.pop(0))
 
-                # Invalid token is rejected with HTTP 401.
-                async with httpx.AsyncClient() as http:
-                    denied = await http.post(
-                        url,
-                        headers={"Authorization": "Bearer wrong-token"},
-                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                    )
-                    assert denied.status_code == 401
+    lsp_payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+    ).encode("utf-8")
+    stdin_bytes = (
+        b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
+        + f"Content-Length: {len(lsp_payload)}\r\n\r\n".encode("ascii")
+        + lsp_payload
+        + b'{"jsonrpc":"2.0","id":3,"method":"tools/call"}\n'
+    )
+    stdout_buf = io.BytesIO()
+    monkeypatch.setenv("KADAN_WORK_MCP_URL", "http://127.0.0.1:45123/mcp")
+    monkeypatch.setenv("KADAN_WORK_MCP_TOKEN", "test-bridge-token")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(stdin_bytes)))
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=stdout_buf))
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *_args, **_kwargs: _FakeOpener()
+    )
 
-                # Spawn the actual stdlib stdio MCP shim and speak JSON-RPC over stdin/stdout.
-                proc_env = {**os.environ, **spec["env"]}
-                proc = await asyncio.create_subprocess_exec(
-                    spec["command"],
-                    *spec["args"],
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=proc_env,
-                )
-                assert proc.stdin and proc.stdout
-
-                async def rpc_call(payload: dict) -> dict:
-                    assert proc.stdin and proc.stdout
-                    proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
-                    await proc.stdin.drain()
-                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=10.0)
-                    return json.loads(line.decode("utf-8"))
-
-                init = await rpc_call(
-                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-                )
-                assert init["result"]["serverInfo"]["name"] == "kadan_work"
-
-                listed = await rpc_call(
-                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
-                )
-                names = [t["name"] for t in listed["result"]["tools"]]
-                assert names == [
-                    "list_capabilities",
-                    "delegate_task",
-                    "task_status",
-                    "message_task",
-                    "cancel_task",
-                ]
-
-                delegated = await rpc_call(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "delegate_task",
-                            "arguments": {
-                                "title": "Inkling greeter",
-                                "task": "Say hi",
-                                "role": "research",
-                                "harness": "kadan",
-                                "model": "inkling-2-mini-iq4-nl",
-                            },
-                        },
-                    }
-                )
-                assert delegated["result"]["isError"] is False
-                created_payload = json.loads(delegated["result"]["content"][0]["text"])
-                assert created_payload["harness"] == "kadan"
-                assert created_payload["model"] == "inkling-2-mini-iq4-nl"
-
-                proc.stdin.close()
-                await asyncio.wait_for(proc.wait(), timeout=10.0)
-
-                # Revoking token denies subsequent requests.
-                bridge.unregister_token(token)
-                async with httpx.AsyncClient() as http:
-                    revoked = await http.post(
-                        url,
-                        headers={"Authorization": f"Bearer {token}"},
-                        json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
-                    )
-                    assert revoked.status_code == 401
-            finally:
-                await bridge.close()
-
-    asyncio.run(scenario())
+    assert mcp_stdio.main() == 0
+    assert seen_auth == ["Bearer test-bridge-token"] * 3
+    out = io.BytesIO(stdout_buf.getvalue())
+    first_raw, first_lsp = mcp_stdio._read_message(out)
+    second_raw, second_lsp = mcp_stdio._read_message(out)
+    third_raw, third_lsp = mcp_stdio._read_message(out)
+    assert first_raw == init_body and first_lsp is False
+    assert second_raw == listed_body and second_lsp is True
+    assert third_raw == delegated_body and third_lsp is False
 
 
 def test_external_adapters_inject_kadan_mcp_and_preference_prompt(tmp_path):

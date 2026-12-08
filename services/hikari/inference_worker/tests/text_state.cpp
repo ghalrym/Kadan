@@ -188,8 +188,15 @@ void round_trip() {
     // 8 full-context slots across the 48 logical Inkling 2 passes without allocating
     // unnecessary extra full-context slots under Debug+ASan.
     auto model = inkling2_loop_model(weights, compute, 1026);
+    const std::size_t expected_device_state =
+        (40ULL * 2 * (2 * 1024) + 8ULL * 2 * 1026)
+            * kadan::InklingGeometry::kv_q8_row_bytes
+        + 48ULL * 3 * 6656 * sizeof(float)
+        + 2ULL * kadan::inkling_gpu_boundary_bytes(1026)
+        + 24ULL * 1024 * 16 * sizeof(float) + (16ULL * 1024 * 1024);
     check(
-        model->device_state_bytes() > model->state_bytes(), "inkling_device_state_bytes"
+        model->device_state_bytes() == expected_device_state,
+        "inkling_device_state_bytes"
     );
     auto state = model->take_state();
     check(state.layers.size() == 48, "inkling_slot_count");
@@ -598,15 +605,30 @@ void chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom() {
 }
 
 void qwen4_state_memory_and_compact() {
-    // Verify Qwen4-35B-A3B state memory accounting grows monotonically with context
-    // and MTP, without duplicating production's internal byte formula.
-    const std::size_t small_host = qwen4exp_state_bytes(2048);
-    const std::size_t large_host = qwen4exp_state_bytes(4096);
-    check(small_host > 0 && large_host > small_host, "qwen4_state_bytes_monotonic");
-    const std::size_t dev_no_mtp = qwen4exp_device_state_bytes(4096, false);
-    const std::size_t dev_with_mtp = qwen4exp_device_state_bytes(4096, true);
-    check(dev_no_mtp > large_host, "qwen4_device_state_exceeds_host");
-    check(dev_with_mtp > dev_no_mtp, "qwen4_device_state_mtp_exceeds_base");
+    // Verify exact Qwen4-35B-A3B state memory accounting (30 DeltaNet + 10 QSA + PLE).
+    const std::size_t ctx = 4096;
+    const std::size_t expected_deltanet =
+        30ULL * (3ULL * 8192 + 32ULL * 128 * 128) * sizeof(float)
+        + 9ULL * 8192 * sizeof(float);
+    const std::size_t expected_qsa_layer =
+        (2ULL * ctx * 512 + ctx * 128 + (ctx / 4) * 128) * sizeof(std::uint16_t);
+    const std::size_t expected_host =
+        expected_deltanet + 10ULL * expected_qsa_layer + sizeof(Qwen4TokenHistoryState);
+    check(qwen4exp_state_bytes(ctx) == expected_host, "qwen4_state_bytes");
+    const std::size_t expected_dev_qsa_layer =
+        (2ULL * ctx * 512 + 2ULL * ctx * 128) * sizeof(std::uint16_t);
+    const std::size_t expected_dev_qsa_extra =
+        (10ULL * ctx * 128 * 3 / 4) * sizeof(std::uint16_t) + expected_dev_qsa_layer;
+    const std::size_t dev_with_mtp = qwen4exp_device_state_bytes(ctx, true);
+    const std::size_t dev_no_mtp = qwen4exp_device_state_bytes(ctx, false);
+    check(
+        dev_with_mtp == dev_no_mtp + expected_dev_qsa_layer + 2ULL * expected_deltanet,
+        "qwen4_device_state_mtp"
+    );
+    check(
+        dev_no_mtp == expected_host + expected_dev_qsa_extra + 32ULL * 1024 * 1024,
+        "qwen4_device_state_base"
+    );
 
     // Verify compact_state + restore_compact_state round-trip for Qwen4 state variants.
     using HalfVec = std::vector<std::uint16_t>;

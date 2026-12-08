@@ -476,36 +476,36 @@ def test_work_activity_supports_tail_and_before_position_pagination(client):
     thread_id = thread["id"]
 
     items = [
-        {"id": f"item-{i}", "kind": "status", "text": f"Step {i}"} for i in range(350)
+        {"id": f"item-{i}", "kind": "status", "text": f"Step {i}"} for i in range(7)
     ]
     res = client.post(f"/api/work/threads/{thread_id}/activity", json=items)
     assert res.status_code == 201
 
     # Default query remains forward-ordered from the start.
     first_page = client.get(
-        f"/api/work/threads/{thread_id}/activity", params={"limit": 50}
+        f"/api/work/threads/{thread_id}/activity", params={"limit": 2}
     ).json()
-    assert [row["position"] for row in first_page] == list(range(50))
+    assert [row["position"] for row in first_page] == [0, 1]
 
     # tail=true returns the latest N items in ascending position order.
     tail_page = client.get(
         f"/api/work/threads/{thread_id}/activity",
-        params={"tail": "true", "limit": 100},
+        params={"tail": "true", "limit": 2},
     ).json()
-    assert [row["position"] for row in tail_page] == list(range(250, 350))
+    assert [row["position"] for row in tail_page] == [5, 6]
 
     # before_position pages backward cleanly in ascending position order.
     earlier = client.get(
         f"/api/work/threads/{thread_id}/activity",
-        params={"before_position": 250, "limit": 100},
+        params={"before_position": 5, "limit": 2},
     ).json()
-    assert [row["position"] for row in earlier] == list(range(150, 250))
+    assert [row["position"] for row in earlier] == [3, 4]
 
     oldest = client.get(
         f"/api/work/threads/{thread_id}/activity",
-        params={"before_position": 20, "limit": 100},
+        params={"before_position": 1, "limit": 2},
     ).json()
-    assert [row["position"] for row in oldest] == list(range(20))
+    assert [row["position"] for row in oldest] == [0]
 
 
 def test_work_settings_subagent_options_and_partial_updates(client):

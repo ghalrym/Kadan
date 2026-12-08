@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -396,6 +395,19 @@ async def test_run_command_bounded_head_tail_timeout_and_git_inspect(
     )
     assert log.ok is True
     assert "init" in log.output
+
+
+@pytest.mark.anyio
+async def test_inkling_toolset_run_subprocess_enforces_timeout_and_cleans_up(tmp_path):
+    toolset = InklingToolset(tmp_path)
+    with pytest.raises(TimeoutError):
+        await toolset._run_subprocess(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            cwd=tmp_path,
+            timeout_seconds=0.1,
+            shell=False,
+        )
+    assert toolset._active_procs == set()
 
 
 def test_guided_argument_validation_null_coercion_and_cap_tool_output():

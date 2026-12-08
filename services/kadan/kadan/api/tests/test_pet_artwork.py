@@ -261,17 +261,13 @@ def prepared_synthetic_strip(row, *, lifted_index=None):
 def test_checked_in_pose_templates_have_expected_dimensions_and_valid_silhouettes():
     still = Image.open(BytesIO(template_bytes("still")))
     assert still.size == STILL_SIZE
-    seen_counts: set[int] = set()
     for row in V3_ROWS:
         raw = template_bytes(row.name)
         strip = Image.open(BytesIO(raw))
         assert strip.size == STRIP_SIZE
-        # Verify full cutout + slicing for each distinct frame-count layout (plus airborne jumping).
-        if row.frame_count not in seen_counts or row.name == "jumping":
-            seen_counts.add(row.frame_count)
-            prepared = prepare_strip(raw, row)
-            cells = slice_strip(Image.open(BytesIO(prepared)), row)
-            assert len(cells) == row.frame_count
+        prepared = prepare_strip(raw, row)
+        cells = slice_strip(Image.open(BytesIO(prepared)), row)
+        assert len(cells) == row.frame_count
     with pytest.raises(ValueError, match="Unknown pet template"):
         template_bytes("not-a-row")
 

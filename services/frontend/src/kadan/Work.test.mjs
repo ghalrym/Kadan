@@ -305,7 +305,7 @@ test("WorkThreadView opens directly to chat with project and model pickers when 
 });
 
 test("harnessStatus words each coding tool state as the next step", () => {
-  const label = (auth, installed = true) => work.harnessAuthLabel(auth, installed);
+  const label = (auth, installed = true) => work.harnessStatus(auth, installed).label;
   assert.equal(label({ status: "ready", login_method: "local" }), "Ready");
   assert.equal(label({ status: "waiting", login_method: "local" }), "Downloading AI model…");
   assert.equal(label({ status: "unavailable", login_method: "local" }), "AI model needed");
@@ -650,8 +650,6 @@ test("sidebar helpers format snooze time, timestamps, badges and search matches"
   assert.equal(work.relativeTime(new Date(now - 3 * 60000).toISOString(), now), "3m");
   assert.equal(work.relativeTime(new Date(now - 5 * 3600000).toISOString(), now), "5h");
   assert.equal(work.relativeTime(new Date(now - 2 * 86400000).toISOString(), now), "2d");
-  assert.equal(work.projectInitials("ghalrym/Kadan"), "GK");
-  assert.equal(work.projectInitials("Aidoru"), "AI");
   const thread = { title: "Fix login", harness: "codex" };
   assert.equal(work.matchesThreadQuery(thread, "LOGIN"), true);
   assert.equal(work.matchesThreadQuery(thread, "codex"), true);

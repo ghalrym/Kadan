@@ -6,21 +6,27 @@ on:
     paths:
       - 'services/hikari/inference_worker/**'
       - 'services/hikari/bin/cpp/**'
+      - 'services/hikari/bin/CMakeLists.txt'
       - 'services/hikari/bin/checks.py'
       - 'services/hikari/bin/process.py'
       - 'services/hikari/bin/hikari.py'
       - 'services/hikari/bin/requirements.txt'
       - 'services/hikari/requirements-dev.txt'
+      - 'services/hikari/.clang-format'
+      - 'services/hikari/.clang-tidy'
       - '.github/workflows/hikari-worker.yml'
   pull_request:
     paths:
       - 'services/hikari/inference_worker/**'
       - 'services/hikari/bin/cpp/**'
+      - 'services/hikari/bin/CMakeLists.txt'
       - 'services/hikari/bin/checks.py'
       - 'services/hikari/bin/process.py'
       - 'services/hikari/bin/hikari.py'
       - 'services/hikari/bin/requirements.txt'
       - 'services/hikari/requirements-dev.txt'
+      - 'services/hikari/.clang-format'
+      - 'services/hikari/.clang-tidy'
       - '.github/workflows/hikari-worker.yml'
   workflow_dispatch:
 permissions:
@@ -117,7 +123,7 @@ jobs:
             '-DKADAN_ENABLE_TTS_WORKER=OFF' `
             '-DKADAN_ENABLE_IMAGE_GENERATION=OFF'
           if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
-          & $cmake --build $buildDir --target kadan-unit-tests --parallel
+          & $cmake --build $buildDir --target kadan-unit-tests kadan-worker --parallel
           if ($LASTEXITCODE) { throw 'Windows native worker unit build failed.' }
           $env:PATH = "$vcpkgRoot\installed\x64-windows-release\bin;$env:PATH"
           & $ctest --test-dir $buildDir --output-on-failure --parallel ([Environment]::ProcessorCount)
@@ -143,7 +149,7 @@ jobs:
             -DKADAN_ENABLE_METAL=ON \
             -DKADAN_ENABLE_TTS_WORKER=ON \
             -DKADAN_ENABLE_IMAGE_GENERATION=ON
-          cmake --build /tmp/kadan-inference-worker-mac --target kadan-unit-tests kadan-worker --parallel
+          cmake --build /tmp/kadan-inference-worker-mac --target kadan-unit-tests kadan-worker kadan-worker-llm kadan-worker-tts kadan-worker-speech kadan-worker-image --parallel
           ctest --test-dir /tmp/kadan-inference-worker-mac --output-on-failure --parallel "$(sysctl -n hw.ncpu)"
           /tmp/kadan-inference-worker-mac/kadan-worker --list-workloads | python3 -c '
           import json, sys
@@ -167,7 +173,7 @@ jobs:
             services/hikari/bin/requirements.txt
       - run: python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
       - name: Install pinned clang-format
-        run: python -m pip install clang-format==22.1.8 -r services/hikari/bin/requirements.txt
+        run: python -m pip install clang-format -r services/hikari/bin/requirements.txt -c services/hikari/requirements-dev.txt
       - name: Check C++ formatting
         run: python services/hikari/bin/hikari.py check cpp-format
   cpp-lint:
@@ -187,6 +193,6 @@ jobs:
             services/hikari/bin/requirements.txt
       - run: python -m pip install --upgrade "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
       - name: Install pinned clang-tidy
-        run: python -m pip install clang-tidy==22.1.8 -r services/hikari/bin/requirements.txt
+        run: python -m pip install clang-tidy -r services/hikari/bin/requirements.txt -c services/hikari/requirements-dev.txt
       - name: Run clang-tidy
         run: python services/hikari/bin/hikari.py check cpp-lint --build-dir /tmp/kadan-lint

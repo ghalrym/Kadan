@@ -113,7 +113,7 @@ jobs:
             cmake ninja-build g++ pkg-config \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libcurl4-openssl-dev libssl-dev libarchive-dev libpng-dev zlib1g-dev \
-            libicu-dev libpcre2-dev libopenblas-dev nlohmann-json3-dev
+            libicu-dev libpcre2-dev nlohmann-json3-dev
 
       - name: Install macOS build dependencies
         if: matrix.platform == 'macos'
@@ -127,12 +127,6 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Build the web app
-        working-directory: services/frontend
-        run: |
-          npm ci --no-audit --no-fund
-          npm run build
 
       - name: Install NVIDIA CUDA Toolkit (Linux)
         if: matrix.platform == 'linux'

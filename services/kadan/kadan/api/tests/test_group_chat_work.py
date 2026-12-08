@@ -518,6 +518,8 @@ def test_wait_wakes_when_question_arrives(mcp):
 
 
 def test_wait_enforces_deadline_during_storage_reads(mcp):
+    from kadan.api.group_chat_work import WaitForThread, WorkMcpTools
+
     async def run():
         first = True
 
@@ -529,15 +531,20 @@ def test_wait_enforces_deadline_during_storage_reads(mcp):
             await asyncio.Future()
 
         mcp.work.get_thread.side_effect = read_thread
-        result, error = await asyncio.wait_for(
-            mcp.handler.call_tool(
-                mcp.participant,
-                "work_wait_for_thread",
-                {"thread_id": str(mcp.thread.id), "timeout_seconds": 1},
-            ),
-            timeout=1.5,
+        tools = WorkMcpTools(
+            mcp.services, mcp.participant, GroupChatRateLimiter(), poll_interval=0.01
         )
-        assert not error
+        result = await asyncio.wait_for(
+            tools.work_wait_for_thread(
+                WaitForThread.model_construct(
+                    thread_id=mcp.thread.id,
+                    timeout_seconds=0.05,
+                    after_position=-1,
+                    known_run_status=None,
+                )
+            ),
+            timeout=0.5,
+        )
         assert not result["settled"]
         assert result["timed_out"]
         assert result["thread"]["run_status"] == "running"

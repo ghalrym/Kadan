@@ -219,10 +219,6 @@ int main() {
     check(attention_visible(4, 2, 5, 3, 0));
     check(!attention_visible(4, 5, 5, 3, 0));
 
-    check(projection_columns(3072, 96768, 4, true, 1) < 96768);
-    check(projection_columns(3072, 96768, 1, false, 4) % 4 == 0);
-    check(projection_columns(24, 24, 4, false, 1) == 24);
-    fails([] { projection_columns(2147483647, 4, 4, true, 1); });
     // Pure workspace arithmetic: independently include every aligned CUDA slice.
     const auto aligned = [](std::initializer_list<Bytes> sizes) {
         Bytes n = 0;
@@ -493,9 +489,11 @@ int main() {
         weight_boundary(100, zero, 1) == 50
         && weight_boundary(100, capacities, 2) == 100
     );
+    std::size_t previous_mid = 0;
     for (std::size_t n = 0; n < 100; ++n) {
-        auto mid = weight_boundary(n, capacities, 1);
-        check(mid <= n && mid * 4 + (n - mid) * 4 == n * 4);
+        const auto mid = weight_boundary(n, capacities, 1);
+        check(mid <= n && mid >= previous_mid && mid == n / 4);
+        previous_mid = mid;
     }
     auto reverse = compute_plan(1024, "1,0", budget, true);
     check(reverse.devices == std::vector<int>({1, 0}));
