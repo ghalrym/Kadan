@@ -979,10 +979,6 @@ export function harnessStatus(auth: WorkHarnessAuth, installed: boolean): Harnes
   return { kind: "sign_in", label: "Sign in needed", tone: "warn" };
 }
 
-export function harnessAuthLabel(auth: WorkHarnessAuth, installed: boolean): string {
-  return harnessStatus(auth, installed).label;
-}
-
 export function encodeModelSelection(harnessId: string, modelId: string | null): string {
   return `${harnessId}::${modelId ?? ""}`;
 }
@@ -1077,29 +1073,6 @@ export function snoozeRemaining(iso: string | null, now = Date.now()): string | 
   const hrs = Math.round(mins / 60);
   if (hrs < 24) return `${hrs}h`;
   return `${Math.round(hrs / 24)}d`;
-}
-
-/** Compact sidebar timestamp: "now", "5m", "3h", "2d", "4w", then a date. */
-export function relativeTime(iso: string | null | undefined, now = Date.now()): string {
-  if (!iso) return "";
-  const then = new Date(iso).getTime();
-  if (Number.isNaN(then)) return "";
-  const mins = Math.floor((now - then) / 60000);
-  if (mins < 1) return "now";
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  if (days < 7) return `${days}d`;
-  if (days < 35) return `${Math.floor(days / 7)}w`;
-  return new Date(then).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-}
-
-/** Two-letter project badge, e.g. "Kadan" → "KA", "my-app" → "MA". */
-export function projectInitials(title: string): string {
-  const words = title.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-  if (words.length >= 2) return (words[0][0] + words[1][0]).toUpperCase();
-  return (words[0] ?? title).slice(0, 2).toUpperCase() || "?";
 }
 
 export function projectHue(id: string): number {

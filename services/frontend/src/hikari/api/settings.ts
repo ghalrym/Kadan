@@ -161,14 +161,6 @@ export async function fetchModelsSnapshot(
   return toSnapshot(result.data)
 }
 
-/** Read each capability's checkpoint and download state. */
-export async function fetchModels(
-  signal: AbortSignal,
-  baseUrl: string = HIKARI_BASE_URL,
-): Promise<CapabilityModel[]> {
-  return (await fetchModelsSnapshot(signal, baseUrl)).rows
-}
-
 /** Switch the active local language model (Inkling 2 Mini or Qwen 4 35B variant). */
 export async function updateLlmModelSnapshot(
   modelId: LlmModelId,

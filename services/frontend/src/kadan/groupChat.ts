@@ -368,8 +368,6 @@ export function messageSnippet(content: string, max = 90): string {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 
-export const CHATGPT_PLUGIN_DOWNLOAD_HREF = "/kadan/api/group-chat/chatgpt-plugin.zip";
-
 /** The wake-up message as people see it in the Connect ChatGPT steps. */
 export const CHATGPT_WAKEUP_MESSAGE =
   "Please set up automatic replies in Kadan. Reply whenever I message you in our private chat or tag you in Group Chat. Keep automatic replies on.";
