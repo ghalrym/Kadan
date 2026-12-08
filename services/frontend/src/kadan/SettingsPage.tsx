@@ -36,6 +36,9 @@ interface Props {
   onBackToGroupChat?: () => void;
   onOpenServerSettings?: () => void;
   onServerConnected?: (nextHost: string) => void;
+  onOpenChats?: () => void;
+  onOpenSpace?: () => void;
+  onOpenSites?: () => void;
   onChanged: () => void;
 }
 
@@ -69,6 +72,9 @@ export default function SettingsPage({
   onBackToGroupChat,
   onOpenServerSettings,
   onServerConnected,
+  onOpenChats,
+  onOpenSpace,
+  onOpenSites,
   onChanged,
 }: Props) {
   const section = chosen ?? DEFAULT_SETTINGS_SECTION;
@@ -205,6 +211,9 @@ export default function SettingsPage({
                 onOpenServerSettings={onOpenServerSettings}
                 onServerConnected={onServerConnected}
                 onOpenSection={onSection}
+                onOpenChats={onOpenChats}
+                onOpenSpace={onOpenSpace}
+                onOpenSites={onOpenSites}
                 onChanged={onChanged}
               />
             </div>

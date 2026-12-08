@@ -6,6 +6,12 @@ import { AgentBackup } from "../../server/AgentPage";
 import AgentTrash from "../../server/AgentTrash";
 import { AgentSettingsContext, type AgentSettings, type AgentSettingsView } from "../agentSettings";
 import ChatGptImportDialog from "../ChatGptImportDialog";
+import {
+  findActiveChatGptImportJob,
+  formatImportPhaseLabel,
+  isChatGptImportJobActive,
+  type ChatGptImportJob,
+} from "../chatgptImport";
 import DeleteAgent from "../DeleteAgent";
 import PersonaEditor from "../PersonaEditor";
 import PetAvatar from "../PetAvatar";
@@ -13,7 +19,7 @@ import PetEditor from "../PetEditor";
 import { useAgentPet } from "../PetContext";
 import RenameAgent from "../RenameAgent";
 import { useServerConnection } from "../serverConnection";
-import { Button, Loading, Notice } from "../ui";
+import { Button, Loading, Notice, StatusPill } from "../ui";
 import type { SettingsSectionProps } from "./types";
 
 const VIEW_TITLES: Record<AgentSettingsView, string> = {
@@ -23,13 +29,22 @@ const VIEW_TITLES: Record<AgentSettingsView, string> = {
 };
 
 /** Settings › Your agent: the agent's name, pet, personality and saved things, and the person's own name and pet. */
-export default function YourAgentSection({ status }: SettingsSectionProps) {
+export default function YourAgentSection({
+  status,
+  onOpenChats,
+  onOpenSpace,
+  onOpenSites,
+}: SettingsSectionProps) {
   const settings = useContext(AgentSettingsContext);
   const serverConnection = useServerConnection();
   const requested = settings?.view ?? null;
   const [view, setView] = useState<AgentSettingsView | null>(requested);
   const [seen, setSeen] = useState<AgentSettingsView | null>(requested);
   const [importingChatGpt, setImportingChatGpt] = useState(false);
+  const [activeImportState, setActiveImportState] = useState<{
+    agentKey: string;
+    job: ChatGptImportJob | null;
+  } | null>(null);
   if (requested !== seen) {
     // Another screen asked for a part of this section while it was open.
     setSeen(requested);
@@ -39,6 +54,24 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
   useEffect(() => {
     if (requested) onViewShown?.();
   }, [requested, onViewShown]);
+
+  const agentKey = settings?.agent?.key ?? "";
+  const activeImportJob =
+    agentKey && activeImportState?.agentKey === agentKey ? activeImportState.job : null;
+  useEffect(() => {
+    if (!agentKey) return;
+    let cancelled = false;
+    void findActiveChatGptImportJob(agentKey)
+      .then((active) => {
+        if (!cancelled) setActiveImportState({ agentKey, job: active });
+      })
+      .catch(() => {
+        // Ignore transient import status lookup errors so Settings stays responsive.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agentKey, importingChatGpt]);
 
   if (!settings?.agent) {
     if (serverConnection.state !== "connected") {
@@ -116,19 +149,42 @@ export default function YourAgentSection({ status }: SettingsSectionProps) {
           <li className="settings-list-item">
             <div className="settings-row">
               <span className="settings-setting-text">
-                <strong>Import from ChatGPT</strong>
-                <span className="field-hint">Bring over your chat history and memories from a ChatGPT data export zip.</span>
+                <span className="chatgpt-import-setting-head">
+                  <strong>Import from ChatGPT</strong>
+                  {activeImportJob && (
+                    <StatusPill tone="busy">{formatImportPhaseLabel(activeImportJob)}</StatusPill>
+                  )}
+                </span>
+                <span className="field-hint">
+                  {activeImportJob
+                    ? activeImportJob.progress?.message || "Your ChatGPT import is running in the background."
+                    : "Bring over your chat history and memories from a ChatGPT data export zip."}
+                </span>
               </span>
               <Button disabled={!ready} onClick={() => setImportingChatGpt(true)}>
                 <Upload size={15} aria-hidden="true" />
-                Import from ChatGPT
+                {activeImportJob ? "View progress" : "Import from ChatGPT"}
               </Button>
             </div>
           </li>
         </ul>
       </section>
       {importingChatGpt && (
-        <ChatGptImportDialog agentName={agent.name} onClose={() => setImportingChatGpt(false)} />
+        <ChatGptImportDialog
+          agentKey={agent.key}
+          agentName={agent.name}
+          initialJob={activeImportJob}
+          onJobChange={(nextJob) =>
+            setActiveImportState({
+              agentKey: agent.key,
+              job: nextJob && isChatGptImportJobActive(nextJob) ? nextJob : null,
+            })
+          }
+          onOpenChats={onOpenChats}
+          onOpenSpace={onOpenSpace}
+          onOpenSites={onOpenSites}
+          onClose={() => setImportingChatGpt(false)}
+        />
       )}
       <DeleteCard settings={settings} disabled={!ready} />
     </div>

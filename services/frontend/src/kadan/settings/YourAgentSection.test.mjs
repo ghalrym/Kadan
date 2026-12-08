@@ -64,6 +64,11 @@ function open(overrides = {}) {
       async saveProfileRetrying(profile, change) { saves.push([profile.version, change]); return { ...profile, ...change }; },
     },
     "../ChatGptImportDialog": { default: "ChatGptImportDialog" },
+    "../chatgptImport": {
+      findActiveChatGptImportJob: overrides.findActiveChatGptImportJob ?? (async () => null),
+      formatImportPhaseLabel: (job) => (job.status === "queued" ? "Queued…" : "Importing…"),
+      isChatGptImportJobActive: (job) => job?.status === "queued" || job?.status === "running",
+    },
     "../DeleteAgent": { default: "DeleteAgent" },
     "../PersonaEditor": { default: "PersonaEditor" },
     "../PetAvatar": { default: "PetAvatar", UserAvatar: "UserAvatar" },
@@ -76,14 +81,20 @@ function open(overrides = {}) {
     "../serverConnection": {
       useServerConnection: () => overrides.serverConnection ?? { state: "connected", retry() {}, openSignIn() {} },
     },
-    "../ui": { Button: "Button", Loading: "Loading", Notice: "Notice" },
+    "../ui": { Button: "Button", Loading: "Loading", Notice: "Notice", StatusPill: "StatusPill" },
   };
   const exports = {};
   runInNewContext(source, { exports, require: name => { assert.ok(name in modules, name); return modules[name]; } });
   const sectionStatus = overrides.status ?? { tsuchi: { state: "ready" }, hikari: { state: "ready", model_id: "inkling-2-mini-iq4-nl" } };
+  const sectionProps = {
+    status: sectionStatus,
+    onOpenChats: overrides.onOpenChats,
+    onOpenSpace: overrides.onOpenSpace,
+    onOpenSites: overrides.onOpenSites,
+  };
   function render() {
     cursor = 0;
-    tree = exports.default({ status: sectionStatus });
+    tree = exports.default(sectionProps);
     effects.splice(0).forEach(effect => effect());
   }
   function elements(node = tree) {
@@ -158,16 +169,55 @@ test("See memories on the agent card opens memories straight away", () => {
   assert.deepEqual(view.log, ["view shown"]);
 });
 
-test("Import from ChatGPT opens the zip import dialog and closes cleanly", () => {
-  const view = open();
+test("Import from ChatGPT opens the zip import dialog with agentKey and handoffs, and closes cleanly", () => {
+  const handoffs = [];
+  const view = open({
+    onOpenChats: () => handoffs.push("chats"),
+    onOpenSpace: () => handoffs.push("space"),
+    onOpenSites: () => handoffs.push("sites"),
+  });
   view.button("Import from ChatGPT").props.onClick();
   view.render();
   const dialog = view.find(node => node.type === "ChatGptImportDialog");
   assert.ok(dialog);
+  assert.equal(dialog.props.agentKey, "mi");
   assert.equal(dialog.props.agentName, "Mi");
+  dialog.props.onOpenChats();
+  dialog.props.onOpenSpace();
+  dialog.props.onOpenSites();
+  assert.deepEqual(handoffs, ["chats", "space", "sites"]);
   dialog.props.onClose();
   view.render();
   assert.equal(view.find(node => node.type === "ChatGptImportDialog"), undefined);
+});
+
+test("Your agent detects a running ChatGPT import on open, shows View progress, and passes initialJob to resume", async () => {
+  const runningJob = {
+    id: "job-running-1",
+    agent_key: "mi",
+    status: "running",
+    selected_categories: ["dot_chat", "regular_chat"],
+    progress: { phase: "importing", message: "Importing Regular Chat…" },
+  };
+  const view = open({
+    findActiveChatGptImportJob: async () => runningJob,
+  });
+  await settle();
+  view.render();
+
+  const pill = view.find(node => node.type === "StatusPill");
+  assert.ok(pill);
+  assert.equal(pill.props.tone, "busy");
+  assert.equal(pill.props.children, "Importing…");
+
+  const progressBtn = view.button("View progress");
+  assert.ok(progressBtn);
+  progressBtn.props.onClick();
+  view.render();
+
+  const dialog = view.find(node => node.type === "ChatGptImportDialog");
+  assert.ok(dialog);
+  assert.equal(dialog.props.initialJob, runningJob);
 });
 
 test("Delete asks for the agent's name in its own dialog and tells the app when it's done", () => {
