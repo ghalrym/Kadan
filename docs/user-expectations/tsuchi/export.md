@@ -1,6 +1,6 @@
 # Export
 
-**Download backup** in [Settings › Your agent → Backup](../settings/your-agent.md) downloads a ZIP containing the agent's stored content. It includes the agent record, resources, revision history, file metadata and original files, retained activity, pet records, agent runs and image jobs. Trashed content is included.
+**Download backup** in [Settings › Your agent → Backup](../settings/your-agent.md) downloads a ZIP containing the agent's stored content. It includes the agent record, resources, revision history, file metadata and original files, [Sites](../kadan/sites.md) (metadata, retained versions, bundle files, and saved interactive data), retained activity, pet records, agent runs and image jobs. Trashed content is included.
 
 The archive represents saved state at export time. Unsaved drafts and changes saved afterward are not included. Other agents and Hikari's models are outside its scope. Runner assignments are also excluded.
 

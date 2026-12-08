@@ -8,6 +8,7 @@ From top to bottom, the sidebar contains:
 
 - **Kadan logo and name** at the top, with a desktop button to collapse the sidebar into a full-screen conversation view.
 - **Space:** Opens your active agent's [Space](space.md) library of pages, slides, and files. When you have multiple Kadan agents, a switcher at the top lets you choose which online computer's Space to view.
+- **Sites:** Opens your active agent's [Sites](sites.md) gallery of private web pages and mini-apps (with a computer switcher when you have multiple Kadan agents), showing how many sites the agent has. The count refreshes on startup and whenever you leave Sites.
 - **Plugins:** Opens [Plugins](plugins.md) for your active agent (with a computer switcher when you have multiple Kadan agents), showing how many plugins are installed and an amber dot ("A plugin needs attention.") whenever an enabled plugin has a connection problem. The count and dot refresh on startup and whenever you leave the Plugins page.
 - **Settings:** Opens [Settings](../settings/overview.md) in a dedicated full-screen Settings view with a **Back to Kadan** link and **Your profile** at the bottom of the Settings list.
 - **Agents | Tasks | Routines toggle:** Switches the main sidebar list between your agents, [tasks](work.md), and [routines](routines.md). **Tasks** is selected by default; unread dots or badges appear on inactive tabs when an agent has new messages, a task needs you, or a routine run failed.
@@ -26,7 +27,7 @@ Click your agent's pet in chat to open its card. It shows the agent's name and s
 - **Change pet:** Opens the [pet editor](pets.md).
 - **See memories:** Opens the agent's Memories directly in Settings.
 
-Selecting any action closes the card. Renaming the agent, editing its personality, and deleting it all live in [Settings › Your agent](../settings/your-agent.md). Deleting asks you to type the agent's name before permanently removing the agent, all its memories, chat history, personality, Space items, and pets so you can start fresh with a new agent.
+Selecting any action closes the card. Renaming the agent, editing its personality, and deleting it all live in [Settings › Your agent](../settings/your-agent.md). Deleting asks you to type the agent's name before permanently removing the agent, all its memories, chat history, personality, Space items, sites, and pets so you can start fresh with a new agent.
 
 An outside agent's card offers **Change pet** and a note about that agent.
 
