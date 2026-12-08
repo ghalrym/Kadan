@@ -783,7 +783,7 @@ class RegularChatRunner:
         self._active_agents.clear()
 
     def _preempt_background_work(self) -> None:
-        for attr in ("memory_queue", "memory_dreamer", "heartbeat"):
+        for attr in ("memory_queue", "memory_dreamer", "heartbeat", "chatgpt_importer"):
             worker = getattr(self.services, attr, None)
             if worker is not None and hasattr(worker, "preempt"):
                 worker.preempt()

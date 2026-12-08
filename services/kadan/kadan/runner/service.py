@@ -13,6 +13,7 @@ from ..api.services import LocalServices
 from ..work.reconciler import WorkCentralReconciler
 from ..work.runner import WorkRunner
 from .agent_runs import AgentRuns
+from .chatgpt_import import ChatGptImportWorker
 from .compaction import IdleCompactor
 from .config import RunnerSettings
 from .group_chat_events import GroupChatWebhookEvents
@@ -61,6 +62,11 @@ class RunnerServices(LocalServices):
         self.memory_queue = MemoryQueue(self)
         self.memory_dreamer = MemoryDreamer(self)
         self.regular_chat_runner = RegularChatRunner(self, owner)
+        self.chatgpt_importer = ChatGptImportWorker(
+            self,
+            memory_queue=self.memory_queue,
+            memory_dreamer=self.memory_dreamer,
+        )
 
 
 class AgentRunner:
@@ -143,6 +149,9 @@ class AgentRunner:
             heartbeat = getattr(self.services, "heartbeat", None)
             if heartbeat is not None:
                 heartbeat.preempt()
+            chatgpt_importer = getattr(self.services, "chatgpt_importer", None)
+            if chatgpt_importer is not None:
+                chatgpt_importer.preempt()
         by_id = {run.id: run for run in runs}
         for key, (run, task) in list(self.work.items()):
             current = by_id.get(run.id)
@@ -206,6 +215,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
     services.memory_dreamer.set_agent_keys_provider(lambda: runner.assigned_keys)
     services.heartbeat.set_agent_keys_provider(lambda: runner.assigned_keys)
     services.regular_chat_runner.set_agent_keys_provider(lambda: runner.assigned_keys)
+    services.chatgpt_importer.set_agent_keys_provider(lambda: runner.assigned_keys)
     services.regular_chat_runner.start()
     services.images.start()
     services.plugin_jobs.start()
@@ -226,6 +236,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
     services.compactor.start()
     services.memory_queue.start()
     services.memory_dreamer.start()
+    services.chatgpt_importer.start()
     crashed = False
     try:
         await runner.run(stop)
@@ -234,6 +245,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
         raise
     finally:
         await services.runs.expressions.close()
+        await services.chatgpt_importer.close()
         await services.regular_chat_runner.close()
         await services.memory_dreamer.close()
         await services.memory_queue.close()

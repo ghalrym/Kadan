@@ -808,6 +808,11 @@ class MemoryQueue:
             regular_chat_runner, "active_agent_keys"
         ):
             active_agents.update(regular_chat_runner.active_agent_keys())
+        chatgpt_importer = getattr(self.services, "chatgpt_importer", None)
+        if chatgpt_importer is not None and hasattr(
+            chatgpt_importer, "active_agent_keys"
+        ):
+            active_agents.update(chatgpt_importer.active_agent_keys())
         return (
             active_agents,
             {run.conversation_id for run in active_runs},
