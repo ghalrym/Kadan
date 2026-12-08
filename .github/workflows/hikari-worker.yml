@@ -7,7 +7,6 @@ on:
       - 'services/hikari/inference_worker/**'
       - 'services/hikari/bin/checks.py'
       - 'services/hikari/bin/process.py'
-      - 'services/hikari/bin/hikari.py'
       - 'services/hikari/bin/requirements.txt'
       - '.github/workflows/hikari-worker.yml'
   pull_request:
@@ -15,7 +14,6 @@ on:
       - 'services/hikari/inference_worker/**'
       - 'services/hikari/bin/checks.py'
       - 'services/hikari/bin/process.py'
-      - 'services/hikari/bin/hikari.py'
       - 'services/hikari/bin/requirements.txt'
       - '.github/workflows/hikari-worker.yml'
   workflow_dispatch:
@@ -40,7 +38,7 @@ jobs:
       - name: Install tooling dependencies
         run: python3 -m pip install -r services/hikari/bin/requirements.txt
       - name: Run inference worker unit checks
-        run: python3 services/hikari/bin/hikari.py check inference-worker --build-dir /tmp/kadan-inference-worker --sanitize
+        run: PYTHONPATH=services/hikari python3 -c "from bin.checks import app; app()" inference-worker --build-dir /tmp/kadan-inference-worker --sanitize
   inference-worker-windows:
     name: C++ unit tests (Windows)
     runs-on: windows-2022

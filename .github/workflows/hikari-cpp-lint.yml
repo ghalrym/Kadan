@@ -9,7 +9,6 @@ on:
       - 'services/hikari/bin/CMakeLists.txt'
       - 'services/hikari/bin/checks.py'
       - 'services/hikari/bin/process.py'
-      - 'services/hikari/bin/hikari.py'
       - 'services/hikari/bin/requirements.txt'
       - 'services/hikari/requirements-dev.txt'
       - 'services/hikari/.clang-format'
@@ -22,7 +21,6 @@ on:
       - 'services/hikari/bin/CMakeLists.txt'
       - 'services/hikari/bin/checks.py'
       - 'services/hikari/bin/process.py'
-      - 'services/hikari/bin/hikari.py'
       - 'services/hikari/bin/requirements.txt'
       - 'services/hikari/requirements-dev.txt'
       - 'services/hikari/.clang-format'
@@ -52,7 +50,7 @@ jobs:
       - name: Install pinned clang-format
         run: python -m pip install "$(grep -E '^clang-format==' services/hikari/requirements-dev.txt)" -r services/hikari/bin/requirements.txt
       - name: Check C++ formatting
-        run: python services/hikari/bin/hikari.py check cpp-format
+        run: PYTHONPATH=services/hikari python -c "from bin.checks import app; app()" cpp-format
   cpp-lint:
     name: C++ lint
     runs-on: ubuntu-latest
@@ -72,4 +70,4 @@ jobs:
       - name: Install pinned clang-tidy
         run: python -m pip install "$(grep -E '^clang-tidy==' services/hikari/requirements-dev.txt)" -r services/hikari/bin/requirements.txt
       - name: Run clang-tidy
-        run: python services/hikari/bin/hikari.py check cpp-lint --build-dir /tmp/kadan-lint
+        run: PYTHONPATH=services/hikari python -c "from bin.checks import app; app()" cpp-lint --build-dir /tmp/kadan-lint

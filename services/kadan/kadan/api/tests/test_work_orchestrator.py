@@ -379,24 +379,51 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                 )
                 assert ans["action"] == "answered_question"
 
-                # Wait for c1 to complete while c2 is STILL running — parent must NOT wake yet.
+                # Wait for c1's full task (including wakeup check) to finish while c2 is still running.
+                c1_tid = UUID(c1["thread_id"])
                 for _ in range(60):
                     if (
-                        await services.work.get_thread(UUID(c1["thread_id"]))
-                    ).run_status == "completed":
+                        await services.work.get_thread(c1_tid)
+                    ).run_status == "completed" and c1_tid not in runner._active:
                         break
                     await asyncio.sleep(0.05)
                 assert child_answers == [{"answer": "Inspect README.md"}]
-                assert not any("Subagent updates" in p for p in parent_prompts)
+                parent_runs_mid = await services.json_request(
+                    "Tsuchi", "GET", f"/api/work/threads/{parent.id}/runs"
+                )
+                mid_completion_wakeups = [
+                    r
+                    for r in parent_runs_mid
+                    if str(r.get("prompt") or "").startswith(
+                        ("Subagent update:", "Subagent updates (")
+                    )
+                ]
+                assert mid_completion_wakeups == []
 
                 # Now release c2 -> both siblings settled -> ONE coalesced wakeup queued on parent!
+                c2_tid = UUID(c2["thread_id"])
                 child_release.set()
                 for _ in range(60):
                     if (
-                        await services.work.get_thread(UUID(c2["thread_id"]))
-                    ).run_status == "completed":
+                        await services.work.get_thread(c2_tid)
+                    ).run_status == "completed" and c2_tid not in runner._active:
                         break
                     await asyncio.sleep(0.05)
+
+                parent_runs_after = await services.json_request(
+                    "Tsuchi", "GET", f"/api/work/threads/{parent.id}/runs"
+                )
+                completion_wakeups = [
+                    r
+                    for r in parent_runs_after
+                    if str(r.get("prompt") or "").startswith(
+                        ("Subagent update:", "Subagent updates (")
+                    )
+                ]
+                assert len(completion_wakeups) == 1
+                assert (
+                    "Subagent updates (2 completed):" in completion_wakeups[0]["prompt"]
+                )
 
                 await runner.reconcile_once()
                 for _ in range(60):
@@ -407,9 +434,12 @@ def test_runner_coalesces_sibling_completions_and_routes_questions_to_parent(
                     await asyncio.sleep(0.05)
 
                 wakeup_turns = [
-                    p for p in parent_prompts if "Subagent updates (2 completed):" in p
+                    p
+                    for p in parent_prompts
+                    if p.startswith(("Subagent update:", "Subagent updates ("))
                 ]
                 assert len(wakeup_turns) == 1
+                assert "Subagent updates (2 completed):" in wakeup_turns[0]
                 assert "Used answer: Inspect README.md" in wakeup_turns[0]
                 assert "Hello from Worker two" in wakeup_turns[0]
 
@@ -498,6 +528,31 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
                     prompt="Go",
                 )
             )
+
+            class _FakeSocket:
+                def getsockname(self) -> tuple[str, int]:
+                    return ("127.0.0.1", 45123)
+
+            class _FakeServer:
+                def __init__(self) -> None:
+                    self.sockets = [_FakeSocket()]
+                    self.closed = False
+
+                def close(self) -> None:
+                    self.closed = True
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            fake_server = _FakeServer()
+
+            async def fake_start_server(cb, *, host: str, port: int):
+                assert host == "127.0.0.1" and port == 0
+                assert cb == bridge._handle_connection
+                return fake_server
+
+            monkeypatch.setattr(asyncio, "start_server", fake_start_server)
+
             bridge = WorkMcpBridge(services)
             caller = OrchestratorCaller(
                 thread_id=parent.id,
@@ -509,9 +564,9 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
                 permission_mode="full_auto",
                 depth=0,
             )
-            url = "http://127.0.0.1:45123/mcp"
-            token = "test-bridge-token"
-            bridge._tokens[token] = caller
+            url, token = await bridge.register_caller(caller)
+            assert url == "http://127.0.0.1:45123/mcp"
+            assert token
             spec = build_stdio_mcp_spec(url, token)
             assert spec["args"] == ["-m", "kadan.work.mcp_stdio"]
             assert spec["env"]["KADAN_WORK_MCP_URL"] == url
@@ -581,9 +636,13 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
                 token=token,
             )
             assert revoked_status == 401
-            return init_body, listed_body, delegated_body
+            await bridge.close()
+            assert fake_server.closed is True
+            return url, token, init_body, listed_body, delegated_body
 
-    init_body, listed_body, delegated_body = asyncio.run(scenario())
+    bridge_url, bridge_token, init_body, listed_body, delegated_body = asyncio.run(
+        scenario()
+    )
 
     # Exercise the stdlib stdio shim in-process for both newline and Content-Length framing.
     responses = [init_body, listed_body, delegated_body]
@@ -656,9 +715,8 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
         + b"\n"
     )
     stdout_buf = io.BytesIO()
-    bridge_url = "http://127.0.0.1:45123/mcp"
     monkeypatch.setenv("KADAN_WORK_MCP_URL", bridge_url)
-    monkeypatch.setenv("KADAN_WORK_MCP_TOKEN", "test-bridge-token")
+    monkeypatch.setenv("KADAN_WORK_MCP_TOKEN", bridge_token)
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(stdin_bytes)))
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=stdout_buf))
     monkeypatch.setattr(
@@ -671,21 +729,21 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
             bridge_url,
             "POST",
             "application/json",
-            "Bearer test-bridge-token",
+            f"Bearer {bridge_token}",
             init_payload,
         ),
         (
             bridge_url,
             "POST",
             "application/json",
-            "Bearer test-bridge-token",
+            f"Bearer {bridge_token}",
             lsp_payload,
         ),
         (
             bridge_url,
             "POST",
             "application/json",
-            "Bearer test-bridge-token",
+            f"Bearer {bridge_token}",
             delegate_payload,
         ),
     ]

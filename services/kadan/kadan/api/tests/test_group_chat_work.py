@@ -522,13 +522,20 @@ def test_wait_enforces_deadline_during_storage_reads(mcp):
 
     async def run():
         first = True
+        second_read_started = asyncio.Event()
+        second_read_cancelled = False
 
         async def read_thread(*_):
-            nonlocal first
+            nonlocal first, second_read_cancelled
             if first:
                 first = False
                 return mcp.thread.model_copy(update={"run_status": "running"})
-            await asyncio.Future()
+            second_read_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                second_read_cancelled = True
+                raise
 
         mcp.work.get_thread.side_effect = read_thread
         tools = WorkMcpTools(
@@ -545,6 +552,8 @@ def test_wait_enforces_deadline_during_storage_reads(mcp):
             ),
             timeout=0.5,
         )
+        assert second_read_started.is_set()
+        assert second_read_cancelled is True
         assert not result["settled"]
         assert result["timed_out"]
         assert result["thread"]["run_status"] == "running"

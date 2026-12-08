@@ -867,8 +867,8 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         );
     }
 
-    // 2. Stochastic Leviathan rejection sampling: exact accept/residual/bonus and
-    //    lossless marginal distribution parity (emitted[0] ~ target_probs[0]).
+    // 2. Stochastic Leviathan rejection sampling: exact accept, residual,
+    //    multi-step prefix, and bonus paths (dense and sparse).
     {
         const std::vector<float> q0{0.50f, 0.30f, 0.15f, 0.05f};
         const std::vector<float> p0{0.20f, 0.45f, 0.25f, 0.10f};

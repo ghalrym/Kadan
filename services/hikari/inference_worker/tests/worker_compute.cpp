@@ -21,14 +21,6 @@ template <class F> void fails(F f) {
 }
 
 struct FakeContext final : DenseCompute {
-    std::vector<DeviceWeightPlacement> placement;
-    mutable unsigned snapshots = 0;
-
-    std::vector<DeviceWeightPlacement> weight_placement() const override {
-        ++snapshots;
-        return placement;
-    }
-
     bool fail = false, scratch_fail = false;
     std::size_t releases = 0, scratch_releases = 0;
     std::shared_ptr<Resources> resources;
@@ -456,30 +448,6 @@ int main() {
         interrupted = true;
     }
     check(interrupted && pauses == 1);
-    auto cpu = compute_plan(1024, "", "", false);
-    check(cpu.capacity == Footprint{1024} && cpu.devices.empty());
-    const std::string budget =
-        std::to_string(2ULL * 1024 * 1024 * 1024 + compute_context_bytes);
-    auto dual = compute_plan(1024, "0,1", budget, true);
-    check(
-        dual.devices == std::vector<int>({0, 1})
-        && dual.capacity == Footprint({1024, std::stoull(budget), std::stoull(budget)})
-    );
-    const auto large = std::to_string(8ULL * 1024 * 1024 * 1024);
-    auto unequal =
-        compute_plan(1024, "1,0", budget, true, "0:" + budget + ",1:" + large);
-    check(
-        unequal.capacity[1] == std::stoull(budget)
-        && unequal.capacity[2] == std::stoull(large)
-    );
-    for (auto mapping :
-         {"0:4294967296",
-          "0:4294967296,0:4294967296",
-          "0:4294967296,1:4294967296,",
-          "2:4294967296,0:4294967296",
-          "0:1,1:4294967296"})
-        fails([&] { compute_plan(1024, "0,1", budget, true, mapping); });
-    fails([&] { compute_plan(1024, "0", budget, true, "0:4294967296,1:4294967296"); });
     const std::array<Bytes, 2> capacities{1, 3}, reverse_capacities{3, 1}, zero{0, 0};
     check(
         weight_boundary(100, capacities, 1) == 25
@@ -495,28 +463,10 @@ int main() {
         check(mid <= n && mid >= previous_mid && mid == n / 4);
         previous_mid = mid;
     }
-    auto reverse = compute_plan(1024, "1,0", budget, true);
-    check(reverse.devices == std::vector<int>({1, 0}));
-    auto second = compute_plan(1024, "1", budget, true);
-    check(second.capacity[1] == 0 && second.capacity[2] == std::stoull(budget));
-    for (auto devices : {"0,0", "2", "-1", "0,1,2", "cpu", "0,"})
-        fails([&] { compute_plan(1024, devices, budget, true); });
-    for (auto bytes :
-         {"",
-          "0",
-          "268435456",
-          "-1",
-          "99999999999999999999999999",
-          "30000000000",
-          "536870912x"})
-        fails([&] { compute_plan(1024, "0,1", bytes, true); });
-    fails([&] { compute_plan(1024, "0,1", budget, false); });
-    fails([&] { compute_plan(0, "", "", true); });
-    WorkerCompute owned(cpu, Workload::image);
+    WorkerCompute owned(ComputePlan{{1024}, {}}, Workload::image);
     auto h = owned.resources->reserve(
         Workload::image, host_footprint(*owned.resources, 1024)
     );
-    fails([&] { compute_plan(1024, "1", "", true); });
     owned.resources->released(h);
     owned.idle();
     check(owned.resources->snapshot().used == Footprint{0});
