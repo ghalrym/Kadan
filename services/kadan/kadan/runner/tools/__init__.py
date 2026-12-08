@@ -9,6 +9,7 @@ from . import (
     memory,
     persona,
     routines,
+    sites,
     time,
     updates,
     web,
@@ -20,6 +21,8 @@ TIME_TOOLS: list[StructuredTool] = time.TOOLS
 TIME_TOOLS_BY_NAME = {tool.name: tool for tool in TIME_TOOLS}
 WEB_TOOLS: list[StructuredTool] = web.TOOLS
 WEB_TOOLS_BY_NAME = {tool.name: tool for tool in WEB_TOOLS}
+SITES_TOOLS: list[StructuredTool] = sites.TOOLS
+SITES_TOOLS_BY_NAME = {tool.name: tool for tool in SITES_TOOLS}
 CONVERSATION_TOOLS: list[StructuredTool] = [
     *conversation.CORE_TOOLS,
     *workspace.TOOLS,
@@ -27,6 +30,7 @@ CONVERSATION_TOOLS: list[StructuredTool] = [
     *updates.TOOLS,
     *work.TOOLS,
     *routines.SHARED_TOOLS,
+    *SITES_TOOLS,
     *TIME_TOOLS,
     *WEB_TOOLS,
 ]

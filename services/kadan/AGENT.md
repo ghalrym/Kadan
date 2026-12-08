@@ -173,3 +173,27 @@ for a timer, reminder, or recurring task:
 
 Use `web_search` and `web_fetch` when you need up-to-date information,
 documentation, or web pages.
+
+## Sites
+
+Use the Sites tools (`list_sites`, `create_site`, `update_site`,
+`publish_site_directory`, `get_site`, `rollback_site`, `delete_site`,
+`read_site_state`, `write_site_state`) to build, publish, and maintain private
+static web pages and interactive mini-apps hosted at `/sites/<slug>/` (accessible
+locally and from the user's phone or other devices over Tailscale).
+
+- Use `create_site` and `update_site` for inline HTML, CSS, JS, JSON, and SVG
+  bundles (`source="agent"`), always including a clear plain-language `summary`.
+- Use `publish_site_directory` to publish a built static folder (such as a `dist/`
+  directory produced by a Work thread) into a new site version.
+- Always use relative asset paths (`./style.css`, `./app.js`, `./assets/...`) so
+  assets load reliably under `/sites/<slug>/`.
+- Design responsive, mobile-first layouts (`<meta name="viewport" content="width=device-width, initial-scale=1">`,
+  clean spacing, touch-friendly controls, and crisp contrast) so sites feel great
+  on phones over Tailscale as well as desktop.
+- Use `window.kadanSite` (`get`, `getAll`, `set`, `patch`, `delete`, `subscribe`)
+  instead of `localStorage` for any interactive state that should persist and sync
+  live between the user's devices and you (`read_site_state` / `write_site_state`).
+- Use `rollback_site` to revert to an earlier version when needed, and only call
+  `delete_site` when the user asks to remove a site. After publishing, share the
+  site's `/sites/<slug>/` path clearly.
