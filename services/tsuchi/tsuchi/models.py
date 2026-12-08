@@ -2585,6 +2585,178 @@ class AgentHeartbeatPulseUpdate(Model):
     ttl_seconds: int = Field(default=15, ge=1, le=60, strict=True)
 
 
+SiteSlug = Annotated[str, Field(pattern=r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")]
+SiteSource = Literal["agent", "work", "import", "manual"]
+
+SITE_STATE_MAX_KEY_LENGTH = 128
+SITE_STATE_MAX_VALUE_BYTES = 64 * 1024
+SITE_STATE_MAX_KEYS = 256
+SITE_STATE_MAX_TOTAL_BYTES = 1 * 1024 * 1024
+
+
+class SiteFileInput(Model):
+    path: str = Field(min_length=1, max_length=512)
+    content: str | None = None
+    content_base64: str | None = None
+
+    @model_validator(mode="after")
+    def require_single_payload(self) -> Self:
+        has_text = self.content is not None
+        has_b64 = self.content_base64 is not None
+        if has_text == has_b64:
+            raise ValueError(
+                "Provide exactly one of 'content' or 'content_base64' for each site file"
+            )
+        return self
+
+
+class SiteFileEntry(Model):
+    path: str
+    size_bytes: int = Field(ge=0)
+    sha256: str
+    media_type: str
+
+
+class SiteVersion(Model):
+    id: UUID
+    site_id: UUID
+    version_number: int = Field(ge=1)
+    summary: str = ""
+    entry_file: str = "index.html"
+    file_count: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    source: SiteSource
+    created_at: datetime
+
+
+class SiteVersionDetail(SiteVersion):
+    files: list[SiteFileEntry] = Field(default_factory=list)
+
+
+class Site(Model):
+    id: UUID
+    agent_key: AgentKey
+    slug: SiteSlug
+    title: Title
+    description: str = ""
+    current_version_id: UUID | None = None
+    current_version: SiteVersion | None = None
+    state_revision: int = Field(default=0, ge=0)
+    created_at: datetime
+    updated_at: datetime
+
+
+class SiteCreate(Model):
+    slug: SiteSlug
+    title: Title
+    description: str = Field(default="", max_length=4000)
+    summary: str = Field(default="", max_length=2000)
+    entry_file: str = Field(default="index.html", min_length=1, max_length=512)
+    source: SiteSource = "agent"
+    files: list[SiteFileInput] | None = None
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_site_title(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Title cannot be blank")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def non_empty_files_when_provided(self) -> Self:
+        if self.files is not None and len(self.files) == 0:
+            raise ValueError("A site version must include at least one file")
+        return self
+
+
+class SiteUpdate(Model):
+    slug: SiteSlug | None = None
+    title: Title | None = None
+    description: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("title")
+    @classmethod
+    def nonblank_optional_site_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("Title cannot be blank")
+        return value.strip()
+
+
+class SiteVersionCreate(Model):
+    summary: str = Field(default="", max_length=2000)
+    entry_file: str = Field(default="index.html", min_length=1, max_length=512)
+    source: SiteSource = "agent"
+    files: list[SiteFileInput] = Field(min_length=1)
+    activate: bool = True
+
+
+class SiteRollback(Model):
+    version_id: UUID | None = None
+    version_number: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def require_single_target(self) -> Self:
+        if (self.version_id is None) == (self.version_number is None):
+            raise ValueError("Provide exactly one of 'version_id' or 'version_number'")
+        return self
+
+
+class SiteStateItem(Model):
+    key: str = Field(min_length=1, max_length=SITE_STATE_MAX_KEY_LENGTH)
+    value: JsonValue
+    size_bytes: int = Field(ge=0)
+    updated_at: datetime
+
+
+class SiteStateEntry(SiteStateItem):
+    site_id: UUID
+    revision: int = Field(ge=0)
+
+
+class SiteStateSnapshot(Model):
+    site_id: UUID
+    revision: int = Field(ge=0)
+    updated_at: datetime | None = None
+    values: dict[str, JsonValue] = Field(default_factory=dict)
+    entries: list[SiteStateItem] = Field(default_factory=list)
+    key_count: int = Field(default=0, ge=0)
+    total_bytes: int = Field(default=0, ge=0)
+
+
+class SiteStatePut(Model):
+    values: dict[str, JsonValue] = Field(default_factory=dict)
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+class SiteStateKeyPut(Model):
+    value: JsonValue
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+class SiteStatePatch(Model):
+    values: dict[str, JsonValue] = Field(default_factory=dict)
+    delete_keys: list[str] = Field(default_factory=list)
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+class SiteStateKeyDeleteResult(Model):
+    site_id: UUID
+    key: str
+    deleted: bool
+    revision: int = Field(ge=0)
+    updated_at: datetime | None = None
+
+
+class ExportSite(Model):
+    site: Site
+    versions: list[SiteVersionDetail] = Field(default_factory=list)
+    state_revision: int = Field(default=0, ge=0)
+    state_updated_at: datetime | None = None
+    state: list[SiteStateItem] = Field(default_factory=list)
+
+
 class ExportManifest(Model):
     schema_version: Literal[1] = 1
     exported_at: datetime
@@ -2599,6 +2771,7 @@ class ExportManifest(Model):
     agent_routines: list[AgentRoutine] = Field(default_factory=list)
     agent_routine_runs: list[RoutineRun] = Field(default_factory=list)
     heartbeat_state: AgentHeartbeatState | None = None
+    sites: list[ExportSite] = Field(default_factory=list)
 
 
 DEFAULT_GROUP_CHAT_ROOM_ID = UUID("00000000-0000-0000-0000-000000000001")
