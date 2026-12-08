@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import wave
@@ -8,7 +9,8 @@ from uuid import uuid4, uuid5
 
 import pytest
 from PIL import Image
-from tsuchi.config import StorageError
+from pydantic import ValidationError
+from tsuchi.config import Settings, StorageError
 from tsuchi.models import Agent, Asset, ExportManifest, Metadata, utc_now
 from tsuchi.services import FileStorage, classify_media, safe_filename
 
@@ -63,6 +65,52 @@ class UploadRepository:
     def create_asset(self, asset):
         self.assets.append(asset)
         return asset
+
+
+def test_settings_default_upload_limit_is_unlimited(monkeypatch):
+    monkeypatch.delenv("TSUCHI_MAX_UPLOAD_BYTES", raising=False)
+    assert Settings().max_upload_bytes is None
+    assert Settings(max_upload_bytes="").max_upload_bytes is None
+    assert Settings(max_upload_bytes=1024).max_upload_bytes == 1024
+    with pytest.raises(ValidationError):
+        Settings(max_upload_bytes=0)
+
+
+def test_upload_streams_chunks_beyond_100mb_without_default_limit(tmp_path):
+    chunk_size = 1024 * 1024
+    total_chunks = 101
+    chunk_data = b"a" * chunk_size
+    expected_digest = hashlib.sha256()
+    for _ in range(total_chunks):
+        expected_digest.update(chunk_data)
+
+    class StreamingSource:
+        def __init__(self) -> None:
+            self.remaining = total_chunks
+            self.read_sizes: list[int] = []
+
+        def read(self, size: int = -1) -> bytes:
+            self.read_sizes.append(size)
+            if self.remaining <= 0:
+                return b""
+            self.remaining -= 1
+            return chunk_data
+
+    repository = UploadRepository(tmp_path)
+    files = FileStorage(repository)
+    files.initialize()
+    source = StreamingSource()
+    asset = files.upload(
+        "alpha",
+        source,
+        "ChatGPT Data Export.zip",
+        Metadata(title="ChatGPT Data Export"),
+    )
+    assert asset.size_bytes == total_chunks * chunk_size
+    assert asset.sha256 == expected_digest.hexdigest()
+    assert files.blob_path(asset.id).stat().st_size == total_chunks * chunk_size
+    assert all(0 < requested <= chunk_size for requested in source.read_sizes)
+    assert list(files.temp_dir.glob("upload-*")) == []
 
 
 def test_upload_enforces_limit_and_removes_incomplete_blob(tmp_path):
