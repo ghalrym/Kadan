@@ -4,17 +4,23 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
+const transpiledCache = new Map();
+
 function loadTs(filename, mocks) {
-  const source = ts.transpileModule(
-    readFileSync(new URL(filename, import.meta.url), "utf8"),
-    {
-      compilerOptions: {
-        module: ts.ModuleKind.CommonJS,
-        target: ts.ScriptTarget.ES2022,
-        jsx: ts.JsxEmit.ReactJSX,
+  let source = transpiledCache.get(filename);
+  if (source === undefined) {
+    source = ts.transpileModule(
+      readFileSync(new URL(filename, import.meta.url), "utf8"),
+      {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+        },
       },
-    },
-  ).outputText;
+    ).outputText;
+    transpiledCache.set(filename, source);
+  }
   const exports = {};
   runInNewContext(source, {
     exports,

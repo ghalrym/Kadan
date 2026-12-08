@@ -4,11 +4,18 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
+const transpiledCache = new Map();
+
 function transpile(file) {
-  return ts.transpileModule(
-    readFileSync(new URL(file, import.meta.url), "utf8"),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } },
-  ).outputText;
+  let output = transpiledCache.get(file);
+  if (output === undefined) {
+    output = ts.transpileModule(
+      readFileSync(new URL(file, import.meta.url), "utf8"),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } },
+    ).outputText;
+    transpiledCache.set(file, output);
+  }
+  return output;
 }
 
 function loadHelpers() {

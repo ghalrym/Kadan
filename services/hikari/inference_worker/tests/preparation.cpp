@@ -2016,6 +2016,24 @@ void job_units() {
     assert(load.context->effective == 4096);
     files.cleanup("load");
     load = request(
+        "override",
+        {{"feature", "llm"},
+         {"model_id", "inkling-2-mini-iq4-nl"},
+         {"context_limit", 8192}},
+        "load"
+    );
+    prepare_task(load, store, files, running);
+    assert(load.context->effective == 8192);
+    assert(load.context->configured == 8192);
+    files.cleanup("override");
+    // Temporary per-load override does not mutate the saved 4096 context setting.
+    load = request(
+        "saved", {{"feature", "llm"}, {"model_id", "inkling-2-mini-iq4-nl"}}, "load"
+    );
+    prepare_task(load, store, files, running);
+    assert(load.context->effective == 4096);
+    files.cleanup("saved");
+    load = request(
         "maximum",
         {{"feature", "llm"},
          {"model_id", "inkling-2-mini-iq4-nl"},

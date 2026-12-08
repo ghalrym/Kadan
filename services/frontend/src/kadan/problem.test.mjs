@@ -76,14 +76,16 @@ test("hasProblem treats empty values as no problem", () => {
   assert.equal(hasProblem(new Error("x")), true);
 });
 
+const problemMessageSource = ts.transpileModule(
+  readFileSync(new URL("./ProblemMessage.tsx", import.meta.url), "utf8"),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 } },
+).outputText;
+
 function renderProblem(props) {
-  const source = ts.transpileModule(readFileSync(new URL("./ProblemMessage.tsx", import.meta.url), "utf8"), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
   const problemModule = { describeProblem, hasProblem, helpAvailable, isRetryable, plainServiceText, requestHelp };
   const exports = {};
   const jsx = (type, props) => ({ type, props });
-  runInNewContext(source, {
+  runInNewContext(problemMessageSource, {
     exports,
     require: name => ({
       "lucide-react": { AlertCircle: "AlertCircle", Check: "Check", Copy: "Copy", LifeBuoy: "LifeBuoy", X: "X" },

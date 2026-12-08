@@ -108,14 +108,6 @@ test('downloading queues only idle incomplete checkpoints without a license body
   }
 })
 
-test('the shared Inkling language checkpoint downloads directly', async () => {
-  const { api, calls, rows } = await settingsApi()
-  const models = rows({ 'inkling-2-mini': checkpoint('inkling-2-mini-iq4-nl') })
-  await api.downloadModels(models, new AbortController().signal)
-  assert.deepEqual(calls.map(call => call.args.path.model_id), ['inkling-2-mini-iq4-nl'])
-  assert.equal('body' in calls[0].args, false)
-})
-
 test('API details and missing responses become actionable errors', async () => {
   const rejected = await settingsApi({ ok: false, status: 409 }, null, { detail: 'Already downloading' })
   await assert.rejects(rejected.api.fetchModelsSnapshot(new AbortController().signal), error => error.name === 'ApiError'

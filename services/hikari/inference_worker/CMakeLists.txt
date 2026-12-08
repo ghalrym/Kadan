@@ -605,7 +605,9 @@ endif()
 
 if(BUILD_TESTING AND KADAN_ENABLE_METAL)
   add_executable(metal-compute-tests tests/metal_compute.cpp)
-  target_compile_definitions(metal-compute-tests PRIVATE KADAN_WORKER_METAL=1)
+  target_compile_definitions(metal-compute-tests PRIVATE
+    KADAN_WORKER_METAL=1
+    $<$<BOOL:${KADAN_ENABLE_IMAGE_GENERATION}>:KADAN_ENABLE_IMAGE_GENERATION=1>)
   target_link_libraries(metal-compute-tests PRIVATE kadan_metal_compute kadan_metal_device
     $<$<BOOL:${KADAN_ENABLE_IMAGE_GENERATION}>:kadan_flux2_metal>)
   target_include_directories(metal-compute-tests PRIVATE src/metal src/cuda)

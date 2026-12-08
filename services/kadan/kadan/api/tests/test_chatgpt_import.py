@@ -1460,7 +1460,7 @@ def test_sites_direct_zip_rejects_symlink_and_path_traversal(tmp_path: Path):
 # ── 8. Full Pipeline & Monthly Re-Import Idempotency + Windows Paths ──────────
 
 
-def test_full_import_job_and_monthly_reimport_idempotency_and_windows_paths(
+def test_category_importers_monthly_reimport_idempotency_and_windows_paths(
     tmp_path: Path,
 ):
     backend = FakeChatGptBackend(tmp_path / "staging")

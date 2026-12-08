@@ -5,11 +5,18 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import * as chatActions from "./chatActions.ts";
 
+const transpiledCache = new Map();
+
 function transpile(file) {
-  return ts.transpileModule(
-    readFileSync(new URL(file, import.meta.url), "utf8"),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } },
-  ).outputText;
+  let output = transpiledCache.get(file);
+  if (output === undefined) {
+    output = ts.transpileModule(
+      readFileSync(new URL(file, import.meta.url), "utf8"),
+      { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } },
+    ).outputText;
+    transpiledCache.set(file, output);
+  }
+  return output;
 }
 
 function elements(node) {

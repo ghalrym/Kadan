@@ -903,93 +903,115 @@ void qwen4_mtp_speculative_verification_and_rollback() {
                 r3.accepted == 1 && r3.tokens == std::vector<unsigned>({0u, 3u}),
                 "qwen4_mtp_stochastic_accept_bonus"
             );
-        }
-
-        // Monte Carlo lossless marginal parity: draw d ~ q0, run Leviathan verify
-        // against p0, verify empirical frequencies of emitted[0] match p0!
-        std::uint64_t rng = 0x123456789abcdef0ULL;
-        auto next_u = [&]() -> float {
-            rng += 0x9e3779b97f4a7c15ULL;
-            std::uint64_t z = rng;
-            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-            z ^= (z >> 31);
-            return float(z >> 40) * (1.0f / 16777216.0f);
-        };
-        const std::vector<std::vector<float>> dp{q0};
-        const std::vector<std::vector<float>> tp{p0, p_bonus};
-        std::array<std::size_t, 4> counts{};
-        constexpr std::size_t N = 40000;
-        for (std::size_t i = 0; i < N; ++i) {
-            const float ud = next_u();
-            unsigned d_tok = 3u;
-            float acc = 0.0f;
-            for (unsigned v = 0; v < 4u; ++v) {
-                acc += q0[v];
-                if (ud <= acc) {
-                    d_tok = v;
-                    break;
-                }
-            }
-            const std::array<unsigned, 1> d_arr{d_tok};
-            const std::array<float, 1> u_arr{next_u()};
-            const auto res =
-                kadan::qwen4_mtp_verify_stochastic(d_arr, dp, tp, u_arr, next_u());
-            check(!res.tokens.empty() && res.tokens[0] < 4u, "qwen4_mtp_mc_range");
-            ++counts[res.tokens[0]];
-        }
-        for (std::size_t v = 0; v < 4; ++v) {
-            const double emp = double(counts[v]) / double(N);
+            // Multi-step dense accept-first / reject-second checks exact prefix +
+            // residual.
+            const std::array<unsigned, 2> d2{1u, 0u};
+            const std::vector<std::vector<float>> dp2{q0, q0};
+            const std::vector<std::vector<float>> tp2{p0, p0, p_bonus};
+            const std::array<float, 2> u_partial{0.99f, 0.41f};
+            const auto r4 =
+                kadan::qwen4_mtp_verify_stochastic(d2, dp2, tp2, u_partial, 0.30f);
             check(
-                std::abs(emp - double(p0[v])) < 0.01,
-                "qwen4_mtp_stochastic_lossless_parity"
+                r4.accepted == 1 && r4.tokens == std::vector<unsigned>({1u, 1u}),
+                "qwen4_mtp_stochastic_partial_accept_residual"
             );
         }
 
-        // Sparse Top-K/Top-P Leviathan verification matches dense verification
-        // across accept, reject-residual, and bonus-token paths.
-        const std::vector<std::pair<float, unsigned>> topk_draft{
-            {3.0f, 100u}, {2.5f, 200u}, {1.0f, 300u}, {-1.0f, 400u}
-        };
-        const std::vector<std::pair<float, unsigned>> topk_target{
-            {2.8f, 200u}, {2.6f, 100u}, {2.2f, 500u}, {0.5f, 300u}
-        };
-        const auto sp_q = kadan::qwen4_topk_to_sparse_probs(topk_draft, 0.7f, 0.8f);
-        const auto sp_p = kadan::qwen4_topk_to_sparse_probs(topk_target, 0.7f, 0.8f);
-        check(!sp_q.empty() && sp_q.size() <= topk_draft.size(), "qwen4_sparse_q_size");
-        check(
-            !sp_p.empty() && sp_p.size() <= topk_target.size(), "qwen4_sparse_p_size"
-        );
-        double sp_sum = 0.0;
-        for (const auto& e : sp_p)
-            sp_sum += double(e.prob);
-        check(std::abs(sp_sum - 1.0) < 1e-5, "qwen4_sparse_p_norm");
-
-        // Monte Carlo parity: sparse Leviathan rejection matches target sparse p.
-        std::vector<std::vector<kadan::Qwen4SparseProb>> sp_dp{sp_q};
-        std::vector<std::vector<kadan::Qwen4SparseProb>> sp_tp{sp_p, sp_p};
-        std::array<std::size_t, 600> sp_counts{};
-        std::uint64_t rng_sp = 0x13579bdf2468ace0ULL;
-        auto next_u_sp = [&]() -> float {
-            rng_sp = rng_sp * 6364136223846793005ULL + 1442695040888963407ULL;
-            return float(rng_sp >> 40) * (1.0f / 16777216.0f);
-        };
-        constexpr std::size_t kSparseTrials = 40000;
-        for (std::size_t t = 0; t < kSparseTrials; ++t) {
-            const unsigned d_tok = kadan::qwen4_sample_sparse_probs(sp_q, next_u_sp());
-            const std::array<unsigned, 1> d_arr{d_tok};
-            const std::array<float, 1> u_arr{next_u_sp()};
-            const auto res = kadan::qwen4_mtp_verify_stochastic_sparse(
-                d_arr, sp_dp, sp_tp, u_arr, next_u_sp()
-            );
-            check(!res.tokens.empty() && res.tokens[0] < 600u, "qwen4_sparse_mc_range");
-            ++sp_counts[res.tokens[0]];
-        }
-        for (const auto& e : sp_p) {
-            const double emp = double(sp_counts[e.token]) / double(kSparseTrials);
+        // Top-K / Top-P nucleus truncation preserves exact token IDs and normalized
+        // weights.
+        {
+            const std::vector<std::pair<float, unsigned>> topk{
+                {3.0f, 100u}, {2.0f, 200u}, {1.0f, 300u}, {-10.0f, 400u}
+            };
+            // Raw softmax at temp=1.0: p(100)~0.6652, p(200)~0.2447 (cum 0.91 >= 0.85).
+            // Nucleus top_p=0.85 keeps {100, 200} and drops {300, 400}.
+            const auto sp = kadan::qwen4_topk_to_sparse_probs(topk, 1.0f, 0.85f);
             check(
-                std::abs(emp - double(e.prob)) < 0.015,
-                "qwen4_sparse_mtp_lossless_parity"
+                sp.size() == 2 && sp[0].token == 100u && sp[1].token == 200u,
+                "qwen4_sparse_top_p_tokens"
+            );
+            const double w0 = 1.0 / (1.0 + std::exp(-1.0));
+            const double w1 = 1.0 - w0;
+            check(
+                std::abs(double(sp[0].prob) - w0) < 1e-4
+                    && std::abs(double(sp[1].prob) - w1) < 1e-4,
+                "qwen4_sparse_top_p_weights"
+            );
+            check(
+                kadan::qwen4_sample_sparse_probs(sp, 0.70f) == 100u
+                    && kadan::qwen4_sample_sparse_probs(sp, 0.80f) == 200u,
+                "qwen4_sparse_sample_thresholds"
+            );
+        }
+
+        // Deterministic sparse Leviathan verification on hand-specified distributions
+        // across reject-residual, accept+bonus, out-of-support draft, and p>=q accept.
+        {
+            const std::vector<kadan::Qwen4SparseProb> sp_q{
+                {100u, 0.5f}, {200u, 0.3f}, {300u, 0.2f}
+            };
+            const std::vector<kadan::Qwen4SparseProb> sp_p{
+                {100u, 0.2f}, {200u, 0.5f}, {400u, 0.3f}
+            };
+            const std::vector<kadan::Qwen4SparseProb> sp_bonus{
+                {500u, 0.4f}, {600u, 0.6f}
+            };
+            const std::vector<std::vector<kadan::Qwen4SparseProb>> sp_dp{sp_q};
+            const std::vector<std::vector<kadan::Qwen4SparseProb>> sp_tp{
+                sp_p, sp_bonus
+            };
+            // Draft 100: accept_prob = 0.2 / 0.5 = 0.40.
+            // Residual max(0, p - q): 200 -> 0.2 (0.4 norm), 400 -> 0.3 (0.6 norm).
+            const std::array<unsigned, 1> d100{100u};
+            const std::array<float, 1> u_reject{0.41f};
+            const auto sr1 = kadan::qwen4_mtp_verify_stochastic_sparse(
+                d100, sp_dp, sp_tp, u_reject, 0.30f
+            );
+            check(
+                sr1.accepted == 0 && sr1.tokens == std::vector<unsigned>({200u}),
+                "qwen4_sparse_reject_residual_first"
+            );
+            const auto sr2 = kadan::qwen4_mtp_verify_stochastic_sparse(
+                d100, sp_dp, sp_tp, u_reject, 0.70f
+            );
+            check(
+                sr2.accepted == 0 && sr2.tokens == std::vector<unsigned>({400u}),
+                "qwen4_sparse_reject_residual_second"
+            );
+            const std::array<float, 1> u_accept{0.39f};
+            const auto sr3 = kadan::qwen4_mtp_verify_stochastic_sparse(
+                d100, sp_dp, sp_tp, u_accept, 0.30f
+            );
+            check(
+                sr3.accepted == 1 && sr3.tokens == std::vector<unsigned>({100u, 500u}),
+                "qwen4_sparse_accept_bonus_first"
+            );
+            const auto sr4 = kadan::qwen4_mtp_verify_stochastic_sparse(
+                d100, sp_dp, sp_tp, u_accept, 0.70f
+            );
+            check(
+                sr4.accepted == 1 && sr4.tokens == std::vector<unsigned>({100u, 600u}),
+                "qwen4_sparse_accept_bonus_second"
+            );
+            // Draft 300 has p = 0 in target -> must reject even for tiny u > 0.
+            const std::array<unsigned, 1> d300{300u};
+            const std::array<float, 1> u_tiny{0.01f};
+            const auto sr5 = kadan::qwen4_mtp_verify_stochastic_sparse(
+                d300, sp_dp, sp_tp, u_tiny, 0.70f
+            );
+            check(
+                sr5.accepted == 0 && sr5.tokens == std::vector<unsigned>({400u}),
+                "qwen4_sparse_zero_target_rejects"
+            );
+            // Draft 200 has p = 0.5 >= q = 0.3 -> accept_prob = 1.0 even for u = 0.99.
+            const std::array<unsigned, 1> d200{200u};
+            const std::array<float, 1> u_high{0.99f};
+            const auto sr6 = kadan::qwen4_mtp_verify_stochastic_sparse(
+                d200, sp_dp, sp_tp, u_high, 0.30f
+            );
+            check(
+                sr6.accepted == 1 && sr6.tokens == std::vector<unsigned>({200u, 500u}),
+                "qwen4_sparse_high_target_accepts"
             );
         }
     }

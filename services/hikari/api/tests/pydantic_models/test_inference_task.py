@@ -5,9 +5,7 @@ from pydantic import ValidationError
 from api.pydantic_models.inference_task import (
     QWEN4_LLM_MODELS,
     InferenceTask,
-    is_inkling_model,
     is_qwen4_model,
-    llm_model_family,
     normalize_reasoning_effort,
 )
 
@@ -96,15 +94,11 @@ class InferenceTaskTests(unittest.TestCase):
         self.assertEqual(QWEN4_LLM_MODELS, expected)
         for model_id in expected:
             self.assertTrue(is_qwen4_model(model_id))
-            self.assertFalse(is_inkling_model(model_id))
-            self.assertEqual(llm_model_family(model_id), "qwen4-35b")
             selection = InferenceTask(
                 operation="configure",
                 input={"feature": "llm_selection", "model_id": model_id},
             )
             self.assertEqual(selection.input.model_id, model_id)
-
-        self.assertEqual(llm_model_family("inkling-2-mini-iq4-nl"), "inkling-2-mini")
 
         # Reasoning effort clamping for Qwen 4 vs unchanged for Inkling
         for raw, clamped in (

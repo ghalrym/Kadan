@@ -1,4 +1,4 @@
-"""Unit tests for KV-cache-safe hybrid memory, tail recall, MemoryQueue, voice call injection, and single-call persona edits."""
+"""Unit tests for KV-cache-safe hybrid memory, tail recall, MemoryQueue, and single-call persona edits."""
 
 import asyncio
 import json
@@ -7,10 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
-import httpx
 import pytest
 
-from kadan.api.config import ServiceError, Settings
 from kadan.api.memory_context import (
     extract_recall_terms,
     format_core_memories,
@@ -18,11 +16,10 @@ from kadan.api.memory_context import (
 )
 from kadan.api.pydantic_models.agent_runs import (
     AgentRun,
-    RunMessage,
     RunObservation,
 )
 from kadan.api.pydantic_models.resources import Agent, Message, Resource, ResourceKind
-from kadan.api.services import STARTER_PERSONA_MARKDOWN, LocalServices
+from kadan.api.services import STARTER_PERSONA_MARKDOWN
 from kadan.runner.agent_runs import AgentRuns, RunConversation
 from kadan.runner.compaction import IdleCompactor
 from kadan.runner.config import RunnerSettings

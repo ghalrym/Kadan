@@ -2,14 +2,13 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
 import pytest
 
 from kadan.api.config import ServiceError, Settings
-from kadan.api.pydantic_models.resources import Agent, Message, Resource
+from kadan.api.pydantic_models.resources import Message, Resource
 from kadan.api.routes.agents.conversations.notes import NoteInput
 from kadan.api.services import (
     DEFAULT_AGENT_KEY,

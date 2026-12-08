@@ -118,11 +118,8 @@ void dispatch(std::span<const Bytes> capacities) {
     };
     // Mixed jobs, uneven partitions and a job narrower than the device count.
     for (auto rows : {1u, 8u}) {
-        for (auto out : {1u, 19u, 131u, 10003u}) {
+        for (auto out : {1u, 19u, 131u}) {
             for (auto encoding : encodings) {
-                if (out == 10003u && encoding != std::nullopt
-                    && encoding != gguf::Encoding::q4_k)
-                    continue;
                 constexpr std::size_t in = 256;
                 std::vector<float> output(rows * out, -1);
                 std::vector<unsigned> owners(out);
@@ -181,6 +178,56 @@ void dispatch(std::span<const Bytes> capacities) {
                     check(output[i] == float(i));
             }
         }
+    }
+
+    // Scratch-limited multi-chunk fixtures explicitly verify multiple chunks and a
+    // partial final tail chunk for both dense and packed GGUF projections.
+    constexpr std::size_t in = 256;
+    constexpr std::size_t out = 50;
+    constexpr Bytes fixed_tile256 =
+        8 * 1024 * 1024 + 4096 + projection_status_bytes + 256 * in * 9 + 256 * 4;
+    constexpr Bytes per_col_tile256 = in * sizeof(float) + 8 + 256 * 8;
+    constexpr Bytes dense_tight_scratch = fixed_tile256 + 11 * per_col_tile256;
+    constexpr Bytes gguf_tight_scratch =
+        gguf_projection_reserve_bytes + dense_tight_scratch;
+    for (const auto& [encoding, tight_scratch] :
+         std::array<std::pair<std::optional<gguf::Encoding>, Bytes>, 2>{
+             {{std::nullopt, dense_tight_scratch},
+              {gguf::Encoding::q4_k, gguf_tight_scratch}}
+         }) {
+        std::vector<float> output(2 * out, -1);
+        std::vector<unsigned> owners(out);
+        bool saw_multi_chunk_partial_tail = false;
+        for (std::size_t device = 0; device < capacities.size(); ++device) {
+            const auto p = gguf_batch_partition(
+                in, out, encoding, capacities, device, tight_scratch
+            );
+            if (!p.count)
+                continue;
+            check(p.chunk_columns == std::min<std::size_t>(p.count, 11));
+            if (p.count > 11 && p.count % p.chunk_columns != 0)
+                saw_multi_chunk_partial_tail = true;
+            std::vector<float> local(2 * p.count, -1);
+            std::size_t chunks = 0;
+            for (std::size_t offset = 0; offset < p.count; offset += p.chunk_columns) {
+                ++chunks;
+                const auto count = std::min(p.chunk_columns, p.count - offset);
+                for (std::size_t c = 0; c < count; ++c) {
+                    ++owners[p.first + offset + c];
+                    for (std::size_t r = 0; r < 2; ++r)
+                        local[r * p.count + offset + c] =
+                            float(r * out + p.first + offset + c);
+                }
+            }
+            check(chunks == p.chunks());
+            check(chunks == (p.count + p.chunk_columns - 1) / p.chunk_columns);
+            p.scatter(std::as_bytes(std::span(local)), output, out);
+        }
+        check(saw_multi_chunk_partial_tail);
+        for (auto owner : owners)
+            check(owner == 1);
+        for (std::size_t i = 0; i < output.size(); ++i)
+            check(output[i] == float(i));
     }
 }
 

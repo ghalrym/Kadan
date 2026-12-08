@@ -1,3 +1,5 @@
+import os
+from concurrent.futures import ProcessPoolExecutor
 from io import BytesIO
 
 import pytest
@@ -258,16 +260,23 @@ def prepared_synthetic_strip(row, *, lifted_index=None):
     return cached
 
 
+def _verify_checked_in_pose_template(row):
+    raw = template_bytes(row.name)
+    strip = Image.open(BytesIO(raw))
+    assert strip.size == STRIP_SIZE
+    prepared = prepare_strip(raw, row)
+    cells = slice_strip(Image.open(BytesIO(prepared)), row)
+    assert len(cells) == row.frame_count
+    return row.name
+
+
 def test_checked_in_pose_templates_have_expected_dimensions_and_valid_silhouettes():
     still = Image.open(BytesIO(template_bytes("still")))
     assert still.size == STILL_SIZE
-    for row in V3_ROWS:
-        raw = template_bytes(row.name)
-        strip = Image.open(BytesIO(raw))
-        assert strip.size == STRIP_SIZE
-        prepared = prepare_strip(raw, row)
-        cells = slice_strip(Image.open(BytesIO(prepared)), row)
-        assert len(cells) == row.frame_count
+    workers = min(4, os.cpu_count() or 1)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        verified = list(pool.map(_verify_checked_in_pose_template, V3_ROWS))
+    assert verified == [row.name for row in V3_ROWS]
     with pytest.raises(ValueError, match="Unknown pet template"):
         template_bytes("not-a-row")
 
