@@ -3111,3 +3111,54 @@ def test_dot_chat_pipeline_resumes_from_partial_checkpoint_and_skips_clean_audit
         ]
 
     asyncio.run(scenario())
+
+
+def test_attribute_dot_batch_handles_legacy_503_eight_question_worker_cap():
+    async def scenario():
+        msgs = [
+            RawDotMessage(
+                f"r:{i}",
+                "r",
+                f"Turn {i} content.",
+                NOW + timedelta(seconds=i * 5),
+                i,
+            )
+            for i in range(18)
+        ]
+        inf = FakeInference()
+        seen_batch_sizes: list[int] = []
+
+        def _legacy_worker_decisions(state: str, questions: list[dict[str, Any]]):
+            seen_batch_sizes.append(len(questions))
+            if len(questions) > 8:
+                raise ServiceError(
+                    "Decisions require one to eight questions.",
+                    503,
+                    "worker_error",
+                )
+            return [
+                {
+                    "key": q["key"],
+                    "type": "Choice",
+                    "value": "assistant" if int(q["key"].split("_")[1]) % 2 else "user",
+                    "confidence": 0.99,
+                    "probabilities": (
+                        {"user": 0.01, "assistant": 0.99}
+                        if int(q["key"].split("_")[1]) % 2
+                        else {"user": 0.99, "assistant": 0.01}
+                    ),
+                }
+                for q in questions
+            ]
+
+        inf.decision_handler = _legacy_worker_decisions
+        cap = [24]
+        results = await attribute_dot_batch(
+            inf, msgs, list(range(18)), batch_cap_out=cap
+        )
+        assert len(results) == 18
+        assert cap[0] == 8
+        # First call attempts 18 -> 503 legacy cap -> splits directly into 8 + 8 + 2!
+        assert seen_batch_sizes == [18, 8, 8, 2]
+
+    asyncio.run(scenario())

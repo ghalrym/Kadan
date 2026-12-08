@@ -909,6 +909,38 @@ async def attribute_dot_message(
     )
 
 
+_LEGACY_DECISION_MAX_QUESTIONS = 8
+
+
+def _decision_batch_limit_cap(err: ServiceError) -> int | None:
+    """Return a reduced batch size cap when Hikari/worker rejects a batched decision size.
+
+    Older native workers enforce a 1..8 question limit and return HTTP 503 with
+    ``"Decisions require one to eight questions."`` rather than 422. Returns:
+      - ``8`` when the server explicitly reports the 8-question worker cap,
+      - ``0`` when the request hit another batch/payload/context size limit (halve),
+      - ``None`` when the error is unrelated and should propagate normally.
+    """
+    msg = str(err).lower()
+    if err.status in {400, 413, 422, 502, 503} and (
+        "one to eight questions" in msg or "decision_question_count" in msg
+    ):
+        return _LEGACY_DECISION_MAX_QUESTIONS
+    if err.status == 422:
+        return 0
+    if err.status in {400, 413, 502, 503} and any(
+        needle in msg
+        for needle in (
+            "must fit 8000",
+            "must fit 16000",
+            "exceeds 65,536",
+            "context limit",
+        )
+    ):
+        return 0
+    return None
+
+
 async def _attribute_packed_dot_batch(
     inference: AgentInference,
     messages: Sequence[RawDotMessage],
@@ -919,6 +951,7 @@ async def _attribute_packed_dot_batch(
     after: int,
     max_msg_chars: int,
     max_context_chars: int,
+    batch_cap_out: list[int] | None = None,
 ) -> list[AttributionResult]:
     if not batch_indices:
         return []
@@ -967,11 +1000,33 @@ async def _attribute_packed_dot_batch(
                 if isinstance(ans, Mapping) and ans.get("key")
             }
     except ServiceError as err:
-        if err.status != 422:
+        limit_cap = _decision_batch_limit_cap(err)
+        if limit_cap is None:
             raise
         if len(batch_indices) == 1:
             return [await attribute_dot_message(inference, messages, batch_indices[0])]
+        if limit_cap > 0 and len(batch_indices) > limit_cap:
+            if batch_cap_out is not None:
+                batch_cap_out[0] = min(batch_cap_out[0], limit_cap)
+            sub_results: list[AttributionResult] = []
+            for start in range(0, len(batch_indices), limit_cap):
+                sub_results.extend(
+                    await _attribute_packed_dot_batch(
+                        inference,
+                        messages,
+                        batch_indices[start : start + limit_cap],
+                        symmetric_conf_threshold=symmetric_conf_threshold,
+                        before=before,
+                        after=after,
+                        max_msg_chars=max_msg_chars,
+                        max_context_chars=max_context_chars,
+                        batch_cap_out=batch_cap_out,
+                    )
+                )
+            return sub_results
         mid = len(batch_indices) // 2
+        if batch_cap_out is not None and mid > 0:
+            batch_cap_out[0] = min(batch_cap_out[0], mid)
         left = await _attribute_packed_dot_batch(
             inference,
             messages,
@@ -981,6 +1036,7 @@ async def _attribute_packed_dot_batch(
             after=after,
             max_msg_chars=max_msg_chars,
             max_context_chars=max_context_chars,
+            batch_cap_out=batch_cap_out,
         )
         right = await _attribute_packed_dot_batch(
             inference,
@@ -991,6 +1047,7 @@ async def _attribute_packed_dot_batch(
             after=after,
             max_msg_chars=max_msg_chars,
             max_context_chars=max_context_chars,
+            batch_cap_out=batch_cap_out,
         )
         return [*left, *right]
 
@@ -1056,6 +1113,7 @@ async def attribute_dot_batch(
     after: int = ATTRIBUTION_BATCH_CONTEXT_AFTER,
     max_msg_chars: int = ATTRIBUTION_BATCH_MSG_MAX_CHARS,
     max_context_chars: int = ATTRIBUTION_BATCH_CONTEXT_MAX_CHARS,
+    batch_cap_out: list[int] | None = None,
 ) -> list[AttributionResult]:
     """Attribute a sequence of Dot Chat turns using KV-cached batched `/hikari/v1/decisions`."""
     if not target_indices:
@@ -1065,10 +1123,15 @@ async def attribute_dot_batch(
         if symmetric_conf_threshold is None
         else symmetric_conf_threshold
     )
+    effective_cap = (
+        max_batch_size
+        if max_batch_size is not None
+        else (batch_cap_out[0] if batch_cap_out else ATTRIBUTION_BATCH_SIZE)
+    )
     planned = plan_attribution_batches(
         messages,
         target_indices,
-        max_batch_size=max_batch_size,
+        max_batch_size=effective_cap,
         max_state_chars=max_state_chars,
         before=before,
         after=after,
@@ -1087,6 +1150,7 @@ async def attribute_dot_batch(
                 after=after,
                 max_msg_chars=max_msg_chars,
                 max_context_chars=max_context_chars,
+                batch_cap_out=batch_cap_out,
             )
         )
     return results
@@ -2336,15 +2400,31 @@ class ChatGptImportWorker:
                 for idx in new_indices
                 if all_messages[idx].source_id not in attributed_roles
             ]
-            batches = plan_attribution_batches(all_messages, unattributed_indices)
-            for batch_indices in batches:
+            batch_cap = [ATTRIBUTION_BATCH_SIZE]
+            pos = 0
+            ran_any_batch = False
+            while pos < len(unattributed_indices):
+                remaining_batches = plan_attribution_batches(
+                    all_messages,
+                    unattributed_indices[pos:],
+                    max_batch_size=batch_cap[0],
+                )
+                if not remaining_batches:
+                    break
+                batch_indices = remaining_batches[0]
                 await self._yield_to_interactive()
                 results = await attribute_dot_batch(
-                    self.inference, all_messages, batch_indices
+                    self.inference,
+                    all_messages,
+                    batch_indices,
+                    max_batch_size=batch_cap[0],
+                    batch_cap_out=batch_cap,
                 )
                 for result in results:
                     attributed_roles[result.source_id] = result.role
                     attributed_confs[result.source_id] = round(result.confidence, 6)
+                pos += len(batch_indices)
+                ran_any_batch = True
                 dot_state["attributed_roles"] = attributed_roles
                 dot_state["attributed_confidences"] = attributed_confs
                 dot_prog.detail = f"Attributed {len(attributed_roles):,} of {len(new_indices):,} new messages"
@@ -2352,7 +2432,7 @@ class ChatGptImportWorker:
 
             dot_state["attributed_roles"] = attributed_roles
             dot_state["attributed_confidences"] = attributed_confs
-            if not batches:
+            if not ran_any_batch:
                 dot_prog.detail = f"Attributed {len(attributed_roles):,} of {len(new_indices):,} new messages"
                 await persist(status="running")
 
