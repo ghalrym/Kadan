@@ -12,7 +12,9 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #endif
 
@@ -27,6 +29,24 @@ void check(bool ok) {
     if (!ok)
         throw std::runtime_error("check_failed");
 }
+
+#ifdef _WIN32
+void check_sharing_denied(const std::filesystem::path& path) {
+    const HANDLE handle = CreateFileW(
+        path.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    const DWORD error = GetLastError();
+    if (handle != INVALID_HANDLE_VALUE)
+        CloseHandle(handle);
+    check(handle == INVALID_HANDLE_VALUE && error == ERROR_SHARING_VIOLATION);
+}
+#endif
 
 template <class F> void fails(F fn, std::string_view expected) {
     bool failed = false;
@@ -379,7 +399,7 @@ void inventory_cases() {
     check(inventory.stored_bytes == 24);
 #ifdef _WIN32
     // Windows Shard opens with FILE_SHARE_READ, denying concurrent writers.
-    check(!std::ofstream(f.root / "model.safetensors", std::ios::app));
+    check_sharing_denied(f.root / "model.safetensors");
 #else
     std::filesystem::resize_file(f.root / "model.safetensors", 8);
     fails([&] { inventory.add(shard); }, "checkpoint_changed");
@@ -518,7 +538,7 @@ void cache_cases() {
         );
 #ifdef _WIN32
         // Windows Shard opens with FILE_SHARE_READ, denying concurrent writers.
-        check(!std::ofstream(f.root / "model.safetensors", std::ios::app));
+        check_sharing_denied(f.root / "model.safetensors");
 #else
         std::filesystem::resize_file(f.root / "model.safetensors", 8);
         fails([&] { shard.read_tensor("p.weight", 0, out); }, "checkpoint_changed");

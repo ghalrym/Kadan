@@ -12,7 +12,9 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
@@ -100,6 +102,24 @@ void check(bool ok) {
     if (!ok)
         throw std::runtime_error("check_failed");
 }
+
+#ifdef _WIN32
+void check_sharing_denied(const std::filesystem::path& path) {
+    const HANDLE handle = CreateFileW(
+        path.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    const DWORD error = GetLastError();
+    if (handle != INVALID_HANDLE_VALUE)
+        CloseHandle(handle);
+    check(handle == INVALID_HANDLE_VALUE && error == ERROR_SHARING_VIOLATION);
+}
+#endif
 
 template <class F> void fails(F fn, std::string_view expected) {
     bool rejected = false;
@@ -550,7 +570,7 @@ void reader_rows() {
     fails([&] { GgufCheckpoint bad(f.root.string(), cancelled); }, "gguf_cancelled");
 #ifdef _WIN32
     // Windows GgufCheckpoint opens with FILE_SHARE_READ, denying concurrent writers.
-    check(!std::ofstream(f.file(1), std::ios::app));
+    check_sharing_denied(f.file(1));
 #else
     std::ofstream(f.file(1), std::ios::app).put(0);
     fails([&] { checkpoint.check_unchanged(); }, "gguf_checkpoint_changed");
@@ -576,7 +596,8 @@ void reader_batched_rows() {
                 );
         for (unsigned row = 0; row < 600; ++row) {
             Bytes block(110, 0);
-            const auto scale = (expert + row) % 2 ? 0x4000 : 0x3c00;
+            const auto scale =
+                expert == 0 ? (row % 2 ? 0x4000 : 0x3c00) : (row % 2 ? 0x4400 : 0x4200);
             block[108] = scale & 255;
             block[109] = scale >> 8;
             for (unsigned i = 0; i < 16; ++i)
@@ -612,7 +633,7 @@ void reader_batched_rows() {
     checkpoint.read_rows("quantized", 1, 1, quantized_output, cancel);
     for (unsigned row = 0; row < 598; ++row)
         for (unsigned column = 0; column < 4096; ++column)
-            check(quantized_output[row * 4096 + column] == (row % 2 ? 256.f : 128.f));
+            check(quantized_output[row * 4096 + column] == (row % 2 ? 384.f : 512.f));
     for (const auto& [name, bytes, row_bytes, rows] : std::array<
              std::tuple<std::string_view, const Bytes*, std::size_t, std::size_t>,
              2>{{{"dense", &dense, 4096, 260}, {"quantized", &quantized, 1760, 600}}}) {
@@ -863,7 +884,7 @@ void companion_ple_and_q5k_f16() {
 #ifdef _WIN32
         // Windows GgufCheckpoint opens with FILE_SHARE_READ, denying concurrent
         // writers.
-        check(!std::ofstream(companion_path, std::ios::app));
+        check_sharing_denied(companion_path);
 #else
         // Companion file mutation is detected by check_unchanged and reads.
         std::ofstream(companion_path, std::ios::app).put(0);

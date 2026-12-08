@@ -1,4 +1,3 @@
-import hashlib
 import io
 import json
 import wave
@@ -80,9 +79,8 @@ def test_upload_streams_chunks_beyond_100mb_without_default_limit(tmp_path):
     chunk_size = 1024 * 1024
     total_chunks = 101
     chunk_data = b"a" * chunk_size
-    expected_digest = hashlib.sha256()
-    for _ in range(total_chunks):
-        expected_digest.update(chunk_data)
+    # Precomputed SHA-256 of b"a" * (101 * 1024 * 1024) to avoid hashing 101 MiB twice.
+    expected_sha256 = "83c25519713b25474e11b135e07213fc748300156675b0658fa26cfa9d2b9fb3"
 
     class StreamingSource:
         def __init__(self) -> None:
@@ -107,7 +105,7 @@ def test_upload_streams_chunks_beyond_100mb_without_default_limit(tmp_path):
         Metadata(title="ChatGPT Data Export"),
     )
     assert asset.size_bytes == total_chunks * chunk_size
-    assert asset.sha256 == expected_digest.hexdigest()
+    assert asset.sha256 == expected_sha256
     assert files.blob_path(asset.id).stat().st_size == total_chunks * chunk_size
     assert all(0 < requested <= chunk_size for requested in source.read_sizes)
     assert list(files.temp_dir.glob("upload-*")) == []

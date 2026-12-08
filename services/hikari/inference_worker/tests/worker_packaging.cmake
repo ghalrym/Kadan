@@ -52,7 +52,7 @@ if(NOT WIN32)
   endif()
   set(stage "${CMAKE_CURRENT_BINARY_DIR}/worker-wrapper-test")
   file(REMOVE_RECURSE "${stage}")
-  file(MAKE_DIRECTORY "${stage}/bin" "${stage}/libexec" "${stage}/lib")
+  file(MAKE_DIRECTORY "${stage}/bin" "${stage}/libexec" "${stage}/lib" "${stage}/existing-lib")
   file(COPY_FILE
     "${CMAKE_CURRENT_LIST_DIR}/../packaging/run_worker.sh"
     "${stage}/bin/fake-worker"
@@ -67,8 +67,23 @@ if(NOT WIN32)
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
   file(REAL_PATH "${stage}/libexec/fake-worker" expected_bin)
   file(REAL_PATH "${stage}/lib" expected_lib)
+  file(REAL_PATH "${stage}/existing-lib" existing_lib)
+  if(APPLE)
+    set(wrapper_cmd
+      "${CMAKE_COMMAND}" -E env
+      "OPENBLAS_NUM_THREADS=7"
+      "OMP_NUM_THREADS=9"
+      "${stage}/bin/fake-worker" --workload=llm "two words")
+  else()
+    set(wrapper_cmd
+      "${CMAKE_COMMAND}" -E env
+      "OPENBLAS_NUM_THREADS=7"
+      "OMP_NUM_THREADS=9"
+      "LD_LIBRARY_PATH=${existing_lib}"
+      "${stage}/bin/fake-worker" --workload=llm "two words")
+  endif()
   execute_process(
-    COMMAND "${stage}/bin/fake-worker" --workload=llm "two words"
+    COMMAND ${wrapper_cmd}
     RESULT_VARIABLE wrapper_rc
     OUTPUT_VARIABLE wrapper_out
     ERROR_VARIABLE wrapper_err
@@ -94,24 +109,40 @@ if(NOT WIN32)
   endif()
   if(NOT wrapper_out MATCHES "OPENBLAS=1\nOMP=1\n")
     file(REMOVE_RECURSE "${stage}")
-    message(FATAL_ERROR "Wrapper did not pin BLAS/OMP threads to 1:\n${wrapper_out}")
+    message(FATAL_ERROR "Wrapper did not override BLAS/OMP threads to 1:\n${wrapper_out}")
   endif()
   if(APPLE)
     string(REGEX MATCH "(^|\n)DYLD=([^\n]*)" _ "${wrapper_out}")
-    set(lib_env_name "DYLD_LIBRARY_PATH")
+    set(lib_env_val "${CMAKE_MATCH_2}")
+    string(REGEX REPLACE ":.*$" "" first_lib_raw "${lib_env_val}")
+    if(NOT first_lib_raw OR NOT EXISTS "${first_lib_raw}")
+      file(REMOVE_RECURSE "${stage}")
+      message(FATAL_ERROR "Wrapper did not set DYLD_LIBRARY_PATH to an existing directory:\n${wrapper_out}")
+    endif()
+    file(REAL_PATH "${first_lib_raw}" actual_lib)
+    file(REMOVE_RECURSE "${stage}")
+    if(NOT actual_lib STREQUAL expected_lib)
+      message(FATAL_ERROR "Wrapper prepended '${actual_lib}' to DYLD_LIBRARY_PATH (expected '${expected_lib}')")
+    endif()
   else()
     string(REGEX MATCH "(^|\n)LD=([^\n]*)" _ "${wrapper_out}")
-    set(lib_env_name "LD_LIBRARY_PATH")
-  endif()
-  set(lib_env_val "${CMAKE_MATCH_2}")
-  string(REGEX REPLACE ":.*$" "" first_lib_raw "${lib_env_val}")
-  if(NOT first_lib_raw OR NOT EXISTS "${first_lib_raw}")
+    set(lib_env_val "${CMAKE_MATCH_2}")
+    string(REPLACE ":" ";" lib_entries "${lib_env_val}")
+    list(LENGTH lib_entries lib_count)
+    if(NOT lib_count EQUAL 2)
+      file(REMOVE_RECURSE "${stage}")
+      message(FATAL_ERROR "Expected 2 LD_LIBRARY_PATH entries, got '${lib_env_val}'")
+    endif()
+    list(GET lib_entries 0 first_lib_raw)
+    list(GET lib_entries 1 second_lib_raw)
+    if(NOT first_lib_raw OR NOT EXISTS "${first_lib_raw}")
+      file(REMOVE_RECURSE "${stage}")
+      message(FATAL_ERROR "Wrapper did not prepend an existing directory to LD_LIBRARY_PATH:\n${wrapper_out}")
+    endif()
+    file(REAL_PATH "${first_lib_raw}" actual_first_lib)
     file(REMOVE_RECURSE "${stage}")
-    message(FATAL_ERROR "Wrapper did not set ${lib_env_name} to an existing directory:\n${wrapper_out}")
-  endif()
-  file(REAL_PATH "${first_lib_raw}" actual_lib)
-  file(REMOVE_RECURSE "${stage}")
-  if(NOT actual_lib STREQUAL expected_lib)
-    message(FATAL_ERROR "Wrapper prepended '${actual_lib}' to ${lib_env_name} (expected '${expected_lib}')")
+    if(NOT actual_first_lib STREQUAL expected_lib OR NOT second_lib_raw STREQUAL existing_lib)
+      message(FATAL_ERROR "Wrapper LD_LIBRARY_PATH mismatch: '${actual_first_lib}:${second_lib_raw}' (expected '${expected_lib}:${existing_lib}')")
+    endif()
   endif()
 endif()

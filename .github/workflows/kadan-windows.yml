@@ -19,7 +19,9 @@ on:
       - 'services/tsuchi/tsuchi/**'
       - 'services/tracing/kadan_tracing/**'
       - 'services/tracing/pyproject.toml'
-      - 'plugins/kadan-group-chat/**'
+      - 'plugins/kadan-group-chat/plugin.json'
+      - 'plugins/kadan-group-chat/mcp.json'
+      - 'plugins/kadan-group-chat/skills/kadan-group-chat/SKILL.md'
       - '.github/workflows/kadan-windows.yml'
   pull_request:
     paths:
@@ -38,7 +40,9 @@ on:
       - 'services/tsuchi/tsuchi/**'
       - 'services/tracing/kadan_tracing/**'
       - 'services/tracing/pyproject.toml'
-      - 'plugins/kadan-group-chat/**'
+      - 'plugins/kadan-group-chat/plugin.json'
+      - 'plugins/kadan-group-chat/mcp.json'
+      - 'plugins/kadan-group-chat/skills/kadan-group-chat/SKILL.md'
       - '.github/workflows/kadan-windows.yml'
   workflow_dispatch:
 permissions:
