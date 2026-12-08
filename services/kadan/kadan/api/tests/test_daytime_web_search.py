@@ -84,18 +84,6 @@ def _sse_tool_call(name: str, arguments: dict[str, Any], *, call_id: str) -> byt
     return f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
 
 
-def _sse_plain_reply(text: str) -> bytes:
-    chunk = {
-        "choices": [
-            {
-                "delta": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
-            }
-        ]
-    }
-    return f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
-
-
 SAMPLE_DDG_HTML = """
 <html><body>
   <div class="result web-result">

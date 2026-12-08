@@ -17,7 +17,7 @@ from kadan_tracing import (
     traced_job,
 )
 from kadan_tracing.cuda_metrics import CUDA_ATTRIBUTES
-from opentelemetry import trace
+from opentelemetry import baggage, context, trace
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -93,8 +93,22 @@ def test_span_error_contains_no_exception_contents(recording):
 
 
 def test_traceparent_propagates_without_baggage(recording):
-    with span("kadan.parent") as parent:
-        saved = carrier()
+    token = context.attach(baggage.set_baggage("secret", "private-prompt"))
+    try:
+        incoming = {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "tracestate": "vendor=private",
+        }
+        with span("kadan.parent", parent=incoming) as parent:
+            assert (
+                f"{parent.get_span_context().trace_id:032x}"
+                == "4bf92f3577b34da6a3ce929d0e0e4736"
+            )
+            assert parent.get_span_context().trace_state.get("vendor") == "private"
+            assert baggage.get_baggage("secret") == "private-prompt"
+            saved = carrier()
+    finally:
+        context.detach(token)
     assert set(saved) == {"traceparent"}
     with span("kadan.child", parent=saved) as child:
         assert child.get_span_context().trace_id == parent.get_span_context().trace_id

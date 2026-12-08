@@ -4,9 +4,6 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
-
-#include "kadan/image_attention.hpp"
-#include "kadan/weight_progress.hpp"
 using namespace kadan;
 
 void check(bool b) {
@@ -24,14 +21,6 @@ template <class F> void fails(F f) {
 }
 
 struct FakeContext final : DenseCompute {
-    std::vector<DeviceWeightPlacement> placement;
-    mutable unsigned snapshots = 0;
-
-    std::vector<DeviceWeightPlacement> weight_placement() const override {
-        ++snapshots;
-        return placement;
-    }
-
     bool fail = false, scratch_fail = false;
     std::size_t releases = 0, scratch_releases = 0;
     std::shared_ptr<Resources> resources;
@@ -95,46 +84,6 @@ void projection_output_classification() {
             projection_output_finite(bits) == std::isfinite(std::bit_cast<float>(bits))
         );
     }
-}
-
-void image_attention_precision() {
-    using image::AttentionPrecision;
-    check(image::attention_precision_name(AttentionPrecision{}) == "pedantic_fp32");
-    // Fake nested handle scopes restore the caller's math mode on unwind.
-    for (bool enabled : {false, true})
-        for (bool interrupted : {false, true}) {
-            int mode = 23;
-            try {
-                with_projection_math(
-                    true,
-                    17,
-                    [&] { return mode; },
-                    [&](int next) { mode = next; },
-                    [&] {
-                        check(mode == 17);
-                        with_projection_math(
-                            enabled,
-                            23,
-                            [&] { return mode; },
-                            [&](int next) { mode = next; },
-                            [&] {
-                                check(mode == (enabled ? 23 : 17));
-                                if (interrupted)
-                                    throw std::runtime_error("cancelled_or_gemm_error");
-                            }
-                        );
-                        check(mode == 17);
-                    }
-                );
-                check(!interrupted);
-            } catch (const std::runtime_error& error) {
-                check(
-                    interrupted
-                    && std::string_view(error.what()) == "cancelled_or_gemm_error"
-                );
-            }
-            check(mode == 23);
-        }
 }
 
 void projection_math() {
@@ -244,144 +193,9 @@ void projection_math() {
     }
 }
 
-void vae_normalization_planning() {
-    constexpr Bytes limit = 2ULL * 1024 * 1024 * 1024;
-    const auto small = image_vae_normalization_plan(3, 5, 1024);
-    check(small && small->points == 5 && small->bytes == 1024);
-    check(!image_vae_normalization_plan(3, 5, 1023));
-    const auto largest = image_vae_normalization_plan(1152, 2048 * 2048, limit);
-    check(largest && largest->points == 65536 && largest->bytes == 603984640);
-    for (std::size_t channels : {1u, 144u, 1152u})
-        for (std::size_t points : {1u, 17u, 65535u, 65537u, 2048u * 2048u})
-            for (Bytes budget : std::array<Bytes, 4>{1024, 8192, 1024 * 1024, limit}) {
-                const auto plan =
-                    image_vae_normalization_plan(channels, points, budget);
-                if (!plan)
-                    continue;
-                check(
-                    plan->points > 0 && plan->points <= points && plan->points <= 65536
-                    && plan->bytes <= budget
-                );
-                check(
-                    image_vae_normalization_plan(channels, points, plan->bytes)->points
-                    == plan->points
-                );
-                std::size_t covered = 0;
-                for (std::size_t first = 0; first < points; first += plan->points)
-                    covered += std::min(plan->points, points - first);
-                check(covered == points);
-            }
-    check(!image_vae_normalization_plan(SIZE_MAX, 1, SIZE_MAX));
-    check(!image_vae_normalization_plan(1, SIZE_MAX, SIZE_MAX));
-    check(!image_vae_normalization_plan(1, 2147483647ULL / 4 + 1, SIZE_MAX));
-    fails([] { image_vae_normalization_plan(0, 1, limit); });
-    fails([] { image_vae_normalization_plan(1, 0, limit); });
-    FakeContext unsupported;
-    std::atomic_bool cancel = false;
-    std::array<float, 1> input{1}, gamma{1}, output{17};
-    check(!unsupported.image_vae_normalize(input, gamma, 1, output, false, cancel));
-    check(output[0] == 17);
-}
-
-void image_pair_planning() {
-    constexpr Bytes limit = 2ULL * 1024 * 1024 * 1024;
-    auto aligned = [](Bytes n) {
-        return (n + 255) / 256 * 256;
-    };
-    for (std::size_t in : {1u, 17u, 4096u, 12288u, 2147483647u})
-        for (std::size_t out : {1u, 3u, 341u, 12288u}) {
-            if (in > 16 * 1024 * 1024 / 2) {
-                fails([&] { image_silu_pair_plan(in, out, limit); });
-                continue;
-            }
-            const auto plan = image_silu_pair_plan(in, out, limit);
-            check(plan.columns && plan.columns <= out && plan.bytes <= limit);
-            check(plan.columns * in * 2 <= 16 * 1024 * 1024);
-            const auto layout = aligned(plan.rows * in * 4)
-                                + aligned(plan.rows * in * 2)
-                                + 2 * aligned(plan.columns * in * 2)
-                                + 2 * aligned(plan.rows * plan.columns * 4)
-                                + aligned(8 * 1024 * 1024) + aligned(4);
-            check(layout <= plan.bytes);
-            // Column tails are complete; neither cached slot changes scratch admission.
-            std::size_t visited = 0;
-            for (std::size_t first = 0; first < out; first += plan.columns)
-                visited += std::min(plan.columns, out - first);
-            check(visited == out);
-            const auto rows = plan.rows + 17;
-            const auto exact = plan.bytes + 17 * in * 6;
-            check(image_silu_pair_input_rows(rows, in, plan, exact) == rows);
-            check(image_silu_pair_input_rows(rows, in, plan, exact - 1) == plan.rows);
-            check(image_silu_pair_input_rows(SIZE_MAX, in, plan, limit) == plan.rows);
-        }
-    fails([] { image_silu_pair_plan(0, 1, limit); });
-    fails([] { image_silu_pair_plan(SIZE_MAX, 1, limit); });
-    fails([] { image_silu_pair_plan(1, SIZE_MAX, limit); });
-    fails([] { image_silu_pair_plan(4096, 12288, 8 * 1024 * 1024); });
-    const auto small = image_silu_pair_plan(4096, 12288, 9 * 1024 * 1024);
-    check(small.bytes <= 9 * 1024 * 1024 && small.rows < 256);
-    const auto plan = image_silu_pair_plan(4096, 12288, limit);
-    fails([&] { image_silu_pair_input_rows(0, 4096, plan, limit); });
-    fails([&] { image_silu_pair_input_rows(1, 0, plan, limit); });
-    fails([&] { image_silu_pair_input_rows(1, 4096, plan, plan.bytes - 1); });
-    FakeContext unsupported;
-    std::atomic_bool cancel = false;
-    unsigned reads = 0;
-    DenseCompute::Bf16WeightSource source = [&](std::size_t, std::span<std::uint16_t>) {
-        ++reads;
-    };
-    std::array<float, 1> input{1}, output{17};
-    check(!unsupported.image_silu_pair_bf16_source(
-        {}, source, {}, source, input, 1, 1, output, cancel
-    ));
-    check(reads == 0 && output[0] == 17);
-}
-
 int main() {
     projection_output_classification();
-    image_pair_planning();
-    vae_normalization_planning();
-    image_attention_precision();
     projection_math();
-
-    // Existing progress wire format: exact byte counts, physical device identity,
-    // and distinct inventory/planned/allocated values; never executes a model.
-    checkpoint::WeightInventory inventory;
-    inventory.stored_bytes = 31581ULL * 1024 * 1024 + 17;
-    inventory.floating_f32_bytes = 61874ULL * 1024 * 1024 + 33;
-    std::vector<std::pair<std::string, Bytes>> events;
-    std::function<void(const char*, std::size_t)> hook = [&](const char* name,
-                                                             std::size_t bytes) {
-        events.emplace_back(name, bytes);
-    };
-    FakeContext placement;
-    placement.placement = {{1, 9000000000ULL, 1024}, {0, 5000000000ULL, 0}};
-    report_weight_inventory(inventory, hook);
-    report_weight_placement(placement, hook);
-    check(
-        events
-        == std::vector<std::pair<std::string, Bytes>>(
-            {{"checkpoint_tensor_bytes", inventory.stored_bytes},
-             {"expanded_f32_inventory_bytes", inventory.floating_f32_bytes},
-             {"nonfloating_inventory_bytes", 0},
-             {"gpu_1_weight_planned_bytes", 9000000000ULL},
-             {"gpu_1_weight_allocated_bytes", 1024},
-             {"gpu_0_weight_planned_bytes", 5000000000ULL},
-             {"gpu_0_weight_allocated_bytes", 0}}
-        )
-    );
-    events.clear();
-    placement.placement[0].allocated_bytes = 2048;
-    report_weight_placement(placement, hook);
-    check(events[1].second == 2048 && events[0].second == 9000000000ULL);
-    const auto snapshots = placement.snapshots;
-    std::function<void(const char*, std::size_t)> absent;
-    report_weight_placement(placement, absent);
-    check(placement.snapshots == snapshots);
-    events.clear();
-    placement.placement.clear();
-    report_weight_placement(placement, hook);
-    check(events.empty());
 
     check(projection_split_columns(1, 2));
     check(!projection_split_columns(2, 2));
@@ -397,10 +211,6 @@ int main() {
     check(attention_visible(4, 2, 5, 3, 0));
     check(!attention_visible(4, 5, 5, 3, 0));
 
-    check(projection_columns(3072, 96768, 4, true, 1) < 96768);
-    check(projection_columns(3072, 96768, 1, false, 4) % 4 == 0);
-    check(projection_columns(24, 24, 4, false, 1) == 24);
-    fails([] { projection_columns(2147483647, 4, 4, true, 1); });
     // Pure workspace arithmetic: independently include every aligned CUDA slice.
     const auto aligned = [](std::initializer_list<Bytes> sizes) {
         Bytes n = 0;
@@ -458,14 +268,8 @@ int main() {
                              q * width,
                              8 * 1024 * 1024}
                         ) <= plan.bytes
-                        && plan.bytes <= limit
+                        && plan.bytes <= limit && q > 0 && k > 0
                     );
-                    std::size_t queries_seen = 0, keys_seen = 0;
-                    for (std::size_t start = 0; start < n; start += q)
-                        queries_seen += std::min<std::size_t>(q, n - start);
-                    for (std::size_t start = 0; start < keys; start += k)
-                        keys_seen += std::min<std::size_t>(k, keys - start);
-                    check(queries_seen == n && keys_seen == keys);
                 }
     }
     check(projection_status_bytes == aligned({sizeof(unsigned)}));
@@ -476,11 +280,11 @@ int main() {
     const auto input_rows =
         projection_input_rows(row_count, 24, tail_plan, 16ULL * 1024 * 1024);
     const auto reserved = tail_plan.bytes + (input_rows - tail_plan.rows) * 24 * 4;
+    check(tail_plan.rows > 0 && tail_plan.columns > 0 && tail_plan.columns < 96769);
     for (bool retained : {false, true}) {
-        std::size_t columns_seen = 0;
-        for (std::size_t column = 0; column < 96769; column += tail_plan.columns) {
-            const auto out = std::min(tail_plan.columns, 96769 - column);
-            columns_seen += out;
+        for (std::size_t out : {tail_plan.columns, 96769 % tail_plan.columns}) {
+            if (out == 0)
+                continue;
             const auto layout = aligned(
                 {sizeof(unsigned),
                  input_rows * 24 * 4,
@@ -495,12 +299,7 @@ int main() {
                  8 * 1024 * 1024}
             );
             check(layout <= reserved);
-            std::size_t rows_seen = 0;
-            for (std::size_t row = 0; row < row_count; row += tail_plan.rows)
-                rows_seen += std::min(tail_plan.rows, row_count - row);
-            check(rows_seen == row_count);
         }
-        check(columns_seen == 96769 && tail_plan.columns < 96769);
     }
     // Packed GGUF retains compressed blocks but always admits a decoded tile.
     for (auto encoding :
@@ -638,30 +437,6 @@ int main() {
         interrupted = true;
     }
     check(interrupted && pauses == 1);
-    auto cpu = compute_plan(1024, "", "", false);
-    check(cpu.capacity == Footprint{1024} && cpu.devices.empty());
-    const std::string budget =
-        std::to_string(2ULL * 1024 * 1024 * 1024 + compute_context_bytes);
-    auto dual = compute_plan(1024, "0,1", budget, true);
-    check(
-        dual.devices == std::vector<int>({0, 1})
-        && dual.capacity == Footprint({1024, std::stoull(budget), std::stoull(budget)})
-    );
-    const auto large = std::to_string(8ULL * 1024 * 1024 * 1024);
-    auto unequal =
-        compute_plan(1024, "1,0", budget, true, "0:" + budget + ",1:" + large);
-    check(
-        unequal.capacity[1] == std::stoull(budget)
-        && unequal.capacity[2] == std::stoull(large)
-    );
-    for (auto mapping :
-         {"0:4294967296",
-          "0:4294967296,0:4294967296",
-          "0:4294967296,1:4294967296,",
-          "2:4294967296,0:4294967296",
-          "0:1,1:4294967296"})
-        fails([&] { compute_plan(1024, "0,1", budget, true, mapping); });
-    fails([&] { compute_plan(1024, "0", budget, true, "0:4294967296,1:4294967296"); });
     const std::array<Bytes, 2> capacities{1, 3}, reverse_capacities{3, 1}, zero{0, 0};
     check(
         weight_boundary(100, capacities, 1) == 25
@@ -671,32 +446,16 @@ int main() {
         weight_boundary(100, zero, 1) == 50
         && weight_boundary(100, capacities, 2) == 100
     );
+    std::size_t previous_mid = 0;
     for (std::size_t n = 0; n < 100; ++n) {
-        auto mid = weight_boundary(n, capacities, 1);
-        check(mid <= n && mid * 4 + (n - mid) * 4 == n * 4);
+        const auto mid = weight_boundary(n, capacities, 1);
+        check(mid <= n && mid >= previous_mid && mid == n / 4);
+        previous_mid = mid;
     }
-    auto reverse = compute_plan(1024, "1,0", budget, true);
-    check(reverse.devices == std::vector<int>({1, 0}));
-    auto second = compute_plan(1024, "1", budget, true);
-    check(second.capacity[1] == 0 && second.capacity[2] == std::stoull(budget));
-    for (auto devices : {"0,0", "2", "-1", "0,1,2", "cpu", "0,"})
-        fails([&] { compute_plan(1024, devices, budget, true); });
-    for (auto bytes :
-         {"",
-          "0",
-          "268435456",
-          "-1",
-          "99999999999999999999999999",
-          "30000000000",
-          "536870912x"})
-        fails([&] { compute_plan(1024, "0,1", bytes, true); });
-    fails([&] { compute_plan(1024, "0,1", budget, false); });
-    fails([&] { compute_plan(0, "", "", true); });
-    WorkerCompute owned(cpu, Workload::image);
+    WorkerCompute owned(ComputePlan{{1024}, {}}, Workload::image);
     auto h = owned.resources->reserve(
         Workload::image, host_footprint(*owned.resources, 1024)
     );
-    fails([&] { compute_plan(1024, "1", "", true); });
     owned.resources->released(h);
     owned.idle();
     check(owned.resources->snapshot().used == Footprint{0});

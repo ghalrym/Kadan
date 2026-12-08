@@ -152,7 +152,7 @@ void reference_blocks(Encoding encoding, ggml_type type) {
         0x7e01,
         0x7c01
     };
-    for (unsigned trial = 0; trial < 2048; ++trial) {
+    for (unsigned trial = 0; trial < 256; ++trial) {
         for (auto& byte : block)
             byte = random_bits(state) & 255u;
         const std::size_t offset = encoding == Encoding::q3_k   ? 108

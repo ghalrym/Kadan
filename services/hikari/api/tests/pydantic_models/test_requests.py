@@ -1,7 +1,7 @@
 import unittest
 from typing import get_args
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from api.pydantic_models.inference_task import LlmModel
 from api.pydantic_models.requests import RequestRecord
@@ -40,8 +40,3 @@ class ObservedModelTests(unittest.TestCase):
         ):
             with self.subTest(model=model), self.assertRaises(ValidationError):
                 self.record(model)
-
-    def test_retired_models_are_not_admitted_as_language_checkpoints(self):
-        for model in ("lfm3-1.7b-bf16", "qwen3.6-35b-a3b-q4-k-m"):
-            with self.subTest(model=model), self.assertRaises(ValidationError):
-                TypeAdapter(LlmModel).validate_python(model)

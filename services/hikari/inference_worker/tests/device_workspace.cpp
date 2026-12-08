@@ -3,9 +3,6 @@
 #include <iostream>
 #include <set>
 #include <string>
-
-#include "kadan/device_placement.hpp"
-#include "kadan/projection_math.hpp"
 using namespace kadan;
 
 namespace {
@@ -31,7 +28,6 @@ struct Counters {
     Bytes expected_host_bytes_on_free = 0;
     bool null_host = false;
     bool handle = false;
-    unsigned status = 0, status_resets = 0, status_reads = 0;
     std::string fail, cleanup_fail;
     std::vector<std::string> events;
     std::set<std::thread::id> threads;
@@ -62,7 +58,6 @@ struct FakeOperations final : DeviceOperations {
         check(!counts->allocated && resources.snapshot().used[device + 1] >= bytes);
         event("allocate");
         counts->allocated = bytes;
-        counts->status = 0;
         counts->peak = std::max(counts->peak, bytes);
         ++counts->allocations;
     }
@@ -96,26 +91,6 @@ struct FakeOperations final : DeviceOperations {
         event("free_host");
         counts->host_storage.clear();
         ++counts->host_frees;
-    }
-
-    // Fake status operations only: no tensor arithmetic or inference.
-    void reset_status() {
-        check(counts->allocated >= projection_status_bytes);
-        event("status_reset");
-        counts->status = 0;
-        ++counts->status_resets;
-    }
-
-    void observe_status(std::uint32_t bits) {
-        check(counts->allocated >= projection_status_bytes);
-        if (!projection_output_finite(bits))
-            counts->status = 1;
-    }
-
-    unsigned read_status() {
-        event("status_read");
-        ++counts->status_reads;
-        return counts->status;
     }
 
     void create_handle() override {
@@ -537,97 +512,6 @@ void persistent_threads_and_cancel() {
     check(r.snapshot().residents == 0 && a->threads.size() == 1);
 }
 
-void projection_status_lifecycle() {
-    Resources r({1024, 1024, 1024});
-    auto a = std::make_shared<Counters>(), b = std::make_shared<Counters>();
-    {
-        DeviceThread first(r, 0, Workload::image, fake(r, a, 0)),
-            second(r, 1, Workload::image, fake(r, b, 1));
-        // Complete admission precedes reset; smaller later layouts cannot discard
-        // a flag set by an early tile. A fresh projection resets reused scratch.
-        for (bool invalid : {true, false}) {
-            auto task = [invalid](DeviceWorkspace& w) {
-                w.ensure(768);
-                auto& ops = static_cast<FakeOperations&>(w.operations());
-                ops.reset_status();
-                ops.observe_status(invalid ? 0x7f800000U : 0U);
-                w.ensure(512);
-                ops.observe_status(0x80000001U);
-                w.ensure(256);
-                ops.observe_status(0x80000000U);
-                check(ops.read_status() == unsigned(invalid));
-            };
-            auto x = first.submit_work(task), y = second.submit_work(task);
-            x.get();
-            y.get();
-            check(r.snapshot().used == Footprint({0, 768, 768}));
-        }
-        check(a->allocations == 1 && b->allocations == 1);
-        check(a->status_resets == 2 && b->status_resets == 2);
-        check(a->status_reads == 2 && b->status_reads == 2);
-        std::atomic_bool failed = false, nonfinite = false;
-        std::promise<void> status_read;
-        auto ready = status_read.get_future();
-        auto slow = first.submit_work(
-            [&](DeviceWorkspace& w) {
-                ready.wait();
-                check(!failed.load());
-                auto& ops = static_cast<FakeOperations&>(w.operations());
-                ops.reset_status();
-                ops.observe_status(1U);
-                if (ops.read_status())
-                    nonfinite = true;
-            },
-            &failed
-        );
-        auto invalid = second.submit_work(
-            [&](DeviceWorkspace& w) {
-                auto& ops = static_cast<FakeOperations&>(w.operations());
-                ops.reset_status();
-                ops.observe_status(0xff800000U);
-                if (ops.read_status())
-                    nonfinite = true;
-                status_read.set_value();
-            },
-            &failed
-        );
-        // Report validation only after both futures join: an invalid early device
-        // must not cancel the slower device and mask the nonfinite error.
-        slow.get();
-        invalid.get();
-        try {
-            if (nonfinite.load())
-                throw std::runtime_error("h3_cuda_nonfinite_output");
-            check(false);
-        } catch (const std::runtime_error& e) {
-            check(std::string(e.what()) == "h3_cuda_nonfinite_output");
-        }
-        check(!failed.load() && r.snapshot().used == Footprint({0, 768, 768}));
-        first.submit([](DeviceWorkspace& w) { w.release(); }).get();
-        second.submit([](DeviceWorkspace& w) { w.release(); }).get();
-        check(r.snapshot().residents == 0);
-        // Status-copy errors take the same cleanup path; uncertain cleanup stays
-        // charged, including the aligned scalar's allocation.
-        a->fail = "status_read";
-        a->cleanup_fail = "synchronize";
-        auto copy_failure = first.submit_work([](DeviceWorkspace& w) {
-            w.ensure(768);
-            auto& ops = static_cast<FakeOperations&>(w.operations());
-            ops.reset_status();
-            ops.read_status();
-        });
-        try {
-            copy_failure.get();
-            check(false);
-        } catch (const OperationCleanupError& e) {
-            check(exception_message(e.operation) == "status_read");
-            check(exception_message(e.cleanup) == "synchronize");
-        }
-        check(r.snapshot().used == Footprint({0, 768, 0}));
-    }
-    check(r.snapshot().used == Footprint({0, 768, 0}));
-}
-
 void selection_failure_never_uses_default_device() {
     Resources r({1024, 512});
     auto c = std::make_shared<Counters>();
@@ -697,12 +581,9 @@ void bounded_mailbox() {
 void joining_failed_devices() {
     // A fake resource task fails while another still owns caller storage.
     // Joining must release both lifetimes before propagating the first error.
-    const image::VaeConvolutionTile group{{1, 2, 4097, 3, 1}, 0, 4096, 4096};
-    const auto plan =
-        *image_vae_convolution_plan(group.shape, group.shape.outputs, 64 * 1024 * 1024);
-    check(plan.points == group.capacity && plan.projection.rows == 256);
+    constexpr Bytes work_bytes = 512;
     for (bool submission_failed : {false, true}) {
-        Resources resources({1024, plan.bytes, plan.bytes});
+        Resources resources({1024, work_bytes, work_bytes});
         auto a = std::make_shared<Counters>(), b = std::make_shared<Counters>();
         DeviceThread first(resources, 0, Workload::image, fake(resources, a, 0)),
             second(resources, 1, Workload::image, fake(resources, b, 1));
@@ -713,26 +594,20 @@ void joining_failed_devices() {
         std::vector<std::future<void>> tasks;
         tasks.push_back(first.submit_work(
             [&](DeviceWorkspace& workspace) {
-                workspace.ensure(plan.bytes);
-                // Cancellation/error after an inner tile keeps the full group
-                // charged until owned cleanup, without another allocation.
+                workspace.ensure(work_bytes);
+                // Cancellation/error after a smaller nested request keeps the full
+                // scratch charged until owned cleanup, without another allocation.
                 workspace.ensure(256);
                 throw std::runtime_error("pair_cancelled_or_gemm_error");
             },
             &failed
         ));
         tasks.push_back(second.submit_work([&](DeviceWorkspace& workspace) {
-            workspace.ensure(plan.bytes);
-            auto& ops = static_cast<FakeOperations&>(workspace.operations());
-            ops.reset_status();
+            workspace.ensure(work_bytes);
             entered.set_value();
             completed.wait();
-            check(callback_owned == 17 && group.count == 4096);
-            for (std::size_t at = 0; at < group.count; at += plan.projection.rows) {
-                workspace.ensure(256);
-                ops.observe_status(at == 0 ? 0x7f800000U : 0x80000000U);
-            }
-            check(ops.read_status() == 1);
+            check(callback_owned == 17);
+            workspace.ensure(256);
         }));
         entered.get_future().get();
         auto error =
@@ -742,11 +617,8 @@ void joining_failed_devices() {
         finish.set_value();
         join_device_tasks(tasks, error);
         check(!tasks[0].valid() && !tasks[1].valid());
-        check(error && failed.load() && !a->allocated && b->allocated == plan.bytes);
-        check(
-            a->allocations == 1 && b->allocations == 1 && b->status_resets == 1
-            && b->status_reads == 1
-        );
+        check(error && failed.load() && !a->allocated && b->allocated == work_bytes);
+        check(a->allocations == 1 && b->allocations == 1);
         callback_owned = 0;
         try {
             std::rethrow_exception(error);
@@ -775,7 +647,6 @@ int main() {
     uncertain_cleanup_stays_charged();
     reset_failure_keeps_context_accounting();
     persistent_threads_and_cancel();
-    projection_status_lifecycle();
     selection_failure_never_uses_default_device();
     destruction_does_not_acknowledge_failed_cleanup();
     telemetry_context_follows_device_tasks();

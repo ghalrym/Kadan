@@ -112,6 +112,14 @@ def _build_combined(repo: _FakeRepo):
     def auth_login_form():
         return {"ok": True}
 
+    @kadan.post("/api/auth/mobile-login")
+    def auth_mobile_login():
+        return {"ok": True}
+
+    @kadan.post("/api/auth/pair/redeem")
+    def auth_pair_redeem():
+        return {"ok": True}
+
     @kadan.get("/api/agents")
     def kadan_agents(request: Request):
         return {"agents": [], "auth": request.scope.get("state", {}).get("owner_auth")}
@@ -711,8 +719,10 @@ def test_path_normalization_blocks_double_slash_and_traversal_bypasses():
         )
         # Mobile login and QR pairing redeem stay reachable on Tailnet/LAN, blocked on Funnel.
         for path in ("/kadan/api/auth/mobile-login", "/kadan/api/auth/pair/redeem"):
-            assert client.post(path, headers=funnel).status_code == 404
-            assert client.post(path, headers=remote).status_code != 401
+            funnel_res = client.post(path, headers=funnel)
+            assert funnel_res.status_code == 404
+            assert funnel_res.headers.get("cache-control") == "no-store"
+            assert client.post(path, headers=remote).status_code == 200
 
 
 async def _raw_asgi_response(

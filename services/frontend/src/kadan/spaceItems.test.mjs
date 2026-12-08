@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  fileKind, folderTrail, formatSize, isFlat, itemMeta, itemPlace, moveTargets, recentItems,
+  fileKind, folderTrail, formatSize, isFlat, itemMeta, itemPlace, moveTargets,
   spaceEmptyText, spaceHeading, subtreeOf, trashRows, visibleItems,
 } from "./spaceItems.ts";
 
@@ -61,8 +61,7 @@ test("a subtree lists parents before children", () => {
   assert.deepEqual(ids(subtreeOf(items, items[2])), ["plan"]);
 });
 
-test("recents skip folders and labels stay compact", () => {
-  assert.deepEqual(ids(recentItems(items, 2)), ["plan", "deck"]);
+test("labels and item placement stay compact", () => {
   assert.equal(formatSize(51814), "51 KB");
   assert.equal(formatSize(2348810), "2.2 MB");
   assert.equal(formatSize(900), "900 B");

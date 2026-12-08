@@ -3039,7 +3039,7 @@ mod tests {
         let directory = TestDirectory::new();
         let computer = Arc::new(ComputerConfig::load(&directory.0).unwrap());
         let dirty = Arc::new(AtomicBool::new(true));
-        let sync_called = Arc::new(AtomicBool::new(false));
+        let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
         let upstream = mock_service(
             Router::new()
@@ -3055,7 +3055,6 @@ mod tests {
         .await;
 
         let dirty_health = dirty.clone();
-        let sync_flag = sync_called.clone();
         let sidecar = mock_service(
             Router::new()
                 .route(
@@ -3080,9 +3079,9 @@ mod tests {
                 .route(
                     "/api/work/sync/now",
                     post(move || {
-                        let sync_flag = sync_flag.clone();
+                        let sync_tx = sync_tx.clone();
                         async move {
-                            sync_flag.store(true, Ordering::Relaxed);
+                            let _ = sync_tx.send(());
                             Json(json!({"synced": true}))
                         }
                     }),
@@ -3113,7 +3112,17 @@ mod tests {
         desktop.maintain_work().await;
 
         let client = reqwest::Client::new();
-        // While dirty_sync_pending is true, Work requests stay on local sidecar and trigger sync.
+        // Establish the connected state first and drain the transition's sync trigger.
+        let (connected_state, _) = desktop.probe_server_state(None, true).await;
+        assert_eq!(connected_state, ServerState::Connected);
+        tokio::time::timeout(std::time::Duration::from_secs(2), sync_rx.recv())
+            .await
+            .expect("initial reconnect should trigger background sync")
+            .expect("sync channel open");
+        while sync_rx.try_recv().is_ok() {}
+
+        // While dirty_sync_pending is true, a subsequent Work request stays on the local
+        // sidecar and independently triggers another background dirty sync.
         let while_dirty: Value = client
             .get(format!("http://{proxy}/kadan/api/work/threads"))
             .send()
@@ -3123,6 +3132,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(while_dirty[0]["source"], "local");
+        tokio::time::timeout(std::time::Duration::from_secs(2), sync_rx.recv())
+            .await
+            .expect("dirty Work request should trigger another background sync")
+            .expect("sync channel open");
 
         // Once dirty_sync_pending clears, Work requests route back to Kadan Server.
         dirty.store(false, Ordering::Relaxed);

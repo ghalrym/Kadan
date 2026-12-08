@@ -1,4 +1,4 @@
-"""Unit tests for KV-cache-safe hybrid memory, tail recall, MemoryQueue, voice call injection, and single-call persona edits."""
+"""Unit tests for KV-cache-safe hybrid memory, tail recall, MemoryQueue, and single-call persona edits."""
 
 import asyncio
 import json
@@ -7,10 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
-import httpx
 import pytest
 
-from kadan.api.config import ServiceError, Settings
 from kadan.api.memory_context import (
     extract_recall_terms,
     format_core_memories,
@@ -18,11 +16,10 @@ from kadan.api.memory_context import (
 )
 from kadan.api.pydantic_models.agent_runs import (
     AgentRun,
-    RunMessage,
     RunObservation,
 )
 from kadan.api.pydantic_models.resources import Agent, Message, Resource, ResourceKind
-from kadan.api.services import STARTER_PERSONA_MARKDOWN, LocalServices
+from kadan.api.services import STARTER_PERSONA_MARKDOWN
 from kadan.runner.agent_runs import AgentRuns, RunConversation
 from kadan.runner.compaction import IdleCompactor
 from kadan.runner.config import RunnerSettings
@@ -97,18 +94,6 @@ def test_extract_recall_terms_ignores_stop_words_and_greetings():
     assert "blueprint" in terms
 
 
-def test_starter_persona_includes_users_name_and_single_call_onboarding():
-    assert "- **User's Name:** TODO" in STARTER_PERSONA_MARKDOWN
-    assert "Core Memories" in STARTER_PERSONA_MARKDOWN
-    assert '"core"' in STARTER_PERSONA_MARKDOWN
-    assert "only once" in STARTER_PERSONA_MARKDOWN
-    assert "Do **not** call `create_memory` on every turn" in STARTER_PERSONA_MARKDOWN
-    assert (
-        "Do **not** call `update_persona` on every individual onboarding turn"
-        in STARTER_PERSONA_MARKDOWN
-    )
-
-
 def test_single_call_update_persona_resolves_current_version_when_omitted():
     args = UpdatePersonaArguments.model_validate({"markdown": "Updated persona."})
     assert args.expected_version is None
@@ -141,57 +126,6 @@ def test_single_call_update_persona_resolves_current_version_when_omitted():
         assert result["persona"]["version"] == 5
         assert saved_calls == [("alpha", "Updated persona.", 4, None)]
         assert runs.owned.await_count == 2
-
-    asyncio.run(check())
-
-
-def test_call_instruction_injects_core_memories_and_trims_memories_before_persona():
-    async def check():
-        base = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
-        core = make_memory(
-            "User Name", "Andrew", tags=["core"], updated_at=base + timedelta(minutes=5)
-        )
-        big_core = make_memory(
-            "Preferences", "detail " * 800, tags=["core"], updated_at=base
-        )
-
-        def handler(request):
-            assert request.url.path == "/api/agents/alpha/resources"
-            return httpx.Response(
-                200,
-                json=[
-                    core.model_dump(mode="json"),
-                    big_core.model_dump(mode="json"),
-                ],
-            )
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            service = LocalServices(client, Settings(_env_file=None))
-            persona = Resource(
-                id=uuid4(),
-                agent_key="alpha",
-                kind=ResourceKind.PERSONA,
-                title="Lumi",
-                markdown="Warm and concise.",
-                version=1,
-                created_at=datetime(2026, 11, 26, 12, 0, tzinfo=UTC),
-                updated_at=datetime(2026, 11, 26, 12, 0, tzinfo=UTC),
-            )
-            service.agent = AsyncMock(return_value=Agent(key="alpha", name="Lumi"))
-            service.agent_persona = AsyncMock(return_value=persona)
-
-            instruction = await service.call_instruction("alpha")
-            assert len(instruction) <= 8000
-            assert "Warm and concise." in instruction
-            assert "**User Name**: Andrew" in instruction
-
-            # With a large persona (~7,600 chars), persona stays intact and memories are trimmed to fit <= 8,000.
-            long_persona = persona.model_copy(update={"markdown": "p" * 7400})
-            service.agent_persona = AsyncMock(return_value=long_persona)
-            tight = await service.call_instruction("alpha")
-            assert len(tight) <= 8000
-            assert long_persona.markdown in tight
-            assert "**User Name**: Andrew" in tight
 
     asyncio.run(check())
 

@@ -513,12 +513,24 @@ def test_chatgpt_import_ledger_bulk_upsert_lookup_isolation_and_reimport(tmp_pat
         ]
 
 
-def test_chatgpt_import_ledger_large_bulk_chunking_over_sqlite_param_limit(tmp_path):
-    """Bulk upsert & lookup of >1000 IDs must chunk cleanly under SQLite limits."""
+def test_chatgpt_import_ledger_large_bulk_chunking_over_sqlite_param_limit(
+    tmp_path, monkeypatch
+):
+    """Bulk upsert & lookup over the SQLite parameter limit must chunk cleanly."""
+    real_connect = sqlite3.connect
+
+    def capped_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        # Chunk size is 400 (+ 2 fixed params for agent_key and source_type).
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 402)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", capped_connect)
+
     with _make_client(tmp_path) as client:
         _create_agent(client, "alpha", "Alpha")
 
-        total = 1200
+        total = 401
         bulk_entries = [
             {
                 "source_type": "library_file",
@@ -535,8 +547,8 @@ def test_chatgpt_import_ledger_large_bulk_chunking_over_sqlite_param_limit(tmp_p
         assert upsert_resp.json()["inserted"] == total
         assert upsert_resp.json()["updated"] == 0
 
-        # Lookup all 1200 existing IDs plus 50 new monthly IDs in one request.
-        lookup_ids = [f"file_{idx:05d}" for idx in range(total + 50)]
+        # Lookup all 401 existing IDs plus 1 missing ID in one request (> 400 chunk).
+        lookup_ids = [f"file_{idx:05d}" for idx in range(total + 1)]
         lookup_resp = client.post(
             "/api/agents/alpha/chatgpt-imports/ledger/lookup",
             json={"source_type": "library_file", "source_ids": lookup_ids},
@@ -544,11 +556,12 @@ def test_chatgpt_import_ledger_large_bulk_chunking_over_sqlite_param_limit(tmp_p
         assert lookup_resp.status_code == 200
         body = lookup_resp.json()
         assert len(body["entries"]) == total
-        assert len(body["missing"]) == 50
-        assert body["missing"][0] == {
-            "source_type": "library_file",
-            "source_id": f"file_{total:05d}",
-        }
+        assert body["missing"] == [
+            {
+                "source_type": "library_file",
+                "source_id": f"file_{total:05d}",
+            }
+        ]
 
 
 def test_delete_agent_removes_chatgpt_import_jobs_and_ledger(tmp_path):
@@ -608,14 +621,29 @@ def test_delete_agent_removes_chatgpt_import_jobs_and_ledger(tmp_path):
 
 
 def test_http_asset_upload_route_has_no_default_upload_limit(tmp_path):
-    with _make_client(tmp_path) as client:
+    payload = b"PK\x03\x04test-zip-bytes"
+    assert Settings(data_dir=tmp_path).max_upload_bytes is None
+
+    with _make_client(tmp_path / "default") as client:
         _create_agent(client, "alpha", "Alpha")
         resp = client.post(
             "/api/agents/alpha/assets",
-            files={"file": ("archive.zip", b"PK\x03\x04test-zip-bytes")},
+            files={"file": ("archive.zip", payload)},
             data={"title": "Export Archive"},
         )
         assert resp.status_code == 201
         asset = resp.json()
         assert asset["title"] == "Export Archive"
-        assert asset["size_bytes"] == len(b"PK\x03\x04test-zip-bytes")
+        assert asset["size_bytes"] == len(payload)
+
+    capped_app = create_app(
+        Settings(data_dir=tmp_path / "capped", max_upload_bytes=len(payload) - 1)
+    )
+    with TestClient(capped_app) as capped_client:
+        _create_agent(capped_client, "alpha", "Alpha")
+        rejected = capped_client.post(
+            "/api/agents/alpha/assets",
+            files={"file": ("archive.zip", payload)},
+            data={"title": "Export Archive"},
+        )
+        assert rejected.status_code == 413
