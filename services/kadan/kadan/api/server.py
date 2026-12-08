@@ -33,6 +33,7 @@ from .routes import (
 )
 from .routes.agents import (
     assets,
+    chats,
     conversations,
     memories,
     pets,
@@ -86,6 +87,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 yield
             finally:
+                await app.state.services.regular_chat_turns.close()
                 await app.state.tailscale_manager.close()
                 await shutdown(provider)
 
@@ -120,6 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         routines.router,
         workspace.router,
         memories.router,
+        chats.router,
         conversations.router,
         pets.router,
         assets.router,

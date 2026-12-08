@@ -27,6 +27,8 @@ from .pydantic_models.inference import (
     InferenceStage,
 )
 from .pydantic_models.resources import Agent, Memory, Message, Resource, ResourceKind
+from .regular_chat_broker import RegularChatTurnBroker
+from .regular_chat_client import RegularChatClient
 from .remote_access_client import RemoteAccessClient
 from .routes.agents.conversations.notes import NoteInput
 from .routes.agents.memories import MemoryUpdate
@@ -106,6 +108,8 @@ class LocalServices:
         self.owner_auth = OwnerAuthClient(self)
         self.remote_access = RemoteAccessClient(self)
         self.conversations = ConversationClient(self)
+        self.regular_chat = RegularChatClient(self)
+        self.regular_chat_turns = RegularChatTurnBroker()
         self.sites = SitesClient(self)
         self.space = SpaceClient(self)
         self.updates = UpdateClient(self)

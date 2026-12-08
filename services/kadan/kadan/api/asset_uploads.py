@@ -16,8 +16,16 @@ from .pydantic_models.assets import Asset
 if TYPE_CHECKING:
     from .services import LocalServices
 
-MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_UPLOAD_BYTES: int | None = None
 UPLOAD_SECONDS = 300
+
+
+def _size_limit_error(limit_bytes: int) -> ServiceError:
+    if limit_bytes >= 1024 * 1024:
+        label = f"{limit_bytes // (1024 * 1024)} MiB"
+    else:
+        label = f"{limit_bytes} bytes"
+    return ServiceError(f"Files cannot exceed {label}.", 413, "file_too_large")
 
 
 def upload_filename(filename: str | None) -> str:
@@ -38,18 +46,20 @@ async def upload_asset(
     title: str | None,
     folder_id: UUID | None = None,
 ) -> Asset:
-    if source.size is not None and source.size > MAX_UPLOAD_BYTES:
-        raise ServiceError("Files cannot exceed 100 MiB.", 413, "file_too_large")
+    if (
+        MAX_UPLOAD_BYTES is not None
+        and source.size is not None
+        and source.size > MAX_UPLOAD_BYTES
+    ):
+        raise _size_limit_error(MAX_UPLOAD_BYTES)
     size = 0
     digest = hashlib.sha256()
     try:
         await source.seek(0)
         while chunk := await source.read(64 * 1024):
             size += len(chunk)
-            if size > MAX_UPLOAD_BYTES:
-                raise ServiceError(
-                    "Files cannot exceed 100 MiB.", 413, "file_too_large"
-                )
+            if MAX_UPLOAD_BYTES is not None and size > MAX_UPLOAD_BYTES:
+                raise _size_limit_error(MAX_UPLOAD_BYTES)
             digest.update(chunk)
         await source.seek(0)
     except OSError as error:
