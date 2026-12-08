@@ -246,10 +246,25 @@ def test_bundle_storage_rejects_symlinks_on_read_and_write(tmp_path: Path):
     secret_dir = tmp_path / "secret-dir"
     secret_dir.mkdir()
     (secret_dir / "data.json").write_text("{}", encoding="utf-8")
-    os.symlink(secret_dir, vdir / "linked-dir")
+    os.symlink(secret_dir, vdir / "linked-dir", target_is_directory=True)
     with pytest.raises(StorageError, match="Symlinks") as exc_info:
         storage.read_version_file(site_id, version_id, "linked-dir/data.json")
     assert exc_info.value.status_code == 400
+
+    # Writing into a symlinked versions directory is rejected without touching outside files.
+    write_site_id = uuid4()
+    outside_versions = tmp_path / "outside-versions"
+    outside_versions.mkdir()
+    storage.site_dir(write_site_id).mkdir(parents=True, exist_ok=True)
+    os.symlink(
+        outside_versions,
+        storage.versions_dir(write_site_id),
+        target_is_directory=True,
+    )
+    with pytest.raises(StorageError, match="Symlinks") as exc_info:
+        storage.write_version_bundle(write_site_id, uuid4(), prepared)
+    assert exc_info.value.status_code == 400
+    assert list(outside_versions.iterdir()) == []
 
 
 # ── Site CRUD, Versions, Rollback, Retention, and Deletion ───────────────────

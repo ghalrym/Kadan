@@ -1717,6 +1717,9 @@ void gguf_validation_changed_metadata_unit() {
     }
     // A failed validation must not prevent a corrected checkpoint from loading.
     bytes(fixture.metadata, fixture.valid_metadata);
+#ifdef _WIN32
+    fs::last_write_time(fixture.metadata, modified + std::chrono::seconds(4));
+#endif
     assert(fixture.acquire_reads() > 0);
     assert(fixture.acquire_reads() == 0);
 }

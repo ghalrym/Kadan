@@ -10,7 +10,9 @@ from api.routes.v1 import settings
 from api.services.inference_errors import InferenceFailure
 
 
-def checkpoint(model_id, kind, status="not_downloaded"):
+def checkpoint(
+    model_id, kind, status="not_downloaded", *, remaining_download_bytes=None
+):
     return {
         "id": model_id,
         "repo_id": "test/model",
@@ -25,21 +27,32 @@ def checkpoint(model_id, kind, status="not_downloaded"):
         "status": status,
         "downloaded_bytes": 5 if status == "downloading" else 0,
         "total_bytes": 20 if status == "downloading" else 0,
+        "remaining_download_bytes": remaining_download_bytes,
         "error": None,
         "context_limit": None,
         "architecture_context_limit": None,
     }
 
 
-def snapshot():
+def snapshot(llm_model="inkling-2-mini-iq4-nl", *, remaining_download_bytes=None):
     return ModelStoreStatus.model_validate(
         {
             "models": [
-                checkpoint("inkling-2-mini-iq4-nl", "llm", "downloading"),
+                checkpoint(
+                    llm_model,
+                    "llm",
+                    "downloading",
+                    remaining_download_bytes=remaining_download_bytes,
+                ),
                 checkpoint("flux.2-klein-4b", "image"),
                 checkpoint("qwen-tts-1.7b-custom", "speech"),
                 checkpoint("qwen3-asr-1.7b", "transcription"),
             ],
+            "defaults": {
+                "llm": llm_model,
+                "decisions": llm_model,
+            },
+            "selected_model_id": llm_model,
         }
     )
 
@@ -93,12 +106,25 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             settings.SettingsRequest(llm_model="qwen-7b")
         for model_id in ("inkling-2-mini-q8-0", "qwen4-35b-q4-engram-q4"):
-            status = snapshot()
+            current = snapshot()
+
+            async def apply_selection(task, **_kwargs):
+                nonlocal current
+                current = snapshot(task.model_id, remaining_download_bytes=1234)
+
             with (
-                patch.object(settings.inference, "models_status", return_value=status),
-                patch.object(settings.inference, "submit", new=AsyncMock()) as submit,
+                patch.object(
+                    settings.inference,
+                    "models_status",
+                    side_effect=lambda: current,
+                ),
+                patch.object(
+                    settings.inference,
+                    "submit",
+                    new=AsyncMock(side_effect=apply_selection),
+                ) as submit,
             ):
-                await settings.update_settings(
+                result = await settings.update_settings(
                     settings.SettingsRequest(llm_model=model_id)
                 )
             submit.assert_awaited_once_with(
@@ -106,3 +132,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                 feature="llm_selection",
                 operation="configure",
             )
+            self.assertEqual(result.defaults.llm, model_id)
+            self.assertEqual(result.defaults.decisions, model_id)
+            self.assertEqual(result.models[0].id, model_id)
+            self.assertEqual(result.models[0].remaining_download_bytes, 1234)

@@ -457,9 +457,7 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 assert "Hello from omarchy Qwen 4!" in resp.text
                 assert len(received_local_bodies) == 1
                 assert received_local_bodies[0]["model"] == "qwen4-35b-q4-engram-q8"
-                assert (
-                    server_app.state.services.model_pool.in_flight_count(remote_id) == 0
-                )
+                assert remote_id not in server_app.state.services.model_pool._in_flight
                 await remote_services.client.aclose()
 
     asyncio.run(_run())
