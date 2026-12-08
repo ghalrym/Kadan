@@ -335,14 +335,18 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
 
         received_local_bodies: list[dict] = []
         observed_in_flight: list[int] = []
+        first_chunk_forwarded = asyncio.Event()
+        first_chunk = b'data: {"choices":[{"delta":{"content":"Hello from "}}]}\n\n'
+        second_chunk = (
+            b'data: {"choices":[{"delta":{"content":"omarchy Qwen 4!"}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
 
         class _TwoChunkStream(httpx.AsyncByteStream):
-            def __init__(self, chunks: list[bytes]) -> None:
-                self._chunks = chunks
-
             async def __aiter__(self):
-                for chunk in self._chunks:
-                    yield chunk
+                yield first_chunk
+                await asyncio.wait_for(first_chunk_forwarded.wait(), timeout=2.0)
+                yield second_chunk
 
         def local_hikari_handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/hikari/v1/chat/completions":
@@ -350,12 +354,7 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    stream=_TwoChunkStream(
-                        [
-                            b'data: {"choices":[{"delta":{"content":"Hello from "}}]}\n\n',
-                            b'data: {"choices":[{"delta":{"content":"omarchy Qwen 4!"}}]}\n\ndata: [DONE]\n\n',
-                        ]
-                    ),
+                    stream=_TwoChunkStream(),
                 )
             return httpx.Response(404)
 
@@ -416,6 +415,7 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                                 remote_id, 0
                             )
                         )
+                        first_chunk_forwarded.set()
                     await send(message)
 
                 await server_app(scope, receive, observing_send)
@@ -485,8 +485,7 @@ def test_stream_relay_end_to_end_via_broker_and_bridge() -> None:
                 assert resp.status_code == 200
                 assert resp.headers.get("x-kadan-worker-name") == "omarchy"
                 assert resp.headers.get("x-kadan-worker-role") == "remote"
-                assert "Hello from " in resp.text
-                assert "omarchy Qwen 4!" in resp.text
+                assert resp.content == first_chunk + second_chunk
                 assert len(received_local_bodies) == 1
                 assert received_local_bodies[0]["model"] == "qwen4-35b-q4-engram-q8"
                 assert observed_in_flight == [1, 1]

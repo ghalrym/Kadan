@@ -19,6 +19,7 @@ from kadan.api.pydantic_models.regular_chat import (
     DEFAULT_REGULAR_CHAT_TITLE,
     RegularChatMemoryCursorUpdate,
     RegularChatMessageImportRequest,
+    RegularChatMessageInput,
     RegularChatThreadCreate,
     RegularChatThreadRename,
     RegularChatTurnClaimRequest,
@@ -27,7 +28,7 @@ from kadan.api.pydantic_models.regular_chat import (
     RegularChatTurnFailInput,
     RegularChatUserMessageCreate,
 )
-from kadan.api.regular_chat_broker import RegularChatTurnBroker, format_sse_event
+from kadan.api.regular_chat_broker import RegularChatTurnBroker
 from kadan.api.regular_chat_client import suggest_fallback_title
 from kadan.api.server import create_app
 from kadan.api.services import LocalServices
@@ -1178,9 +1179,41 @@ def test_stream_chat_message_forces_reply_and_streams_queued_turn():
         ).json()
         thread_id = thread["id"]
         broker = app.state.services.regular_chat_turns
+        real_subscribe = broker.subscribe
         subscribed: list[tuple[str, UUID, UUID, int]] = []
 
-        async def fake_subscribe(
+        async def drive_queued_turn(
+            agent_key: str, chat_id: UUID, turn_id: UUID
+        ) -> None:
+            claimed = await broker.claim(worker_id=uuid4(), agent_keys=[agent_key])
+            assert claimed is not None
+            assert claimed.id == turn_id
+            assert claimed.agent_key == agent_key
+            assert claimed.thread_id == chat_id
+            broker.publish_delta(agent_key, chat_id, turn_id, "Hello from stream")
+            write_result = await app.state.services.regular_chat.append_message(
+                agent_key,
+                chat_id,
+                RegularChatMessageInput(
+                    id=uuid4(),
+                    role="assistant",
+                    content="Hello from stream",
+                ),
+            )
+            hydrated = (
+                await app.state.services.regular_chat.hydrate_messages(
+                    agent_key, [write_result.message]
+                )
+            )[0]
+            broker.complete(
+                agent_key,
+                chat_id,
+                turn_id,
+                thread=write_result.thread,
+                message=hydrated,
+            )
+
+        async def wrapped_subscribe(
             agent_key: str,
             chat_id: UUID,
             turn_id: UUID,
@@ -1190,23 +1223,18 @@ def test_stream_chat_message_forces_reply_and_streams_queued_turn():
             subscribed.append((agent_key, chat_id, turn_id, after_event_id))
             turn = broker.get_turn(agent_key, chat_id, turn_id)
             assert turn.status == "queued"
-            yield format_sse_event(
-                1,
-                "message_saved",
-                {"turn_id": str(turn_id), "thread_id": str(chat_id)},
+            runner_task = asyncio.create_task(
+                drive_queued_turn(agent_key, chat_id, turn_id)
             )
-            yield format_sse_event(
-                2,
-                "delta",
-                {"turn_id": str(turn_id), "text": "Hello from stream"},
-            )
-            yield format_sse_event(
-                3,
-                "turn_completed",
-                {"turn_id": str(turn_id)},
-            )
+            try:
+                async for chunk in real_subscribe(
+                    agent_key, chat_id, turn_id, after_event_id=after_event_id
+                ):
+                    yield chunk
+            finally:
+                await runner_task
 
-        broker.subscribe = fake_subscribe  # type: ignore[method-assign]
+        broker.subscribe = wrapped_subscribe  # type: ignore[method-assign]
 
         resp = client.post(
             f"/api/agents/kadan/chats/{thread_id}/messages/stream",
@@ -1217,18 +1245,26 @@ def test_stream_chat_message_forces_reply_and_streams_queued_turn():
         assert resp.headers.get("cache-control") == "no-cache, no-store"
 
         stored_messages = tsuchi.messages[thread_id]
-        assert len(stored_messages) == 1
+        assert len(stored_messages) == 2
         user_msg_id = UUID(stored_messages[0]["id"])
+        assistant_msg_id = stored_messages[1]["id"]
         assert subscribed == [("kadan", UUID(thread_id), user_msg_id, 0)]
 
         events = _parse_sse(resp.text)
         assert [name for _, name, _ in events] == [
             "message_saved",
+            "turn_started",
             "delta",
             "turn_completed",
         ]
-        assert events[1][2]["text"] == "Hello from stream"
-        assert events[2][2]["turn_id"] == str(user_msg_id)
+        assert events[0][2]["thread"]["id"] == thread_id
+        assert events[0][2]["message"]["id"] == str(user_msg_id)
+        assert events[0][2]["message"]["content"] == "Please stream this"
+        assert events[2][2]["delta"] == "Hello from stream"
+        assert events[3][2]["thread"]["id"] == thread_id
+        assert events[3][2]["message"]["id"] == assistant_msg_id
+        assert events[3][2]["message"]["role"] == "assistant"
+        assert events[3][2]["message"]["content"] == "Hello from stream"
     finally:
         _close_client(client, app)
 
