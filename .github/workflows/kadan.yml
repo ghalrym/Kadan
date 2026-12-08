@@ -1,14 +1,26 @@
 name: Kadan
 on:
   push:
+    branches:
+      - master
     paths:
       - 'services/kadan/**'
-      - 'services/tracing/**'
+      - 'services/tsuchi/tsuchi/**'
+      - 'services/tracing/kadan_tracing/**'
+      - 'services/tracing/pyproject.toml'
+      - 'plugins/kadan-group-chat/plugin.json'
+      - 'plugins/kadan-group-chat/mcp.json'
+      - 'plugins/kadan-group-chat/skills/kadan-group-chat/SKILL.md'
       - '.github/workflows/kadan.yml'
   pull_request:
     paths:
       - 'services/kadan/**'
-      - 'services/tracing/**'
+      - 'services/tsuchi/tsuchi/**'
+      - 'services/tracing/kadan_tracing/**'
+      - 'services/tracing/pyproject.toml'
+      - 'plugins/kadan-group-chat/plugin.json'
+      - 'plugins/kadan-group-chat/mcp.json'
+      - 'plugins/kadan-group-chat/skills/kadan-group-chat/SKILL.md'
       - '.github/workflows/kadan.yml'
   workflow_dispatch:
 permissions:

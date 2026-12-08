@@ -1,12 +1,16 @@
 name: Frontend
 on:
   push:
+    branches:
+      - master
     paths:
       - 'services/frontend/**'
+      - '!services/frontend/openapi.json'
       - '.github/workflows/frontend.yml'
   pull_request:
     paths:
       - 'services/frontend/**'
+      - '!services/frontend/openapi.json'
       - '.github/workflows/frontend.yml'
   workflow_dispatch:
 permissions:
@@ -28,6 +32,55 @@ jobs:
         working-directory: services/frontend
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Determine frontend test and build scope
+        id: build_scope
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          run_all() {
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="HEAD^1"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            base="$BEFORE_SHA"
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              run_all
+            fi
+            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              if ! git fetch --no-tags --depth=1 origin "$base"; then
+                run_all
+              fi
+            fi
+          else
+            run_all
+          fi
+          if ! changed="$(git diff --name-only --no-renames "$base" HEAD -- services/frontend ':(exclude)services/frontend/openapi.json' .github/workflows/frontend.yml)"; then
+            run_all
+          fi
+          if [ -z "$changed" ]; then
+            run_all
+          fi
+          if ! grep -qvE '^services/frontend/\.oxlintrc\.json$' <<< "$changed"; then
+            echo "run_tests=false" >> "$GITHUB_OUTPUT"
+            echo "run_build=false" >> "$GITHUB_OUTPUT"
+          elif ! grep -qvE '^services/frontend/(\.oxlintrc\.json|openapi-ts\.config\.ts)$' <<< "$changed"; then
+            echo "run_tests=false" >> "$GITHUB_OUTPUT"
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+          elif ! grep -qvE '^(services/frontend/\.oxlintrc\.json|services/frontend/src/.*\.test\.mjs)$' <<< "$changed"; then
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            echo "run_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            echo "run_build=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v7
         with:
           node-version: '24.22.1'
@@ -35,5 +88,7 @@ jobs:
           cache-dependency-path: services/frontend/package-lock.json
       - run: npm ci --no-audit
       - run: npm run lint
-      - run: npm test
-      - run: npm run build
+      - if: steps.build_scope.outputs.run_tests == 'true'
+        run: npm test
+      - if: steps.build_scope.outputs.run_build == 'true'
+        run: npm run build

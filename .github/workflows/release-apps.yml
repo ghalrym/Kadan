@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   prepare-release:
@@ -113,7 +114,7 @@ jobs:
             cmake ninja-build g++ pkg-config \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libcurl4-openssl-dev libssl-dev libarchive-dev libpng-dev zlib1g-dev \
-            libicu-dev libpcre2-dev libopenblas-dev nlohmann-json3-dev
+            libicu-dev libpcre2-dev nlohmann-json3-dev
 
       - name: Install macOS build dependencies
         if: matrix.platform == 'macos'
@@ -128,11 +129,100 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build the web app
-        working-directory: services/frontend
+      - name: Check if Desktop Rust CI already passed for this commit
+        id: rust-ci
+        shell: python
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_NAME: Desktop Rust (${{ matrix.os }})
         run: |
-          npm ci --no-audit --no-fund
-          npm run build
+          import json, os, subprocess, time
+          passed = False
+          try:
+              repo = os.environ["GITHUB_REPOSITORY"]
+              sha = os.environ["GITHUB_SHA"]
+              target = os.environ["CHECK_NAME"]
+              deadline = time.monotonic() + 300.0
+
+              def gh_api(endpoint):
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      raise TimeoutError(f"Timed out waiting for {target}")
+                  out = subprocess.check_output(
+                      ["gh", "api", "--paginate", "--slurp", endpoint],
+                      text=True,
+                      timeout=remaining,
+                  )
+                  return json.loads(out)
+
+              while True:
+                  runs = [
+                      run
+                      for page in gh_api(
+                          f"repos/{repo}/actions/workflows/desktop-rust.yml/runs?head_sha={sha}"
+                      )
+                      for run in page.get("workflow_runs", [])
+                  ]
+                  pending = False
+                  for run in runs:
+                      matching = [
+                          job
+                          for page in gh_api(f"repos/{repo}/actions/runs/{run['id']}/jobs")
+                          for job in page.get("jobs", [])
+                          if job.get("name") == target
+                      ]
+                      if any(
+                          job.get("status") == "completed"
+                          and job.get("conclusion") == "success"
+                          for job in matching
+                      ):
+                          passed = True
+                          break
+                      if any(job.get("status") != "completed" for job in matching) or (
+                          not matching and run.get("status") != "completed"
+                      ):
+                          pending = True
+                  if passed or not pending:
+                      break
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      print(f"Timed out waiting for {target}; will run Rust tests.")
+                      break
+                  time.sleep(min(10.0, remaining))
+          except Exception as exc:
+              print(f"Could not query Desktop Rust workflow runs ({exc}); will run Rust tests.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"passed={'true' if passed else 'false'}\n")
+          if passed:
+              print(f"{os.environ['CHECK_NAME']} already passed via desktop-rust.yml for {os.environ['GITHUB_SHA']}; skipping duplicate cargo test.")
+
+      - name: Run Kadan Rust tests
+        if: matrix.platform != 'windows' && steps.rust-ci.outputs.passed != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p services/frontend/dist
+          printf '<!doctype html><title>Kadan test</title>\n' > services/frontend/dist/index.html
+          trap 'rm -rf services/frontend/dist' EXIT
+          (cd apps/kadan/src-tauri && cargo test --lib)
+
+      - name: Run Kadan Rust tests (Windows)
+        if: matrix.platform == 'windows' && steps.rust-ci.outputs.passed != 'true'
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${{ github.workspace }}\apps\kadan\src-tauri\tests-comctl32.manifest
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path services\frontend\dist | Out-Null
+          Set-Content -Path services\frontend\dist\index.html -Value '<!doctype html><title>Kadan test</title>'
+          try {
+            Push-Location apps\kadan\src-tauri
+            cargo test --lib
+            if ($LASTEXITCODE) { throw 'Windows Kadan Rust unit tests failed.' }
+          } finally {
+            Pop-Location
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue services\frontend\dist
+          }
 
       - name: Install NVIDIA CUDA Toolkit (Linux)
         if: matrix.platform == 'linux'
@@ -206,15 +296,13 @@ jobs:
           cfg["version"] = ver
           if os.path.isdir("apps/kadan/src-tauri/resources/runtime"):
               cfg["bundle"]["resources"]["resources/runtime"] = "runtime"
+          if os.path.isfile("services/frontend/dist/index.html"):
+              cfg.setdefault("build", {})["beforeBuildCommand"] = ""
           json.dump(cfg, open(conf_path, "w"), indent=2)
           cargo_path = "apps/kadan/src-tauri/Cargo.toml"
           txt = open(cargo_path).read()
           txt = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', txt, count=1)
           open(cargo_path, "w").write(txt)
-
-      - name: Run Kadan Rust tests
-        working-directory: apps/kadan/src-tauri
-        run: cargo test
 
       - name: Bundle Kadan installer
         uses: tauri-apps/tauri-action@v0

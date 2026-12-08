@@ -1,13 +1,15 @@
 // Configuration and scalar schedule units only; no weights or model forward.
 #include "kadan/image_checkpoint_config.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <source_location>
 #include <string_view>
-#include <unistd.h>
 
 #include <nlohmann/json.hpp>
+
+#include "kadan/platform.hpp"
 
 namespace {
 using Json = nlohmann::json;
@@ -76,10 +78,11 @@ struct Checkpoint {
     };
 
     Checkpoint() {
-        char name[] = "/tmp/kadan-image-config-XXXXXX";
-        const auto* dir = mkdtemp(name);
-        check(dir != nullptr);
-        root = dir;
+        static std::atomic<std::uint64_t> counter{0};
+        root = fs::temp_directory_path()
+               / ("kadan-image-config-" + std::to_string(kadan::platform::process_id())
+                  + "-" + std::to_string(++counter));
+        fs::create_directories(root);
     }
 
     ~Checkpoint() {

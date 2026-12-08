@@ -743,7 +743,76 @@ def test_publish_site_directory_requires_title_for_nonexistent_slug(tmp_path):
     client.create_site.assert_not_awaited()
 
 
-def test_publish_site_directory_rejects_symlinks_traversal_and_special_files(tmp_path):
+def _try_symlink(
+    link: Path, target: Path, *, target_is_directory: bool = False
+) -> bool:
+    """Create a real symlink where supported; return False only on unprivileged Windows hosts."""
+    if os.name != "nt" or os.environ.get("KADAN_REQUIRE_SYMLINKS") == "1":
+        link.symlink_to(target, target_is_directory=target_is_directory)
+        return True
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+        return True
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            return False
+        raise
+
+
+def _mock_symlink_entry(
+    monkeypatch,
+    target_path: Path,
+    *,
+    is_dir: bool = False,
+) -> None:
+    """Simulate symlink metadata at the lstat/scandir boundary when Windows cannot create symlinks."""
+    real_lstat = os.lstat
+    real_scandir = os.scandir
+
+    def fake_lstat(path, *args, **kwargs):
+        res = real_lstat(path, *args, **kwargs)
+        if Path(path) == target_path:
+            return SimpleNamespace(
+                st_mode=(stat.S_IFLNK | 0o777),
+                st_size=res.st_size,
+            )
+        return res
+
+    class _ProxyEntry:
+        def __init__(self, inner):
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
+
+        def is_symlink(self) -> bool:
+            return Path(self.path) == target_path or self._inner.is_symlink()
+
+    class _ProxyScandir:
+        def __init__(self, ctx):
+            self._ctx = ctx
+
+        def __enter__(self):
+            return (_ProxyEntry(e) for e in self._ctx.__enter__())
+
+        def __exit__(self, *args):
+            return self._ctx.__exit__(*args)
+
+    monkeypatch.setattr(sites_tools.os, "lstat", fake_lstat)
+    if not is_dir or target_path.parent.exists():
+        monkeypatch.setattr(
+            sites_tools.os,
+            "scandir",
+            lambda p: (
+                _ProxyScandir(real_scandir(p))
+                if Path(p) == target_path.parent
+                else real_scandir(p)
+            ),
+        )
+
+
+def test_publish_site_directory_rejects_symlinks_traversal_and_special_files(
+    tmp_path, monkeypatch
+):
     # 1. Parent traversal in directory argument (POSIX and Windows separators)
     for bad_dir in (f"{tmp_path}/dist/../other", r"C:\work\..\secret"):
         with pytest.raises(ValueError, match=r"\.\."):
@@ -762,9 +831,16 @@ def test_publish_site_directory_rejects_symlinks_traversal_and_special_files(tmp
     real_dist.mkdir()
     (real_dist / "index.html").write_text("hi", encoding="utf-8")
     link_dist = tmp_path / "link-dist"
-    link_dist.symlink_to(real_dist, target_is_directory=True)
-    with pytest.raises(ValueError, match="[Ss]ymlink"):
-        collect_site_directory_files(str(link_dist))
+    if _try_symlink(link_dist, real_dist, target_is_directory=True):
+        with pytest.raises(ValueError, match="[Ss]ymlink"):
+            collect_site_directory_files(str(link_dist))
+    else:
+        link_dist.mkdir()
+        (link_dist / "index.html").write_text("hi", encoding="utf-8")
+        _mock_symlink_entry(monkeypatch, link_dist, is_dir=True)
+        with pytest.raises(ValueError, match="[Ss]ymlink"):
+            collect_site_directory_files(str(link_dist))
+        monkeypatch.undo()
 
     # 4. File symlink inside directory
     dist_file_link = tmp_path / "dist-file-link"
@@ -772,9 +848,16 @@ def test_publish_site_directory_rejects_symlinks_traversal_and_special_files(tmp
     (dist_file_link / "index.html").write_text("hi", encoding="utf-8")
     secret = tmp_path / "secret.txt"
     secret.write_text("top-secret", encoding="utf-8")
-    (dist_file_link / "leak.txt").symlink_to(secret)
-    with pytest.raises(ValueError, match="[Ss]ymlink"):
-        collect_site_directory_files(str(dist_file_link))
+    leak_link = dist_file_link / "leak.txt"
+    if _try_symlink(leak_link, secret):
+        with pytest.raises(ValueError, match="[Ss]ymlink"):
+            collect_site_directory_files(str(dist_file_link))
+    else:
+        leak_link.write_text("placeholder", encoding="utf-8")
+        _mock_symlink_entry(monkeypatch, leak_link)
+        with pytest.raises(ValueError, match="[Ss]ymlink"):
+            collect_site_directory_files(str(dist_file_link))
+        monkeypatch.undo()
 
     # 5. Directory symlink inside directory
     dist_dir_link = tmp_path / "dist-dir-link"
@@ -783,9 +866,16 @@ def test_publish_site_directory_rejects_symlinks_traversal_and_special_files(tmp
     outside_dir = tmp_path / "outside"
     outside_dir.mkdir()
     (outside_dir / "a.txt").write_text("nope", encoding="utf-8")
-    (dist_dir_link / "assets").symlink_to(outside_dir, target_is_directory=True)
-    with pytest.raises(ValueError, match="[Ss]ymlink"):
-        collect_site_directory_files(str(dist_dir_link))
+    assets_link = dist_dir_link / "assets"
+    if _try_symlink(assets_link, outside_dir, target_is_directory=True):
+        with pytest.raises(ValueError, match="[Ss]ymlink"):
+            collect_site_directory_files(str(dist_dir_link))
+    else:
+        assets_link.mkdir()
+        _mock_symlink_entry(monkeypatch, assets_link, is_dir=True)
+        with pytest.raises(ValueError, match="[Ss]ymlink"):
+            collect_site_directory_files(str(dist_dir_link))
+        monkeypatch.undo()
 
     # 6. Non-regular file (FIFO on POSIX)
     if hasattr(os, "mkfifo"):
@@ -950,12 +1040,15 @@ def test_publish_site_directory_rejects_windows_names_collisions_and_limits(
 
 
 def test_publish_site_directory_tool_returns_validation_error_without_uploading(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
     dist = tmp_path / "dist"
     dist.mkdir()
     (dist / "index.html").write_text("hi", encoding="utf-8")
-    (dist / "link.txt").symlink_to(dist / "index.html")
+    link_file = dist / "link.txt"
+    if not _try_symlink(link_file, dist / "index.html"):
+        link_file.write_text("placeholder", encoding="utf-8")
+        _mock_symlink_entry(monkeypatch, link_file)
 
     client = SimpleNamespace(
         get_site_by_slug=AsyncMock(),

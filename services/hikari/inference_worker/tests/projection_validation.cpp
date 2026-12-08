@@ -1,14 +1,15 @@
 // Validation/dispatch only: fakes copy outputs; CPU fallback has zero input rows.
 // No model forward pass, projection arithmetic or CUDA device execution.
 #include <array>
+#include <atomic>
 #include <bit>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <source_location>
-#include <unistd.h>
 
 #include "kadan/float_weights.hpp"
+#include "kadan/platform.hpp"
 
 using namespace kadan;
 
@@ -31,10 +32,17 @@ template <class F> void fails(F fn, std::string_view expected) {
 }
 
 struct Fixture {
-    char root[40] = "/tmp/kadan-projection-result-XXXXXX";
+    std::filesystem::path root;
+    std::string root_str;
 
     Fixture() {
-        check(mkdtemp(root));
+        static std::atomic<std::uint64_t> counter{0};
+        root = std::filesystem::temp_directory_path()
+               / ("kadan-projection-result-"
+                  + std::to_string(kadan::platform::process_id()) + "-"
+                  + std::to_string(++counter));
+        std::filesystem::create_directories(root);
+        root_str = root.string();
         const std::string header =
             R"({"f32":{"dtype":"F32","shape":[1,1],"data_offsets":[0,4]},"bf16":{"dtype":"BF16","shape":[1,1],"data_offsets":[4,6]}})";
         std::ofstream file(path(), std::ios::binary);
@@ -47,11 +55,12 @@ struct Fixture {
     }
 
     std::filesystem::path path() const {
-        return std::filesystem::path(root) / "weights.safetensors";
+        return root / "weights.safetensors";
     }
 
     ~Fixture() {
-        std::filesystem::remove_all(root);
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
     }
 };
 
@@ -132,7 +141,7 @@ struct FakeCompute final : UnavailableCompute {
 int main() {
     Fixture fixture;
     checkpoint::Shard shard(
-        fixture.root,
+        fixture.root_str.c_str(),
         "weights.safetensors",
         std::make_shared<checkpoint::MemoryBudget>(1024 * 1024)
     );

@@ -1,14 +1,18 @@
 name: Tsuchi
 on:
   push:
+    branches:
+      - master
     paths:
       - 'services/tsuchi/**'
-      - 'services/tracing/**'
+      - 'services/tracing/kadan_tracing/**'
+      - 'services/tracing/pyproject.toml'
       - '.github/workflows/tsuchi.yml'
   pull_request:
     paths:
       - 'services/tsuchi/**'
-      - 'services/tracing/**'
+      - 'services/tracing/kadan_tracing/**'
+      - 'services/tracing/pyproject.toml'
       - '.github/workflows/tsuchi.yml'
   workflow_dispatch:
 permissions:

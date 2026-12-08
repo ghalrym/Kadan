@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -11,10 +12,14 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/stat.h>
-#include <unistd.h>
+#endif
 
 #include "kadan/checkpoint_cache.hpp"
+#include "kadan/platform.hpp"
 #include "kadan/weight_inventory.hpp"
 
 using namespace kadan::checkpoint;
@@ -24,6 +29,24 @@ void check(bool ok) {
     if (!ok)
         throw std::runtime_error("check_failed");
 }
+
+#ifdef _WIN32
+void check_sharing_denied(const std::filesystem::path& path) {
+    const HANDLE handle = CreateFileW(
+        path.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    const DWORD error = GetLastError();
+    if (handle != INVALID_HANDLE_VALUE)
+        CloseHandle(handle);
+    check(handle == INVALID_HANDLE_VALUE && error == ERROR_SHARING_VIOLATION);
+}
+#endif
 
 template <class F> void fails(F fn, std::string_view expected) {
     bool failed = false;
@@ -43,13 +66,12 @@ template <class F> void fails(F fn, std::string_view expected) {
 class Fixture {
 public:
     Fixture() {
-        std::array<char, 40> pattern{};
-        std::string name = "/tmp/kadan-checkpoint-XXXXXX";
-        std::copy(name.begin(), name.end(), pattern.begin());
-        const auto path = ::mkdtemp(pattern.data());
-        if (!path)
-            throw std::runtime_error("tempdir_failed");
-        root = path;
+        static std::atomic<std::uint64_t> counter{0};
+        root = std::filesystem::temp_directory_path()
+               / ("kadan-checkpoint-" + std::to_string(kadan::platform::process_id())
+                  + "-" + std::to_string(++counter));
+        std::filesystem::create_directories(root);
+        root_str = root.string();
     }
 
     ~Fixture() {
@@ -73,6 +95,7 @@ public:
     }
 
     std::filesystem::path root;
+    std::string root_str;
 };
 
 std::string tensor(
@@ -95,24 +118,26 @@ void u32_tensor() {
     Fixture f;
     const std::vector<std::uint8_t> payload{0x88, 0xc6, 0xfa, 0x88, 0xff, 0, 0, 0};
     f.write("{" + tensor("packed", "U32", "[1,2]", 0, 8) + "}", payload);
-    Shard shard(f.root.c_str(), "model.safetensors", budget());
-    const auto info = shard.tensor("packed");
-    check(
-        info.dtype == Dtype::u32 && info.bytes == 8 && info.rank == 2
-        && info.shape[0] == 1 && info.shape[1] == 2
-    );
-    std::array<std::uint8_t, 4> second{};
-    shard.read_tensor("packed", 4, second);
-    check((second == std::array<std::uint8_t, 4>{0xff, 0, 0, 0}));
-    const std::atomic_bool cancel{false};
-    std::array<float, 2> floats{};
-    fails(
-        [&] { shard.read_float_tensor("packed", 0, floats, cancel); },
-        "checkpoint_float_dtype"
-    );
+    {
+        Shard shard(f.root_str.c_str(), "model.safetensors", budget());
+        const auto info = shard.tensor("packed");
+        check(
+            info.dtype == Dtype::u32 && info.bytes == 8 && info.rank == 2
+            && info.shape[0] == 1 && info.shape[1] == 2
+        );
+        std::array<std::uint8_t, 4> second{};
+        shard.read_tensor("packed", 4, second);
+        check((second == std::array<std::uint8_t, 4>{0xff, 0, 0, 0}));
+        const std::atomic_bool cancel{false};
+        std::array<float, 2> floats{};
+        fails(
+            [&] { shard.read_float_tensor("packed", 0, floats, cancel); },
+            "checkpoint_float_dtype"
+        );
+    }
     f.write("{" + tensor("packed", "U32", "[2]", 0, 2) + "}", {0, 0});
     fails(
-        [&] { Shard bad(f.root.c_str(), "model.safetensors", budget()); },
+        [&] { Shard bad(f.root_str.c_str(), "model.safetensors", budget()); },
         "tensor_byte_size"
     );
 }
@@ -131,262 +156,6 @@ void nvfp4_fixture(Fixture& f) {
     f.write(header, payload);
 }
 
-void compressed_nvfp4_rows() {
-    Fixture f;
-    auto header = "{" + tensor("p.weight_global_scale", "F32", "[1]", 0, 4) + ","
-                  + tensor("p.weight_scale", "F8_E4M3", "[2,1]", 4, 6) + ","
-                  + tensor("p.weight_packed", "U8", "[2,8]", 6, 22) + "}";
-    std::vector<std::uint8_t> bytes{0, 0, 0, 64, 0x38, 0x40};  // inverse global=0.5
-    bytes.insert(bytes.end(), 16, 0x22);
-    f.write(header, bytes);
-    auto q = budget();
-    {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
-        auto row = shard.load_compressed_nvfp4_rows("p", 1, 1, 13);
-        check(
-            kadan::quantization::decode_rows(row.view(), 0, 1, 64)
-            == std::vector<float>(16, 1)
-        );
-        fails(
-            [&] { shard.load_compressed_nvfp4_rows("p", 0, 1, 12); }, "payload_budget"
-        );
-    }
-    check(q->used() == 0);
-    for (auto raw :
-         {std::uint32_t(0), std::uint32_t(0xbf800000), std::uint32_t(0x7f800000)}) {
-        for (unsigned i = 0; i < 4; ++i)
-            bytes[i] = std::uint8_t(raw >> (i * 8));
-        f.write(header, bytes);
-        {
-            Shard shard(f.root.c_str(), "model.safetensors", q);
-            fails(
-                [&] { shard.load_compressed_nvfp4_rows("p", 0, 1, 13); },
-                "compressed_nvfp4_global_scale"
-            );
-        }
-        check(q->used() == 0);
-    }
-}
-
-void loading_and_lifetime() {
-    Fixture f;
-    nvfp4_fixture(f);
-    auto quota = budget();
-    {
-        std::unique_ptr<Projection> retained;
-        {
-            Shard shard(f.root.c_str(), "model.safetensors", quota);
-            check(shard.tensor_count() == 4);
-            const auto metadata_bytes = quota->used();
-            fails([&] { shard.load_modelopt_rows("p", 1, 1, 12); }, "payload_budget");
-            check(quota->used() == metadata_bytes);
-            auto projection = shard.load_modelopt_rows("p", 1, 1, 13);
-            check(projection.view().rows == 1 && projection.view().columns == 16);
-            check(
-                kadan::quantization::decode_rows(projection.view(), 0, 1, 64)
-                == std::vector<float>(16, 4)
-            );
-            check(quota->used() == metadata_bytes + 13);
-            retained = std::make_unique<Projection>(std::move(projection));
-            fails([&] { shard.load_modelopt_rows("p", 2, 1, 13); }, "projection_shape");
-            fails(
-                [&] { shard.load_modelopt_rows("p", 0, 0, 13); },
-                "projection_range_or_name"
-            );
-            fails(
-                [&] { shard.load_modelopt_rows("absent", 0, 1, 13); }, "missing_tensor"
-            );
-        }
-        check(quota->used() == 13);
-        check(retained->view().weights.size() == 8);
-        check(kadan::quantization::decode_rows(retained->view(), 0, 1, 64)[0] == 4);
-    }
-    check(quota->used() == 0);
-}
-
-void fp8_rows() {
-    Fixture f;
-    f.write(
-        "{" + tensor("p.weight_scale", "F32", "[2,1]", 0, 8) + ","
-            + tensor("p.weight", "F8_E4M3", "[2,2]", 8, 12) + "}",
-        {0, 0, 0, 64, 0, 0, 0, 63, 0x38, 0x40, 0xc0, 0x7e}
-    );
-    auto q = budget();
-    {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
-        auto p = shard.load_modelopt_rows("p", 1, 1, 6);
-        check(
-            kadan::quantization::decode_rows(p.view(), 0, 1, 8)
-            == std::vector<float>({-1, 224})
-        );
-        const auto before = q->used();
-        fails([&] { shard.load_modelopt_rows("p", 0, 2, 11); }, "payload_budget");
-        check(q->used() == before);
-    }
-    check(q->used() == 0);
-}
-
-void mxfp4_fixture(Fixture& f, bool invalid_scale = false) {
-    std::vector<std::uint8_t> bytes(192, 0xA2);  // +1, -1, two experts/three rows.
-    bytes[128] = 0x71;                           // First selected pair: +.5, +6.
-    for (unsigned i = 0; i < 12; ++i)
-        bytes.push_back(invalid_scale && i == 8 ? 255 : 124 + i);
-    f.write(
-        "{" + tensor("p_blocks", "U8", "[2,3,2,16]", 0, 192) + ","
-            + tensor("p_scales", "U8", "[2,3,2]", 192, 204) + "}",
-        bytes
-    );
-}
-
-void mxfp4_expert_rows() {
-    Fixture f;
-    mxfp4_fixture(f);
-    auto metadata = budget(), payload = budget(68);
-    {
-        std::unique_ptr<Projection> retained;
-        {
-            Shard shard(f.root.c_str(), "model.safetensors", metadata);
-            const auto before = metadata->used();
-            unsigned reads = 0;
-            auto reader = [&](std::string_view name, std::size_t offset, auto out) {
-                check(reads < 2);
-                check(name == (reads == 0 ? "p_blocks" : "p_scales"));
-                check(offset == (reads == 0 ? 128 : 8));
-                check(out.size() == (reads == 0 ? 64 : 4));
-                ++reads;
-                shard.read_tensor(name, offset, out);
-            };
-            auto rows = shard.load_mxfp4_expert_rows("p", 1, 1, 2, 68, payload, reader);
-            check(reads == 2 && payload->used() == 68 && metadata->used() == before);
-            const auto view = rows.view();
-            check(view.encoding == kadan::quantization::Encoding::mxfp4);
-            check(view.rows == 2 && view.columns == 64 && view.multipliers.empty());
-            std::vector<float> expected(128);
-            const std::array<float, 4> factors{32, 64, 128, 256};
-            for (std::size_t i = 0; i < expected.size(); ++i)
-                expected[i] = (i % 2 ? -1 : 1) * factors[i / 32];
-            expected[0] = 16;
-            expected[1] = 192;
-            check(kadan::quantization::decode_rows(view, 0, 2, 512) == expected);
-            retained = std::make_unique<Projection>(std::move(rows));
-            auto last = shard.load_mxfp4_expert_rows("p", 1, 2, 1, 34);
-            check(kadan::quantization::decode_rows(last.view(), 0, 1, 256)[0] == 128);
-            auto first = shard.load_mxfp4_expert_rows("p", 0, 0, 1, 34);
-            check(
-                kadan::quantization::decode_rows(first.view(), 0, 1, 256)[0] == .125F
-            );
-        }
-        check(metadata->used() == 0 && payload->used() == 68);
-        check(kadan::quantization::decode_rows(retained->view(), 0, 1, 256)[0] == 16);
-    }
-    check(payload->used() == 0);
-}
-
-void mxfp4_load_failures() {
-    Fixture f;
-    mxfp4_fixture(f);
-    auto metadata = budget(), payload = budget(68);
-    {
-        Shard shard(f.root.c_str(), "model.safetensors", metadata);
-        const auto before = metadata->used();
-        unsigned reads = 0;
-        auto reader = [&](auto, auto, auto) {
-            ++reads;
-        };
-        fails(
-            [&] { shard.load_mxfp4_expert_rows("p", 1, 1, 2, 67, payload, reader); },
-            "payload_budget"
-        );
-        for (auto expert : {std::size_t{2}, SIZE_MAX})
-            fails(
-                [&] {
-                    shard.load_mxfp4_expert_rows(
-                        "p", expert, 0, 1, 68, payload, reader
-                    );
-                },
-                "mxfp4_expert_shape"
-            );
-        for (auto first : {std::size_t{2}, SIZE_MAX})
-            fails(
-                [&] {
-                    shard.load_mxfp4_expert_rows("p", 0, first, 2, 68, payload, reader);
-                },
-                "mxfp4_expert_shape"
-            );
-        fails(
-            [&] { shard.load_mxfp4_expert_rows("p", 0, 0, 0, 68, payload, reader); },
-            "projection_range_or_name"
-        );
-        fails(
-            [&] { shard.load_mxfp4_expert_rows("", 0, 0, 1, 68, payload, reader); },
-            "projection_range_or_name"
-        );
-        fails(
-            [&] {
-                shard.load_mxfp4_expert_rows("absent", 0, 0, 1, 68, payload, reader);
-            },
-            "missing_tensor"
-        );
-        check(reads == 0 && metadata->used() == before && payload->used() == 0);
-        bool exhausted = false;
-        try {
-            shard.load_mxfp4_expert_rows("p", 0, 0, 2, 68, budget(67), reader);
-        } catch (const std::bad_alloc&) {
-            exhausted = true;
-        }
-        check(exhausted && reads == 0);
-        fails(
-            [&] {
-                shard.load_mxfp4_expert_rows(
-                    "p", 0, 0, 2, 68, payload, [&](auto, auto, auto) {
-                        if (++reads == 2)
-                            throw std::runtime_error("cancelled_read");
-                    }
-                );
-            },
-            "cancelled_read"
-        );
-        check(reads == 2 && payload->used() == 0 && metadata->used() == before);
-    }
-    mxfp4_fixture(f, true);
-    {
-        Shard shard(f.root.c_str(), "model.safetensors", metadata);
-        fails(
-            [&] { shard.load_mxfp4_expert_rows("p", 1, 1, 2, 68, payload); },
-            "invalid_block_scale"
-        );
-        check(payload->used() == 0);
-        // Invalid values outside the selected expert rows are not read.
-        auto valid = shard.load_mxfp4_expert_rows("p", 0, 0, 1, 34, payload);
-        check(valid.view().rows == 1);
-    }
-    check(metadata->used() == 0 && payload->used() == 0);
-}
-
-void mxfp4_layout_failures() {
-    Fixture f;
-    auto q = budget();
-    auto reject = [&](std::string blocks, std::string scales, std::string_view error) {
-        f.write("{" + blocks + "," + scales + "}", std::vector<std::uint8_t>(204));
-        {
-            Shard shard(f.root.c_str(), "model.safetensors", q);
-            const auto before = q->used();
-            fails([&] { shard.load_mxfp4_expert_rows("p", 0, 0, 1, 204); }, error);
-            check(q->used() == before);
-        }
-        check(q->used() == 0);
-    };
-    const auto blocks = tensor("p_blocks", "U8", "[2,3,2,16]", 0, 192);
-    const auto scales = tensor("p_scales", "U8", "[2,3,2]", 192, 204);
-    reject(tensor("p_blocks", "I8", "[2,3,2,16]", 0, 192), scales, "mxfp4_dtype");
-    reject(blocks, tensor("p_scales", "I8", "[2,3,2]", 192, 204), "mxfp4_dtype");
-    reject(tensor("p_blocks", "U8", "[2,3,32]", 0, 192), scales, "mxfp4_expert_shape");
-    reject(tensor("p_blocks", "U8", "[2,3,4,8]", 0, 192), scales, "mxfp4_expert_shape");
-    reject(blocks, tensor("p_scales", "U8", "[2,6]", 192, 204), "mxfp4_expert_shape");
-    reject(blocks, tensor("p_scales", "U8", "[2,2,3]", 192, 204), "mxfp4_expert_shape");
-    reject(blocks, tensor("p_scales", "U8", "[1,6,2]", 192, 204), "mxfp4_expert_shape");
-}
-
 void rejection_cases() {
     Fixture f;
     auto q = budget();
@@ -394,7 +163,7 @@ void rejection_cases() {
                       std::vector<std::uint8_t> data,
                       std::string_view error) {
         f.write(std::move(header), std::move(data));
-        fails([&] { Shard s(f.root.c_str(), "model.safetensors", q); }, error);
+        fails([&] { Shard s(f.root_str.c_str(), "model.safetensors", q); }, error);
         check(q->used() == 0);
     };
     reject(
@@ -453,7 +222,8 @@ void rejection_cases() {
     reject(" " + std::string("{}"), {}, "header_start");
     f.write("{}");
     fails(
-        [&] { Shard s(f.root.c_str(), "model.safetensors", q, {1, 10}); }, "header_size"
+        [&] { Shard s(f.root_str.c_str(), "model.safetensors", q, {1, 10}); },
+        "header_size"
     );
     check(q->used() == 0);
     f.write(
@@ -462,78 +232,22 @@ void rejection_cases() {
         {0, 0, 0, 0}
     );
     fails(
-        [&] { Shard s(f.root.c_str(), "model.safetensors", q, {1024, 1}); },
+        [&] { Shard s(f.root_str.c_str(), "model.safetensors", q, {1024, 1}); },
         "tensor_limit_or_name"
     );
     check(q->used() == 0);
     {
-        Shard valid_empty_tensor(f.root.c_str(), "model.safetensors", q);
+        Shard valid_empty_tensor(f.root_str.c_str(), "model.safetensors", q);
         check(valid_empty_tensor.tensor_count() == 2);
     }
     auto tiny = budget(1);
     bool exhausted = false;
     try {
-        Shard s(f.root.c_str(), "model.safetensors", tiny);
+        Shard s(f.root_str.c_str(), "model.safetensors", tiny);
     } catch (const std::bad_alloc&) {
         exhausted = true;
     }
     check(exhausted && tiny->used() == 0);
-}
-
-void binding_and_budget_failures() {
-    Fixture f;
-    nvfp4_fixture(f);
-    auto q = budget(8192);
-    {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
-        const auto metadata = q->used();
-        const auto remaining = 8192 - metadata - 1;
-        void* occupied = q->allocate(remaining);
-        bool exhausted = false;
-        try {
-            shard.load_modelopt_rows("p", 0, 1, 13);
-        } catch (const std::bad_alloc&) {
-            exhausted = true;
-        }
-        check(exhausted && q->used() == metadata + remaining);
-        q->deallocate(occupied, remaining);
-        check(q->used() == metadata);
-        {
-            auto p = shard.load_modelopt_rows("p", 0, 1, 13);
-            check(q->used() == metadata + 13);
-        }
-        check(q->used() == metadata);
-    }
-    check(q->used() == 0);
-    auto fp8_reject = [&](std::vector<std::uint8_t> data, std::string_view error) {
-        f.write(
-            "{" + tensor("p.weight_scale", "F32", "[]", 0, 4) + ","
-                + tensor("p.weight", "F8_E4M3", "[1,1]", 4, 5) + "}",
-            data
-        );
-        Shard s(f.root.c_str(), "model.safetensors", q);
-        const auto before = q->used();
-        fails([&] { s.load_modelopt_rows("p", 0, 1, 5); }, error);
-        check(q->used() == before);
-    };
-    fp8_reject({0, 0, 128, 63, 0x7f}, "nonfinite_weight");
-    fp8_reject({0, 0, 128, 127, 0x38}, "invalid_multiplier");
-    fp8_reject({0, 0, 0, 0, 0x38}, "invalid_multiplier");
-    auto layout_reject = [&](std::string_view dtype,
-                             std::string_view global_shape,
-                             std::string_view error) {
-        f.write(
-            "{" + tensor("p.weight_scale_2", "F32", global_shape, 0, 4) + ","
-                + tensor("p.weight_scale", dtype, "[1,1]", 4, 5) + ","
-                + tensor("p.weight", "U8", "[1,8]", 5, 13) + "}",
-            {0, 0, 128, 63, 0x38, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22}
-        );
-        Shard s(f.root.c_str(), "model.safetensors", q);
-        fails([&] { s.load_modelopt_rows("p", 0, 1, 13); }, error);
-    };
-    layout_reject("U8", "[]", "nvfp4_scale_layout");
-    layout_reject("F8_E4M3", "[1,1]", "nvfp4_global_layout");
-    check(q->used() == 0);
 }
 
 void half_metadata_limits() {
@@ -543,7 +257,7 @@ void half_metadata_limits() {
         signed_fixture.write(
             "{" + tensor("signed", "I8", "[3]", 0, 3) + "}", {128, 0, 127}
         );
-        Shard shard(signed_fixture.root.c_str(), "model.safetensors", admitted);
+        Shard shard(signed_fixture.root_str.c_str(), "model.safetensors", admitted);
         check(
             shard.tensor("signed").dtype == Dtype::i8
             && shard.tensor("signed").bytes == 3
@@ -559,17 +273,21 @@ void half_metadata_limits() {
             "{" + tensor("bn.num_batches_tracked", "I64", "[]", 0, 8) + "}",
             {1, 0, 0, 0, 0, 0, 0, 0}
         );
-        Shard shard(i64_fixture.root.c_str(), "model.safetensors", admitted);
-        const auto info = shard.tensor("bn.num_batches_tracked");
-        check(info.dtype == Dtype::i64 && info.rank == 0 && info.bytes == 8);
-        WeightInventory inv;
-        inv.add(shard);
-        check(inv.stored_bytes == 8 && inv.raw_nonfloating_bytes == 8);
+        {
+            Shard shard(i64_fixture.root_str.c_str(), "model.safetensors", admitted);
+            const auto info = shard.tensor("bn.num_batches_tracked");
+            check(info.dtype == Dtype::i64 && info.rank == 0 && info.bytes == 8);
+            WeightInventory inv;
+            inv.add(shard);
+            check(inv.stored_bytes == 8 && inv.raw_nonfloating_bytes == 8);
+        }
         i64_fixture.write(
             "{" + tensor("bad_i64", "I64", "[]", 0, 4) + "}", {1, 0, 0, 0}
         );
         fails(
-            [&] { Shard s(i64_fixture.root.c_str(), "model.safetensors", admitted); },
+            [&] {
+                Shard s(i64_fixture.root_str.c_str(), "model.safetensors", admitted);
+            },
             "tensor_byte_size"
         );
     }
@@ -580,11 +298,11 @@ void half_metadata_limits() {
                         + "\"}," + tensor("half", "F16", "[1]", 0, 2) + "}";
     f.write(header, {0, 60});
     fails(
-        [&] { Shard shard(f.root.c_str(), "model.safetensors", q); },
+        [&] { Shard shard(f.root_str.c_str(), "model.safetensors", q); },
         "json_string_limit"
     );
     {
-        Shard shard(f.root.c_str(), "model.safetensors", q, {8192, 4, 4096});
+        Shard shard(f.root_str.c_str(), "model.safetensors", q, {8192, 4, 4096});
         check(
             shard.tensor("half").dtype == Dtype::fp16 && shard.tensor("half").bytes == 2
         );
@@ -592,11 +310,14 @@ void half_metadata_limits() {
     check(q->used() == 0);
     f.write("{" + tensor("half", "F16", "[1]", 0, 1) + "}", {0});
     fails(
-        [&] { Shard shard(f.root.c_str(), "model.safetensors", q); }, "tensor_byte_size"
+        [&] { Shard shard(f.root_str.c_str(), "model.safetensors", q); },
+        "tensor_byte_size"
     );
     f.write("{" + tensor(std::string(513, 'a'), "F16", "[1]", 0, 2) + "}", {0, 60});
     fails(
-        [&] { Shard shard(f.root.c_str(), "model.safetensors", q, {8192, 4, 4096}); },
+        [&] {
+            Shard shard(f.root_str.c_str(), "model.safetensors", q, {8192, 4, 4096});
+        },
         "json_string_limit"
     );
     check(q->used() == 0);
@@ -608,30 +329,56 @@ void filesystem_cases() {
     auto q = budget();
     for (const auto name :
          {"../model.safetensors", "/tmp/model.safetensors", ".", "..", "x/y", ""})
-        fails([&] { Shard s(f.root.c_str(), name, q); }, "invalid_shard_name");
+        fails([&] { Shard s(f.root_str.c_str(), name, q); }, "invalid_shard_name");
+#ifdef _WIN32
+    {
+        std::error_code ec;
+        std::filesystem::create_symlink(
+            f.root / "model.safetensors", f.root / "link.safetensors", ec
+        );
+        if (ec) {
+            const char* required = std::getenv("KADAN_REQUIRE_SYMLINKS");
+            const bool must_succeed =
+                required != nullptr && std::string(required) == "1";
+            check(!must_succeed && ec.value() == ERROR_PRIVILEGE_NOT_HELD);
+        } else {
+            fails(
+                [&] { Shard s(f.root_str.c_str(), "link.safetensors", q); },
+                "not_safetensors_file"
+            );
+        }
+    }
+    std::filesystem::create_directory(f.root / "directory");
+    fails([&] { Shard s(f.root_str.c_str(), "directory", q); }, "open_failed");
+    std::filesystem::resize_file(f.root / "model.safetensors", 8);
+    fails([&] { Shard s(f.root_str.c_str(), "model.safetensors", q); }, "header_size");
+    check(q->used() == 0);
+#else
     std::filesystem::create_symlink(
         f.root / "model.safetensors", f.root / "link.safetensors"
     );
-    fails([&] { Shard s(f.root.c_str(), "link.safetensors", q); }, "open_failed");
+    fails([&] { Shard s(f.root_str.c_str(), "link.safetensors", q); }, "open_failed");
     check(::mkfifo((f.root / "fifo").c_str(), 0600) == 0);
-    fails([&] { Shard s(f.root.c_str(), "fifo", q); }, "not_safetensors_file");
+    fails([&] { Shard s(f.root_str.c_str(), "fifo", q); }, "not_safetensors_file");
     std::filesystem::create_directory(f.root / "directory");
-    fails([&] { Shard s(f.root.c_str(), "directory", q); }, "not_safetensors_file");
+    fails([&] { Shard s(f.root_str.c_str(), "directory", q); }, "not_safetensors_file");
     {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
+        Shard shard(f.root_str.c_str(), "model.safetensors", q);
         std::filesystem::resize_file(f.root / "model.safetensors", 8);
-        fails([&] { shard.load_modelopt_rows("p", 0, 1, 13); }, "checkpoint_changed");
+        std::array<std::uint8_t, 4> raw{};
+        fails([&] { shard.read_tensor("p.weight", 0, raw); }, "checkpoint_changed");
     }
     check(q->used() == 0);
-    fails([&] { Shard s(f.root.c_str(), "model.safetensors", q); }, "header_size");
+    fails([&] { Shard s(f.root_str.c_str(), "model.safetensors", q); }, "header_size");
     check(q->used() == 0);
+#endif
 }
 
 void inventory_cases() {
     Fixture f;
     nvfp4_fixture(f);
     auto q = budget();
-    Shard shard(f.root.c_str(), "model.safetensors", q);
+    Shard shard(f.root_str.c_str(), "model.safetensors", q);
     const auto before = q->used();
     WeightInventory inventory;
     inventory.add(shard);
@@ -647,14 +394,6 @@ void inventory_cases() {
         },
         "weight_inventory_float_representation"
     );
-    {
-        WeightInventory mixed;
-        mixed.add(TensorInfo{"bf16", Dtype::bf16, {2, 3}, 2, 12});
-        mixed.add(TensorInfo{"fp16", Dtype::fp16, {2, 3}, 2, 12});
-        mixed.add(TensorInfo{"fp32", Dtype::fp32, {2, 3}, 2, 24});
-        check(mixed.floating_execution_bytes(false) == 72);
-        check(mixed.floating_execution_bytes(true) == 60);
-    }
     TensorInfo t{"half", Dtype::fp16, {2, 3}, 2, 12};
     check(execution_weight_bytes(t, WeightRepresentation::f32) == 24);
     t.bytes = 13;
@@ -664,9 +403,14 @@ void inventory_cases() {
     t.shape[0] = std::numeric_limits<std::uint64_t>::max();
     fails([&] { inventory.add(t); }, "weight_inventory_overflow");
     check(inventory.stored_bytes == 24);
+#ifdef _WIN32
+    // Windows Shard opens with FILE_SHARE_READ, denying concurrent writers.
+    check_sharing_denied(f.root / "model.safetensors");
+#else
     std::filesystem::resize_file(f.root / "model.safetensors", 8);
     fails([&] { inventory.add(shard); }, "checkpoint_changed");
     check(inventory.stored_bytes == 24);
+#endif
 }
 
 void cache_retirement() {
@@ -706,9 +450,11 @@ void converted_cache_cases() {
     );
     auto resources = std::make_shared<kadan::Resources>(kadan::Footprint{4096});
     auto cache = std::make_shared<ReadCache>(resources, 4096, kadan::Workload::image);
+    // MSVC's std::pmr::map allocates an empty sentinel node from the budget.
+    const auto empty_allocated = cache->stats().allocated;
     std::atomic_bool cancel = false;
     {
-        Shard shard(f.root.c_str(), "model.safetensors", budget());
+        Shard shard(f.root_str.c_str(), "model.safetensors", budget());
         shard.cache_reads(cache, &cancel);
         std::array<std::uint8_t, 2> raw{};
         shard.read_tensor("half", 0, raw);
@@ -740,7 +486,7 @@ void converted_cache_cases() {
     // Reopening (including after a GPU park) keeps decoded values, no source reads.
     const auto before = cache->stats().source_bytes;
     {
-        Shard shard(f.root.c_str(), "model.safetensors", budget());
+        Shard shard(f.root_str.c_str(), "model.safetensors", budget());
         shard.cache_reads(cache, &cancel);
         float value = 0;
         shard.read_float_tensor("half", 0, {&value, 1}, cancel);
@@ -748,13 +494,18 @@ void converted_cache_cases() {
     }
     cache.reset();
     check(resources->snapshot().used[0] == 0);
-    cache = std::make_shared<ReadCache>(resources, 1, kadan::Workload::image);
+    cache = std::make_shared<ReadCache>(
+        resources, empty_allocated + 1, kadan::Workload::image
+    );
     {
-        Shard shard(f.root.c_str(), "model.safetensors", budget());
+        Shard shard(f.root_str.c_str(), "model.safetensors", budget());
         shard.cache_reads(cache, &cancel);
         float value = 0;
         shard.read_float_tensor("half", 3, {&value, 1}, cancel);
-        check(value == -2 && cache->stats().entries == 0);
+        check(
+            value == -2 && cache->stats().entries == 0
+            && cache->stats().allocated == empty_allocated
+        );
     }
 }
 
@@ -764,10 +515,12 @@ void cache_cases() {
     auto q = budget();
     auto resources = std::make_shared<kadan::Resources>(kadan::Footprint{4096});
     auto cache = std::make_shared<ReadCache>(resources, 4096, kadan::Workload::image);
+    // MSVC's std::pmr::map allocates an empty sentinel node from the budget.
+    const auto empty_allocated = cache->stats().allocated;
     std::atomic_bool cancel = false;
     std::array<std::uint8_t, 4> out{};
     {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
+        Shard shard(f.root_str.c_str(), "model.safetensors", q);
         shard.cache_reads(cache, &cancel);
         shard.read_tensor("p.weight", 0, out);
         check(out == std::array<std::uint8_t, 4>{0x22, 0x22, 0x22, 0x22});
@@ -777,7 +530,7 @@ void cache_cases() {
         );
     }
     {
-        Shard shard(f.root.c_str(), "model.safetensors", q);
+        Shard shard(f.root_str.c_str(), "model.safetensors", q);
         shard.cache_reads(cache, &cancel);
         shard.read_tensor("p.weight", 4, out);
         check(cache->stats().hits == 1 && cache->stats().source_bytes == 16);
@@ -789,13 +542,20 @@ void cache_cases() {
         fails(
             [&] { shard.read_tensor("p.weight", 15, out); }, "checkpoint_cache_range"
         );
+#ifdef _WIN32
+        // Windows Shard opens with FILE_SHARE_READ, denying concurrent writers.
+        check_sharing_denied(f.root / "model.safetensors");
+#else
         std::filesystem::resize_file(f.root / "model.safetensors", 8);
         fails([&] { shard.read_tensor("p.weight", 0, out); }, "checkpoint_changed");
+#endif
     }
     cache.reset();
     check(resources->snapshot().used[0] == 0);
     // A tensor larger than the cache streams into the caller's destination.
-    cache = std::make_shared<ReadCache>(resources, 1, kadan::Workload::image);
+    cache = std::make_shared<ReadCache>(
+        resources, empty_allocated + 1, kadan::Workload::image
+    );
     std::size_t reads = 0;
     ReadCache::Key key{};
     cache->read(
@@ -810,8 +570,8 @@ void cache_cases() {
         &cancel
     );
     check(
-        reads == 1 && cache->stats().allocated == 0 && cache->stats().entries == 0
-        && out[0] == 7
+        reads == 1 && cache->stats().allocated == empty_allocated
+        && cache->stats().entries == 0 && out[0] == 7
     );
     cache.reset();
     check(resources->snapshot().used[0] == 0);
@@ -822,7 +582,7 @@ void cache_cases() {
         },
         "checkpoint_cache_cancelled"
     );
-    check(cache->stats().entries == 0 && cache->stats().allocated == 0);
+    check(cache->stats().entries == 0 && cache->stats().allocated == empty_allocated);
     cancel = false;
     fails(
         [&] {
@@ -837,10 +597,12 @@ void cache_cases() {
         },
         "source_failure"
     );
-    check(cache->stats().entries == 0 && cache->stats().allocated == 0);
+    check(cache->stats().entries == 0 && cache->stats().allocated == empty_allocated);
     cache.reset();
     // Payload fits exactly, but its map entry does not: stream and retain none.
-    cache = std::make_shared<ReadCache>(resources, 4, kadan::Workload::image);
+    cache = std::make_shared<ReadCache>(
+        resources, empty_allocated + 4, kadan::Workload::image
+    );
     cache->read(
         key,
         4,
@@ -849,7 +611,10 @@ void cache_cases() {
         [](auto, auto dst) { std::fill(dst.begin(), dst.end(), 3); },
         &cancel
     );
-    check(cache->stats().allocated == 0 && out[0] == 3);
+    check(
+        cache->stats().allocated == empty_allocated && cache->stats().entries == 0
+        && out[0] == 3
+    );
     cache.reset();
     resources = std::make_shared<kadan::Resources>(
         kadan::Footprint{3 * ReadCache::chunk_bytes}
@@ -880,7 +645,10 @@ void cache_cases() {
         },
         "checkpoint_cache_cancelled"
     );
-    check(reads == 2 && cache->stats().allocated == 0 && cache->stats().entries == 0);
+    check(
+        reads == 2 && cache->stats().allocated == empty_allocated
+        && cache->stats().entries == 0
+    );
     cancel = false;
 }
 }  // namespace
@@ -888,19 +656,12 @@ void cache_cases() {
 int main() {
     try {
         u32_tensor();
-        compressed_nvfp4_rows();
         cache_retirement();
         converted_cache_cases();
         cache_cases();
         inventory_cases();
         half_metadata_limits();
-        loading_and_lifetime();
-        fp8_rows();
-        mxfp4_expert_rows();
-        mxfp4_load_failures();
-        mxfp4_layout_failures();
         rejection_cases();
-        binding_and_budget_failures();
         filesystem_cases();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -1,19 +1,16 @@
 """Unit tests for Tsuchi's durable enqueue when it records Work updates."""
 
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4, uuid5
 
 import pytest
+from tsuchi import models
+from tsuchi.repository import Repository
 
 
 @pytest.fixture
-def storage(tmp_path, monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tsuchi"))
-    from tsuchi import models
-    from tsuchi.repository import Repository
-
+def storage(tmp_path):
     repo = Repository(tmp_path)
     repo.initialize()
     room = repo.get_or_create_default_group_chat_room()
