@@ -360,6 +360,11 @@ class MemoryDreamer:
             regular_chat_runner, "active_agent_keys"
         ):
             active.update(regular_chat_runner.active_agent_keys())
+        chatgpt_importer = getattr(self.services, "chatgpt_importer", None)
+        if chatgpt_importer is not None and hasattr(
+            chatgpt_importer, "active_agent_keys"
+        ):
+            active.update(chatgpt_importer.active_agent_keys())
         return active
 
     async def poll_once(self, now: datetime | None = None) -> int:
