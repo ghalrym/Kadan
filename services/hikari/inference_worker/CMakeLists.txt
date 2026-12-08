@@ -611,6 +611,7 @@ if(BUILD_TESTING AND KADAN_ENABLE_METAL)
   target_include_directories(metal-compute-tests PRIVATE src/metal src/cuda)
   target_compile_options(metal-compute-tests PRIVATE ${KADAN_STRICT_CXX_FLAGS})
   add_test(NAME metal-compute COMMAND metal-compute-tests)
+  set_tests_properties(metal-compute PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 if(BUILD_TESTING)

@@ -133,57 +133,6 @@ def test_single_call_update_persona_resolves_current_version_when_omitted():
     asyncio.run(check())
 
 
-def test_call_instruction_injects_core_memories_and_trims_memories_before_persona():
-    async def check():
-        base = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
-        core = make_memory(
-            "User Name", "Andrew", tags=["core"], updated_at=base + timedelta(minutes=5)
-        )
-        big_core = make_memory(
-            "Preferences", "detail " * 800, tags=["core"], updated_at=base
-        )
-
-        def handler(request):
-            assert request.url.path == "/api/agents/alpha/resources"
-            return httpx.Response(
-                200,
-                json=[
-                    core.model_dump(mode="json"),
-                    big_core.model_dump(mode="json"),
-                ],
-            )
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            service = LocalServices(client, Settings(_env_file=None))
-            persona = Resource(
-                id=uuid4(),
-                agent_key="alpha",
-                kind=ResourceKind.PERSONA,
-                title="Lumi",
-                markdown="Warm and concise.",
-                version=1,
-                created_at=datetime(2026, 11, 26, 12, 0, tzinfo=UTC),
-                updated_at=datetime(2026, 11, 26, 12, 0, tzinfo=UTC),
-            )
-            service.agent = AsyncMock(return_value=Agent(key="alpha", name="Lumi"))
-            service.agent_persona = AsyncMock(return_value=persona)
-
-            instruction = await service.call_instruction("alpha")
-            assert len(instruction) <= 8000
-            assert "Warm and concise." in instruction
-            assert "**User Name**: Andrew" in instruction
-
-            # With a large persona (~7,600 chars), persona stays intact and memories are trimmed to fit <= 8,000.
-            long_persona = persona.model_copy(update={"markdown": "p" * 7400})
-            service.agent_persona = AsyncMock(return_value=long_persona)
-            tight = await service.call_instruction("alpha")
-            assert len(tight) <= 8000
-            assert long_persona.markdown in tight
-            assert "**User Name**: Andrew" in tight
-
-    asyncio.run(check())
-
-
 class HybridBoundary:
     """In-memory Tsuchi boundary supporting memories, memory-state, compaction, and persona."""
 

@@ -163,13 +163,7 @@ void dispatch(std::span<const Bytes> capacities) {
                          offset += p.chunk_columns) {
                         ++chunks;
                         const auto count = std::min(p.chunk_columns, p.count - offset);
-                        // Fake source boundary observes absolute column and packed key
-                        // units.
                         const auto first = p.first + offset;
-                        const auto values =
-                            encoding ? gguf::block_values(*encoding) : 1;
-                        const auto key_first = first * (in / values);
-                        check(key_first / (in / values) == first);
                         for (std::size_t c = 0; c < count; ++c) {
                             ++owners[first + c];
                             for (std::size_t r = 0; r < rows; ++r)

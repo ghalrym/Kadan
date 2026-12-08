@@ -398,8 +398,19 @@ async def test_run_command_bounded_head_tail_timeout_and_git_inspect(
 
 
 @pytest.mark.anyio
-async def test_inkling_toolset_run_subprocess_enforces_timeout_and_cleans_up(tmp_path):
+async def test_inkling_toolset_run_subprocess_enforces_timeout_and_cleans_up(
+    tmp_path, monkeypatch
+):
     toolset = InklingToolset(tmp_path)
+    spawned: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def capture_exec(*args, **kwargs):
+        proc = await real_exec(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_exec)
     with pytest.raises(TimeoutError):
         await toolset._run_subprocess(
             [sys.executable, "-c", "import time; time.sleep(5)"],
@@ -407,6 +418,8 @@ async def test_inkling_toolset_run_subprocess_enforces_timeout_and_cleans_up(tmp
             timeout_seconds=0.1,
             shell=False,
         )
+    assert len(spawned) == 1
+    assert spawned[0].returncode is not None
     assert toolset._active_procs == set()
 
 

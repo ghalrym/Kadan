@@ -1613,30 +1613,31 @@ def test_full_import_job_and_monthly_reimport_idempotency_and_windows_paths(
         namer_calls.append(dir_id)
         return "Charts"
 
+    async def run_categories(zip_path: Path) -> dict[str, Any]:
+        asset_lookup = _AssetLookup()
+        return {
+            "images_library": await importer.import_images_library(
+                "kadan",
+                zip_path,
+                folder_namer=tracking_namer,
+                asset_lookup=asset_lookup,
+            ),
+            "spaces_pages": await importer.import_spaces_pages(
+                "kadan", zip_path, asset_lookup=asset_lookup
+            ),
+            "regular_chat": await importer.import_regular_chat(
+                "kadan", zip_path, asset_lookup=asset_lookup
+            ),
+            "sites": await importer.import_sites("kadan", zip_path),
+        }
+
     # ── Month 1 import ──
     zip1 = build_export_zip(tmp_path / "month1.zip", month_two=False)
-    job1 = asyncio.run(
-        backend.chatgpt_imports.create_job(
-            "kadan",
-            ChatGptImportJobCreate(
-                selected_categories=[
-                    "dot_chat",
-                    "regular_chat",
-                    "spaces_pages",
-                    "images_library",
-                    "sites",
-                ],
-                staged_zip_path=str(zip1),
-                source_filename="month1.zip",
-            ),
-        )
-    )
-    res1 = asyncio.run(importer.import_job("kadan", job1, folder_namer=tracking_namer))
-    assert res1.outcomes["images_library"].imported == 1
-    assert res1.outcomes["spaces_pages"].imported == 2
-    assert res1.outcomes["regular_chat"].imported == 1
-    assert res1.outcomes["sites"].imported == 1
-    assert "dot_chat" not in res1.outcomes  # Handled by #773 runner!
+    outcomes1 = asyncio.run(run_categories(zip1))
+    assert outcomes1["images_library"].imported == 1
+    assert outcomes1["spaces_pages"].imported == 2
+    assert outcomes1["regular_chat"].imported == 1
+    assert outcomes1["sites"].imported == 1
     assert namer_calls == ["dir-charts"]
 
     # Verify Space page resolved both the library image AND the forward link to the slide deck!
@@ -1658,25 +1659,10 @@ def test_full_import_job_and_monthly_reimport_idempotency_and_windows_paths(
 
     # ── Month 2 re-import ──
     zip2 = build_export_zip(tmp_path / "month2.zip", month_two=True)
-    job2 = asyncio.run(
-        backend.chatgpt_imports.create_job(
-            "kadan",
-            ChatGptImportJobCreate(
-                selected_categories=[
-                    "regular_chat",
-                    "spaces_pages",
-                    "images_library",
-                    "sites",
-                ],
-                staged_zip_path=str(zip2),
-                source_filename="month2.zip",
-            ),
-        )
-    )
-    res2 = asyncio.run(importer.import_job("kadan", job2, folder_namer=tracking_namer))
+    outcomes2 = asyncio.run(run_categories(zip2))
     # Library: 1 skipped (chart.png), 1 newly imported (chart2.png) into the EXACT SAME folder!
-    assert res2.outcomes["images_library"].skipped == 1
-    assert res2.outcomes["images_library"].imported == 1
+    assert outcomes2["images_library"].skipped == 1
+    assert outcomes2["images_library"].imported == 1
     assert namer_calls == [
         "dir-charts"
     ]  # Namer NOT called again — folder reused from ledger!
@@ -1685,13 +1671,13 @@ def test_full_import_job_and_monthly_reimport_idempotency_and_windows_paths(
     assert all(asset.folder_id == folder_id for asset, _ in backend.assets.values())
 
     # Space & Sites: 100% skipped!
-    assert res2.outcomes["spaces_pages"].imported == 0
-    assert res2.outcomes["spaces_pages"].skipped == 2
-    assert res2.outcomes["sites"].imported == 0
-    assert res2.outcomes["sites"].skipped == 1
+    assert outcomes2["spaces_pages"].imported == 0
+    assert outcomes2["spaces_pages"].skipped == 2
+    assert outcomes2["sites"].imported == 0
+    assert outcomes2["sites"].skipped == 1
 
     # Regular Chat: thread reused and ONLY the 1 new message appended!
-    assert res2.outcomes["regular_chat"].imported == 1
+    assert outcomes2["regular_chat"].imported == 1
     assert len(backend.threads) == 1
     msgs_m2 = backend.messages_by_thread[thread_id]
     assert len(msgs_m2) == 3
@@ -1699,27 +1685,12 @@ def test_full_import_job_and_monthly_reimport_idempotency_and_windows_paths(
     assert (LEDGER_REGULAR_CHAT_MESSAGE, "conv-1:u2") in backend.ledger
 
     # Third identical re-import skips everything!
-    job3 = asyncio.run(
-        backend.chatgpt_imports.create_job(
-            "kadan",
-            ChatGptImportJobCreate(
-                selected_categories=[
-                    "regular_chat",
-                    "spaces_pages",
-                    "images_library",
-                    "sites",
-                ],
-                staged_zip_path=str(zip2),
-                source_filename="month2.zip",
-            ),
-        )
-    )
-    res3 = asyncio.run(importer.import_job("kadan", job3, folder_namer=tracking_namer))
-    assert res3.summary.imported_count == 0
+    outcomes3 = asyncio.run(run_categories(zip2))
+    assert sum(o.imported for o in outcomes3.values()) == 0
     assert (
-        res3.summary.skipped_count == 6
+        sum(o.skipped for o in outcomes3.values()) == 6
     )  # 2 files + 2 space items + 1 thread + 1 site
-    assert res3.summary.failed_count == 0
+    assert sum(o.failed for o in outcomes3.values()) == 0
 
 
 def test_chatgpt_import_client_chunks_large_ledger_requests(

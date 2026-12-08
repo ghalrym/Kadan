@@ -33,7 +33,6 @@ from kadan.runner.memory_queue import MemoryQueue
 from kadan.runner.regular_chat import (
     REGULAR_CHAT_SYSTEM_PROMPT,
     RegularChatRunner,
-    auto_title_thread,
     build_regular_chat_prompt,
     clean_generated_title,
     generate_thread_title,
@@ -995,46 +994,38 @@ def test_clean_generated_title_and_fallback_on_llm_error():
     asyncio.run(scenario())
 
 
-def test_auto_title_thread_preserves_updated_at_and_never_overwrites_manual_title():
+def test_runner_completion_never_overwrites_manual_thread_title():
     async def scenario() -> None:
         tsuchi = _FakeTsuchiBackend()
         services, app, _, http_client = _make_harness(tsuchi)
         try:
             fake_inf = SimpleNamespace(
-                complete_text=AsyncMock(return_value='"SQLite WAL Guide."')
+                complete_text=AsyncMock(return_value="WAL separates writes from reads.")
             )
-            created = await services.regular_chat.create_thread(
-                "kadan", RegularChatThreadCreate()
-            )
-            original_updated = created.thread.updated_at
-
-            renamed = await auto_title_thread(
+            runner = RegularChatRunner(
                 services,
-                "kadan",
-                created.thread.id,
+                uuid4(),
+                agent_keys=lambda: ("kadan",),
                 inference=fake_inf,  # type: ignore[arg-type]
-                user_content="Explain SQLite WAL mode",
-                assistant_content="WAL separates writes from reads.",
                 kadan_api_url="http://kadan.test",
+                cancel_poll_seconds=0.05,
             )
-            assert renamed is not None
-            assert renamed.title == "SQLite WAL Guide"
-            assert renamed.updated_at == original_updated
 
-            # Manual title is never overwritten
             custom = await services.regular_chat.create_thread(
                 "kadan", RegularChatThreadCreate(title="My Custom Title")
             )
-            untouched = await auto_title_thread(
-                services,
-                "kadan",
-                custom.thread.id,
-                inference=fake_inf,  # type: ignore[arg-type]
-                user_content="Explain SQLite WAL mode",
-                assistant_content="WAL separates writes from reads.",
-                kadan_api_url="http://kadan.test",
+            m_resp = await http_client.post(
+                f"http://kadan.test/api/agents/kadan/chats/{custom.thread.id}/messages",
+                json={"content": "Explain SQLite WAL mode"},
             )
-            assert untouched is None
+            assert m_resp.status_code == 201
+            claimed = await runner.poll_once(wait_seconds=0.0)
+            assert claimed is not None
+            assert claimed.auto_title is False
+            await asyncio.gather(*list(runner._active_tasks.values()))
+
+            # Only the reply call ran — no title-generation inference call.
+            assert fake_inf.complete_text.await_count == 1
             reloaded = await services.regular_chat.get_thread("kadan", custom.thread.id)
             assert reloaded.title == "My Custom Title"
         finally:

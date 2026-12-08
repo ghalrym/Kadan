@@ -581,8 +581,7 @@ test("a private chat shows only its agent, always asks it to reply, and hides ro
 });
 
 test("pluginReadinessSummary gives one plain line and one Set up button, with the details kept for Details", () => {
-  const { pluginReadinessSummary, CHATGPT_PLUGIN_DOWNLOAD_HREF } = loadHelpers();
-  assert.equal(CHATGPT_PLUGIN_DOWNLOAD_HREF, "/kadan/api/group-chat/chatgpt-plugin.zip");
+  const { pluginReadinessSummary } = loadHelpers();
 
   const checking = pluginReadinessSummary(null);
   assert.equal(checking.ready, false);

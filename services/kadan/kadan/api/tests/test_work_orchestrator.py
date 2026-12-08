@@ -587,7 +587,7 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
 
     # Exercise the stdlib stdio shim in-process for both newline and Content-Length framing.
     responses = [init_body, listed_body, delegated_body]
-    seen_auth: list[str] = []
+    seen_requests: list[tuple[str, str, str, str, bytes]] = []
 
     class _FakeResponse:
         def __init__(self, status: int, body: bytes) -> None:
@@ -605,7 +605,15 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
 
     class _FakeOpener:
         def open(self, req: urllib.request.Request, timeout: int = 600):
-            seen_auth.append(req.get_header("Authorization") or "")
+            seen_requests.append(
+                (
+                    req.full_url,
+                    req.get_method(),
+                    req.get_header("Content-type") or "",
+                    req.get_header("Authorization") or "",
+                    req.data if isinstance(req.data, bytes) else b"",
+                )
+            )
             if not responses:
                 raise urllib.error.HTTPError(
                     req.full_url,
@@ -616,17 +624,40 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
                 )
             return _FakeResponse(200, responses.pop(0))
 
+    init_payload = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    ).encode("utf-8")
     lsp_payload = json.dumps(
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+    ).encode("utf-8")
+    delegate_payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_task",
+                "arguments": {
+                    "title": "Inkling greeter",
+                    "task": "Say hi",
+                    "role": "research",
+                    "harness": "kadan",
+                    "model": "inkling-2-mini-iq4-nl",
+                },
+            },
+        }
     ).encode("utf-8")
     stdin_bytes = (
-        b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
+        init_payload
+        + b"\n"
         + f"Content-Length: {len(lsp_payload)}\r\n\r\n".encode("ascii")
         + lsp_payload
-        + b'{"jsonrpc":"2.0","id":3,"method":"tools/call"}\n'
+        + delegate_payload
+        + b"\n"
     )
     stdout_buf = io.BytesIO()
-    monkeypatch.setenv("KADAN_WORK_MCP_URL", "http://127.0.0.1:45123/mcp")
+    bridge_url = "http://127.0.0.1:45123/mcp"
+    monkeypatch.setenv("KADAN_WORK_MCP_URL", bridge_url)
     monkeypatch.setenv("KADAN_WORK_MCP_TOKEN", "test-bridge-token")
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(stdin_bytes)))
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=stdout_buf))
@@ -635,7 +666,29 @@ def test_mcp_bridge_and_stdio_shim_roundtrip_and_auth(tmp_path, monkeypatch):
     )
 
     assert mcp_stdio.main() == 0
-    assert seen_auth == ["Bearer test-bridge-token"] * 3
+    assert seen_requests == [
+        (
+            bridge_url,
+            "POST",
+            "application/json",
+            "Bearer test-bridge-token",
+            init_payload,
+        ),
+        (
+            bridge_url,
+            "POST",
+            "application/json",
+            "Bearer test-bridge-token",
+            lsp_payload,
+        ),
+        (
+            bridge_url,
+            "POST",
+            "application/json",
+            "Bearer test-bridge-token",
+            delegate_payload,
+        ),
+    ]
     out = io.BytesIO(stdout_buf.getvalue())
     first_raw, first_lsp = mcp_stdio._read_message(out)
     second_raw, second_lsp = mcp_stdio._read_message(out)

@@ -621,14 +621,29 @@ def test_delete_agent_removes_chatgpt_import_jobs_and_ledger(tmp_path):
 
 
 def test_http_asset_upload_route_has_no_default_upload_limit(tmp_path):
-    with _make_client(tmp_path) as client:
+    payload = b"PK\x03\x04test-zip-bytes"
+    assert Settings(data_dir=tmp_path).max_upload_bytes is None
+
+    with _make_client(tmp_path / "default") as client:
         _create_agent(client, "alpha", "Alpha")
         resp = client.post(
             "/api/agents/alpha/assets",
-            files={"file": ("archive.zip", b"PK\x03\x04test-zip-bytes")},
+            files={"file": ("archive.zip", payload)},
             data={"title": "Export Archive"},
         )
         assert resp.status_code == 201
         asset = resp.json()
         assert asset["title"] == "Export Archive"
-        assert asset["size_bytes"] == len(b"PK\x03\x04test-zip-bytes")
+        assert asset["size_bytes"] == len(payload)
+
+    capped_app = create_app(
+        Settings(data_dir=tmp_path / "capped", max_upload_bytes=len(payload) - 1)
+    )
+    with TestClient(capped_app) as capped_client:
+        _create_agent(capped_client, "alpha", "Alpha")
+        rejected = capped_client.post(
+            "/api/agents/alpha/assets",
+            files={"file": ("archive.zip", payload)},
+            data={"title": "Export Archive"},
+        )
+        assert rejected.status_code == 413

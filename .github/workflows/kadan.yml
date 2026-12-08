@@ -8,6 +8,7 @@ on:
       - 'services/tsuchi/tsuchi/**'
       - 'services/tracing/kadan_tracing/**'
       - 'services/tracing/pyproject.toml'
+      - 'plugins/kadan-group-chat/**'
       - '.github/workflows/kadan.yml'
   pull_request:
     paths:
@@ -15,6 +16,7 @@ on:
       - 'services/tsuchi/tsuchi/**'
       - 'services/tracing/kadan_tracing/**'
       - 'services/tracing/pyproject.toml'
+      - 'plugins/kadan-group-chat/**'
       - '.github/workflows/kadan.yml'
   workflow_dispatch:
 permissions:

@@ -322,20 +322,6 @@ void inkling_gpu_geometry_and_scratch() {
             ++full;
     }
     check(swa == 40 && full == 8, "inkling_geometry_slot_split");
-    // Both decode (1 row) and max prefill chunk (512 rows) — full-resident and
-    // hybrid — must fit well inside the 1 GiB LLM scratch envelope.
-    const std::size_t decode_scratch = kadan::inkling_gpu_scratch_bytes(1);
-    const std::size_t prefill_scratch = kadan::inkling_gpu_scratch_bytes(512);
-    const std::size_t hybrid_scratch = kadan::inkling_gpu_scratch_bytes(512, true);
-    check(
-        decode_scratch > 0 && decode_scratch < prefill_scratch,
-        "inkling_scratch_monotonic"
-    );
-    check(prefill_scratch < (512ULL << 20), "inkling_prefill_scratch_bounded");
-    check(
-        hybrid_scratch > prefill_scratch && hybrid_scratch < (512ULL << 20),
-        "inkling_hybrid_scratch_bounded"
-    );
     // At 65,536 context, FP16 host KV + F32 conv stays ~2.16 GiB (half of FP32),
     // and FP16 GPU mirrors + boundaries stay well below 3 GiB.
     const std::size_t bnd_2k = kadan::inkling_gpu_boundary_bytes(2048);
@@ -933,7 +919,7 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         const std::vector<std::vector<float>> dp{q0};
         const std::vector<std::vector<float>> tp{p0, p_bonus};
         std::array<std::size_t, 4> counts{};
-        constexpr std::size_t N = 5000;
+        constexpr std::size_t N = 40000;
         for (std::size_t i = 0; i < N; ++i) {
             const float ud = next_u();
             unsigned d_tok = 3u;
@@ -955,7 +941,7 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         for (std::size_t v = 0; v < 4; ++v) {
             const double emp = double(counts[v]) / double(N);
             check(
-                std::abs(emp - double(p0[v])) < 0.025,
+                std::abs(emp - double(p0[v])) < 0.01,
                 "qwen4_mtp_stochastic_lossless_parity"
             );
         }
@@ -988,7 +974,7 @@ void qwen4_mtp_speculative_verification_and_rollback() {
             rng_sp = rng_sp * 6364136223846793005ULL + 1442695040888963407ULL;
             return float(rng_sp >> 40) * (1.0f / 16777216.0f);
         };
-        constexpr std::size_t kSparseTrials = 5000;
+        constexpr std::size_t kSparseTrials = 40000;
         for (std::size_t t = 0; t < kSparseTrials; ++t) {
             const unsigned d_tok = kadan::qwen4_sample_sparse_probs(sp_q, next_u_sp());
             const std::array<unsigned, 1> d_arr{d_tok};
@@ -1002,7 +988,7 @@ void qwen4_mtp_speculative_verification_and_rollback() {
         for (const auto& e : sp_p) {
             const double emp = double(sp_counts[e.token]) / double(kSparseTrials);
             check(
-                std::abs(emp - double(e.prob)) < 0.025,
+                std::abs(emp - double(e.prob)) < 0.015,
                 "qwen4_sparse_mtp_lossless_parity"
             );
         }

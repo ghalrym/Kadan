@@ -37,7 +37,7 @@ int main() {
     if (devices.empty()) {
         std::cout << "No Metal GPU device in this environment; skipping GPU execution "
                      "checks.\n";
-        return 0;
+        return 77;
     }
     assert(!devices[0].uuid.empty());
     assert(devices[0].total_bytes > 0);
