@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::net::UdpSocket;
 use std::process::Command;
-use sysinfo::System;
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GpuInfo {
@@ -153,9 +153,28 @@ fn detect_gpus(total_ram_mb: u64, available_ram_mb: u64) -> Vec<GpuInfo> {
     }
 }
 
+fn normalize_computer_name(host: Option<String>) -> String {
+    host.and_then(|name| {
+        let trimmed = name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+    .unwrap_or_else(|| "This computer".to_string())
+}
+
+pub fn computer_name() -> String {
+    normalize_computer_name(System::host_name())
+}
+
+fn hardware_system() -> System {
+    System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_memory(MemoryRefreshKind::everything())
+            .with_cpu(CpuRefreshKind::nothing()),
+    )
+}
+
 pub fn collect_hardware() -> HardwareSummary {
-    let mut sys = System::new_all();
-    sys.refresh_memory();
+    let sys = hardware_system();
     let total_ram_mb = sys.total_memory() / (1024 * 1024);
     let available_ram_mb = sys.available_memory() / (1024 * 1024);
     let cpu_cores = sys.cpus().len();
@@ -181,6 +200,33 @@ mod tests {
         assert!(hw.total_ram_mb > 0);
         #[cfg(target_os = "macos")]
         assert!(!hw.gpus.is_empty());
+    }
+
+    #[test]
+    fn hardware_system_loads_memory_and_cpus_without_scanning_processes() {
+        let sys = hardware_system();
+        assert!(sys.total_memory() > 0);
+        assert!(sys.available_memory() > 0);
+        assert!(!sys.cpus().is_empty());
+        assert!(sys.processes().is_empty());
+    }
+
+    #[test]
+    fn computer_name_trims_and_falls_back_when_empty() {
+        assert_eq!(normalize_computer_name(None), "This computer");
+        assert_eq!(
+            normalize_computer_name(Some(String::new())),
+            "This computer"
+        );
+        assert_eq!(
+            normalize_computer_name(Some("   \t\n ".to_string())),
+            "This computer"
+        );
+        assert_eq!(
+            normalize_computer_name(Some("  workstation-1  ".to_string())),
+            "workstation-1"
+        );
+        assert!(!computer_name().trim().is_empty());
     }
 
     #[test]

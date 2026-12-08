@@ -124,14 +124,7 @@ fn run_desktop() {
             } else {
                 None
             };
-            let computer_name = {
-                let host = hardware::collect_hardware().hostname;
-                if host.trim().is_empty() {
-                    "This computer".to_string()
-                } else {
-                    host
-                }
-            };
+            let computer_name = hardware::computer_name();
             supervisor.set_agent_link(supervisor::AgentLinkConfig {
                 machine_id: computer.machine_id.clone(),
                 role: cfg.run_mode().work_role().to_string(),
