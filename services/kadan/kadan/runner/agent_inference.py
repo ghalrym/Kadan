@@ -539,6 +539,8 @@ class AgentInference:
         dry_allowed_length: int | None = None,
         dry_penalty_last_n: int | None = None,
         seed: int | None = None,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_stream_open: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         model = HikariChatModel(
             client=self.client,
@@ -561,6 +563,8 @@ class AgentInference:
             dry_allowed_length=dry_allowed_length,
             dry_penalty_last_n=dry_penalty_last_n,
             seed=seed,
+            on_text_delta=on_text_delta,
+            on_stream_open=on_stream_open,
         )
         response = await model.ainvoke(messages)
         text = response.content.strip() if isinstance(response.content, str) else ""

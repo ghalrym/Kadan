@@ -24,6 +24,7 @@ from .network_bridge import NetworkAgentBridge
 from .pet_jobs import PetJobs
 from .plugin_events import PluginEvents
 from .plugin_jobs import PluginJobs
+from .regular_chat import RegularChatRunner
 from .routine_runs import RoutineRuns
 from .routine_scheduler import RoutineScheduler
 from .t3_events import T3ThreadEvents
@@ -59,6 +60,7 @@ class RunnerServices(LocalServices):
         self.compactor = IdleCompactor(self)
         self.memory_queue = MemoryQueue(self)
         self.memory_dreamer = MemoryDreamer(self)
+        self.regular_chat_runner = RegularChatRunner(self, owner)
 
 
 class AgentRunner:
@@ -203,6 +205,8 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
     services.memory_queue.set_agent_keys_provider(lambda: runner.assigned_keys)
     services.memory_dreamer.set_agent_keys_provider(lambda: runner.assigned_keys)
     services.heartbeat.set_agent_keys_provider(lambda: runner.assigned_keys)
+    services.regular_chat_runner.set_agent_keys_provider(lambda: runner.assigned_keys)
+    services.regular_chat_runner.start()
     services.images.start()
     services.plugin_jobs.start()
     services.pets.start()
@@ -230,6 +234,7 @@ async def serve(client, settings, runner_settings: RunnerSettings, stop: asyncio
         raise
     finally:
         await services.runs.expressions.close()
+        await services.regular_chat_runner.close()
         await services.memory_dreamer.close()
         await services.memory_queue.close()
         await services.compactor.close()
