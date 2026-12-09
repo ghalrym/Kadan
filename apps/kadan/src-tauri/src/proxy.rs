@@ -108,7 +108,7 @@ pub struct ProxyState {
     pub web_root: PathBuf,
     pub proxy_origin: String,
     pub client: reqwest::Client,
-    pub app_handle: Option<tauri::AppHandle>,
+    pub app_handle: Option<Arc<tauri::AppHandle>>,
     computer: Arc<ComputerConfig>,
     work: Arc<Mutex<WorkComputer>>,
     work_sidecar: WorkSidecar,
@@ -366,7 +366,7 @@ struct TestResponse {
 pub async fn start_loopback_proxy(
     config: DesktopConfig,
     web_root: PathBuf,
-    app_handle: Option<tauri::AppHandle>,
+    app_handle: Option<Arc<tauri::AppHandle>>,
     work_sidecar: WorkSidecar,
     computer: Arc<ComputerConfig>,
     supervisor: Arc<ServerSupervisor>,
@@ -1841,9 +1841,9 @@ async fn put_host_settings(
     if let Some(app) = &state.app_handle {
         use tauri_plugin_autostart::ManagerExt;
         let _ = if payload.settings.launch_at_login {
-            app.autolaunch().enable()
+            app.as_ref().autolaunch().enable()
         } else {
-            app.autolaunch().disable()
+            app.as_ref().autolaunch().disable()
         };
     }
     state
@@ -3227,5 +3227,69 @@ mod tests {
             .unwrap();
         assert_eq!(via_prefix[0]["source"], "local_agent");
         assert_eq!(via_prefix[0]["authed"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_share_proxy_state_handles_across_workers() {
+        let directory = TestDirectory::new();
+        let computer = Arc::new(ComputerConfig::load(&directory.0).unwrap());
+        let upstream = mock_service(Router::new().route(
+            "/kadan/api/ping",
+            get(|| async { Json(json!({ "ok": true })) }),
+        ))
+        .await;
+
+        let server_cfg = ServerConfig {
+            server_port: upstream.port(),
+            data_dir: directory.0.to_string_lossy().to_string(),
+            ..ServerConfig::default()
+        };
+        let (proxy, desktop) = start_loopback_proxy(
+            DesktopConfig {
+                mode: Some(RunMode::Host),
+                active_host: String::new(),
+                saved_servers: vec![],
+            },
+            directory.0.clone(),
+            None,
+            WorkSidecar::fixed_url("http://127.0.0.1:1".to_string()),
+            computer,
+            Arc::new(ServerSupervisor::new(server_cfg, None, None)),
+            Arc::new(AppUpdater::new(directory.0.clone())),
+        )
+        .await
+        .unwrap();
+
+        // Keep AppHandle behind Arc so per-request ProxyState clones never
+        // clone or drop Tauri's runtime handle on Tokio worker threads.
+        let _: &Option<Arc<tauri::AppHandle>> = &desktop.app_handle;
+        let cloned = desktop.clone();
+        assert!(Arc::ptr_eq(&desktop.config, &cloned.config));
+        assert!(Arc::ptr_eq(&desktop.supervisor, &cloned.supervisor));
+
+        let client = reqwest::Client::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        for idx in 0..32 {
+            let client = client.clone();
+            let url = match idx % 3 {
+                0 => format!("http://{proxy}/__kadan_desktop__/config"),
+                1 => format!("http://{proxy}/__kadan_desktop__/local-agent"),
+                _ => format!("http://{proxy}/kadan/api/ping"),
+            };
+            tasks.spawn(async move {
+                let resp = client.get(&url).send().await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body: Value = resp.json().await.unwrap();
+                body
+            });
+        }
+
+        let mut completed = 0;
+        while let Some(res) = tasks.join_next().await {
+            let body = res.unwrap();
+            assert!(body.is_object());
+            completed += 1;
+        }
+        assert_eq!(completed, 32);
     }
 }
