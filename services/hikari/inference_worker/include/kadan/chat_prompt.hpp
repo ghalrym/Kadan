@@ -58,6 +58,12 @@ struct RenderedChat {
     // message when at least one leading system message precedes a non-system
     // message (0 otherwise). Always lands immediately after `<|end_message|>`.
     std::size_t static_prefix_bytes = 0;
+    // Byte offset immediately before trailing ephemeral observation pairs
+    // (such as `recalled_memories` injected after the latest user turn) when at
+    // least one durable non-system message precedes them (0 otherwise). Saving
+    // the conversation checkpoint here keeps Checkpoint B reusable on the next
+    // turn after those ephemeral observations disappear.
+    std::size_t durable_prefix_bytes = 0;
 
     void literal(std::string_view value) {
         if (value.empty())
@@ -67,6 +73,46 @@ struct RenderedChat {
         literal_ranges.emplace_back(start, text.size());
     }
 };
+
+// Detects synthetic per-turn `recalled_memories` observation pairs emitted by
+// Kadan after the triggering user message. Those pairs are not persisted into
+// subsequent turns' conversation history, so conversation checkpoints belong
+// immediately before them rather than at the very end of the prompt.
+inline bool is_ephemeral_recall_pair(
+    const ChatMessage& assistant_msg, const ChatMessage& tool_msg
+) {
+    if (assistant_msg.role != "assistant" || tool_msg.role != "tool")
+        return false;
+    if (!assistant_msg.text.empty() || !assistant_msg.images.empty())
+        return false;
+    if (assistant_msg.reasoning_content && !assistant_msg.reasoning_content->empty())
+        return false;
+    if (assistant_msg.tool_calls.size() != 1)
+        return false;
+    const auto& call = assistant_msg.tool_calls.front();
+    if (call.name != "recalled_memories")
+        return false;
+    if (tool_msg.name && *tool_msg.name != "recalled_memories")
+        return false;
+    return call.id.empty() || !tool_msg.tool_call_id
+           || *tool_msg.tool_call_id == call.id;
+}
+
+template <typename GetMessage>
+std::size_t ephemeral_tail_index(std::size_t count, const GetMessage& at) {
+    std::size_t tail = count;
+    while (tail >= 2 && is_ephemeral_recall_pair(at(tail - 2), at(tail - 1))) {
+        tail -= 2;
+    }
+    if (tail == count || tail == 0)
+        return count;
+    for (std::size_t i = 0; i < tail; ++i) {
+        const auto& role = at(i).role;
+        if (role != "system" && role != "developer")
+            return tail;
+    }
+    return count;
+}
 
 inline void
 inkling_tool_declare(RenderedChat& result, std::span<const ChatTool> tools) {
@@ -105,6 +151,10 @@ inline RenderedChat chat_messages(
         "<|message_system|><|content_text|>Thinking effort level: "
         + inkling_effort_label(reasoning_effort) + "<|end_message|>";
     bool effort_emitted = false;
+    const std::size_t durable_end_index =
+        ephemeral_tail_index(messages.size(), [&](std::size_t i) -> const ChatMessage& {
+            return messages[i];
+        });
 
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const auto& message = messages[index];
@@ -115,6 +165,9 @@ inline RenderedChat chat_messages(
             effort_emitted = true;
             if (index > 0)
                 result.static_prefix_bytes = result.text.size();
+        }
+        if (index == durable_end_index) {
+            result.durable_prefix_bytes = result.text.size();
         }
 
         std::string name;
@@ -520,6 +573,10 @@ inline RenderedChat qwen4_chat_messages(
     };
 
     bool saw_non_system = false;
+    const std::size_t durable_end_index =
+        ephemeral_tail_index(ordered.size(), [&](std::size_t i) -> const ChatMessage& {
+            return *ordered[i];
+        });
     for (std::size_t i = 0; i < ordered.size(); ++i) {
         const auto& msg = *ordered[i];
         const std::string_view role = msg.role == "developer"
@@ -528,6 +585,9 @@ inline RenderedChat qwen4_chat_messages(
         if (!saw_non_system && role != "system") {
             saw_non_system = true;
             result.static_prefix_bytes = result.text.size();
+        }
+        if (i == durable_end_index) {
+            result.durable_prefix_bytes = result.text.size();
         }
         if (role == "system" || role == "user") {
             result.text += "<|im_start|>";

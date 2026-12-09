@@ -166,5 +166,22 @@ int main() {
     assert(exact_hit && exact_hit->tokens.size() == sub3_turn.size());
     assert(multi_pool.find_exact(chat_turn1, "sub-3", {}) == nullptr);
 
+    // Durable checkpoint saved before trailing ephemeral `recalled_memories`
+    // tokens survives into Turn 2 when the ephemeral recall disappears and is
+    // replaced by the assistant reply + next user turn.
+    const std::array<unsigned, 3> recall_sys{10, 11, 12};
+    const std::array<unsigned, 6> turn1_durable{10, 11, 12, 20, 21, 22};
+    const std::array<unsigned, 9> turn1_full{10, 11, 12, 20, 21, 22, 90, 91, 92};
+    const std::array<unsigned, 9> turn2_prompt{10, 11, 12, 20, 21, 22, 30, 31, 32};
+    CheckpointPool recall_pool(one_entry_bytes * 4);
+    assert(recall_pool.save("", true, recall_sys, {}, dummy_state(16)));
+    assert(recall_pool.save("conv-recall", false, turn1_durable, {}, dummy_state(16)));
+    // Even if the live post-recall tail were also saved, find_best must match
+    // the durable pre-recall boundary rather than falling back to static_prefix.
+    assert(recall_pool.save("conv-recall", false, turn1_full, {}, dummy_state(16)));
+    const auto* recall_hit = recall_pool.find_best(turn2_prompt, "conv-recall", {});
+    assert(recall_hit && !recall_hit->is_static);
+    assert(recall_hit->tokens.size() == turn1_durable.size());
+
     std::cout << "Resident prefix and checkpoint pool units passed; no inference\n";
 }
