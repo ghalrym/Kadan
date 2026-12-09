@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -31,7 +32,8 @@ from .routine_scheduler import RoutineScheduler
 from .t3_events import T3ThreadEvents
 
 logger = logging.getLogger(__name__)
-POLL_SECONDS = 0.5
+POLL_SECONDS = 0.15
+ASSIGNMENT_REFRESH_SECONDS = 1.0
 
 
 class RunnerServices(LocalServices):
@@ -77,6 +79,8 @@ class AgentRunner:
         self.work: dict[str, tuple[AgentRun, asyncio.Task]] = {}
         self.assigned_keys: tuple[str, ...] = ()
         self._has_claimed = False
+        self._cached_runner: Runner | None = None
+        self._last_assignment_at: float = 0.0
 
     async def assignments(self) -> Runner:
         path = f"/api/runners/{self.settings.id}"
@@ -132,13 +136,31 @@ class AgentRunner:
                 "Runner ownership changed.", 409, "runner_ownership_lost"
             )
         self._has_claimed = True
+        self._cached_runner = runner
+        self._last_assignment_at = time.monotonic()
         return runner
 
-    async def reconcile(self) -> None:
-        runner = await self.assignments()
-        self.assigned_keys = tuple(runner.agent_keys)
+    async def reconcile(self, *, refresh_assignments: bool = True) -> None:
+        runner = self._cached_runner
+        if (
+            refresh_assignments
+            or runner is None
+            or runner.lease_expires_at <= datetime.now(UTC)
+            or (time.monotonic() - self._last_assignment_at)
+            >= ASSIGNMENT_REFRESH_SECONDS
+        ):
+            runner = await self.assignments()
+            self.assigned_keys = tuple(runner.agent_keys)
         values = await self.services.json_request("Tsuchi", "GET", "/api/agent-runs")
         runs = [AgentRun.model_validate(value) for value in values]
+        # If a queued run arrived for an agent not yet in our cached assignment
+        # list (e.g., a newly created agent), refresh assignments right away.
+        if not refresh_assignments and any(
+            run.status == "queued" and run.agent_key not in runner.agent_keys
+            for run in runs
+        ):
+            runner = await self.assignments()
+            self.assigned_keys = tuple(runner.agent_keys)
         if self.work or any(run.status in {"queued", "running"} for run in runs):
             memory_queue = getattr(self.services, "memory_queue", None)
             if memory_queue is not None:
@@ -187,12 +209,14 @@ class AgentRunner:
             *(task for _, task in self.work.values()), return_exceptions=True
         )
         self.work.clear()
+        self._cached_runner = None
+        self._last_assignment_at = 0.0
 
     async def run(self, stop: asyncio.Event) -> None:
         try:
             while not stop.is_set():
                 try:
-                    await self.reconcile()
+                    await self.reconcile(refresh_assignments=False)
                 except ServiceError as error:
                     await self.close()
                     if error.status == 409:
