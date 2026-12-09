@@ -1674,3 +1674,29 @@ def test_heartbeat_defers_while_chatgpt_import_is_active():
             assert len(fake.calls) == 1
 
     asyncio.run(check())
+
+
+def test_heartbeat_defers_while_memory_dreamer_is_active():
+    async def check():
+        t0 = datetime(2026, 11, 29, 19, 0, tzinfo=UTC)
+        tsuchi = _MockHeartbeatTsuchi(["nova"])
+        client, services = _make_services(tsuchi)
+        active_dreams = {"nova"}
+        services.memory_dreamer = SimpleNamespace(
+            active_agent_keys=lambda: set(active_dreams)
+        )
+        fake = _ScriptedDecisionInference(
+            lambda _: {"should_wake": 0.90, "has_pending_followup": 0.85}
+        )
+        hb = AgentHeartbeat(services, agent_keys=lambda: ["nova"], inference=fake)
+
+        async with client:
+            assert await hb.tick(now=t0) == 0
+            assert len(fake.calls) == 0
+            assert tsuchi.pulse_events == []
+
+            active_dreams.clear()
+            assert await hb.tick(now=t0 + timedelta(minutes=1)) == 1
+            assert len(fake.calls) == 1
+
+    asyncio.run(check())
