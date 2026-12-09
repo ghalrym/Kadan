@@ -575,7 +575,7 @@ async def _advance_thread_memory_cursor(
     return await services.regular_chat.get_thread(agent_key, thread_id)
 
 
-def _to_memory_message(message: RegularChatMessage) -> Message:
+def to_memory_message(message: RegularChatMessage) -> Message:
     return Message(
         id=message.id,
         role=message.role,
@@ -583,6 +583,10 @@ def _to_memory_message(message: RegularChatMessage) -> Message:
         created_at=message.created_at,
         attachment_ids=list(message.attachment_ids),
     )
+
+
+_to_memory_message = to_memory_message
+advance_thread_memory_cursor = _advance_thread_memory_cursor
 
 
 @traced("kadan.regular_chat.learn_from_thread")

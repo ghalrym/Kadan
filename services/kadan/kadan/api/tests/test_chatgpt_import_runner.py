@@ -81,12 +81,15 @@ from kadan.runner.chatgpt_import import (
     chunk_needs_audit,
     dot_message_uuid,
     extract_dot_room_messages,
+    format_document_decision_excerpt,
+    format_packed_space_documents,
     format_site_for_memory,
     format_space_resource_for_memory,
     inspect_persona_gaps,
     make_llm_folder_namer,
     merge_messages_chronologically,
     name_library_folder,
+    pack_space_document_chunks,
     parse_audit_flips_json,
     plan_attribution_batches,
     sanitize_folder_name,
@@ -195,9 +198,10 @@ class FakeInference:
     ) -> str:
         sys_text = str(messages[0].content) if messages else ""
         user_text = str(messages[-1].content) if len(messages) > 1 else ""
-        self.complete_calls.append((sys_text, user_text, dict(kwargs)))
+        call_kwargs = {"conversation_key": conversation_key, **kwargs}
+        self.complete_calls.append((sys_text, user_text, call_kwargs))
         if self.complete_handler is not None:
-            return self.complete_handler(sys_text, user_text, kwargs)
+            return self.complete_handler(sys_text, user_text, call_kwargs)
         if "name folders" in sys_text.lower():
             return "Album Artwork"
         if "audit tentative speaker role labels" in sys_text.lower():
@@ -1856,8 +1860,8 @@ def test_full_corpus_import_progressive_persona_and_idempotent_monthly_reimport(
         rc_thread = next(iter(backend.threads.values()))
         assert rc_thread.memory_cursor_seq == rc_thread.message_count == 2
 
-        # Space page + decoded Yjs slide deck both distilled into Memory v2.
-        assert len(space_docs_seen) == 2
+        # Space page + decoded Yjs slide deck both distilled into Memory v2 (packed cleanly in wave).
+        assert 1 <= len(space_docs_seen) <= 2
         assert any(
             "Studio Notes" in doc and "Scarlett 4i4" in doc for doc in space_docs_seen
         )
@@ -2018,7 +2022,9 @@ def test_crash_resumable_checkpoint_recovery_across_attribution_and_space_learni
             )
 
         inf.complete_handler = _crashing_complete
-        worker1 = ChatGptImportWorker(backend, inference=inf, yield_seconds=0.0)
+        worker1 = ChatGptImportWorker(
+            backend, inference=inf, yield_seconds=0.0, space_wave_size=1
+        )
 
         job = await backend.chatgpt_imports.create_job(
             "kadan",
@@ -3437,5 +3443,432 @@ def test_import_completion_clears_frozen_core_memories_snapshot(tmp_path: Path):
         await worker._clear_conversation_memory_snapshots(backend.agent_key)
         assert backend.primary_conversation.core_memories_snapshot is None
         assert backend.primary_conversation.core_memories_refreshed_at is None
+
+    asyncio.run(scenario())
+
+
+def test_pack_space_document_chunks_and_decision_excerpt():
+    long_doc = "HEADER " + ("alpha " * 600) + " TAIL_END"
+    excerpt = format_document_decision_excerpt(long_doc, max_chars=400)
+    assert len(excerpt) <= 400
+    assert excerpt.startswith("HEADER")
+    assert excerpt.endswith("TAIL_END")
+
+    id1, id2, id3, id4 = uuid4(), uuid4(), uuid4(), uuid4()
+    items = [
+        (id1, "Doc 1", NOW, "a" * 300),
+        (id2, "Doc 2", NOW, "b" * 300),
+        (id3, "Doc 3", NOW, "c" * 300),
+        (id4, "Doc 4", NOW, "d" * 1200),
+    ]
+    bundles = pack_space_document_chunks(items, max_chars=900, max_docs=2)
+    assert [len(b) for b in bundles] == [2, 1, 1]
+    assert "=== Document 1 of 2: Doc 1 ===" in format_packed_space_documents(bundles[0])
+    assert "=== Document 2 of 2: Doc 2 ===" in format_packed_space_documents(bundles[0])
+    assert format_packed_space_documents(bundles[2]) == "d" * 1200
+
+
+def test_regular_chat_learning_wave_batches_decisions_extracts_and_reconciles(
+    tmp_path: Path,
+):
+    from kadan.runner.chatgpt_import import (
+        BULK_EXTRACT_CONVERSATION_KEY,
+        BULK_RECONCILE_CONVERSATION_KEY,
+    )
+
+    async def scenario():
+        backend = FakeRunnerServices(tmp_path)
+        inf = FakeInference()
+        call_order: list[tuple[str, str | None, bool]] = []
+
+        t_skip = (
+            await backend.regular_chat.create_thread(
+                "kadan", RegularChatThreadCreate(title="Throwaway")
+            )
+        ).thread
+        await backend.regular_chat.import_messages(
+            "kadan",
+            t_skip.id,
+            RegularChatMessageImportRequest(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": "SKIPME hello there",
+                        "created_at": NOW,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Hi!",
+                        "created_at": NOW + timedelta(seconds=5),
+                    },
+                ]
+            ),
+        )
+
+        t_a = (
+            await backend.regular_chat.create_thread(
+                "kadan", RegularChatThreadCreate(title="Tea Prefs")
+            )
+        ).thread
+        await backend.regular_chat.import_messages(
+            "kadan",
+            t_a.id,
+            RegularChatMessageImportRequest(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": "KEEP_A I drink roasted oolong tea every morning.",
+                        "created_at": NOW,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Noted!",
+                        "created_at": NOW + timedelta(seconds=5),
+                    },
+                ]
+            ),
+        )
+
+        t_b = (
+            await backend.regular_chat.create_thread(
+                "kadan", RegularChatThreadCreate(title="Desk Setup")
+            )
+        ).thread
+        await backend.regular_chat.import_messages(
+            "kadan",
+            t_b.id,
+            RegularChatMessageImportRequest(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": "KEEP_B My main workstation runs Arch Linux with an RTX 5090.",
+                        "created_at": NOW,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Got it!",
+                        "created_at": NOW + timedelta(seconds=5),
+                    },
+                ]
+            ),
+        )
+
+        # Seed a neighbor so Stage 2 reconcile actually invokes the LLM on both chats.
+        await backend.json_request(
+            "Tsuchi",
+            "POST",
+            "/api/agents/kadan/resources",
+            json={
+                "kind": "memory",
+                "title": "Roasted Oolong Tea Workstation Setup",
+                "markdown": "Previous note about roasted oolong tea and Arch Linux RTX workstation.",
+                "memory_type": "preference",
+                "profile_slot": "preferences",
+                "entities": ["Andrew", "Arch Linux"],
+                "cues": ["roasted oolong tea", "Arch Linux workstation"],
+                "tags": ["preference"],
+            },
+        )
+
+        def dec_handler(state: str, questions: list[dict[str, Any]]):
+            call_order.append(("decision", None, False))
+            # Regular Chat must never ask for persona updates.
+            assert all(q["key"] != "should_update_persona" for q in questions)
+            val = 0.05 if "SKIPME" in state else 0.92
+            return [{"key": q["key"], "type": "Noul", "value": val} for q in questions]
+
+        def comp_handler(sys_text: str, user_text: str, kwargs: dict[str, Any]):
+            ck = kwargs.get("conversation_key")
+            rp = bool(kwargs.get("reuse_prefix"))
+            if (
+                "reconcile" in sys_text.lower()
+                or "existing memories" in sys_text.lower()
+            ):
+                call_order.append(("reconcile", ck, rp))
+                return json.dumps(
+                    {"decisions": [{"candidate_index": 0, "operation": "add"}]}
+                )
+            call_order.append(("extract", ck, rp))
+            if "KEEP_A" in user_text:
+                return json.dumps(
+                    {
+                        "episode": None,
+                        "episode_entities": [],
+                        "candidates": [
+                            {
+                                "kind": "fact",
+                                "memory_type": "preference",
+                                "profile_slot": "preferences",
+                                "title": "Roasted Oolong Tea",
+                                "markdown": "Andrew drinks roasted oolong tea every morning.",
+                                "entities": ["Andrew"],
+                                "cues": ["roasted oolong tea"],
+                                "tags": ["preference"],
+                                "confidence": 0.9,
+                            }
+                        ],
+                    }
+                )
+            return json.dumps(
+                {
+                    "episode": None,
+                    "episode_entities": [],
+                    "candidates": [
+                        {
+                            "kind": "fact",
+                            "memory_type": "preference",
+                            "profile_slot": "preferences",
+                            "title": "Arch Linux Workstation",
+                            "markdown": "Main workstation runs Arch Linux with an RTX 5090.",
+                            "entities": ["Arch Linux"],
+                            "cues": ["Arch Linux workstation"],
+                            "tags": ["hardware"],
+                            "confidence": 0.9,
+                        }
+                    ],
+                }
+            )
+
+        inf.decision_handler = dec_handler
+        inf.complete_handler = comp_handler
+
+        worker = ChatGptImportWorker(backend, inference=inf, yield_seconds=0.0)
+        memory_queue = MemoryQueue(backend, inference=inf)
+        job = await backend.chatgpt_imports.create_job(
+            "kadan",
+            ChatGptImportJobCreate(
+                selected_categories=["regular_chat"],
+                staged_zip_path=str(tmp_path / "dummy.zip"),
+                source_filename="dummy.zip",
+            ),
+        )
+        state = {
+            "pending_memory_regular_chat": [str(t_skip.id), str(t_a.id), str(t_b.id)],
+            "learned_regular_chat_ids": [],
+            "category_stats": {"regular_chat": {"memories_learned": 0}},
+            "warnings": [],
+        }
+        progress = ChatGptImportProgress(
+            categories={
+                "regular_chat": ChatGptImportCategoryProgress(
+                    status="running", total_items=3, processed_items=3
+                )
+            }
+        )
+
+        async def _persist(**_kw: Any) -> ChatGptImportJob:
+            return job
+
+        await worker._learn_regular_chats(
+            agent_key="kadan",
+            state=state,
+            progress=progress,
+            memory_queue=memory_queue,
+            model_id="qwen4-35b-q4-engram-q8",
+            persist=_persist,
+        )
+
+        # Wave order: all 3 decisions first, then both KV-cached extracts, then both KV-cached reconciles!
+        kinds = [c[0] for c in call_order]
+        assert kinds[:3] == ["decision", "decision", "decision"]
+        assert kinds[3:5] == ["extract", "extract"]
+        assert kinds[5:] == ["reconcile", "reconcile"]
+        assert all(
+            ck == BULK_EXTRACT_CONVERSATION_KEY and rp is True
+            for kind, ck, rp in call_order
+            if kind == "extract"
+        )
+        assert all(
+            ck == BULK_RECONCILE_CONVERSATION_KEY and rp is True
+            for kind, ck, rp in call_order
+            if kind == "reconcile"
+        )
+        assert len(state["learned_regular_chat_ids"]) == 3
+        for tid in (t_skip.id, t_a.id, t_b.id):
+            updated = await backend.regular_chat.get_thread("kadan", tid)
+            assert updated.memory_cursor_seq == 2
+        assert any(m.title == "Roasted Oolong Tea" for m in backend.memories.values())
+        assert any(
+            m.title == "Arch Linux Workstation" for m in backend.memories.values()
+        )
+
+    asyncio.run(scenario())
+
+
+def test_space_learning_wave_gates_packs_and_falls_back_per_doc_on_bundle_error(
+    tmp_path: Path,
+):
+    from kadan.runner.chatgpt_import import (
+        BULK_DOC_CONVERSATION_KEY,
+        BULK_RECONCILE_CONVERSATION_KEY,
+    )
+
+    async def scenario():
+        backend = FakeRunnerServices(tmp_path)
+        inf = FakeInference()
+
+        # Create 3 Space pages: 1 boilerplate (gated out) + 2 compact passing pages (packed into 1 bundle).
+        p_skip = await backend.space.create_page(
+            "kadan",
+            "PR Scratchpad",
+            "BOILERPLATE raw build log output.",
+            None,
+        )
+        p_a = await backend.space.create_page(
+            "kadan",
+            "Home Lab",
+            "SPACE_A Home server runs Debian on 192.168.0.19 with 128 GB RAM.",
+            None,
+        )
+        p_b = await backend.space.create_page(
+            "kadan",
+            "Garden Plan",
+            "SPACE_B Spring raised beds will grow heirloom tomatoes and basil.",
+            None,
+        )
+
+        # Seed a neighbor so reconciliation triggers LLM call and verifies BULK_RECONCILE key.
+        await backend.json_request(
+            "Tsuchi",
+            "POST",
+            "/api/agents/kadan/resources",
+            json={
+                "kind": "memory",
+                "title": "Debian Home Server Garden Plan",
+                "markdown": "Old note about Debian server 192.168.0.19 and heirloom tomatoes.",
+                "memory_type": "project",
+                "profile_slot": "projects",
+                "entities": ["Debian", "192.168.0.19"],
+                "cues": ["Debian home server", "heirloom tomatoes garden"],
+                "tags": ["space-import"],
+            },
+        )
+
+        events: list[tuple[str, str | None, bool, int]] = []
+        bundle_failed_once = False
+
+        def dec_handler(state: str, questions: list[dict[str, Any]]):
+            events.append(("decision", None, False, len(state)))
+            val = 0.05 if "BOILERPLATE" in state else 0.90
+            return [{"key": q["key"], "type": "Noul", "value": val} for q in questions]
+
+        def comp_handler(sys_text: str, user_text: str, kwargs: dict[str, Any]):
+            nonlocal bundle_failed_once
+            ck = kwargs.get("conversation_key")
+            rp = bool(kwargs.get("reuse_prefix"))
+            if (
+                "reconcile" in sys_text.lower()
+                or "existing memories" in sys_text.lower()
+            ):
+                events.append(("reconcile", ck, rp, len(user_text)))
+                return json.dumps(
+                    {"decisions": [{"candidate_index": 0, "operation": "add"}]}
+                )
+            events.append(("doc_extract", ck, rp, len(user_text)))
+            if "=== Document 1 of 2:" in user_text and not bundle_failed_once:
+                bundle_failed_once = True
+                raise ServiceError(
+                    "Transient bundle parse error", 502, "invalid_stream"
+                )
+            if "SPACE_A" in user_text:
+                return json.dumps(
+                    {
+                        "episode": None,
+                        "episode_entities": [],
+                        "candidates": [
+                            {
+                                "kind": "fact",
+                                "memory_type": "project",
+                                "profile_slot": "projects",
+                                "title": "Debian Home Server",
+                                "markdown": "Home server runs Debian on 192.168.0.19 with 128 GB RAM.",
+                                "entities": ["Debian", "192.168.0.19"],
+                                "cues": ["Debian home server"],
+                                "tags": ["space-import"],
+                                "confidence": 0.9,
+                            }
+                        ],
+                    }
+                )
+            return json.dumps(
+                {
+                    "episode": None,
+                    "episode_entities": [],
+                    "candidates": [
+                        {
+                            "kind": "fact",
+                            "memory_type": "project",
+                            "profile_slot": "projects",
+                            "title": "Spring Garden Plan",
+                            "markdown": "Spring raised beds will grow heirloom tomatoes and basil.",
+                            "entities": ["Andrew"],
+                            "cues": ["heirloom tomatoes garden"],
+                            "tags": ["space-import"],
+                            "confidence": 0.85,
+                        }
+                    ],
+                }
+            )
+
+        inf.decision_handler = dec_handler
+        inf.complete_handler = comp_handler
+
+        worker = ChatGptImportWorker(backend, inference=inf, yield_seconds=0.0)
+        memory_queue = MemoryQueue(backend, inference=inf)
+        job = await backend.chatgpt_imports.create_job(
+            "kadan",
+            ChatGptImportJobCreate(
+                selected_categories=["spaces_pages"],
+                staged_zip_path=str(tmp_path / "dummy.zip"),
+                source_filename="dummy.zip",
+            ),
+        )
+        state = {
+            "pending_memory_space_ids": [str(p_skip.id), str(p_a.id), str(p_b.id)],
+            "learned_space_ids": [],
+            "category_stats": {"spaces_pages": {"memories_learned": 0}},
+            "warnings": [],
+        }
+        progress = ChatGptImportProgress(
+            categories={
+                "spaces_pages": ChatGptImportCategoryProgress(
+                    status="running", total_items=3, processed_items=3
+                )
+            }
+        )
+
+        async def _persist(**_kw: Any) -> ChatGptImportJob:
+            return job
+
+        await worker._learn_space_items(
+            agent_key="kadan",
+            state=state,
+            progress=progress,
+            memory_queue=memory_queue,
+            model_id="qwen4-35b-q4-engram-q8",
+            persist=_persist,
+        )
+
+        kinds = [e[0] for e in events]
+        # All 3 Decisions first, then packed extract (which triggers fallback into 2 solo extracts),
+        # then both KV-cached reconciles!
+        assert kinds[:3] == ["decision", "decision", "decision"]
+        assert kinds[3:6] == ["doc_extract", "doc_extract", "doc_extract"]
+        assert kinds[6:] == ["reconcile", "reconcile"]
+        assert bundle_failed_once is True
+        assert all(
+            ck == BULK_DOC_CONVERSATION_KEY
+            for kind, ck, _rp, _ln in events
+            if kind == "doc_extract"
+        )
+        assert all(
+            ck == BULK_RECONCILE_CONVERSATION_KEY and rp is True
+            for kind, ck, rp, _ln in events
+            if kind == "reconcile"
+        )
+        assert len(state["learned_space_ids"]) == 3
+        assert state["warnings"] == []
+        assert any(m.title == "Debian Home Server" for m in backend.memories.values())
+        assert any(m.title == "Spring Garden Plan" for m in backend.memories.values())
 
     asyncio.run(scenario())

@@ -83,7 +83,11 @@ from .memory_queue import (
     parse_extraction_json,
     select_turn_slice,
 )
-from .regular_chat import learn_from_regular_chat_thread, resolve_kadan_api_url
+from .regular_chat import (
+    advance_thread_memory_cursor,
+    resolve_kadan_api_url,
+    to_memory_message,
+)
 
 if TYPE_CHECKING:
     from ..api.services import LocalServices
@@ -132,6 +136,14 @@ DOT_REPLAY_BORDERLINE_BYPASS_MIN_SCORE = 0.30
 
 REGULAR_CHAT_IMPORT_MAX_MESSAGES = 48
 REGULAR_CHAT_IMPORT_MAX_CHARS = 18_000
+REGULAR_CHAT_WAVE_SIZE = 10
+
+SPACE_WAVE_SIZE = 12
+SPACE_DECISION_THRESHOLD = 0.45
+SPACE_DECISION_EXCERPT_CHARS = 3_000
+SPACE_PACK_MAX_CHARS = 10_000
+SPACE_PACK_MAX_DOCS = 4
+SITE_WAVE_SIZE = 8
 
 BULK_EXTRACT_REASONING_TOKENS = 96
 BULK_EXTRACT_MAX_TOKENS_QWEN4 = 2_048
@@ -146,6 +158,7 @@ BULK_DOC_MAX_TOKENS_DEFAULT = 1_280
 BULK_EXTRACT_CONVERSATION_KEY = "chatgpt-import-memory-extract"
 BULK_RECONCILE_CONVERSATION_KEY = "chatgpt-import-memory-reconcile"
 BULK_DOC_CONVERSATION_KEY = "chatgpt-import-doc-extract"
+BULK_SITE_CONVERSATION_KEY = "chatgpt-import-site-extract"
 
 _DEFAULT_SELECT_TURN_SLICE = select_turn_slice
 
@@ -302,10 +315,10 @@ BULK_IMPORT_EXTRACTION_SYSTEM_PROMPT = (
 
 DOCUMENT_MEMORY_EXTRACTION_PROMPT = (
     "You distill durable personal knowledge, active projects, preferences, plans, relationships, "
-    "and reference facts from an imported user document (Space page or slide deck) into atomic memories.\n"
+    "and key reference pointers from an imported user document (Space page or slide deck, or a compact bundle of documents) into atomic memories.\n"
     "Output ONLY a valid JSON object matching this exact schema (no markdown fences, no extra text):\n"
     "{\n"
-    '  "episode": "<optional 1 concise sentence summarizing what this document captures, or null>",\n'
+    '  "episode": "<optional 1 concise sentence summarizing the document(s), or null>",\n'
     '  "episode_entities": ["<proper nouns/topics>"],\n'
     '  "episode_importance": 0.55,\n'
     '  "candidates": [\n'
@@ -314,9 +327,9 @@ DOCUMENT_MEMORY_EXTRACTION_PROMPT = (
     '      "memory_type": "identity" | "preference" | "project" | "correction" | "event" | "person" | "fact",\n'
     '      "profile_slot": "identity" | "preferences" | "projects" | "corrections" | null,\n'
     '      "title": "<concise specific title>",\n'
-    '      "markdown": "<concise 1-2 sentence factual summary <=220 chars>",\n'
+    '      "markdown": "<concise 1 sentence factual summary <=180 chars>",\n'
     '      "entities": ["<people, projects, tools, places>"],\n'
-    '      "cues": ["<3-6 specific multi-word recall phrases>"],\n'
+    '      "cues": ["<2-4 specific multi-word recall phrases>"],\n'
     '      "tags": ["space-import", "<lowercase tags>"],\n'
     '      "replaces_hint": null,\n'
     '      "confidence": 0.8\n'
@@ -324,11 +337,14 @@ DOCUMENT_MEMORY_EXTRACTION_PROMPT = (
     "  ]\n"
     "}\n\n"
     "Rules:\n"
-    "- Extract ONLY high-signal durable facts, goals, projects, or preferences clearly present in the document.\n"
-    "- Keep most document facts as archival (`profile_slot: null`); only use a `profile_slot` for major "
-    "identity, standing preference, standing rule, or primary active project facts.\n"
-    "- Keep each candidate concise (1-2 sentences, <=220 chars) and extract at most 4 candidates per chunk.\n"
-    '- If the document has no durable facts worth remembering, return {"episode": null, "episode_entities": [], "candidates": []}.'
+    "- Space already stores the full searchable document; do NOT duplicate verbose details. Extract ONLY "
+    "high-signal durable personal facts, goals, preferences, or concise pointers to important project/reference docs.\n"
+    "- Skip boilerplate, raw code/log dumps, and ephemeral PR or task scratchpads.\n"
+    "- Keep almost all document facts archival (`profile_slot: null`); only set a `profile_slot` for major "
+    "ongoing identity, standing preference, standing rule, or primary active project facts.\n"
+    "- Keep each candidate compact (1 sentence <=180 chars, 2-4 specific cues) and extract at most 3 candidates "
+    "for a single document (or at most 5 total when multiple short documents are bundled together).\n"
+    '- If nothing durable warrants saving, return {"episode": null, "episode_entities": [], "candidates": []}.'
 )
 
 SITE_MEMORY_EXTRACTION_PROMPT = (
@@ -1613,6 +1629,74 @@ def chunk_document_text(
     return chunks
 
 
+def format_document_decision_excerpt(
+    text: str,
+    *,
+    max_chars: int = SPACE_DECISION_EXCERPT_CHARS,
+) -> str:
+    """Build a bounded head+tail excerpt of a Space document for fast Decisions gating."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 200:
+        return cleaned[:max_chars]
+    marker = "\n\n[…]\n\n"
+    available = max_chars - len(marker)
+    head_len = int(available * 0.78)
+    tail_len = available - head_len
+    return cleaned[:head_len].rstrip() + marker + cleaned[-tail_len:].lstrip()
+
+
+def pack_space_document_chunks(
+    items: Sequence[tuple[UUID, str, datetime, str]],
+    *,
+    max_chars: int = SPACE_PACK_MAX_CHARS,
+    max_docs: int = SPACE_PACK_MAX_DOCS,
+) -> list[list[tuple[UUID, str, datetime, str]]]:
+    """Pack short Space document chunks into bounded multi-doc extraction batches.
+
+    Each item is `(resource_id, title, observed_at, chunk_text)`. Long chunks stay solo;
+    shorter chunks pack greedily up to `max_chars` and `max_docs` so we make far fewer
+    LLM extraction calls while preserving exact per-document attribution boundaries.
+    """
+    bundles: list[list[tuple[UUID, str, datetime, str]]] = []
+    current: list[tuple[UUID, str, datetime, str]] = []
+    current_chars = 0
+    overhead_per_doc = 48
+
+    for item in items:
+        chunk_len = len(item[3]) + overhead_per_doc
+        if current and (
+            len(current) >= max_docs or current_chars + chunk_len > max_chars
+        ):
+            bundles.append(current)
+            current = []
+            current_chars = 0
+        current.append(item)
+        current_chars += chunk_len
+        if chunk_len >= max_chars or len(current) >= max_docs:
+            bundles.append(current)
+            current = []
+            current_chars = 0
+
+    if current:
+        bundles.append(current)
+    return bundles
+
+
+def format_packed_space_documents(
+    bundle: Sequence[tuple[UUID, str, datetime, str]],
+) -> str:
+    """Format one single-doc or multi-doc Space extraction bundle."""
+    if len(bundle) == 1:
+        return bundle[0][3]
+    parts = [
+        f"=== Document {idx} of {len(bundle)}: {title} ===\n{chunk_text}"
+        for idx, (_rid, title, _obs_at, chunk_text) in enumerate(bundle, start=1)
+    ]
+    return "\n\n".join(parts)
+
+
 def _strip_html_for_summary(raw_html: str) -> str:
     without_scripts = _SCRIPT_STYLE_RE.sub(" ", raw_html)
     without_tags = _HTML_TAG_RE.sub(" ", without_scripts)
@@ -1700,6 +1784,7 @@ class ChatGptImportWorker:
         dream_every_dot_slices: int | None = None,
         dream_every_dot_messages: int = DREAM_EVERY_DOT_MESSAGES,
         dot_replay_wave_size: int = DOT_REPLAY_WAVE_SIZE,
+        space_wave_size: int = SPACE_WAVE_SIZE,
     ) -> None:
         self.services = services
         self._agent_keys = agent_keys
@@ -1717,6 +1802,7 @@ class ChatGptImportWorker:
         )
         self.dream_every_dot_messages = max(1, dream_every_dot_messages)
         self.dot_replay_wave_size = max(1, dot_replay_wave_size)
+        self.space_wave_size = max(1, space_wave_size)
         self.wakeup = asyncio.Event()
         self.runner: asyncio.Task[None] | None = None
         self._active_work: asyncio.Task[Any] | None = None
@@ -3104,6 +3190,8 @@ class ChatGptImportWorker:
         memory_queue: MemoryQueue,
         model_id: str | None,
         warnings: list[str] | None = None,
+        max_chars: int = DOT_REPLAY_MAX_CHARS,
+        source_label: str = "Dot",
     ) -> tuple[ExtractionPayload, list[Message]]:
         """Run KV-cached Stage 1 extraction with non-deadlocking halving & fallback."""
         is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
@@ -3118,7 +3206,7 @@ class ChatGptImportWorker:
         while True:
             slice_text = format_turn_slice(
                 current_msgs,
-                max_chars=DOT_REPLAY_MAX_CHARS,
+                max_chars=max_chars,
                 max_messages=len(current_msgs),
             )
             try:
@@ -3140,7 +3228,8 @@ class ChatGptImportWorker:
                 if len(current_msgs) > 2:
                     mid = max(2, len(current_msgs) // 2)
                     logger.info(
-                        "Halving Dot replay slice (%d -> %d msgs) for agent=%s after error: %s",
+                        "Halving %s replay slice (%d -> %d msgs) for agent=%s after error: %s",
+                        source_label,
                         len(current_msgs),
                         mid,
                         agent_key,
@@ -3153,7 +3242,8 @@ class ChatGptImportWorker:
                     reuse_prefix = False
                     continue
                 logger.warning(
-                    "Skipping unparseable/failing Dot replay micro-slice (%d msgs) for agent=%s: %s",
+                    "Skipping unparseable/failing %s replay micro-slice (%d msgs) for agent=%s: %s",
+                    source_label,
                     len(current_msgs),
                     agent_key,
                     err,
@@ -3161,7 +3251,7 @@ class ChatGptImportWorker:
                 if warnings is not None:
                     _append_capped(
                         warnings,
-                        f"Skipped memory extraction for {len(current_msgs)} Dot message(s): {err}",
+                        f"Skipped memory extraction for {len(current_msgs)} {source_label} message(s): {err}",
                         MAX_SUMMARY_WARNINGS,
                     )
                 return ExtractionPayload(), current_msgs
@@ -3431,6 +3521,129 @@ class ChatGptImportWorker:
 
     # ── Phase 3: Full-Corpus Memory v2 Learning (Regular Chat, Space, Sites) ─
 
+    async def _evaluate_regular_chat_slice_gate(
+        self,
+        *,
+        slice_messages: Sequence[Message],
+        memory_queue: MemoryQueue,
+    ) -> bool:
+        """Evaluate fast Decisions gate for a Regular Chat slice (never touches persona)."""
+        if not slice_messages:
+            return False
+        if not any(m.role == "user" for m in slice_messages):
+            return False
+        excerpt = format_decision_excerpt(
+            slice_messages, max_chars=DOT_REPLAY_DECISION_MAX_CHARS
+        )
+        questions = build_decision_questions(include_persona_gate=False)
+        scores = await self.inference.evaluate_decisions(excerpt, questions)
+        max_mem_score = max(
+            scores.get("should_save_memory", 0.0),
+            scores.get("should_record_episode", 0.0),
+        )
+        return max_mem_score >= memory_queue.decision_threshold
+
+    async def _should_learn_space_document(self, doc_text: str) -> bool:
+        """Run a fast single-question Decisions gate before extracting from a Space page."""
+        excerpt = format_document_decision_excerpt(
+            doc_text, max_chars=SPACE_DECISION_EXCERPT_CHARS
+        )
+        questions = [
+            {
+                "key": "should_save_memory",
+                "type": "Noul",
+                "prompt": (
+                    "Does this saved document contain durable personal facts, preferences, "
+                    "relationships, active project goals, or reference knowledge worth saving "
+                    "to long-term memory (not just ephemeral drafts, raw logs, or boilerplate)?"
+                ),
+            }
+        ]
+        try:
+            scores = await self.inference.evaluate_decisions(excerpt, questions)
+        except asyncio.CancelledError:
+            raise
+        except ServiceError as err:
+            if err.status in {409, 503, 504}:
+                raise
+            logger.debug(
+                "Space Decisions gate unavailable (%s); falling back to extraction.",
+                err,
+            )
+            return True
+        except (ValueError, TypeError, KeyError):
+            return True
+        return scores.get("should_save_memory", 0.0) >= SPACE_DECISION_THRESHOLD
+
+    async def _extract_space_bundle_resilient(
+        self,
+        *,
+        bundle: Sequence[tuple[UUID, str, datetime, str]],
+        model_id: str | None,
+        warnings: list[str],
+    ) -> list[tuple[UUID, datetime, ExtractionPayload]]:
+        """Extract memories from a packed 1..4 Space doc bundle, falling back per-doc on error."""
+        if not bundle:
+            return []
+        doc_text = format_packed_space_documents(bundle)
+        try:
+            extraction = await self._extract_document_payload(
+                system_prompt=DOCUMENT_MEMORY_EXTRACTION_PROMPT,
+                document_text=doc_text,
+                model_id=model_id,
+                conversation_key=BULK_DOC_CONVERSATION_KEY,
+                reuse_prefix=True,
+            )
+            latest_obs = max(item[2] for item in bundle)
+            return [(bundle[0][0], latest_obs, extraction)]
+        except asyncio.CancelledError:
+            raise
+        except (ServiceError, ValidationError, ValueError, TypeError) as err:
+            if isinstance(err, ServiceError) and err.status in {409, 503, 504}:
+                raise
+            if len(bundle) == 1:
+                try:
+                    extraction = await self._extract_document_payload(
+                        system_prompt=DOCUMENT_MEMORY_EXTRACTION_PROMPT,
+                        document_text=doc_text,
+                        model_id=model_id,
+                        conversation_key=BULK_DOC_CONVERSATION_KEY,
+                        reuse_prefix=False,
+                    )
+                    return [(bundle[0][0], bundle[0][2], extraction)]
+                except asyncio.CancelledError:
+                    raise
+                except (ServiceError, ValidationError, ValueError, TypeError) as err2:
+                    if isinstance(err2, ServiceError) and err2.status in {
+                        409,
+                        503,
+                        504,
+                    }:
+                        raise
+                    _append_capped(
+                        warnings,
+                        f"Skipped memory learning for Space item {bundle[0][0]}: {err2}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                    return []
+
+            logger.info(
+                "Packed Space extraction (%d docs) failed (%s); falling back to single-doc extraction",
+                len(bundle),
+                err,
+            )
+            results: list[tuple[UUID, datetime, ExtractionPayload]] = []
+            for item in bundle:
+                await self._yield_to_interactive()
+                results.extend(
+                    await self._extract_space_bundle_resilient(
+                        bundle=[item],
+                        model_id=model_id,
+                        warnings=warnings,
+                    )
+                )
+            return results
+
     async def _learn_regular_chats(
         self,
         *,
@@ -3458,81 +3671,234 @@ class ChatGptImportWorker:
         progress.current_category = "regular_chat"
         progress.message = "Learning memories from your imported chats…"
         kadan_api_url = resolve_kadan_api_url(self.services)
-        is_qwen4 = isinstance(model_id, str) and model_id.startswith("qwen4-")
-        extract_max_tokens = (
-            BULK_EXTRACT_MAX_TOKENS_QWEN4
-            if is_qwen4
-            else BULK_EXTRACT_MAX_TOKENS_DEFAULT
-        )
-        reconcile_max_tokens = (
-            BULK_RECONCILE_MAX_TOKENS_QWEN4
-            if is_qwen4
-            else BULK_RECONCILE_MAX_TOKENS_DEFAULT
-        )
 
-        for raw_tid in pending_ids:
-            if raw_tid in learned_set:
-                continue
-            try:
-                thread_id = UUID(raw_tid)
-            except ValueError:
-                learned_set.add(raw_tid)
-                learned_ids.append(raw_tid)
-                continue
+        while True:
+            # Collect up to REGULAR_CHAT_WAVE_SIZE slices across upcoming threads so
+            # Decisions, KV-cached Extracts, and KV-cached Reconciles run in grouped phases.
+            wave_slices: list[dict[str, Any]] = []
+            completed_without_slices = False
 
-            try:
-                while True:
-                    await self._yield_to_interactive()
-                    result = await learn_from_regular_chat_thread(
-                        self.services,
+            for raw_tid in pending_ids:
+                if raw_tid in learned_set:
+                    continue
+                if len(wave_slices) >= REGULAR_CHAT_WAVE_SIZE:
+                    break
+                try:
+                    thread_id = UUID(raw_tid)
+                except ValueError:
+                    learned_set.add(raw_tid)
+                    learned_ids.append(raw_tid)
+                    completed_without_slices = True
+                    continue
+
+                try:
+                    thread = await self.services.regular_chat.get_thread(
+                        agent_key, thread_id
+                    )
+                    page = await self.services.regular_chat.list_messages(
                         agent_key,
                         thread_id,
-                        memory_queue=memory_queue,
-                        kadan_api_url=kadan_api_url,
-                        model_id=model_id,
-                        max_slices=1,
-                        use_decision_gate=True,
-                        respect_active_runs=False,
-                        check_readiness=False,
-                        max_slice_messages=REGULAR_CHAT_IMPORT_MAX_MESSAGES,
-                        max_slice_chars=REGULAR_CHAT_IMPORT_MAX_CHARS,
-                        allow_dense_bypass=False,
-                        system_prompt=BULK_IMPORT_EXTRACTION_SYSTEM_PROMPT,
-                        extract_conversation_key=BULK_EXTRACT_CONVERSATION_KEY,
-                        reconcile_conversation_key=BULK_RECONCILE_CONVERSATION_KEY,
-                        reuse_prefix=True,
-                        extract_max_tokens=extract_max_tokens,
-                        extract_reasoning_tokens=BULK_EXTRACT_REASONING_TOKENS,
-                        reconcile_max_tokens=reconcile_max_tokens,
-                        reconcile_reasoning_tokens=BULK_RECONCILE_REASONING_TOKENS,
-                        filter_weak_archival_neighbors=True,
+                        after_seq=thread.memory_cursor_seq,
+                        limit=500,
                     )
+                except asyncio.CancelledError:
+                    raise
+                except ServiceError as err:
+                    if err.status in {409, 503, 504}:
+                        raise
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory learning for chat {raw_tid}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                    learned_set.add(raw_tid)
+                    learned_ids.append(raw_tid)
+                    completed_without_slices = True
+                    continue
+
+                thread = page.thread
+                if not page.messages:
+                    learned_set.add(raw_tid)
+                    learned_ids.append(raw_tid)
+                    completed_without_slices = True
+                    continue
+
+                converted = [to_memory_message(item) for item in page.messages]
+                seq_by_id = {item.id: item.seq for item in page.messages}
+                offset = 0
+                while (
+                    offset < len(converted)
+                    and len(wave_slices) < REGULAR_CHAT_WAVE_SIZE
+                ):
+                    slice_msgs = select_turn_slice(
+                        converted[offset:],
+                        max_messages=REGULAR_CHAT_IMPORT_MAX_MESSAGES,
+                        max_chars=REGULAR_CHAT_IMPORT_MAX_CHARS,
+                    )
+                    if not slice_msgs:
+                        break
+                    offset += len(slice_msgs)
+                    completes_thread = offset >= len(converted) and not page.has_more
+                    wave_slices.append(
+                        {
+                            "raw_tid": raw_tid,
+                            "thread_id": thread_id,
+                            "thread_version": thread.version,
+                            "slice_messages": slice_msgs,
+                            "seq_by_id": seq_by_id,
+                            "completes_thread": completes_thread,
+                            "save_memory": False,
+                            "extraction": None,
+                            "effective_msgs": slice_msgs,
+                            "dropped": False,
+                        }
+                    )
+
+            if not wave_slices:
+                if completed_without_slices:
+                    state["learned_regular_chat_ids"] = learned_ids
+                    rc_prog.memory_processed = len(learned_set & set(pending_ids))
+                    rc_prog.detail = f"Learned from {rc_prog.memory_processed:,} of {rc_prog.memory_total:,} chats"
+                    await persist(status="running")
+                break
+
+            # Phase A: Decisions gate sweep across the wave (never touches persona).
+            for entry in wave_slices:
+                await self._yield_to_interactive()
+                try:
+                    entry["save_memory"] = await self._evaluate_regular_chat_slice_gate(
+                        slice_messages=entry["slice_messages"],
+                        memory_queue=memory_queue,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except ServiceError as err:
+                    if err.status in {409, 503, 504}:
+                        raise
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory learning for chat {entry['raw_tid']}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                    entry["dropped"] = True
+                    if entry["raw_tid"] not in learned_set:
+                        learned_set.add(entry["raw_tid"])
+                        learned_ids.append(entry["raw_tid"])
+
+            # Phase B: Back-to-back KV-cached Stage 1 extractions (hot BULK_EXTRACT prefix).
+            halved_threads: set[UUID] = set()
+            for entry in wave_slices:
+                if entry["dropped"]:
+                    continue
+                if entry["thread_id"] in halved_threads:
+                    entry["dropped"] = True
+                    continue
+                if not entry["save_memory"]:
+                    continue
+                await self._yield_to_interactive()
+                extraction, effective_msgs = await self._extract_dot_slice_resilient(
+                    agent_key=agent_key,
+                    slice_messages=entry["slice_messages"],
+                    memory_queue=memory_queue,
+                    model_id=model_id,
+                    warnings=state["warnings"],
+                    max_chars=REGULAR_CHAT_IMPORT_MAX_CHARS,
+                    source_label=f"Regular Chat {entry['raw_tid']}",
+                )
+                entry["extraction"] = extraction
+                entry["effective_msgs"] = effective_msgs
+                if len(effective_msgs) < len(entry["slice_messages"]):
+                    halved_threads.add(entry["thread_id"])
+                    entry["completes_thread"] = False
+
+            # Phase C: Back-to-back KV-cached Stage 2 reconciliations + monotonic cursor commits.
+            thread_versions: dict[UUID, int] = {}
+            failed_threads: set[UUID] = set()
+            for entry in wave_slices:
+                if entry["dropped"] or entry["thread_id"] in failed_threads:
+                    continue
+                await self._yield_to_interactive()
+                tid = entry["thread_id"]
+                raw_tid = entry["raw_tid"]
+                effective_msgs: list[Message] = entry["effective_msgs"]
+                extraction: ExtractionPayload | None = entry["extraction"]
+                try:
+                    applied = 0
+                    episode_added = 0
+                    if extraction is not None and effective_msgs:
+                        last_msg = effective_msgs[-1]
+                        if extraction.candidates:
+                            applied = await self._reconcile_dot_candidates_resilient(
+                                agent_key=agent_key,
+                                conversation_id=tid,
+                                source_message_id=last_msg.id,
+                                observed_at=last_msg.created_at,
+                                candidates=extraction.candidates,
+                                memory_queue=memory_queue,
+                                model_id=model_id,
+                                warnings=state["warnings"],
+                            )
+                        if extraction.episode:
+                            await memory_queue._record_episode(
+                                agent_key=agent_key,
+                                conversation_id=tid,
+                                source_message_id=last_msg.id,
+                                observed_date=last_msg.created_at.astimezone(
+                                    UTC
+                                ).strftime("%Y-%m-%d"),
+                                content=extraction.episode,
+                                entities=extraction.episode_entities,
+                                importance=extraction.episode_importance,
+                            )
+                            episode_added = 1
+
+                    if effective_msgs:
+                        last_msg = effective_msgs[-1]
+                        expected_ver = thread_versions.get(tid, entry["thread_version"])
+                        updated_thread = await advance_thread_memory_cursor(
+                            self.services,
+                            agent_key,
+                            tid,
+                            target_message_id=last_msg.id,
+                            target_seq=entry["seq_by_id"][last_msg.id],
+                            expected_version=expected_ver,
+                            kadan_api_url=kadan_api_url,
+                        )
+                        thread_versions[tid] = updated_thread.version
+
                     rc_stats["memories_learned"] = (
                         int(rc_stats.get("memories_learned", 0))
-                        + result.memories_applied
-                        + result.episodes_recorded
+                        + applied
+                        + episode_added
                     )
-                    if not result.has_more or result.slices_processed == 0:
-                        break
-            except asyncio.CancelledError:
-                raise
-            except ServiceError as err:
-                if err.status in {409, 503, 504}:
+                    if entry["completes_thread"] and raw_tid not in learned_set:
+                        learned_set.add(raw_tid)
+                        learned_ids.append(raw_tid)
+                except asyncio.CancelledError:
                     raise
-                _append_capped(
-                    state["warnings"],
-                    f"Skipped memory learning for chat {raw_tid}: {err}",
-                    MAX_SUMMARY_WARNINGS,
-                )
-            except (ValidationError, ValueError, TypeError) as err:
-                _append_capped(
-                    state["warnings"],
-                    f"Skipped memory learning for chat {raw_tid}: {err}",
-                    MAX_SUMMARY_WARNINGS,
-                )
+                except ServiceError as err:
+                    if err.status in {409, 503, 504}:
+                        raise
+                    failed_threads.add(tid)
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory learning for chat {raw_tid}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                    if raw_tid not in learned_set:
+                        learned_set.add(raw_tid)
+                        learned_ids.append(raw_tid)
+                except (ValidationError, ValueError, TypeError) as err:
+                    failed_threads.add(tid)
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory learning for chat {raw_tid}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                    if raw_tid not in learned_set:
+                        learned_set.add(raw_tid)
+                        learned_ids.append(raw_tid)
 
-            learned_set.add(raw_tid)
-            learned_ids.append(raw_tid)
             state["learned_regular_chat_ids"] = learned_ids
             rc_prog.memory_processed = len(learned_set & set(pending_ids))
             rc_prog.detail = f"Learned from {rc_prog.memory_processed:,} of {rc_prog.memory_total:,} chats"
@@ -3595,86 +3961,126 @@ class ChatGptImportWorker:
         progress.current_category = "spaces_pages"
         progress.message = "Learning from your imported Space pages and slides…"
 
-        for raw_sid in pending_ids:
-            if raw_sid in learned_set:
-                continue
-            try:
-                item_id = UUID(raw_sid)
-            except ValueError:
-                learned_set.add(raw_sid)
-                learned_ids.append(raw_sid)
-                continue
+        remaining_ids = [sid for sid in pending_ids if sid not in learned_set]
+        for wave_start in range(0, len(remaining_ids), self.space_wave_size):
+            wave_ids = remaining_ids[wave_start : wave_start + self.space_wave_size]
 
-            await self._yield_to_interactive()
-            try:
-                found = await self.services.space.find(agent_key, item_id)
-                resource = found[0] if isinstance(found, tuple) else None
-                if resource is not None and resource.kind in {
-                    ResourceKind.SPACE,
-                    ResourceKind.DECK,
-                }:
+            # Phase A: Load Space items and run fast Decisions gate across the wave.
+            passing_chunks: list[tuple[UUID, str, datetime, str]] = []
+            for raw_sid in wave_ids:
+                try:
+                    item_id = UUID(raw_sid)
+                except ValueError:
+                    continue
+                await self._yield_to_interactive()
+                try:
+                    found = await self.services.space.find(agent_key, item_id)
+                    resource = found[0] if isinstance(found, tuple) else None
+                    if resource is None or resource.kind not in {
+                        ResourceKind.SPACE,
+                        ResourceKind.DECK,
+                    }:
+                        continue
                     doc_text = format_space_resource_for_memory(resource)
-                    if len(doc_text) >= MIN_DOCUMENT_LEARN_CHARS:
-                        observed_at = resource.updated_at or datetime.now(UTC)
-                        for chunk in chunk_document_text(doc_text):
-                            await self._yield_to_interactive()
-                            extraction = await self._extract_document_payload(
-                                system_prompt=DOCUMENT_MEMORY_EXTRACTION_PROMPT,
-                                document_text=chunk,
-                                model_id=model_id,
-                            )
-                            applied = 0
-                            if extraction.candidates:
-                                applied = (
-                                    await self._reconcile_dot_candidates_resilient(
-                                        agent_key=agent_key,
-                                        conversation_id=resource.id,
-                                        source_message_id=resource.id,
-                                        observed_at=observed_at,
-                                        candidates=extraction.candidates,
-                                        memory_queue=memory_queue,
-                                        model_id=model_id,
-                                        warnings=state["warnings"],
-                                    )
-                                )
-                            episode_added = 0
-                            if extraction.episode:
-                                await memory_queue._record_episode(
-                                    agent_key=agent_key,
-                                    conversation_id=resource.id,
-                                    source_message_id=resource.id,
-                                    observed_date=observed_at.astimezone(UTC).strftime(
-                                        "%Y-%m-%d"
-                                    ),
-                                    content=extraction.episode,
-                                    entities=extraction.episode_entities,
-                                    importance=extraction.episode_importance,
-                                )
-                                episode_added = 1
-                            sp_stats["memories_learned"] = (
-                                int(sp_stats.get("memories_learned", 0))
-                                + applied
-                                + episode_added
-                            )
-            except asyncio.CancelledError:
-                raise
-            except ServiceError as err:
-                if err.status in {409, 503, 504}:
+                    if len(doc_text) < MIN_DOCUMENT_LEARN_CHARS:
+                        continue
+                    if not await self._should_learn_space_document(doc_text):
+                        continue
+                    observed_at = resource.updated_at or datetime.now(UTC)
+                    for chunk in chunk_document_text(doc_text):
+                        passing_chunks.append(
+                            (resource.id, resource.title, observed_at, chunk)
+                        )
+                except asyncio.CancelledError:
                     raise
-                _append_capped(
-                    state["warnings"],
-                    f"Skipped memory learning for Space item {raw_sid}: {err}",
-                    MAX_SUMMARY_WARNINGS,
-                )
-            except (ValidationError, ValueError, TypeError) as err:
-                _append_capped(
-                    state["warnings"],
-                    f"Skipped memory learning for Space item {raw_sid}: {err}",
-                    MAX_SUMMARY_WARNINGS,
+                except ServiceError as err:
+                    if err.status in {409, 503, 504}:
+                        raise
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory learning for Space item {raw_sid}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                except (ValidationError, ValueError, TypeError) as err:
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory learning for Space item {raw_sid}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+
+            # Phase B: Pack short chunks and run back-to-back KV-cached Stage 1 extractions.
+            bundles = pack_space_document_chunks(
+                passing_chunks,
+                max_chars=SPACE_PACK_MAX_CHARS,
+                max_docs=SPACE_PACK_MAX_DOCS,
+            )
+            extracted_results: list[tuple[UUID, datetime, ExtractionPayload]] = []
+            for bundle in bundles:
+                await self._yield_to_interactive()
+                extracted_results.extend(
+                    await self._extract_space_bundle_resilient(
+                        bundle=bundle,
+                        model_id=model_id,
+                        warnings=state["warnings"],
+                    )
                 )
 
-            learned_set.add(raw_sid)
-            learned_ids.append(raw_sid)
+            # Phase C: Back-to-back KV-cached Stage 2 reconciliations & episode logging.
+            for resource_id, observed_at, extraction in extracted_results:
+                await self._yield_to_interactive()
+                try:
+                    applied = 0
+                    if extraction.candidates:
+                        applied = await self._reconcile_dot_candidates_resilient(
+                            agent_key=agent_key,
+                            conversation_id=resource_id,
+                            source_message_id=resource_id,
+                            observed_at=observed_at,
+                            candidates=extraction.candidates,
+                            memory_queue=memory_queue,
+                            model_id=model_id,
+                            warnings=state["warnings"],
+                        )
+                    episode_added = 0
+                    if extraction.episode:
+                        await memory_queue._record_episode(
+                            agent_key=agent_key,
+                            conversation_id=resource_id,
+                            source_message_id=resource_id,
+                            observed_date=observed_at.astimezone(UTC).strftime(
+                                "%Y-%m-%d"
+                            ),
+                            content=extraction.episode,
+                            entities=extraction.episode_entities,
+                            importance=extraction.episode_importance,
+                        )
+                        episode_added = 1
+                    sp_stats["memories_learned"] = (
+                        int(sp_stats.get("memories_learned", 0))
+                        + applied
+                        + episode_added
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except ServiceError as err:
+                    if err.status in {409, 503, 504}:
+                        raise
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory reconciliation for Space item {resource_id}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                except (ValidationError, ValueError, TypeError) as err:
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory reconciliation for Space item {resource_id}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+
+            for raw_sid in wave_ids:
+                if raw_sid not in learned_set:
+                    learned_set.add(raw_sid)
+                    learned_ids.append(raw_sid)
             state["learned_space_ids"] = learned_ids
             sp_prog.memory_processed = len(learned_set & set(pending_ids))
             sp_prog.detail = f"Learned from {sp_prog.memory_processed:,} of {sp_prog.memory_total:,} Space items"
@@ -3710,110 +4116,147 @@ class ChatGptImportWorker:
         progress.current_category = "sites"
         progress.message = "Summarizing your imported Sites…"
 
-        for raw_site_id in pending_ids:
-            if raw_site_id in learned_set:
-                continue
-            try:
-                site_id = UUID(raw_site_id)
-            except ValueError:
-                learned_set.add(raw_site_id)
-                learned_ids.append(raw_site_id)
-                continue
+        remaining_ids = [sid for sid in pending_ids if sid not in learned_set]
+        for wave_start in range(0, len(remaining_ids), SITE_WAVE_SIZE):
+            wave_ids = remaining_ids[wave_start : wave_start + SITE_WAVE_SIZE]
 
-            await self._yield_to_interactive()
-            try:
-                site = await self.services.sites.get_site(site_id, agent_key=agent_key)
+            # Phase B: Extract all site summaries back-to-back with warm site prompt KV cache.
+            extracted_sites: list[
+                tuple[UUID, datetime, list[MemoryCandidate], ExtractionPayload]
+            ] = []
+            for raw_site_id in wave_ids:
                 try:
-                    files = await self.services.sites.list_current_files(
+                    site_id = UUID(raw_site_id)
+                except ValueError:
+                    continue
+                await self._yield_to_interactive()
+                try:
+                    site = await self.services.sites.get_site(
                         site_id, agent_key=agent_key
                     )
-                except ServiceError:
-                    files = []
-
-                previews = await self._read_site_previews(agent_key, site, files)
-                dossier = format_site_for_memory(site, files, previews)
-                extraction = await self._extract_document_payload(
-                    system_prompt=SITE_MEMORY_EXTRACTION_PROMPT,
-                    document_text=dossier[:DOCUMENT_CHUNK_CHARS],
-                    model_id=model_id,
-                )
-                observed_at = site.updated_at or datetime.now(UTC)
-                entry_file = _site_entry_file(site)
-                candidates = list(extraction.candidates[:2])
-                if not candidates:
-                    desc_bit = (
-                        f" {site.description.strip()[:120]}"
-                        if site.description.strip()
-                        else ""
-                    )
-                    file_bit = (
-                        f" Contains {len(files)} file(s), entry `{entry_file}`."
-                        if files
-                        else f" Entry `{entry_file}`."
-                    )
-                    candidates = [
-                        MemoryCandidate(
-                            kind="fact",
-                            memory_type="project",
-                            profile_slot=None,
-                            title=f"Site: {site.title}",
-                            markdown=(
-                                f"Imported Site '{site.title}' (slug `{site.slug}`).{desc_bit}{file_bit}"
-                            )[:220],
-                            entities=[site.title, site.slug],
-                            cues=[
-                                f"{site.title} site",
-                                f"{site.slug} website",
-                                "imported site",
-                            ],
-                            tags=["site", "chatgpt-import"],
-                            confidence=0.82,
+                    try:
+                        files = await self.services.sites.list_current_files(
+                            site_id, agent_key=agent_key
                         )
-                    ]
-                applied = await self._reconcile_dot_candidates_resilient(
-                    agent_key=agent_key,
-                    conversation_id=site.id,
-                    source_message_id=site.id,
-                    observed_at=observed_at,
-                    candidates=candidates,
-                    memory_queue=memory_queue,
-                    model_id=model_id,
-                    warnings=state["warnings"],
-                )
-                episode_added = 0
-                if extraction.episode:
-                    await memory_queue._record_episode(
-                        agent_key=agent_key,
-                        conversation_id=site.id,
-                        source_message_id=site.id,
-                        observed_date=observed_at.astimezone(UTC).strftime("%Y-%m-%d"),
-                        content=extraction.episode,
-                        entities=extraction.episode_entities,
-                        importance=extraction.episode_importance,
-                    )
-                    episode_added = 1
-                site_stats["memories_learned"] = (
-                    int(site_stats.get("memories_learned", 0)) + applied + episode_added
-                )
-            except asyncio.CancelledError:
-                raise
-            except ServiceError as err:
-                if err.status in {409, 503, 504}:
-                    raise
-                _append_capped(
-                    state["warnings"],
-                    f"Skipped memory summary for Site {raw_site_id}: {err}",
-                    MAX_SUMMARY_WARNINGS,
-                )
-            except (ValidationError, ValueError, TypeError) as err:
-                _append_capped(
-                    state["warnings"],
-                    f"Skipped memory summary for Site {raw_site_id}: {err}",
-                    MAX_SUMMARY_WARNINGS,
-                )
+                    except ServiceError:
+                        files = []
 
-            learned_set.add(raw_site_id)
-            learned_ids.append(raw_site_id)
+                    previews = await self._read_site_previews(agent_key, site, files)
+                    dossier = format_site_for_memory(site, files, previews)
+                    extraction = await self._extract_document_payload(
+                        system_prompt=SITE_MEMORY_EXTRACTION_PROMPT,
+                        document_text=dossier[:DOCUMENT_CHUNK_CHARS],
+                        model_id=model_id,
+                        conversation_key=BULK_SITE_CONVERSATION_KEY,
+                        reuse_prefix=True,
+                    )
+                    observed_at = site.updated_at or datetime.now(UTC)
+                    entry_file = _site_entry_file(site)
+                    candidates = list(extraction.candidates[:2])
+                    if not candidates:
+                        desc_bit = (
+                            f" {site.description.strip()[:120]}"
+                            if site.description.strip()
+                            else ""
+                        )
+                        file_bit = (
+                            f" Contains {len(files)} file(s), entry `{entry_file}`."
+                            if files
+                            else f" Entry `{entry_file}`."
+                        )
+                        candidates = [
+                            MemoryCandidate(
+                                kind="fact",
+                                memory_type="project",
+                                profile_slot=None,
+                                title=f"Site: {site.title}",
+                                markdown=(
+                                    f"Imported Site '{site.title}' (slug `{site.slug}`).{desc_bit}{file_bit}"
+                                )[:220],
+                                entities=[site.title, site.slug],
+                                cues=[
+                                    f"{site.title} site",
+                                    f"{site.slug} website",
+                                    "imported site",
+                                ],
+                                tags=["site", "chatgpt-import"],
+                                confidence=0.82,
+                            )
+                        ]
+                    extracted_sites.append(
+                        (site.id, observed_at, candidates, extraction)
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except ServiceError as err:
+                    if err.status in {409, 503, 504}:
+                        raise
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory summary for Site {raw_site_id}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                except (ValidationError, ValueError, TypeError) as err:
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory summary for Site {raw_site_id}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+
+            # Phase C: Reconcile all site memories back-to-back under warm reconcile KV cache.
+            for site_id, observed_at, candidates, extraction in extracted_sites:
+                await self._yield_to_interactive()
+                try:
+                    applied = await self._reconcile_dot_candidates_resilient(
+                        agent_key=agent_key,
+                        conversation_id=site_id,
+                        source_message_id=site_id,
+                        observed_at=observed_at,
+                        candidates=candidates,
+                        memory_queue=memory_queue,
+                        model_id=model_id,
+                        warnings=state["warnings"],
+                    )
+                    episode_added = 0
+                    if extraction.episode:
+                        await memory_queue._record_episode(
+                            agent_key=agent_key,
+                            conversation_id=site_id,
+                            source_message_id=site_id,
+                            observed_date=observed_at.astimezone(UTC).strftime(
+                                "%Y-%m-%d"
+                            ),
+                            content=extraction.episode,
+                            entities=extraction.episode_entities,
+                            importance=extraction.episode_importance,
+                        )
+                        episode_added = 1
+                    site_stats["memories_learned"] = (
+                        int(site_stats.get("memories_learned", 0))
+                        + applied
+                        + episode_added
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except ServiceError as err:
+                    if err.status in {409, 503, 504}:
+                        raise
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory summary for Site {site_id}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+                except (ValidationError, ValueError, TypeError) as err:
+                    _append_capped(
+                        state["warnings"],
+                        f"Skipped memory summary for Site {site_id}: {err}",
+                        MAX_SUMMARY_WARNINGS,
+                    )
+
+            for raw_site_id in wave_ids:
+                if raw_site_id not in learned_set:
+                    learned_set.add(raw_site_id)
+                    learned_ids.append(raw_site_id)
             state["learned_site_ids"] = learned_ids
             site_prog.memory_processed = len(learned_set & set(pending_ids))
             site_prog.detail = f"Summarized {site_prog.memory_processed:,} of {site_prog.memory_total:,} Sites"
