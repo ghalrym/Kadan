@@ -2801,6 +2801,7 @@ class Repository:
         include_superseded: bool = False,
         memory_type: str | None = None,
         profile_slot: str | None = None,
+        core_only: bool = False,
     ) -> list[Resource]:
         with self.connect() as db:
             self._agent(db, key)
@@ -2825,6 +2826,13 @@ class Repository:
             if profile_slot is not None:
                 clauses.append("json_extract(r.data, '$.profile_slot') = ?")
                 params.append(profile_slot)
+            if core_only:
+                clauses.append(
+                    "(json_extract(r.data, '$.profile_slot') IS NOT NULL "
+                    "OR json_extract(r.data, '$.pinned') = 1 "
+                    "OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(r.data, '$.tags'), '[]')) "
+                    "WHERE lower(trim(value)) = 'core'))"
+                )
             expression = search_expression(query)
             if query.strip() and not expression:
                 return []
@@ -3526,27 +3534,41 @@ class Repository:
                 )
                 params.extend(request.memory_types)
             excluded = {str(item) for item in request.exclude_ids}
+            # Lazy hydration: read only lightweight ranking scalars for every eligible memory
+            # and hydrate full Pydantic records only for the final top-K hits.
             rows = db.execute(
-                "SELECT r.id, r.data FROM resources r WHERE " + " AND ".join(clauses),
+                "SELECT r.id, "
+                "COALESCE(json_extract(r.data, '$.confidence'), 0.8), "
+                "COALESCE(json_extract(r.data, '$.recall_count'), 0), "
+                "COALESCE(json_extract(r.data, '$.pinned'), 0), "
+                "r.updated_at "
+                "FROM resources r WHERE " + " AND ".join(clauses),
                 params,
             ).fetchall()
-            eligible: dict[str, MarkdownResource] = {}
             metadata_by_id: dict[str, dict[str, object]] = {}
             for row in rows:
                 mid = str(row[0])
                 if mid in excluded:
                     continue
-                res = resource_adapter.validate_json(row[1])
-                if not isinstance(res, MarkdownResource):
-                    continue
-                eligible[mid] = res
+                updated_raw = row[4]
+                updated_at: datetime | None = None
+                if isinstance(updated_raw, str) and updated_raw:
+                    try:
+                        parsed = datetime.fromisoformat(updated_raw)
+                        updated_at = (
+                            parsed.replace(tzinfo=UTC)
+                            if parsed.tzinfo is None
+                            else parsed
+                        )
+                    except ValueError:
+                        updated_at = None
                 metadata_by_id[mid] = {
-                    "confidence": res.confidence,
-                    "recall_count": res.recall_count,
-                    "pinned": res.pinned,
-                    "updated_at": res.updated_at,
+                    "confidence": float(row[1]) if row[1] is not None else 0.8,
+                    "recall_count": int(row[2]) if row[2] is not None else 0,
+                    "pinned": bool(row[3]),
+                    "updated_at": updated_at,
                 }
-            if not eligible:
+            if not metadata_by_id:
                 return MemoryRecallResponse(hits=[])
 
             primary_terms = extract_query_terms(request.query, max_terms=16)
@@ -3560,18 +3582,37 @@ class Repository:
                 (key,),
             ).fetchall()
             known_entities = [str(r[0]) for r in known_entity_rows]
-            matched_entities = extract_entity_candidates(
-                f"{request.query} {request.recent_context}", known_entities
+            primary_entities = extract_entity_candidates(request.query, known_entities)
+            context_entities = (
+                [
+                    ent
+                    for ent in extract_entity_candidates(
+                        request.recent_context, known_entities
+                    )
+                    if ent not in primary_entities
+                ]
+                if request.recent_context
+                else []
             )
-            combined_terms = list(
-                dict.fromkeys([*primary_terms, *matched_entities, *context_terms])
-            )
-            if not combined_terms:
+            primary_combined = list(dict.fromkeys([*primary_terms, *primary_entities]))
+            context_only_terms = [
+                t
+                for t in dict.fromkeys([*context_terms, *context_entities])
+                if t not in primary_combined
+            ]
+            # If the caller supplied a non-empty query that reduced purely to filler/stopwords
+            # and matched no known entity, skip archival recall instead of letting prior-turn
+            # recent_context drag unrelated memories into casual small talk.
+            if request.query.strip() and not primary_combined:
+                return MemoryRecallResponse(hits=[])
+            if not primary_combined and not context_only_terms:
                 return MemoryRecallResponse(hits=[])
 
             # Signal 1: Porter-stemmed multi-column BM25 FTS5 (title > entities > cues > tags > markdown).
             lexical_ids: list[str] = []
-            fts_expr = build_fts_or_expression(combined_terms)
+            lexical_bm25: dict[str, float] = {}
+            fts_source_terms = primary_combined or context_only_terms
+            fts_expr = build_fts_or_expression(fts_source_terms)
             if fts_expr:
                 try:
                     fts_rows = db.execute(
@@ -3582,29 +3623,56 @@ class Repository:
                         LIMIT 40""",
                         (fts_expr, key),
                     ).fetchall()
-                    lexical_ids = [str(r[0]) for r in fts_rows if str(r[0]) in eligible]
+                    for r in fts_rows:
+                        mid = str(r[0])
+                        if mid in metadata_by_id:
+                            lexical_ids.append(mid)
+                            lexical_bm25[mid] = float(r[1])
                 except sqlite3.OperationalError:
                     lexical_ids = []
 
+            context_lexical_ids: list[str] = []
+            if primary_combined and context_only_terms:
+                ctx_fts_expr = build_fts_or_expression(context_only_terms)
+                if ctx_fts_expr:
+                    try:
+                        ctx_rows = db.execute(
+                            """SELECT id, bm25(memory_fts, 0.0, 0.0, 5.0, 4.5, 3.5, 2.5, 1.0) AS rank
+                            FROM memory_fts
+                            WHERE memory_fts MATCH ? AND agent_key = ?
+                            ORDER BY rank ASC
+                            LIMIT 25""",
+                            (ctx_fts_expr, key),
+                        ).fetchall()
+                        context_lexical_ids = [
+                            str(r[0]) for r in ctx_rows if str(r[0]) in metadata_by_id
+                        ]
+                    except sqlite3.OperationalError:
+                        context_lexical_ids = []
+
             # Signal 2: Exact cosine similarity over local float32 SQLite vectors.
-            q_vec = compute_query_vector(request.query, request.recent_context)
+            # When the active message has no primary lexical/entity hit, score vectors against
+            # the active message alone so prior-turn context cannot push unrelated memories over cutoff.
+            vec_context = (
+                request.recent_context if (lexical_ids or primary_entities) else ""
+            )
+            q_vec = compute_query_vector(request.query, vec_context)
             vec_rows = db.execute(
                 "SELECT memory_id, vec FROM memory_vectors WHERE agent_key = ? AND model = ?",
                 (key, VECTOR_MODEL_HASH),
             ).fetchall()
             vec_candidates = [
-                (str(r[0]), bytes(r[1])) for r in vec_rows if str(r[0]) in eligible
+                (str(r[0]), bytes(r[1]))
+                for r in vec_rows
+                if str(r[0]) in metadata_by_id
             ]
             semantic_scores = score_vectors(q_vec, vec_candidates, min_score=0.22)[:40]
 
             # Signal 3: IDF-weighted entity lookup + 1-hop shared-entity graph expansion.
-            # Weighting each matched entity by 1/(1 + doc_freq) ensures rare exact entities
-            # (e.g. 'docstrings', freq=1) always outrank broad project entities ('kadan', freq=35)
-            # instead of losing arbitrary UUID tie-breaks at LIMIT.
-            entity_ids: list[str] = []
-            graph_neighbor_ids: list[str] = []
-            if matched_entities:
-                placeholders = ", ".join("?" for _ in matched_entities)
+            def _lookup_entities(entities_list: list[str]) -> list[str]:
+                if not entities_list:
+                    return []
+                placeholders = ", ".join("?" for _ in entities_list)
                 ent_rows = db.execute(
                     f"""WITH ent_freq AS (
                         SELECT entity_norm, COUNT(*) AS doc_freq
@@ -3619,27 +3687,37 @@ class Repository:
                     GROUP BY me.memory_id
                     ORDER BY idf_score DESC, me.memory_id
                     LIMIT 40""",
-                    [key, *matched_entities, key, *matched_entities],
+                    [key, *entities_list, key, *entities_list],
                 ).fetchall()
-                entity_ids = [str(r[0]) for r in ent_rows if str(r[0]) in eligible]
-                if entity_ids:
-                    seed_placeholders = ", ".join("?" for _ in entity_ids[:10])
-                    neighbor_rows = db.execute(
-                        f"""SELECT target_memory_id, SUM(weight) AS total_w
-                        FROM memory_links
-                        WHERE agent_key = ? AND source_memory_id IN ({seed_placeholders})
-                          AND relation = 'shared_entity'
-                        GROUP BY target_memory_id
-                        ORDER BY total_w DESC, target_memory_id
-                        LIMIT 20""",
-                        [key, *entity_ids[:10]],
-                    ).fetchall()
-                    entity_set = set(entity_ids)
-                    graph_neighbor_ids = [
-                        str(r[0])
-                        for r in neighbor_rows
-                        if str(r[0]) in eligible and str(r[0]) not in entity_set
-                    ]
+                return [str(r[0]) for r in ent_rows if str(r[0]) in metadata_by_id]
+
+            entity_ids = _lookup_entities(
+                primary_entities if primary_combined else context_entities
+            )
+            context_entity_ids = (
+                _lookup_entities(context_entities)
+                if primary_combined and context_entities
+                else []
+            )
+            graph_neighbor_ids: list[str] = []
+            if entity_ids:
+                seed_placeholders = ", ".join("?" for _ in entity_ids[:10])
+                neighbor_rows = db.execute(
+                    f"""SELECT target_memory_id, SUM(weight) AS total_w
+                    FROM memory_links
+                    WHERE agent_key = ? AND source_memory_id IN ({seed_placeholders})
+                      AND relation = 'shared_entity'
+                    GROUP BY target_memory_id
+                    ORDER BY total_w DESC, target_memory_id
+                    LIMIT 20""",
+                    [key, *entity_ids[:10]],
+                ).fetchall()
+                entity_set = set(entity_ids)
+                graph_neighbor_ids = [
+                    str(r[0])
+                    for r in neighbor_rows
+                    if str(r[0]) in metadata_by_id and str(r[0]) not in entity_set
+                ]
 
             now = utc_now()
             fused = fuse_hybrid_rankings(
@@ -3649,11 +3727,32 @@ class Repository:
                 graph_neighbor_ids=graph_neighbor_ids,
                 metadata_by_id=metadata_by_id,
                 now=now,
+                lexical_bm25=lexical_bm25,
+                context_lexical_ids=context_lexical_ids,
+                context_entity_ids=context_entity_ids,
+                corpus_size=len(metadata_by_id),
             )[: request.limit]
+
+            if not fused:
+                return MemoryRecallResponse(hits=[])
+
+            hit_ids = [mid for mid, _, _ in fused]
+            hit_placeholders = ", ".join("?" for _ in hit_ids)
+            hydrated_rows = db.execute(
+                f"SELECT id, data FROM resources WHERE agent_key = ? AND id IN ({hit_placeholders})",
+                [key, *hit_ids],
+            ).fetchall()
+            hydrated_by_id: dict[str, MarkdownResource] = {}
+            for row in hydrated_rows:
+                res = resource_adapter.validate_json(row[1])
+                if isinstance(res, MarkdownResource):
+                    hydrated_by_id[str(row[0])] = res
 
             hits: list[MemoryRecallHit] = []
             for mid, score, reasons in fused:
-                mem = eligible[mid]
+                mem = hydrated_by_id.get(mid)
+                if mem is None:
+                    continue
                 if request.touch_recalled:
                     mem = mem.model_copy(
                         update={

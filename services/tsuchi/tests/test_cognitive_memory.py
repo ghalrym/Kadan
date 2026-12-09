@@ -351,3 +351,175 @@ def test_recall_idf_entity_scoring_ranks_rare_entity_above_common_project_entity
     assert resp.hits
     assert resp.hits[0].memory.id == docstrings.id
     assert "entity" in resp.hits[0].match_reasons
+
+
+def test_recall_contraction_safety_and_small_talk_precision_on_large_store(tmp_path):
+    from tsuchi.memory_index import build_fts_or_expression, extract_query_terms
+
+    # Contractions must never leak single-letter fragments ("d", "m") into FTS5 queries.
+    assert extract_query_terms("I'm doing alright, how'd you sleep?") == ["sleep"]
+    fts_expr = build_fts_or_expression(["how'd", "I'm", "you're", "Ai", "RAM"])
+    assert '"d"' not in fts_expr
+    assert '"m"' not in fts_expr
+    assert '"ai"' in fts_expr
+    assert '"ram"*' in fts_expr
+
+    repo = _make_repo(tmp_path)
+    # Build a >=50 memory store so large-corpus noise gating is active.
+    ram_fault = repo.create_resource(
+        "alpha",
+        MarkdownContent(
+            kind=ResourceKind.MEMORY,
+            title="Server RAM channel D fault",
+            markdown="AMD server has a broken RAM slot on channel D (DDR4_D1).",
+            memory_type="event",
+            entities=["AMD server", "RAM channel D"],
+            cues=["server", "ram", "slot", "motherboard"],
+        ),
+    )
+    morning_pref = repo.create_resource(
+        "alpha",
+        MarkdownContent(
+            kind=ResourceKind.MEMORY,
+            title="Morning 6:30 AM routine",
+            markdown="Starts the morning at 6:30 AM weekdays for a daily briefing.",
+            memory_type="preference",
+            entities=["daily briefing"],
+            cues=["morning", "routine", "briefing"],
+        ),
+    )
+    for i in range(55):
+        repo.create_resource(
+            "alpha",
+            MarkdownContent(
+                kind=ResourceKind.MEMORY,
+                title=f"Project Milestone #{i}",
+                markdown=f"Background note about feature branch #{i} and build tooling.",
+                memory_type="fact",
+                entities=[f"Module{i}"],
+                cues=[f"milestone{i}", "tooling"],
+            ),
+        )
+
+    # Casual small talk with noisy recent_context must not drag in RAM channel D or morning routines.
+    small_talk = repo.recall_memories(
+        "alpha",
+        MemoryRecallRequest(
+            query="I slept alright how about yourself?",
+            recent_context="Good morning! Two days and you're up early. How'd you sleep?",
+            limit=6,
+            touch_recalled=False,
+        ),
+    )
+    assert small_talk.hits == []
+
+    # Pure filler / greeting returns zero hits even with prior context.
+    greeting = repo.recall_memories(
+        "alpha",
+        MemoryRecallRequest(
+            query="Sounds good, thanks!",
+            recent_context="I'll check the morning routine and AMD server later.",
+            limit=6,
+            touch_recalled=False,
+        ),
+    )
+    assert greeting.hits == []
+
+    # Real topical queries still hit exact targets at rank 1 with high multi-signal scores.
+    ram_hits = repo.recall_memories(
+        "alpha",
+        MemoryRecallRequest(
+            query="What's wrong with my AMD server RAM slot?",
+            limit=6,
+            touch_recalled=False,
+        ),
+    )
+    assert ram_hits.hits
+    assert ram_hits.hits[0].memory.id == ram_fault.id
+    assert ram_hits.hits[0].score > 0.08
+
+    briefing_hits = repo.recall_memories(
+        "alpha",
+        MemoryRecallRequest(
+            query="When is my daily briefing morning routine?",
+            limit=6,
+            touch_recalled=False,
+        ),
+    )
+    assert briefing_hits.hits
+    assert briefing_hits.hits[0].memory.id == morning_pref.id
+
+
+def test_list_resources_core_only_filter(tmp_path):
+    app = create_app(Settings(data_dir=tmp_path))
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/agents", json={"key": "alpha", "name": "Lumi"}
+            ).status_code
+            == 201
+        )
+        slotted = client.post(
+            "/api/agents/alpha/resources",
+            json={
+                "kind": "memory",
+                "title": "Primary Name",
+                "markdown": "User is Andrew.",
+                "memory_type": "identity",
+                "profile_slot": "identity",
+            },
+        ).json()
+        pinned = client.post(
+            "/api/agents/alpha/resources",
+            json={
+                "kind": "memory",
+                "title": "Pinned Guardrail",
+                "markdown": "Always ask before deleting.",
+                "memory_type": "correction",
+                "pinned": True,
+            },
+        ).json()
+        tagged_core = client.post(
+            "/api/agents/alpha/resources",
+            json={
+                "kind": "memory",
+                "title": "Legacy Core Fact",
+                "markdown": "Lives in Eastern time.",
+                "tags": ["Core", "timezone"],
+            },
+        ).json()
+        archival = client.post(
+            "/api/agents/alpha/resources",
+            json={
+                "kind": "memory",
+                "title": "Archival Note",
+                "markdown": "Checked logs once.",
+                "tags": ["misc"],
+            },
+        ).json()
+        retired = client.post(
+            "/api/agents/alpha/resources",
+            json={
+                "kind": "memory",
+                "title": "Old Project",
+                "markdown": "Retired plan.",
+                "profile_slot": "projects",
+            },
+        ).json()
+        assert (
+            client.post(
+                f"/api/agents/alpha/memories/{retired['id']}/supersede",
+                json={"expected_version": 1},
+            ).status_code
+            == 200
+        )
+
+        resp = client.get(
+            "/api/agents/alpha/resources",
+            params={"kind": "memory", "core_only": "true", "limit": 200},
+        )
+        assert resp.status_code == 200
+        ids = {item["id"] for item in resp.json()}
+        assert ids == {slotted["id"], pinned["id"], tagged_core["id"]}
+        assert archival["id"] not in ids
+        assert retired["id"] not in ids
