@@ -6,7 +6,7 @@ import array
 import hashlib
 import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 
 try:
@@ -26,7 +26,10 @@ STOP_WORDS = frozenset(
         "again",
         "against",
         "all",
+        "allright",
+        "alright",
         "also",
+        "although",
         "always",
         "am",
         "an",
@@ -36,9 +39,11 @@ STOP_WORDS = frozenset(
         "anything",
         "are",
         "aren",
+        "arent",
         "around",
         "as",
         "at",
+        "awesome",
         "back",
         "be",
         "because",
@@ -50,16 +55,24 @@ STOP_WORDS = frozenset(
         "both",
         "but",
         "by",
+        "bye",
         "can",
         "cannot",
+        "cant",
         "come",
+        "cool",
         "could",
         "couldn",
+        "couldnt",
+        "day",
+        "days",
         "did",
         "didn",
+        "didnt",
         "do",
         "does",
         "doesn",
+        "doesnt",
         "doing",
         "don",
         "done",
@@ -67,33 +80,47 @@ STOP_WORDS = frozenset(
         "down",
         "during",
         "each",
+        "early",
         "else",
         "even",
         "ever",
         "every",
+        "feel",
+        "feeling",
+        "feels",
         "few",
+        "fine",
         "for",
         "from",
         "further",
         "get",
         "give",
+        "glad",
         "go",
         "going",
         "good",
+        "goodbye",
         "got",
         "great",
         "had",
         "hadn",
+        "hadnt",
+        "haha",
+        "hahaha",
         "has",
         "hasn",
+        "hasnt",
         "have",
         "haven",
+        "havent",
         "having",
         "he",
+        "hehe",
         "hello",
         "help",
         "her",
         "here",
+        "heres",
         "hers",
         "herself",
         "hey",
@@ -101,22 +128,33 @@ STOP_WORDS = frozenset(
         "him",
         "himself",
         "his",
+        "hmm",
+        "hope",
         "how",
+        "id",
         "if",
+        "ill",
+        "im",
         "in",
         "into",
         "is",
         "isn",
+        "isnt",
         "it",
         "its",
         "itself",
+        "ive",
         "just",
         "keep",
         "know",
         "last",
+        "late",
         "let",
         "like",
         "little",
+        "lmao",
+        "lol",
+        "long",
         "look",
         "make",
         "many",
@@ -130,17 +168,21 @@ STOP_WORDS = frozenset(
         "must",
         "my",
         "myself",
+        "nah",
         "need",
         "never",
         "new",
         "next",
         "nice",
         "no",
+        "nope",
         "nor",
         "not",
+        "nothing",
         "now",
         "of",
         "off",
+        "oh",
         "ok",
         "okay",
         "on",
@@ -156,6 +198,7 @@ STOP_WORDS = frozenset(
         "over",
         "own",
         "please",
+        "pretty",
         "really",
         "right",
         "said",
@@ -165,11 +208,16 @@ STOP_WORDS = frozenset(
         "she",
         "should",
         "shouldn",
+        "shouldnt",
         "so",
         "some",
         "something",
+        "sorry",
+        "sound",
+        "sounds",
         "still",
         "such",
+        "sup",
         "sure",
         "take",
         "tell",
@@ -177,6 +225,7 @@ STOP_WORDS = frozenset(
         "thank",
         "thanks",
         "that",
+        "thats",
         "the",
         "their",
         "theirs",
@@ -184,6 +233,7 @@ STOP_WORDS = frozenset(
         "themselves",
         "then",
         "there",
+        "theres",
         "these",
         "they",
         "thing",
@@ -191,13 +241,18 @@ STOP_WORDS = frozenset(
         "think",
         "this",
         "those",
+        "though",
         "through",
         "time",
         "to",
         "today",
+        "tomorrow",
+        "tonight",
         "too",
         "try",
         "two",
+        "uh",
+        "um",
         "under",
         "until",
         "up",
@@ -209,34 +264,47 @@ STOP_WORDS = frozenset(
         "want",
         "was",
         "wasn",
+        "wasnt",
         "way",
         "we",
+        "welcome",
         "well",
         "were",
         "weren",
+        "werent",
         "what",
+        "whats",
         "when",
         "where",
         "which",
         "while",
         "who",
         "whom",
+        "whos",
         "why",
         "will",
         "with",
         "without",
         "won",
+        "wont",
         "work",
         "would",
         "wouldn",
+        "wouldnt",
         "yeah",
         "yep",
         "yes",
+        "yesterday",
         "yet",
+        "yo",
         "you",
+        "youd",
+        "youll",
         "your",
+        "youre",
         "yours",
         "yourself",
+        "youve",
     }
 )
 
@@ -285,6 +353,11 @@ def light_stem(token: str) -> str:
     return t
 
 
+_CONTRACTION_SUFFIX_RE = re.compile(
+    r"(?:n't|'(?:re|ve|ll|d|m|s))$", flags=re.IGNORECASE
+)
+
+
 def extract_query_terms(text: str, *, max_terms: int = 16) -> list[str]:
     """Extract distinctive terms (>=2 chars) without discarding short nouns/acronyms."""
     if not text or not text.strip():
@@ -294,8 +367,15 @@ def extract_query_terms(text: str, *, max_terms: int = 16) -> list[str]:
     # Keep short acronyms / proper nouns (e.g. "AI", "US", "Dad", "AWS", "WoW") and all non-stop words.
     for raw in _TOKEN_RE.findall(text):
         cleaned = raw.strip("'_-")
-        if cleaned.casefold().endswith("'s") and len(cleaned) > 3:
-            cleaned = cleaned[:-2]
+        if not cleaned or cleaned.isdigit():
+            continue
+        # Strip English contraction/possessive tails (e.g. "how'd" -> "how", "I'm" -> "I",
+        # "Dad's" -> "Dad") before stopword and length checks so apostrophe fragments like
+        # "'d" or "'m" never leak into FTS5 queries.
+        if "'" in cleaned:
+            stripped = _CONTRACTION_SUFFIX_RE.sub("", cleaned)
+            if stripped:
+                cleaned = stripped
         if not cleaned or cleaned.isdigit():
             continue
         lower = cleaned.casefold()
@@ -324,7 +404,8 @@ def build_fts_or_expression(terms: Sequence[str]) -> str:
     for term in terms[:24]:
         for sub in re.findall(r"\w+", term, flags=re.UNICODE):
             norm = sub.casefold()
-            if not norm or norm in seen:
+            # Never emit 1-character fragments (e.g. "d" from "how'd") or stopwords.
+            if len(norm) < 2 or norm in STOP_WORDS or norm in seen:
                 continue
             seen.add(norm)
             if len(norm) >= 3:
@@ -412,7 +493,7 @@ def compute_query_vector(
     buckets = [0.0] * dim
     _accumulate_text(buckets, query, weight=2.2, dim=dim)
     if recent_context:
-        _accumulate_text(buckets, recent_context, weight=0.75, dim=dim)
+        _accumulate_text(buckets, recent_context, weight=0.45, dim=dim)
     norm = math.sqrt(sum(v * v for v in buckets))
     if norm <= 1e-12:
         return buckets
@@ -517,8 +598,12 @@ def fuse_hybrid_rankings(
     graph_neighbor_ids: Sequence[str],
     metadata_by_id: dict[str, dict[str, object]],
     now: datetime | None = None,
+    lexical_bm25: Mapping[str, float] | None = None,
+    context_lexical_ids: Sequence[str] = (),
+    context_entity_ids: Sequence[str] = (),
+    corpus_size: int = 0,
 ) -> list[tuple[str, float, list[str]]]:
-    """Fuse lexical BM25, semantic vector, and entity-graph rankings with RRF + lifecycle boosts."""
+    """Fuse lexical BM25, semantic vector, and entity-graph rankings with RRF + quality gating."""
     current = now or datetime.now(UTC)
     scores: dict[str, float] = {}
     reasons: dict[str, set[str]] = {}
@@ -529,10 +614,25 @@ def fuse_hybrid_rankings(
         scores[mid] = scores.get(mid, 0.0) + delta
         reasons.setdefault(mid, set()).add(reason)
 
-    for rank, mid in enumerate(lexical_ids, start=1):
-        add(mid, 1.15 / (25.0 + rank), "lexical")
-
     semantic_cos_by_id = dict(semantic_scores)
+    entity_set = set(entity_ids)
+    large_corpus = corpus_size >= 50
+
+    for rank, mid in enumerate(lexical_ids, start=1):
+        delta = 1.15 / (25.0 + rank)
+        # On large memory stores, a lone stray lexical term with weak BM25 and no
+        # semantic/entity confirmation should not get a full rank-1 RRF score.
+        if (
+            large_corpus
+            and lexical_bm25 is not None
+            and mid not in entity_set
+            and semantic_cos_by_id.get(mid, 0.0) < 0.24
+        ):
+            bm25_mag = abs(float(lexical_bm25.get(mid, 0.0)))
+            if bm25_mag < 16.0:
+                delta *= 0.5
+        add(mid, delta, "lexical")
+
     for rank, (mid, cos) in enumerate(semantic_scores, start=1):
         add(mid, (1.0 + max(0.0, min(1.0, cos)) * 0.5) / (25.0 + rank), "semantic")
 
@@ -542,10 +642,33 @@ def fuse_hybrid_rankings(
     for rank, mid in enumerate(graph_neighbor_ids, start=1):
         add(mid, 0.55 / (30.0 + rank), "graph")
 
+    # Recent-context matches may reinforce candidates already supported by the
+    # active message, but never conjure standalone hits when the message itself
+    # has no matching lexical, entity, or strong semantic signal.
+    primary_supported = {
+        mid
+        for mid, sigs in reasons.items()
+        if (
+            "lexical" in sigs
+            or "entity" in sigs
+            or ("semantic" in sigs and semantic_cos_by_id.get(mid, 0.0) >= 0.30)
+        )
+    }
+    for rank, mid in enumerate(context_lexical_ids, start=1):
+        if mid in primary_supported:
+            add(mid, 0.45 / (25.0 + rank), "lexical")
+    for rank, mid in enumerate(context_entity_ids, start=1):
+        if mid in primary_supported:
+            add(mid, 0.55 / (20.0 + rank), "entity")
+
+    semantic_only_min_cos = 0.36 if large_corpus else 0.26
     results: list[tuple[str, float, list[str]]] = []
     for mid, base_score in scores.items():
         # Filter out weak semantic-only subword noise that has no lexical, entity, or graph support.
-        if reasons[mid] == {"semantic"} and semantic_cos_by_id.get(mid, 0.0) < 0.26:
+        if (
+            reasons[mid] == {"semantic"}
+            and semantic_cos_by_id.get(mid, 0.0) < semantic_only_min_cos
+        ):
             continue
         meta = metadata_by_id[mid]
         confidence = float(meta.get("confidence", 0.8))

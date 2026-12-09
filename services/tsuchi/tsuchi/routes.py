@@ -774,6 +774,7 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         include_superseded: bool = False,
         memory_type: str | None = None,
         profile_slot: str | None = None,
+        core_only: bool = False,
     ):
         return repository.list_resources(
             key,
@@ -786,6 +787,7 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
             include_superseded=include_superseded,
             memory_type=memory_type,
             profile_slot=profile_slot,
+            core_only=core_only,
         )
 
     @router.post(
