@@ -503,10 +503,14 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
     @router.get(
         "/agents/{key}/resources/{conversation_id}/runs", response_model=list[AgentRun]
     )
-    def conversation_runs(key: AgentKey, conversation_id: UUID):
+    def conversation_runs(
+        key: AgentKey,
+        conversation_id: UUID,
+        status: str | None = None,
+    ):
         return [
             with_draft(key, run)
-            for run in repository.conversation_runs(key, conversation_id)
+            for run in repository.conversation_runs(key, conversation_id, status=status)
         ]
 
     @router.post(
@@ -872,8 +876,14 @@ def create_router(repository: Repository, files: FileStorage) -> APIRouter:
         )
 
     @router.get("/agents/{key}/resources/{resource_id}", response_model=Resource)
-    def get_resource(key: AgentKey, resource_id: UUID):
-        return repository.get_resource(key, resource_id)
+    def get_resource(
+        key: AgentKey,
+        resource_id: UUID,
+        uncompacted_only: bool = False,
+    ):
+        return repository.get_resource(
+            key, resource_id, uncompacted_only=uncompacted_only
+        )
 
     @router.put("/agents/{key}/resources/{resource_id}", response_model=Resource)
     def update_resource(
