@@ -1165,6 +1165,21 @@ class Repository:
             ),
         )
 
+    @staticmethod
+    def _require_active_conversation(
+        db: sqlite3.Connection, key: str, conversation_id: UUID
+    ) -> None:
+        row = db.execute(
+            "SELECT kind, deleted FROM resources WHERE agent_key = ? AND id = ?",
+            (key, str(conversation_id)),
+        ).fetchone()
+        if row is None:
+            raise StorageError("Resource not found in this namespace", 404)
+        if row[1]:
+            raise StorageError("Restore this item from trash before editing it", 409)
+        if row[0] != ResourceKind.CONVERSATION.value:
+            raise StorageError("Agent runs require an active conversation", 409)
+
     def _conversation(
         self, db: sqlite3.Connection, key: str, conversation_id: UUID
     ) -> Resource:
@@ -1309,7 +1324,7 @@ class Repository:
                 ):
                     return existing
                 raise StorageError("This agent run ID is already in use", 409)
-            self._conversation(db, key, conversation_id)
+            self._require_active_conversation(db, key, conversation_id)
             if origin_run_id is not None:
                 origin = self._run(db, key, origin_run_id)
                 if origin.conversation_id != conversation_id:
@@ -1355,16 +1370,26 @@ class Repository:
                 key=lambda run: (run.created_at, run.id),
             )
 
-    def conversation_runs(self, key: str, conversation_id: UUID) -> list[AgentRun]:
+    def conversation_runs(
+        self,
+        key: str,
+        conversation_id: UUID,
+        *,
+        status: str | None = None,
+    ) -> list[AgentRun]:
         with self.connect() as db:
-            self._conversation(db, key, conversation_id)
-            return [
-                AgentRun.model_validate_json(row[0])
-                for row in db.execute(
+            self._require_active_conversation(db, key, conversation_id)
+            if status is not None:
+                rows = db.execute(
+                    "SELECT data FROM agent_runs WHERE agent_key = ? AND conversation_id = ? AND status = ? ORDER BY updated_at, id",
+                    (key, str(conversation_id), status),
+                )
+            else:
+                rows = db.execute(
                     "SELECT data FROM agent_runs WHERE agent_key = ? AND conversation_id = ? ORDER BY updated_at, id",
                     (key, str(conversation_id)),
                 )
-            ]
+            return [AgentRun.model_validate_json(row[0]) for row in rows]
 
     def _owned_run(
         self, db: sqlite3.Connection, run: AgentRun, worker_id: UUID
@@ -1417,7 +1442,7 @@ class Repository:
                     raise StorageError(
                         "Agent run lease must expire within five minutes", 409
                     )
-                self._conversation(db, key, current.conversation_id)
+                self._require_active_conversation(db, key, current.conversation_id)
                 for row in db.execute(
                     "SELECT data FROM agent_runs WHERE agent_key = ? AND conversation_id = ? AND status IN ('queued', 'running') AND id != ?",
                     (key, str(current.conversation_id), str(run_id)),
@@ -1598,7 +1623,7 @@ class Repository:
                     return current
                 raise StorageError("This image job ID is already in use", 409)
             self._owned_run(db, run, worker_id)
-            self._conversation(db, key, run.conversation_id)
+            self._require_active_conversation(db, key, run.conversation_id)
             if db.execute(
                 "SELECT 1 FROM image_jobs WHERE request_id = ?", (str(request_id),)
             ).fetchone():
@@ -1637,7 +1662,7 @@ class Repository:
         self, key: str, conversation_id: UUID
     ) -> list[ImageJob]:
         with self.connect() as db:
-            self._conversation(db, key, conversation_id)
+            self._require_active_conversation(db, key, conversation_id)
             return [
                 ImageJob.model_validate_json(row[0])
                 for row in db.execute(
@@ -1890,7 +1915,7 @@ class Repository:
                     return current
                 raise StorageError("This plugin job ID is already in use", 409)
             self._owned_run(db, run, worker_id)
-            self._conversation(db, key, run.conversation_id)
+            self._require_active_conversation(db, key, run.conversation_id)
             if db.execute(
                 "SELECT 1 FROM plugin_jobs WHERE request_id = ?", (str(request_id),)
             ).fetchone():
@@ -1936,7 +1961,7 @@ class Repository:
         self, key: str, conversation_id: UUID
     ) -> list[PluginJob]:
         with self.connect() as db:
-            self._conversation(db, key, conversation_id)
+            self._require_active_conversation(db, key, conversation_id)
             return [
                 PluginJob.model_validate_json(row[0])
                 for row in db.execute(
@@ -2066,7 +2091,7 @@ class Repository:
     ) -> ConversationTaskPage:
         page_size = 5
         with self.connect() as db:
-            self._conversation(db, key, conversation_id)
+            self._require_active_conversation(db, key, conversation_id)
             rows = db.execute(
                 """
                 SELECT id, kind, status, updated_at, request_excerpt, outcome_excerpt
@@ -2783,10 +2808,76 @@ class Repository:
             raise StorageError("Resource not found in this namespace", 404)
         return resource_adapter.validate_json(row[0])
 
-    def get_resource(self, key: str, resource_id: UUID) -> Resource:
+    @staticmethod
+    def _validate_resource_uncompacted_tail(raw_json: str) -> Resource:
+        """Validate a conversation keeping only its compaction anchor and uncompacted tail.
+
+        Preserves both the compaction anchor message (`compacted_through_message_id`)
+        and, if the anchor itself is not a user/assistant message, the most recent
+        preceding user/assistant message so episode-boundary planning matches a
+        full conversation read without paying to validate or transfer thousands of
+        already-compacted messages.
+        """
+        data = json.loads(raw_json)
+        if (
+            isinstance(data, dict)
+            and data.get("kind") == ResourceKind.CONVERSATION.value
+        ):
+            summary = data.get("compacted_summary")
+            anchor_id = data.get("compacted_through_message_id")
+            messages = data.get("messages")
+            if (
+                isinstance(summary, str)
+                and summary.strip()
+                and isinstance(anchor_id, str)
+                and isinstance(messages, list)
+                and messages
+            ):
+                anchor_idx: int | None = None
+                for idx in range(len(messages) - 1, -1, -1):
+                    item = messages[idx]
+                    if isinstance(item, dict) and item.get("id") == anchor_id:
+                        anchor_idx = idx
+                        break
+                if anchor_idx is not None and anchor_idx > 0:
+                    prev_ua_idx: int | None = None
+                    for idx in range(anchor_idx, -1, -1):
+                        item = messages[idx]
+                        if isinstance(item, dict) and item.get("role") in {
+                            "user",
+                            "assistant",
+                        }:
+                            prev_ua_idx = idx
+                            break
+                    if prev_ua_idx is not None and prev_ua_idx < anchor_idx:
+                        data["messages"] = [
+                            messages[prev_ua_idx],
+                            *messages[anchor_idx:],
+                        ]
+                    else:
+                        data["messages"] = messages[anchor_idx:]
+        return resource_adapter.validate_python(data)
+
+    def get_resource(
+        self,
+        key: str,
+        resource_id: UUID,
+        *,
+        uncompacted_only: bool = False,
+    ) -> Resource:
         with self.connect() as db:
             self._agent(db, key)
-            return self._resource(db, key, resource_id)
+            if not uncompacted_only:
+                return self._resource(db, key, resource_id)
+            row = db.execute(
+                "SELECT kind, data FROM resources WHERE agent_key = ? AND id = ?",
+                (key, str(resource_id)),
+            ).fetchone()
+            if row is None:
+                raise StorageError("Resource not found in this namespace", 404)
+            if row[0] != ResourceKind.CONVERSATION.value:
+                return resource_adapter.validate_json(row[1])
+            return self._validate_resource_uncompacted_tail(row[1])
 
     def list_resources(
         self,

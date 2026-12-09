@@ -298,3 +298,197 @@ def test_compaction_rejects_non_conversation_and_invalid_models(repository):
             compacted_through_message_id=uuid4(),
             compacted_at=datetime(2026, 11, 26, 12, 0),
         )
+
+
+def test_get_resource_uncompacted_only_slices_compacted_prefix_via_http(tmp_path):
+    settings = Settings(data_dir=tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/agents", json={"key": "alpha", "name": "Alpha"}
+            ).status_code
+            == 201
+        )
+        base = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+        msgs = [
+            {
+                "id": str(uuid4()),
+                "role": "user" if i % 2 == 0 else "assistant",
+                "content": f"Message {i}",
+                "created_at": (base + timedelta(minutes=i)).isoformat(),
+            }
+            for i in range(6)
+        ]
+        created = client.post(
+            "/api/agents/alpha/resources",
+            json={"kind": "conversation", "title": "Long chat", "messages": msgs},
+        ).json()
+        cid = created["id"]
+
+        # Before compaction, uncompacted_only=true returns all messages intact.
+        pre = client.get(
+            f"/api/agents/alpha/resources/{cid}", params={"uncompacted_only": "true"}
+        )
+        assert pre.status_code == 200
+        assert [m["content"] for m in pre.json()["messages"]] == [
+            f"Message {i}" for i in range(6)
+        ]
+
+        # Compact through Message 3 (index 3); Messages 4 and 5 are uncompacted.
+        anchor_id = msgs[3]["id"]
+        compacted = client.put(
+            f"/api/agents/alpha/resources/{cid}/compaction",
+            json={
+                "expected_version": created["version"],
+                "compacted_summary": "Summary through message 3",
+                "compacted_through_message_id": anchor_id,
+            },
+        )
+        assert compacted.status_code == 200
+
+        # Default read still returns the complete durable message log.
+        full = client.get(f"/api/agents/alpha/resources/{cid}").json()
+        assert len(full["messages"]) == 6
+
+        # uncompacted_only=true returns [anchor (Message 3), Message 4, Message 5].
+        tail = client.get(
+            f"/api/agents/alpha/resources/{cid}", params={"uncompacted_only": "true"}
+        )
+        assert tail.status_code == 200
+        tail_body = tail.json()
+        assert tail_body["compacted_summary"] == "Summary through message 3"
+        assert tail_body["compacted_through_message_id"] == anchor_id
+        assert [m["content"] for m in tail_body["messages"]] == [
+            "Message 3",
+            "Message 4",
+            "Message 5",
+        ]
+
+        # Non-conversation resources ignore uncompacted_only cleanly.
+        note = client.post(
+            "/api/agents/alpha/resources",
+            json={"kind": "space", "title": "Doc", "markdown": "hello"},
+        ).json()
+        note_res = client.get(
+            f"/api/agents/alpha/resources/{note['id']}",
+            params={"uncompacted_only": "true"},
+        )
+        assert note_res.status_code == 200
+        assert note_res.json()["markdown"] == "hello"
+
+
+def test_get_resource_uncompacted_only_preserves_preceding_user_assistant_when_anchor_is_system(
+    repository,
+):
+    base = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
+    msgs = [
+        Message(id=uuid4(), role="user", content="Old user", created_at=base),
+        Message(
+            id=uuid4(),
+            role="assistant",
+            content="Last compacted reply",
+            created_at=base + timedelta(minutes=1),
+        ),
+        Message(
+            id=uuid4(),
+            role="system",
+            content="System marker",
+            created_at=base + timedelta(minutes=2),
+        ),
+        Message(
+            id=uuid4(),
+            role="user",
+            content="New user",
+            created_at=base + timedelta(minutes=3),
+        ),
+    ]
+    conv = repository.create_resource(
+        "alpha",
+        ConversationContent(kind="conversation", title="Mixed", messages=msgs),
+    )
+    repository.update_conversation_compaction(
+        "alpha",
+        conv.id,
+        ConversationCompactionUpdate(
+            expected_version=conv.version,
+            compacted_summary="Summary through system marker",
+            compacted_through_message_id=msgs[2].id,
+        ),
+    )
+
+    sliced = repository.get_resource("alpha", conv.id, uncompacted_only=True)
+    assert [m.content for m in sliced.messages] == [
+        "Last compacted reply",
+        "System marker",
+        "New user",
+    ]
+
+
+def test_conversation_runs_status_filter_and_active_conversation_checks(tmp_path):
+    settings = Settings(data_dir=tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/agents", json={"key": "alpha", "name": "Alpha"}
+            ).status_code
+            == 201
+        )
+        conv = client.post(
+            "/api/agents/alpha/resources",
+            json={"kind": "conversation", "title": "Chat", "messages": []},
+        ).json()
+        note = client.post(
+            "/api/agents/alpha/resources",
+            json={"kind": "space", "title": "Note", "markdown": "text"},
+        ).json()
+
+        # Non-conversation and missing resources keep exact 409 / 404 semantics.
+        assert (
+            client.get(f"/api/agents/alpha/resources/{note['id']}/runs").status_code
+            == 409
+        )
+        assert (
+            client.get(f"/api/agents/alpha/resources/{uuid4()}/runs").status_code == 404
+        )
+
+        # Create a queued run and filter by status.
+        created_run = client.post(
+            f"/api/agents/alpha/resources/{conv['id']}/runs",
+            json={
+                "expected_version": conv["version"],
+                "message": {
+                    "id": str(uuid4()),
+                    "role": "user",
+                    "content": "hello",
+                    "created_at": "2026-11-26T10:00:00Z",
+                },
+            },
+        )
+        assert created_run.status_code == 201
+        queued = client.get(
+            f"/api/agents/alpha/resources/{conv['id']}/runs",
+            params={"status": "queued"},
+        )
+        assert queued.status_code == 200
+        assert len(queued.json()) == 1
+        failed = client.get(
+            f"/api/agents/alpha/resources/{conv['id']}/runs",
+            params={"status": "failed"},
+        )
+        assert failed.status_code == 200
+        assert failed.json() == []
+
+        # Trashed conversation keeps 409 semantics.
+        assert (
+            client.delete(
+                f"/api/agents/alpha/resources/{conv['id']}",
+                params={"expected_version": conv["version"] + 1},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(f"/api/agents/alpha/resources/{conv['id']}/runs").status_code
+            == 409
+        )
