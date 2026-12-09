@@ -560,6 +560,74 @@ int main() {
             r_preserve.text.find("Reasoning effort is set to off.") != std::string::npos
         );
         assert(r_preserve.text.ends_with("<|im_start|>assistant\n<think></think>"));
+        // Non-ephemeral tool calls (get_weather) must not set durable_prefix_bytes.
+        assert(r_preserve.durable_prefix_bytes == 0);
+
+        // Trailing ephemeral `recalled_memories` observation pair sets
+        // durable_prefix_bytes right before the observation so Turn N+1's prompt
+        // starts with the exact byte-for-byte durable prefix saved at Checkpoint B.
+        std::vector<ChatMessage> qwen_turn_with_recall;
+        qwen_turn_with_recall.push_back(make_msg("system", "Core profile."));
+        qwen_turn_with_recall.push_back(make_msg("user", "First question"));
+        qwen_turn_with_recall.push_back(make_msg("assistant", "First answer"));
+        qwen_turn_with_recall.push_back(make_msg("user", "Check my AMD RAM slot"));
+        {
+            auto call_msg = make_msg("assistant", "");
+            call_msg.tool_calls = {
+                {"observation_4", "recalled_memories", Json::object()}
+            };
+            qwen_turn_with_recall.push_back(std::move(call_msg));
+        }
+        {
+            auto obs_msg =
+                make_msg("tool", "{\"memories\":[{\"title\":\"Broken RAM slot\"}]}");
+            obs_msg.tool_call_id = "observation_4";
+            obs_msg.name = "recalled_memories";
+            qwen_turn_with_recall.push_back(std::move(obs_msg));
+        }
+        const auto qwen_recall = qwen4_chat_prompt(
+            qwen_turn_with_recall, 32768, tools, std::string("medium")
+        );
+        assert(qwen_recall.static_prefix_bytes > 0);
+        assert(qwen_recall.durable_prefix_bytes > qwen_recall.static_prefix_bytes);
+        assert(qwen_recall.durable_prefix_bytes < qwen_recall.text.size());
+        for (const auto& [s, e] : qwen_recall.literal_ranges)
+            assert(
+                e <= qwen_recall.durable_prefix_bytes
+                || s >= qwen_recall.durable_prefix_bytes
+            );
+        std::vector<ChatMessage> qwen_next_turn(
+            qwen_turn_with_recall.begin(), qwen_turn_with_recall.begin() + 4
+        );
+        qwen_next_turn.push_back(make_msg("assistant", "Channel D is broken."));
+        qwen_next_turn.push_back(make_msg("user", "Thanks!"));
+        const auto qwen_next =
+            qwen4_chat_prompt(qwen_next_turn, 32768, tools, std::string("medium"));
+        assert(qwen_next.durable_prefix_bytes == 0);
+        assert(qwen_next.text.starts_with(
+            std::string_view(qwen_recall.text)
+                .substr(0, qwen_recall.durable_prefix_bytes)
+        ));
+        // If another real tool call follows recalled_memories inside a multi-step
+        // tool loop, durable_prefix_bytes stays 0 so subsequent tool steps keep
+        // reusing their intermediate tool results.
+        auto qwen_multi_step = qwen_turn_with_recall;
+        {
+            auto web_call = make_msg("assistant", "");
+            web_call.tool_calls = {{"c2", "get_weather", Json{{"city", "NYC"}}}};
+            qwen_multi_step.push_back(std::move(web_call));
+        }
+        {
+            auto web_res = make_msg("tool", "Sunny");
+            web_res.tool_call_id = "c2";
+            web_res.name = "get_weather";
+            qwen_multi_step.push_back(std::move(web_res));
+        }
+        assert(
+            qwen4_chat_prompt(qwen_multi_step, 32768, tools, std::string("medium"))
+                .durable_prefix_bytes
+            == 0
+        );
 
         // Qwen4StreamParser: thinking -> visible text -> multiple structured tool
         // calls.
@@ -762,6 +830,53 @@ int main() {
             assert(e <= whole.static_prefix_bytes || s >= whole.static_prefix_bytes);
         const auto no_sys = chat_prompt(input.messages, 4096);
         assert(no_sys.static_prefix_bytes == 0);
+        assert(no_sys.durable_prefix_bytes == 0);
+
+        // Inkling 2 durable_prefix_bytes lands right before trailing
+        // `recalled_memories` and is an exact prefix of Turn N+1 (with or without
+        // a leading system message).
+        std::vector<ChatMessage> inkling_recall_turns = turns;
+        {
+            ChatMessage call_msg{"assistant", ""};
+            call_msg.tool_calls = {{"obs_4", "recalled_memories", Json::object()}};
+            inkling_recall_turns.push_back(std::move(call_msg));
+        }
+        {
+            ChatMessage obs_msg{"tool", "{\"memories\":[\"Broken RAM slot\"]}"};
+            obs_msg.tool_call_id = "obs_4";
+            obs_msg.name = "recalled_memories";
+            inkling_recall_turns.push_back(std::move(obs_msg));
+        }
+        const auto ink_recall = chat_prompt(inkling_recall_turns, 4096);
+        assert(ink_recall.durable_prefix_bytes > ink_recall.static_prefix_bytes);
+        assert(ink_recall.durable_prefix_bytes == whole.text.size());
+        assert(
+            ink_recall.text.substr(0, ink_recall.durable_prefix_bytes) == whole.text
+        );
+        for (const auto& [s, e] : ink_recall.literal_ranges)
+            assert(
+                e <= ink_recall.durable_prefix_bytes
+                || s >= ink_recall.durable_prefix_bytes
+            );
+        std::vector<ChatMessage> inkling_next_turns = turns;
+        inkling_next_turns.push_back({"assistant", "Got it"});
+        inkling_next_turns.push_back({"user", "Follow up"});
+        const auto ink_next = chat_prompt(inkling_next_turns, 4096);
+        assert(ink_next.durable_prefix_bytes == 0);
+        assert(ink_next.text.starts_with(
+            std::string_view(ink_recall.text).substr(0, ink_recall.durable_prefix_bytes)
+        ));
+        // Without a leading system message, static_prefix_bytes stays 0 while
+        // durable_prefix_bytes still marks the boundary before recalled_memories.
+        std::vector<ChatMessage> inkling_no_sys(
+            inkling_recall_turns.begin() + 1, inkling_recall_turns.end()
+        );
+        const auto ink_no_sys_rendered = chat_prompt(inkling_no_sys, 4096);
+        assert(ink_no_sys_rendered.static_prefix_bytes == 0);
+        assert(ink_no_sys_rendered.durable_prefix_bytes > 0);
+        assert(
+            ink_no_sys_rendered.durable_prefix_bytes < ink_no_sys_rendered.text.size()
+        );
 
         // PromptNgramDrafter: defaults to >= 4-gram so prose avoids false hits,
         // allows 3-gram while warm after an accepted span, respects allow_token,

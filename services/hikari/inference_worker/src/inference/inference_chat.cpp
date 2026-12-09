@@ -244,37 +244,55 @@ public:
 
         const bool reuse = input.reuse_prefix;
         // Single-pass segmented tokenization: splitting at `static_prefix_bytes`
-        // (immediately after the leading system + thinking-effort `<|end_message|>`)
-        // produces the exact same BPE token stream as full-prompt tokenization
-        // while eliminating 2x-3x redundant full-prompt re-tokenization.
+        // (after leading system messages) and `durable_prefix_bytes` (before any
+        // trailing ephemeral `recalled_memories` observation) produces the exact
+        // same BPE token stream as full-prompt tokenization while computing both
+        // checkpoint token boundaries in one pass.
         std::vector<std::uint32_t> raw_tokens(capacity_);
         std::size_t raw_count = 0;
         std::size_t static_raw_count = 0;
-        if (reuse && rendered.static_prefix_bytes > 0
-            && rendered.static_prefix_bytes < rendered.text.size()) {
-            std::vector<std::pair<std::size_t, std::size_t>> prefix_lits;
-            std::vector<std::pair<std::size_t, std::size_t>> suffix_lits;
-            const std::size_t split = rendered.static_prefix_bytes;
-            for (const auto& [s, e] : rendered.literal_ranges) {
-                if (e <= split)
-                    prefix_lits.emplace_back(s, e);
-                else
-                    suffix_lits.emplace_back(s - split, e - split);
+        std::size_t durable_raw_count = 0;
+        std::vector<std::size_t> splits;
+        if (reuse) {
+            if (rendered.static_prefix_bytes > 0
+                && rendered.static_prefix_bytes < rendered.text.size())
+                splits.push_back(rendered.static_prefix_bytes);
+            if (rendered.durable_prefix_bytes > 0
+                && rendered.durable_prefix_bytes < rendered.text.size()
+                && rendered.durable_prefix_bytes > rendered.static_prefix_bytes)
+                splits.push_back(rendered.durable_prefix_bytes);
+        }
+        if (!splits.empty()) {
+            std::size_t seg_start = 0;
+            std::size_t lit_idx = 0;
+            for (std::size_t si = 0; si <= splits.size(); ++si) {
+                const std::size_t seg_end =
+                    si < splits.size() ? splits[si] : rendered.text.size();
+                std::vector<std::pair<std::size_t, std::size_t>> seg_lits;
+                while (lit_idx < rendered.literal_ranges.size()
+                       && rendered.literal_ranges[lit_idx].second <= seg_end) {
+                    const auto [s, e] = rendered.literal_ranges[lit_idx++];
+                    seg_lits.emplace_back(s - seg_start, e - seg_start);
+                }
+                const std::string seg_text =
+                    rendered.text.substr(seg_start, seg_end - seg_start);
+                const auto seg_count = tokenizer_->encode(
+                    seg_text,
+                    std::span<std::uint32_t>(raw_tokens).subspan(raw_count),
+                    cancel,
+                    byte_limit,
+                    seg_lits
+                );
+                raw_count += seg_count;
+                if (si < splits.size()) {
+                    require(raw_count < capacity_, "chat_context_exceeded");
+                    if (seg_end == rendered.static_prefix_bytes)
+                        static_raw_count = raw_count;
+                    if (seg_end == rendered.durable_prefix_bytes)
+                        durable_raw_count = raw_count;
+                }
+                seg_start = seg_end;
             }
-            const std::string prefix_text = rendered.text.substr(0, split);
-            const std::string suffix_text = rendered.text.substr(split);
-            static_raw_count = tokenizer_->encode(
-                prefix_text, raw_tokens, cancel, byte_limit, prefix_lits
-            );
-            require(static_raw_count < capacity_, "chat_context_exceeded");
-            const auto suffix_count = tokenizer_->encode(
-                suffix_text,
-                std::span<std::uint32_t>(raw_tokens).subspan(static_raw_count),
-                cancel,
-                byte_limit,
-                suffix_lits
-            );
-            raw_count = static_raw_count + suffix_count;
         } else {
             raw_count = tokenizer_->encode(
                 rendered.text, raw_tokens, cancel, byte_limit, rendered.literal_ranges
@@ -291,10 +309,13 @@ public:
                 message_images.push_back(&png);
 
         std::size_t static_boundary = 0;
+        std::size_t durable_boundary = 0;
         if (message_images.empty()) {
             prompt_ = std::move(raw_tokens);
             if (static_raw_count > 0 && static_raw_count < prompt_.size())
                 static_boundary = static_raw_count;
+            if (durable_raw_count > 0 && durable_raw_count < prompt_.size())
+                durable_boundary = durable_raw_count;
         } else {
             require(
                 id_image_placeholder_.has_value(), "chat_missing_image_placeholder"
@@ -307,6 +328,8 @@ public:
                 if (static_raw_count > 0 && ri == static_raw_count
                     && scheduled_images_.empty())
                     static_boundary = prompt_.size();
+                if (durable_raw_count > 0 && ri == durable_raw_count)
+                    durable_boundary = prompt_.size();
                 const auto id = raw_tokens[ri];
                 if (id == placeholder) {
                     require(
@@ -370,13 +393,18 @@ public:
         for (const auto& img : scheduled_images_)
             prompt_images.push_back({img.offset, img.tokens, img.hash});
 
-        // Keep the state at the end of the current prompt (including any vision
-        // embeddings already folded into KV cache, keyed by exact ImageTag hashes
-        // in CheckpointPool) as a reusable conversation checkpoint so the next turn
-        // rewinds in place on GPU instead of re-encoding images or re-prefilling.
+        // Keep the state at the end of the durable conversation prefix (immediately
+        // before any trailing ephemeral `recalled_memories` observation, or at the
+        // end of the prompt when none is present) — including any vision embeddings
+        // already folded into KV cache, keyed by exact ImageTag hashes in
+        // CheckpointPool — so the next turn rewinds in place on GPU instead of
+        // re-encoding images or re-prefilling conversation history.
         std::size_t leading = 0;
         if (reuse && input.conversation_id && prompt_tokens_ > static_boundary) {
-            leading = prompt_tokens_;
+            leading = (durable_boundary > static_boundary
+                       && durable_boundary < prompt_tokens_)
+                          ? durable_boundary
+                          : prompt_tokens_;
         }
         model_->checkpoint_static_at(static_boundary);
         model_->checkpoint_at(leading);
