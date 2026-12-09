@@ -226,11 +226,94 @@ _STOP_WORDS = frozenset(
         "yeah",
         "yep",
         "yes",
+        "yesterday",
         "yet",
+        "yo",
         "you",
+        "youd",
+        "youll",
         "your",
+        "youre",
         "yours",
+        "yourself",
+        "youve",
+        "allright",
+        "alright",
+        "afternoon",
+        "although",
+        "aren",
+        "arent",
+        "awesome",
+        "bye",
+        "cant",
+        "cool",
+        "couldn",
+        "couldnt",
+        "day",
+        "days",
+        "didnt",
+        "doesnt",
+        "early",
+        "evening",
+        "feel",
+        "feeling",
+        "feels",
+        "fine",
+        "glad",
+        "goodbye",
+        "hadn",
+        "hadnt",
+        "haha",
+        "hahaha",
+        "hasn",
+        "hasnt",
+        "haven",
+        "havent",
+        "hehe",
+        "heres",
+        "hmm",
+        "hope",
+        "isn",
+        "isnt",
+        "ive",
+        "late",
+        "lmao",
+        "lol",
+        "long",
+        "morning",
+        "nah",
+        "night",
+        "nope",
+        "nothing",
+        "pretty",
+        "shouldn",
+        "shouldnt",
+        "sorry",
+        "sound",
+        "sounds",
+        "sup",
+        "thats",
+        "theres",
+        "though",
+        "tomorrow",
+        "tonight",
+        "used",
+        "wasn",
+        "wasnt",
+        "welcome",
+        "weren",
+        "werent",
+        "whats",
+        "whos",
+        "won",
+        "wont",
+        "wouldn",
+        "wouldnt",
     }
+)
+
+_CONTRACTION_SUFFIX_RE = re.compile(
+    r"(?:n't|'(?:re|ve|ll|d|m|s))$", flags=re.IGNORECASE
 )
 
 
@@ -487,6 +570,47 @@ async def fetch_active_memories(
         return collected
 
 
+async def fetch_core_memories(
+    services: LocalServices,
+    agent_key: str,
+    *,
+    limit: int = 200,
+) -> list[Resource]:
+    """Fetch only Tier 1 core/profile/pinned candidate memories in one fast query.
+
+    Falls back to a tiny 6-row check for small untagged agents (<= 5 total memories),
+    or to `fetch_active_memories()` when running against test stubs that do not accept `core_only`.
+    """
+    if (
+        not hasattr(services, "list_resource_kinds")
+        or getattr(services, "client", object()) is None
+    ):
+        return []
+    page_size = max(1, min(limit, 200))
+    try:
+        core_batch = await services.list_resource_kinds(
+            agent_key, (ResourceKind.MEMORY,), limit=page_size, core_only=True
+        )
+    except TypeError:
+        return await fetch_active_memories(services, agent_key, limit=limit)
+    except ServiceError:
+        return []
+    if core_batch:
+        return core_batch
+    # No explicit profile/pinned/core memories: check whether this is a small untagged agent (<=5 total).
+    try:
+        sample = await services.list_resource_kinds(
+            agent_key,
+            (ResourceKind.MEMORY,),
+            limit=CORE_MEMORIES_FALLBACK_LIMIT + 1,
+        )
+    except ServiceError:
+        return []
+    if len(sample) <= CORE_MEMORIES_FALLBACK_LIMIT:
+        return sample
+    return []
+
+
 async def fetch_memory_observations(
     services: LocalServices, agent_key: str, *, limit: int = OBSERVATIONS_MAX_ENTRIES
 ) -> list[MemoryObservation]:
@@ -524,7 +648,7 @@ async def build_core_memories_snapshot(
     include_observations: bool = True,
 ) -> tuple[str, set[UUID]]:
     """Build epoch-frozen Tier 1 Working Profile + Tier 2 Episodic Timeline snapshot."""
-    memories = await fetch_active_memories(services, agent_key)
+    memories = await fetch_core_memories(services, agent_key)
     selected = select_core_memories(memories)
     core_budget = min(CORE_MEMORIES_MAX_CHARS, max_chars)
     core_text = format_core_memories(memories, max_chars=core_budget)
@@ -594,8 +718,12 @@ def extract_recall_terms(
     seen: set[str] = set()
     for raw in raw_tokens:
         cleaned = raw.strip("'_-")
-        if cleaned.casefold().endswith("'s") and len(cleaned) > 3:
-            cleaned = cleaned[:-2]
+        if not cleaned or cleaned.isdigit():
+            continue
+        if "'" in cleaned:
+            stripped = _CONTRACTION_SUFFIX_RE.sub("", cleaned)
+            if stripped:
+                cleaned = stripped
         if not cleaned or cleaned.isdigit():
             continue
         lower = cleaned.casefold()

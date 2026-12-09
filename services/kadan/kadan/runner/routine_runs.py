@@ -25,7 +25,7 @@ from ..api.conversation_client import DEFAULT_CONVERSATION_TITLE, WRITE_ATTEMPTS
 from ..api.memory_context import (
     build_core_memories_snapshot,
     extract_recall_terms,
-    fetch_active_memories,
+    fetch_core_memories,
     format_core_memories_section,
     recall_archival_memories,
     select_core_memories,
@@ -1187,10 +1187,10 @@ class RoutineRuns:
             recall_query
         ):
             if not core_ids:
-                active_memories = await fetch_active_memories(
+                core_candidates = await fetch_core_memories(
                     self.services, run.agent_key
                 )
-                core_ids = {item.id for item in select_core_memories(active_memories)}
+                core_ids = {item.id for item in select_core_memories(core_candidates)}
             recalled = await recall_archival_memories(
                 self.services,
                 run.agent_key,

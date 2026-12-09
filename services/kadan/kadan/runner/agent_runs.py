@@ -32,7 +32,7 @@ from ..api.group_chat_mcp import GroupChatMcpHandler
 from ..api.memory_context import (
     build_core_memories_snapshot,
     extract_recall_terms,
-    fetch_active_memories,
+    fetch_core_memories,
     format_core_memories_section,
     persist_memory_state,
     recall_archival_memories,
@@ -838,6 +838,9 @@ class AgentRuns(RunClient):
         self.expressions = PetExpressions(services, self.inference)
         self._web_rate_limiter = AsyncRateLimiter()
         self.web_search_service: WebSearchService | None = None
+        # Cache Tier 1 core memory IDs per (agent_key, core_memories_refreshed_at) so
+        # warm turns skip even the single core_only Tsuchi call when building exclude_ids.
+        self._core_ids_cache: dict[tuple[str, datetime], set[UUID]] = {}
         graph = StateGraph(RunState)
         graph.add_node("prepare", self.prepare)
         graph.add_node("model", self.infer_command)
@@ -1552,11 +1555,27 @@ class AgentRuns(RunClient):
             and hasattr(self.services, "list_resource_kinds")
             and extract_recall_terms(trigger_msg.content)
         ):
+            refreshed_at = conversation.core_memories_refreshed_at
+            cache_key = (
+                (run.agent_key, refreshed_at) if refreshed_at is not None else None
+            )
+            if core_ids is None and cache_key is not None:
+                cached = self._core_ids_cache.get(cache_key)
+                if cached is not None:
+                    core_ids = set(cached)
             if core_ids is None:
-                active_memories = await fetch_active_memories(
+                core_candidates = await fetch_core_memories(
                     self.services, run.agent_key
                 )
-                core_ids = {item.id for item in select_core_memories(active_memories)}
+                core_ids = {item.id for item in select_core_memories(core_candidates)}
+                if cache_key is not None:
+                    if len(self._core_ids_cache) >= 32:
+                        self._core_ids_cache.clear()
+                    self._core_ids_cache[cache_key] = set(core_ids)
+            elif cache_key is not None:
+                if len(self._core_ids_cache) >= 32:
+                    self._core_ids_cache.clear()
+                self._core_ids_cache[cache_key] = set(core_ids)
             prior_turns = [
                 item.content.strip()
                 for item in included_messages

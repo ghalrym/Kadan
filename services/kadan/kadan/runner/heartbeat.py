@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from ..api.config import ServiceError
-from ..api.memory_context import fetch_active_memories, format_core_memories
+from ..api.memory_context import fetch_core_memories, format_core_memories
 from ..api.pydantic_models.agent_runs import AgentRun
 from ..api.pydantic_models.resources import Message, Resource, ResourceKind
 from ..api.pydantic_models.routines import (
@@ -734,6 +734,9 @@ class AgentHeartbeat:
             chatgpt_importer, "active_agent_keys"
         ):
             active.update(chatgpt_importer.active_agent_keys())
+        memory_dreamer = getattr(self.services, "memory_dreamer", None)
+        if memory_dreamer is not None and hasattr(memory_dreamer, "active_agent_keys"):
+            active.update(memory_dreamer.active_agent_keys())
         return active
 
     async def _has_active_image_jobs(self) -> bool:
@@ -828,7 +831,7 @@ class AgentHeartbeat:
                 error,
             )
 
-        memories = await fetch_active_memories(self.services, agent_key)
+        memories = await fetch_core_memories(self.services, agent_key)
 
         work_threads: list[WorkThread] = []
         work_client = getattr(self.services, "work", None)

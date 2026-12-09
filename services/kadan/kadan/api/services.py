@@ -389,6 +389,7 @@ class LocalServices:
         include_superseded: bool = False,
         memory_type: str | None = None,
         profile_slot: str | None = None,
+        core_only: bool = False,
     ) -> list[Resource]:
         params: dict[str, object] = {
             "kinds": [kind.value for kind in kinds],
@@ -403,6 +404,8 @@ class LocalServices:
             params["memory_type"] = memory_type
         if profile_slot is not None:
             params["profile_slot"] = profile_slot
+        if core_only:
+            params["core_only"] = "true"
         values = await self.json_request(
             "Tsuchi",
             "GET",

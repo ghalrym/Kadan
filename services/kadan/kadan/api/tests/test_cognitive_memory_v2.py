@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from kadan.api.memory_context import (
     build_core_memories_snapshot,
     extract_recall_terms,
+    fetch_core_memories,
     format_core_memories,
     format_episodic_observations,
     select_core_memories,
@@ -1153,3 +1154,258 @@ def test_memory_dreamer_caches_kept_pairs_until_version_changes():
     )
     asyncio.run(dreamer.dream_agent("alpha", model_id="qwen4-35b-q4-engram-q8"))
     assert fake_inf.complete_text.await_count == 2
+
+
+def test_fetch_core_memories_uses_core_only_and_small_agent_fallback():
+    core_mem = _mem(
+        "Andrew's Stack",
+        "Uses Python and Rust.",
+        memory_type="fact",
+        profile_slot="identity",
+    )
+    archival_mems = [
+        _mem(f"Archival #{i}", f"Historical detail #{i}", memory_type="fact")
+        for i in range(8)
+    ]
+
+    # 1. With slotted/core memories, only one core_only=True request is made.
+    calls: list[dict] = []
+
+    class _CoreOnlyStub:
+        client = object()
+
+        async def list_resource_kinds(
+            self, agent_key, kinds, *, limit=100, offset=0, core_only=False
+        ):
+            calls.append({"limit": limit, "offset": offset, "core_only": core_only})
+            if core_only:
+                return [core_mem]
+            return [core_mem, *archival_mems][:limit]
+
+    result = asyncio.run(fetch_core_memories(_CoreOnlyStub(), "alpha"))
+    assert [m.id for m in result] == [core_mem.id]
+    assert calls == [{"limit": 200, "offset": 0, "core_only": True}]
+
+    # 2. With no core memories on a small untagged agent (<=5), falls back to a 6-row check.
+    small_calls: list[dict] = []
+
+    class _SmallUntaggedStub:
+        client = object()
+
+        async def list_resource_kinds(
+            self, agent_key, kinds, *, limit=100, offset=0, core_only=False
+        ):
+            small_calls.append({"limit": limit, "core_only": core_only})
+            if core_only:
+                return []
+            return archival_mems[:3]
+
+    small_result = asyncio.run(fetch_core_memories(_SmallUntaggedStub(), "alpha"))
+    assert len(small_result) == 3
+    assert small_calls == [
+        {"limit": 200, "core_only": True},
+        {"limit": 6, "core_only": False},
+    ]
+
+    # 3. With no core memories on a large untagged store (>5), returns [] without full scan.
+    class _LargeUntaggedStub:
+        client = object()
+
+        async def list_resource_kinds(
+            self, agent_key, kinds, *, limit=100, offset=0, core_only=False
+        ):
+            if core_only:
+                return []
+            return archival_mems[:limit]
+
+    assert asyncio.run(fetch_core_memories(_LargeUntaggedStub(), "alpha")) == []
+
+    # 4. Legacy stub without core_only kwarg falls back cleanly to fetch_active_memories.
+    class _LegacyStub:
+        client = object()
+
+        async def list_resource_kinds(self, agent_key, kinds, *, limit=100, offset=0):
+            return [core_mem] if offset == 0 else []
+
+    legacy_result = asyncio.run(fetch_core_memories(_LegacyStub(), "alpha"))
+    assert [m.id for m in legacy_result] == [core_mem.id]
+
+
+def test_extract_recall_terms_strips_contractions_and_casual_filler():
+    assert extract_recall_terms("Good morning! How'd you do?") == []
+    assert extract_recall_terms("Sounds good, thanks! I'm alright though.") == []
+    assert extract_recall_terms("Haha yeah pretty much, we're cool tonight") == []
+    terms = extract_recall_terms("What's wrong with Andrew's AMD server RAM slot?")
+    assert "amd" in terms
+    assert "server" in terms
+    assert "ram" in terms
+    assert "slot" in terms
+    assert "d" not in terms
+    assert "s" not in terms
+
+
+def test_memory_dreamer_reports_active_agent_and_uses_tight_qwen4_budget():
+    base = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+    mem_a = _mem(
+        "Morning Coffee",
+        "Andrew drinks black coffee.",
+        memory_type="preference",
+        profile_slot="preferences",
+        updated_at=base,
+    )
+    mem_b = _mem(
+        "Black Coffee Habit",
+        "Andrew likes black coffee every morning.",
+        memory_type="preference",
+        profile_slot="preferences",
+        updated_at=base + timedelta(hours=1),
+    )
+    stub = _V2MemoryStub([], [mem_a, mem_b])
+    seen_active: list[set[str]] = []
+    seen_kwargs: list[dict] = []
+
+    async def run_test():
+        dreamer: MemoryDreamer
+
+        async def fake_complete(*args, **kwargs):
+            seen_active.append(dreamer.active_agent_keys())
+            seen_kwargs.append(dict(kwargs))
+            return json.dumps(
+                {
+                    "actions": [
+                        {
+                            "pair_index": 0,
+                            "action": "merge",
+                            "title": "Morning Coffee",
+                            "markdown": "Andrew drinks black coffee every morning.",
+                            "entities": ["Andrew"],
+                            "cues": ["coffee", "morning"],
+                        }
+                    ]
+                }
+            )
+
+        fake_inf = SimpleNamespace(
+            active_model=AsyncMock(return_value="qwen4-35b-q4-engram-q8"),
+            complete_text=fake_complete,
+        )
+        dreamer = MemoryDreamer(
+            stub,
+            agent_keys=lambda: ["alpha"],
+            inference=fake_inf,
+            idle_delay=timedelta(0),
+            min_interval=timedelta(0),
+        )
+        assert dreamer.active_agent_keys() == set()
+        dreamed = await dreamer.poll_once(now=base + timedelta(hours=2))
+        assert dreamed == 1
+        assert seen_active == [{"alpha"}]
+        assert dreamer.active_agent_keys() == set()
+        assert seen_kwargs[0]["reasoning_tokens"] == 128
+        assert seen_kwargs[0]["max_tokens"] == 1536
+
+    asyncio.run(run_test())
+
+
+def test_agent_runs_caches_core_ids_per_snapshot_epoch(tmp_path):
+    from kadan.api.pydantic_models.agent_runs import AgentRun
+    from kadan.api.pydantic_models.resources import Agent
+    from kadan.runner.agent_runs import AgentRuns
+
+    instructions = tmp_path / "AGENT.md"
+    instructions.write_text("Base instructions.")
+    core_mem = _mem(
+        "Primary Machine",
+        "RTX 4090 Linux workstation.",
+        memory_type="fact",
+        profile_slot="identity",
+    )
+    t1 = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+    t2 = t1 + timedelta(hours=1)
+    user_msg = Message(
+        id=uuid4(),
+        role="user",
+        content="What's up with the AMD server RAM slot?",
+        created_at=t1,
+    )
+    conv_id = uuid4()
+    conv = Resource(
+        id=conv_id,
+        agent_key="alpha",
+        kind=ResourceKind.CONVERSATION,
+        title="Main",
+        messages=[user_msg],
+        core_memories_snapshot="- Primary Machine: RTX 4090 Linux workstation.",
+        core_memories_refreshed_at=t1,
+        version=1,
+        created_at=t1,
+        updated_at=t1,
+    )
+    agent = Agent(key="alpha", name="Alpha", created_at=t1)
+
+    core_calls = 0
+    recall_excludes: list[list[str]] = []
+
+    class _RunStub:
+        client = object()
+        settings = SimpleNamespace(
+            hikari_url="http://127.0.0.1:8000/hikari",
+            agent_instruction_file=str(instructions),
+        )
+
+        async def agent(self, key):
+            return agent
+
+        async def agent_persona(self, key):
+            return None
+
+        async def resource(self, key, rid):
+            return conv
+
+        async def list_resource_kinds(
+            self, agent_key, kinds, *, limit=100, offset=0, core_only=False
+        ):
+            nonlocal core_calls
+            core_calls += 1
+            return [core_mem] if core_only else []
+
+        async def json_request(self, service, method, path, **kwargs):
+            if path.endswith("/memories/recall"):
+                recall_excludes.append(
+                    list((kwargs.get("json") or {}).get("exclude_ids", []))
+                )
+                return {"hits": []}
+            return []
+
+    stub = _RunStub()
+    runs = AgentRuns(stub)
+    run = AgentRun(
+        id=uuid4(),
+        agent_key="alpha",
+        conversation_id=conv_id,
+        trigger_message_id=user_msg.id,
+        status="queued",
+        version=1,
+        created_at=t1,
+        updated_at=t1,
+    )
+
+    async def run_check():
+        nonlocal conv
+        # First warm turn fetches core_only once and caches core_ids for (alpha, t1).
+        await runs.context(run, limit=20000)
+        assert core_calls == 1
+        assert recall_excludes[-1] == [str(core_mem.id)]
+
+        # Second turn with same core_memories_refreshed_at hits cache -> 0 extra list calls.
+        await runs.context(run, limit=20000)
+        assert core_calls == 1
+        assert recall_excludes[-1] == [str(core_mem.id)]
+
+        # Advancing core_memories_refreshed_at invalidates the epoch key and refreshes once.
+        conv = conv.model_copy(update={"core_memories_refreshed_at": t2})
+        await runs.context(run, limit=20000)
+        assert core_calls == 2
+        assert recall_excludes[-1] == [str(core_mem.id)]
+
+    asyncio.run(run_check())

@@ -53,8 +53,8 @@ OBSERVATION_KEEP_RECENT = 8
 MAX_REFLECT_BATCH = 20
 MAX_REFLECT_PASSES = 3
 DUPLICATE_SIMILARITY_THRESHOLD = 0.68
-DUPLICATE_BATCH_LIMIT = 10
-CONTRADICTION_PAIR_LIMIT = 8
+DUPLICATE_BATCH_LIMIT = 6
+CONTRADICTION_PAIR_LIMIT = 4
 MAX_KEPT_PAIR_CACHE = 5000
 PROMOTE_RECALL_THRESHOLD = 5
 PROMOTE_CONFIDENCE_THRESHOLD = 0.85
@@ -309,8 +309,17 @@ class MemoryDreamer:
         self.wakeup = asyncio.Event()
         self.runner: asyncio.Task | None = None
         self._active_work: asyncio.Task | None = None
+        self._active_agent_key: str | None = None
         self._last_dream_at: dict[str, datetime] = {}
         self._kept_pairs: dict[str, set[tuple[UUID, int, UUID, int]]] = {}
+
+    def active_agent_keys(self) -> set[str]:
+        """Return agent keys currently running a dreaming pass (so heartbeat defers cleanly)."""
+        task = self._active_work
+        key = self._active_agent_key
+        if task is not None and not task.done() and key:
+            return {key}
+        return set()
 
     def set_agent_keys_provider(self, provider: Callable[[], Sequence[str]]) -> None:
         self._agent_keys = provider
@@ -437,6 +446,7 @@ class MemoryDreamer:
                 name=f"memory-dream-{agent_key}",
             )
             self._active_work = work
+            self._active_agent_key = agent_key
             try:
                 did_work = await work
                 self._last_dream_at[agent_key] = current_time
@@ -458,6 +468,7 @@ class MemoryDreamer:
             finally:
                 if self._active_work is work:
                     self._active_work = None
+                    self._active_agent_key = None
         return dreamed
 
     async def dream_agent(
@@ -527,7 +538,7 @@ class MemoryDreamer:
         resolved_reasoning = (
             reasoning_tokens
             if reasoning_tokens is not None
-            else (512 if is_qwen4 else 256)
+            else (128 if is_qwen4 else 256)
         )
         for _ in range(passes):
             try:
@@ -566,7 +577,7 @@ class MemoryDreamer:
                 conversation_key=None,
                 priority="background",
                 reuse_prefix=False,
-                max_tokens=3072 if is_qwen4 else 2048,
+                max_tokens=1536 if is_qwen4 else 1024,
                 reasoning_tokens=resolved_reasoning,
                 reasoning_effort="low",
             )
@@ -668,7 +679,7 @@ class MemoryDreamer:
         resolved_reasoning = (
             reasoning_tokens
             if reasoning_tokens is not None
-            else (512 if is_qwen4 else 256)
+            else (128 if is_qwen4 else 256)
         )
         raw_text = await self.inference.complete_text(
             [
@@ -679,7 +690,7 @@ class MemoryDreamer:
             conversation_key=None,
             priority="background",
             reuse_prefix=False,
-            max_tokens=3072 if is_qwen4 else 2048,
+            max_tokens=1536 if is_qwen4 else 1024,
             reasoning_tokens=resolved_reasoning,
             reasoning_effort="low",
         )
