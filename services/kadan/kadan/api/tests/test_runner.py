@@ -436,3 +436,191 @@ def test_network_bridge_close_skips_offline_on_crash():
         await client.aclose()
 
     asyncio.run(scenario())
+
+
+def test_reconcile_reuses_cached_assignments_between_fast_polls():
+    async def scenario():
+        boundary = Boundary(["agent"], [])
+        orig_json_request = boundary.json_request
+        methods_and_paths: list[tuple[str, str]] = []
+
+        async def recording_request(service, method, path, **kwargs):
+            methods_and_paths.append((method, path))
+            return await orig_json_request(service, method, path, **kwargs)
+
+        boundary.json_request = recording_request
+        runner = AgentRunner(boundary, RunnerSettings(_env_file=None))
+        try:
+            # First tick populates runner assignment cache.
+            await runner.reconcile(refresh_assignments=False)
+            assert methods_and_paths == [
+                ("PUT", "/api/runners/runner-1"),
+                ("POST", "/api/runners/runner-1/assign"),
+                ("GET", "/api/agent-runs"),
+            ]
+
+            # Immediate fast-poll tick only reads /api/agent-runs (no SQLite writes).
+            methods_and_paths.clear()
+            await runner.reconcile(refresh_assignments=False)
+            assert methods_and_paths == [("GET", "/api/agent-runs")]
+
+            # A queued run for a newly created agent immediately triggers assignment refresh.
+            new_run = make_run(key="brand-new")
+            boundary.keys = ["agent", "brand-new"]
+            boundary.values = [new_run]
+            methods_and_paths.clear()
+            await runner.reconcile(refresh_assignments=False)
+            await asyncio.sleep(0)
+            assert ("PUT", "/api/runners/runner-1") in methods_and_paths
+            assert ("POST", "/api/runners/runner-1/assign") in methods_and_paths
+            assert boundary.started == [new_run.id]
+        finally:
+            await runner.close()
+
+    asyncio.run(scenario())
+
+
+def test_agent_runs_fetches_uncompacted_conversation_tail_with_fallback(tmp_path):
+    from kadan.api.pydantic_models.resources import (
+        Agent,
+        Message,
+        Resource,
+        ResourceKind,
+    )
+    from kadan.runner.agent_runs import AgentRuns
+
+    instructions = tmp_path / "AGENT.md"
+    instructions.write_text("Base instructions.")
+    now = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+    old_msg = Message(
+        id=uuid4(), role="user", content="Older compacted turn", created_at=now
+    )
+    anchor_msg = Message(
+        id=uuid4(),
+        role="assistant",
+        content="Compacted anchor",
+        created_at=now + timedelta(minutes=1),
+    )
+    recent_msg = Message(
+        id=uuid4(),
+        role="user",
+        content="Latest message",
+        created_at=now + timedelta(minutes=2),
+    )
+    conv_id = uuid4()
+    full_conv = Resource(
+        id=conv_id,
+        agent_key="alpha",
+        kind=ResourceKind.CONVERSATION,
+        title="Chat",
+        messages=[old_msg, anchor_msg, recent_msg],
+        compacted_summary="Summary of earlier chat",
+        compacted_through_message_id=anchor_msg.id,
+        version=2,
+        created_at=now,
+        updated_at=now,
+    )
+    tail_conv = full_conv.model_copy(update={"messages": [anchor_msg, recent_msg]})
+    agent = Agent(key="alpha", name="Alpha", created_at=now)
+    resource_calls: list[bool] = []
+
+    class _TailStub:
+        client = object()
+        settings = SimpleNamespace(
+            hikari_url="http://127.0.0.1:8000/hikari",
+            agent_instruction_file=str(instructions),
+        )
+
+        async def agent(self, key):
+            return agent
+
+        async def agent_persona(self, key):
+            return None
+
+        async def resource(self, key, rid, *, uncompacted_only=False):
+            resource_calls.append(uncompacted_only)
+            return tail_conv if uncompacted_only else full_conv
+
+        async def json_request(self, service, method, path, **kwargs):
+            return []
+
+    runs = AgentRuns(_TailStub())
+
+    async def scenario():
+        # 1. Trigger in uncompacted tail -> single uncompacted_only=True read.
+        recent_run = AgentRun(
+            id=uuid4(),
+            agent_key="alpha",
+            conversation_id=conv_id,
+            trigger_message_id=recent_msg.id,
+            status="queued",
+            version=1,
+            created_at=now + timedelta(minutes=2),
+            updated_at=now + timedelta(minutes=2),
+        )
+        entries = await runs.context(recent_run, limit=20000)
+        assert resource_calls == [True]
+        assert entries[-1].content == "Latest message"
+
+        # 2. Trigger predates compaction anchor -> automatically falls back to full read.
+        resource_calls.clear()
+        old_run = AgentRun(
+            id=uuid4(),
+            agent_key="alpha",
+            conversation_id=conv_id,
+            trigger_message_id=old_msg.id,
+            status="queued",
+            version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        old_entries = await runs.context(old_run, limit=20000)
+        assert resource_calls == [True, False]
+        assert old_entries[-1].content == "Older compacted turn"
+
+    asyncio.run(scenario())
+
+
+def test_local_services_resource_passes_uncompacted_only_query_param():
+    import httpx
+
+    from kadan.api.config import Settings
+    from kadan.api.pydantic_models.resources import ResourceKind
+    from kadan.api.services import LocalServices
+
+    seen_urls: list[str] = []
+    cid = uuid4()
+    now = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "id": str(cid),
+                "agent_key": "alpha",
+                "kind": ResourceKind.CONVERSATION.value,
+                "title": "Chat",
+                "messages": [],
+                "version": 1,
+                "created_at": now.isoformat(),
+                "updated_at": now.isoformat(),
+            },
+        )
+
+    async def scenario():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        services = LocalServices(
+            client,
+            Settings(
+                tsuchi_url="http://127.0.0.1:9000/tsuchi",
+                hikari_url="http://127.0.0.1:9000/hikari",
+            ),
+        )
+        await services.resource("alpha", cid)
+        await services.resource("alpha", cid, uncompacted_only=True)
+        await client.aclose()
+        assert "uncompacted_only" not in seen_urls[0]
+        assert seen_urls[1].endswith("?uncompacted_only=true")
+
+    asyncio.run(scenario())

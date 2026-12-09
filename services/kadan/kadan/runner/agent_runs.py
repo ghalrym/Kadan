@@ -1296,6 +1296,38 @@ class AgentRuns(RunClient):
             )
             return conversation, compacted_summary, uncompacted
 
+    async def _fetch_conversation_for_context(self, run: AgentRun) -> Resource:
+        """Fetch only the uncompacted conversation tail when supported, falling back to full read."""
+        used_tail = False
+        try:
+            conversation = await self.services.resource(
+                run.agent_key, run.conversation_id, uncompacted_only=True
+            )
+            used_tail = True
+        except TypeError:
+            conversation = await self.services.resource(
+                run.agent_key, run.conversation_id
+            )
+        if conversation.kind != ResourceKind.CONVERSATION or conversation.deleted_at:
+            raise ServiceError("The conversation is no longer available.", 409)
+        if (
+            used_tail
+            and run.trigger_message_id is not None
+            and not any(
+                item.id == run.trigger_message_id and item.role == "user"
+                for item in conversation.messages
+            )
+        ):
+            conversation = await self.services.resource(
+                run.agent_key, run.conversation_id
+            )
+            if (
+                conversation.kind != ResourceKind.CONVERSATION
+                or conversation.deleted_at
+            ):
+                raise ServiceError("The conversation is no longer available.", 409)
+        return conversation
+
     @traced("kadan.agent_runs.context")
     async def context(
         self,
@@ -1313,15 +1345,15 @@ class AgentRuns(RunClient):
                 f"The shared agent instructions file {instruction_file} could not "
                 "be decoded. Check its text encoding."
             ) from error
-        conversation = await self.services.resource(run.agent_key, run.conversation_id)
-        if conversation.kind != ResourceKind.CONVERSATION or conversation.deleted_at:
-            raise ServiceError("The conversation is no longer available.", 409)
-        agent = await self.services.agent(run.agent_key)
-        owned_persona = await self.services.agent_persona(run.agent_key)
+        conversation = await self._fetch_conversation_for_context(run)
+        agent, owned_persona, tz_name = await asyncio.gather(
+            self.services.agent(run.agent_key),
+            self.services.agent_persona(run.agent_key),
+            resolve_agent_timezone(self.services, run.agent_key),
+        )
         instructions += "\n\n" + character_persona_section(
             agent.name, owned_persona.markdown if owned_persona else None
         )
-        tz_name = await resolve_agent_timezone(self.services, run.agent_key)
         base_system = RunMessage(role="system", content=instructions)
         messages = conversation.messages
         # A later queued request may already be saved when this one starts.

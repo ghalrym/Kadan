@@ -292,10 +292,20 @@ class LocalServices:
                 if error.status != 409:
                     raise
 
-    async def resource(self, key: str, resource_id: UUID) -> Resource:
-        value = await self.json_request(
-            "Tsuchi", "GET", f"/api/agents/{key}/resources/{resource_id}"
-        )
+    async def resource(
+        self,
+        key: str,
+        resource_id: UUID,
+        *,
+        uncompacted_only: bool = False,
+    ) -> Resource:
+        path = f"/api/agents/{key}/resources/{resource_id}"
+        if uncompacted_only:
+            value = await self.json_request(
+                "Tsuchi", "GET", path, params={"uncompacted_only": "true"}
+            )
+        else:
+            value = await self.json_request("Tsuchi", "GET", path)
         return parse_resource(value)
 
     async def agent_persona(self, key: str) -> Resource | None:
