@@ -838,7 +838,7 @@ void checkpoint_catalog_units() {
             model.kind == "llm" && model.layout == "gguf" && model.inference_available
         );
         assert(model.repo_id == "unsloth/Qwen4-35B-A3B-GGUF");
-        assert(model.revision == "3ef64303abd0e81681d257437fc35d1ab0d49519");
+        assert(model.revision == "3260a77d6f04ad2a5b227b1915b6a1d148140fad");
         assert(model.license == "apache-2.0");
         assert(
             model.license_url
@@ -1525,24 +1525,54 @@ public:
             text(value);
     }
 
+    void f32_tensor(std::string_view name, std::string payload) {
+        assert(payload.size() % 4 == 0);
+        tensors_.push_back({std::string(name), std::move(payload)});
+    }
+
     std::string finish() const {
         std::string out = "GGUF";
         const auto append = [&](std::uint64_t value, unsigned width) {
             for (unsigned i = 0; i < width; ++i)
                 out.push_back(char((value >> (8 * i)) & 255));
         };
+        const auto append_str = [&](std::string_view s) {
+            append(s.size(), 8);
+            out.append(s.data(), s.size());
+        };
         append(3, 4);
-        append(0, 8);
+        append(tensors_.size(), 8);
         append(count_, 8);
         out += body_;
+        std::uint64_t rel_off = 0;
+        for (const auto& t : tensors_) {
+            append_str(t.name);
+            append(1, 4);
+            append(t.payload.size() / 4, 8);
+            append(0, 4);  // GGML_TYPE_F32
+            append(rel_off, 8);
+            const std::uint64_t padded = (t.payload.size() + 31ULL) & ~31ULL;
+            rel_off += padded;
+        }
         while (out.size() % 32)
             out.push_back('\0');
+        for (const auto& t : tensors_) {
+            out += t.payload;
+            while (out.size() % 32)
+                out.push_back('\0');
+        }
         return out;
     }
 
 private:
+    struct TensorEntry {
+        std::string name;
+        std::string payload;
+    };
+
     std::string body_;
     std::uint64_t count_ = 0;
+    std::vector<TensorEntry> tensors_;
 
     void integer(std::uint64_t value, unsigned width) {
         for (unsigned i = 0; i < width; ++i)
@@ -2519,7 +2549,7 @@ void qwen4_shared_file_dedup_and_selection_units() {
         return Json{
             {"id", id},
             {"repo_id", "unsloth/Qwen4-35B-A3B-GGUF"},
-            {"revision", "3ef64303abd0e81681d257437fc35d1ab0d49519"},
+            {"revision", "3260a77d6f04ad2a5b227b1915b6a1d148140fad"},
             {"license", "apache-2.0"},
             {"estimated_bytes", total},
             {"kind", "llm"},
@@ -2688,6 +2718,447 @@ void qwen4_shared_file_dedup_and_selection_units() {
         unset_env("HIKARI_LLM_PATH");
     }
 }
+
+std::string qwen4exp_gguf_with_mtp_payload(
+    std::string trunk_payload,
+    std::string mtp_a_payload,
+    std::string mtp_b_payload,
+    std::string tail_payload
+) {
+    GgufWriter w;
+    w.string("general.architecture", "qwen4exp");
+    for (const auto& [key, value] : std::vector<std::pair<const char*, std::uint32_t>>{
+             {"qwen4exp.block_count", 41u},
+             {"qwen4exp.nextn_predict_layers", 1u},
+             {"qwen4exp.context_length", 1048576},
+             {"qwen4exp.embedding_length", 2048},
+             {"qwen4exp.attention.head_count", 16},
+             {"qwen4exp.attention.head_count_kv", 2},
+             {"qwen4exp.attention.key_length", 256},
+             {"qwen4exp.attention.value_length", 256},
+             {"qwen4exp.rope.dimension_count", 64},
+             {"qwen4exp.expert_count", 256},
+             {"qwen4exp.expert_used_count", 8},
+             {"qwen4exp.expert_feed_forward_length", 512},
+             {"qwen4exp.expert_shared_feed_forward_length", 512},
+             {"qwen4exp.ssm.conv_kernel", 4},
+             {"qwen4exp.ssm.state_size", 128},
+             {"qwen4exp.ssm.group_count", 16},
+             {"qwen4exp.ssm.time_step_rank", 32},
+             {"qwen4exp.ssm.inner_size", 4096},
+             {"qwen4exp.hyper_connection.count", 4},
+             {"qwen4exp.hyper_connection.low_rank", 256},
+             {"qwen4exp.attention.indexer.head_count", 4},
+             {"qwen4exp.attention.indexer.key_length", 128},
+             {"qwen4exp.attention.indexer.top_k", 2048},
+             {"qwen4exp.ple.ngram_size", 3},
+             {"qwen4exp.ple.heads_per_ngram", 8},
+             {"qwen4exp.ple.conv_kernel", 4},
+             {"qwen4exp.ple.eos_token_id", 248044},
+             {"qwen4exp.ple.image_token_id", 248056},
+             {"qwen4exp.embedding_length_per_layer_input", 128},
+             {"tokenizer.ggml.eos_token_id", 248046}
+         })
+        w.u32(key, value);
+    w.f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.f32("qwen4exp.rope.freq_base", 10000000.0f);
+    w.integers("qwen4exp.rope.dimension_sections", {11, 11, 10, 0});
+    std::vector<bool> recr(41, false);
+    std::vector<std::int32_t> ratios(41, 0);
+    for (std::size_t il = 0; il < 41; ++il) {
+        const bool is_recr = il < 40 && ((il + 1) % 4 != 0);
+        recr[il] = is_recr;
+        ratios[il] = is_recr ? 0 : 4;
+    }
+    w.booleans("qwen4exp.attention.recurrent_layers", recr);
+    w.integers("qwen4exp.attention.compress_ratios", ratios);
+    w.integers("qwen4exp.ple.layers", {1});
+    w.int64s(
+        "qwen4exp.ple.layer_multipliers",
+        {23703573157769LL, 20109073645365LL, 8052911324071LL}
+    );
+    w.integers(
+        "qwen4exp.ple.head_offsets",
+        {0,
+         10000019,
+         20000098,
+         30000201,
+         40000322,
+         50000461,
+         60000602,
+         70000771,
+         80000960,
+         90001183,
+         100001412,
+         110001659,
+         120001912,
+         130002173,
+         140002444,
+         150002747}
+    );
+    w.integers(
+        "qwen4exp.ple.head_vocab_sizes",
+        {10000019,
+         10000079,
+         10000103,
+         10000121,
+         10000139,
+         10000141,
+         10000169,
+         10000189,
+         10000223,
+         10000229,
+         10000247,
+         10000253,
+         10000261,
+         10000271,
+         10000303,
+         10000339}
+    );
+    w.string("tokenizer.ggml.model", "gpt2");
+    w.string("tokenizer.ggml.pre", "qwen4");
+    w.strings(
+        "tokenizer.ggml.tokens",
+        {"a",
+         "b",
+         "ab",
+         "<|endoftext|>",
+         "<|im_start|>",
+         "<|im_end|>",
+         "<think>",
+         "</think>",
+         "<tool_call>",
+         "</tool_call>",
+         "<|unused|>"}
+    );
+    w.integers("tokenizer.ggml.token_type", {1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 5});
+    w.strings("tokenizer.ggml.merges", {"a b"});
+    w.f32_tensor("blk.0.attn_q.weight", std::move(trunk_payload));
+    w.f32_tensor("blk.40.attn_k.weight", std::move(mtp_a_payload));
+    w.f32_tensor("blk.40.nextn.hnorm.weight", std::move(mtp_b_payload));
+    w.f32_tensor("output.weight", std::move(tail_payload));
+    return w.finish();
+}
+
+void qwen4_revision_upgrade_and_mtp_graft_units() {
+    Directory tmp;
+    const auto data = tmp.path / "data";
+    const auto root = tmp.path / "models";
+    const auto upstream = tmp.path / "upstream";
+
+    // Make trunk + tail comfortably larger than header + blk.40 so grafting saves
+    // bytes.
+    const std::string trunk_bytes(8192, 'T');
+    const std::string tail_bytes(4096, 'O');
+    const std::string old_mtp_a(512, 'A');
+    const std::string old_mtp_b(256, 'B');
+    const std::string new_mtp_a(512, 'X');
+    const std::string new_mtp_b(256, 'Y');
+
+    const std::string old_gguf =
+        qwen4exp_gguf_with_mtp_payload(trunk_bytes, old_mtp_a, old_mtp_b, tail_bytes);
+    const std::string new_gguf =
+        qwen4exp_gguf_with_mtp_payload(trunk_bytes, new_mtp_a, new_mtp_b, tail_bytes);
+    assert(old_gguf.size() == new_gguf.size());
+    assert(old_gguf != new_gguf);
+
+    const std::string engram_q4 = "engram-iq4-nl-unchanged-bytes-0123456789";
+    const std::string engram_q8 = "engram-q8-0-unchanged-bytes-abcdefghijkl";
+    const std::string mmproj = "mmproj-bf16-unchanged-bytes-zyxwvutsrqpo";
+
+    const std::string old_rev = "3ef64303abd0e81681d257437fc35d1ab0d49519";
+    const std::string new_rev = "3260a77d6f04ad2a5b227b1915b6a1d148140fad";
+
+    auto make_entry =
+        [&](const std::string& id, const std::string& rev, const Json& unsorted) {
+            Json ordered = Json::array();
+            for (const auto& f : unsorted)
+                if (f.at("name") == "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+                    ordered.push_back(f);
+            for (const auto& f : unsorted)
+                if (f.at("name") != "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+                    ordered.push_back(f);
+            Json req = Json::array();
+            std::uint64_t total = 0;
+            for (const auto& f : ordered) {
+                req.push_back(f.at("name"));
+                total += f.at("size").get<std::uint64_t>();
+            }
+            return Json{
+                {"id", id},
+                {"repo_id", "unsloth/Qwen4-35B-A3B-GGUF"},
+                {"revision", rev},
+                {"license", "apache-2.0"},
+                {"estimated_bytes", total},
+                {"kind", "llm"},
+                {"layout", "gguf"},
+                {"inference_available", true},
+                {"asset_name", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"},
+                {"required_files", req},
+                {"manifest", ordered}
+            };
+        };
+
+    const auto old_m_q4 = local_manifest(
+        upstream / "old-q4",
+        {{"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", old_gguf},
+         {"Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", engram_q4},
+         {"mmproj-BF16.gguf", mmproj}}
+    );
+    const auto old_m_q8 = local_manifest(
+        upstream / "old-q8",
+        {{"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", old_gguf},
+         {"Qwen4-35B-A3B-engram-Q8_0.gguf_file", engram_q8},
+         {"mmproj-BF16.gguf", mmproj}}
+    );
+    const auto new_m_q4 = local_manifest(
+        upstream / "new-q4",
+        {{"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", new_gguf},
+         {"Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", engram_q4},
+         {"mmproj-BF16.gguf", mmproj}}
+    );
+    const auto new_m_q8 = local_manifest(
+        upstream / "new-q8",
+        {{"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", new_gguf},
+         {"Qwen4-35B-A3B-engram-Q8_0.gguf_file", engram_q8},
+         {"mmproj-BF16.gguf", mmproj}}
+    );
+
+    // 1. Seed BOTH variants at old_rev.
+    catalog(
+        data,
+        Json::array(
+            {make_entry("qwen4-35b-q4-engram-q4", old_rev, old_m_q4),
+             make_entry("qwen4-35b-q4-engram-q8", old_rev, old_m_q8)}
+        )
+    );
+    const std::map<std::string, std::string> old_payloads{
+        {"https://unit.invalid/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", old_gguf},
+        {"https://unit.invalid/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", engram_q4},
+        {"https://unit.invalid/Qwen4-35B-A3B-engram-Q8_0.gguf_file", engram_q8},
+        {"https://unit.invalid/mmproj-BF16.gguf", mmproj}
+    };
+    auto old_fetch = [&](const std::string& url,
+                         const std::function<void(std::string_view)>& sink,
+                         const std::atomic_bool&,
+                         bool,
+                         std::uint64_t offset) -> std::int64_t {
+        const auto& body = old_payloads.at(url);
+        sink(std::string_view(body).substr(offset));
+        return std::int64_t(body.size() - offset);
+    };
+    ModelStore old_store(root, data, old_fetch);
+    const auto old_q4_dir = old_store.acquire("qwen4-35b-q4-engram-q4", running);
+    const auto old_q8_dir = old_store.acquire("qwen4-35b-q4-engram-q8", running);
+    assert(fs::exists(old_q4_dir / "complete.json"));
+    assert(fs::exists(old_q8_dir / "complete.json"));
+
+    // 2. Bump catalog to new_rev.
+    catalog(
+        data,
+        Json::array(
+            {make_entry("qwen4-35b-q4-engram-q4", new_rev, new_m_q4),
+             make_entry("qwen4-35b-q4-engram-q8", new_rev, new_m_q8)}
+        )
+    );
+    const std::map<std::string, std::string> new_payloads{
+        {"https://unit.invalid/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", new_gguf},
+        {"https://unit.invalid/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", engram_q4},
+        {"https://unit.invalid/Qwen4-35B-A3B-engram-Q8_0.gguf_file", engram_q8},
+        {"https://unit.invalid/mmproj-BF16.gguf", mmproj}
+    };
+    std::vector<std::string> full_fetches;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> range_fetches;
+    auto new_fetch = [&](const std::string& url,
+                         const std::function<void(std::string_view)>& sink,
+                         const std::atomic_bool&,
+                         bool,
+                         std::uint64_t offset) -> std::int64_t {
+        full_fetches.push_back(url);
+        const auto& body = new_payloads.at(url);
+        sink(std::string_view(body).substr(offset));
+        return std::int64_t(body.size() - offset);
+    };
+    auto new_range_fetch = [&](const std::string& url,
+                               std::uint64_t start,
+                               std::uint64_t end_excl,
+                               const std::function<void(std::string_view)>& sink,
+                               const std::atomic_bool&) -> bool {
+        range_fetches.emplace_back(start, end_excl);
+        const auto& body = new_payloads.at(url);
+        if (end_excl > body.size() || start >= end_excl)
+            return false;
+        sink(std::string_view(body).substr(start, end_excl - start));
+        return true;
+    };
+
+    ModelStore new_store(root, data, new_fetch, {}, new_range_fetch);
+    const auto rem_q8 = new_store.remaining_download_bytes("qwen4-35b-q4-engram-q8");
+    // Must reuse engram_q8 + mmproj (0 bytes) and estimate only header + blk.40 slice.
+    assert(rem_q8 > 0 && rem_q8 < new_gguf.size());
+
+    // Upgrade q4-engram-q8 via verified blk.40 byte-range grafting.
+    const auto new_q8_dir = new_store.acquire("qwen4-35b-q4-engram-q8", running);
+    assert(full_fetches.empty());
+    assert(range_fetches.size() == 2);  // [0, header_end) + [lo, hi)
+    assert(range_fetches[0].first == 0);
+    assert(
+        (range_fetches[0].second - range_fetches[0].first)
+            + (range_fetches[1].second - range_fetches[1].first)
+        == rem_q8
+    );
+    assert(
+        file_digest(
+            new_q8_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", running
+        )
+        == file_digest(
+            upstream / "new-q8" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            running
+        )
+    );
+    assert(new_store.complete(new_store.entry("qwen4-35b-q4-engram-q8")));
+    // Superseded directory of upgraded model ID is pruned; sibling variant stays
+    // intact!
+    assert(!fs::exists(old_q8_dir));
+    assert(fs::exists(old_q4_dir));
+    // Old hardlinked shard in untouched sibling variant must NOT be mutated!
+    assert(
+        file_digest(
+            old_q4_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", running
+        )
+        == file_digest(
+            upstream / "old-q4" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            running
+        )
+    );
+
+    // 3. Upgrading sibling q4-engram-q4 now downloads 0 bytes (reuses upgraded GGUF
+    //    from q4-engram-q8-new + unchanged engram_q4 from q4-engram-q4-old + mmproj)
+    //    and prunes old_q4_dir!
+    assert(new_store.remaining_download_bytes("qwen4-35b-q4-engram-q4") == 0);
+    range_fetches.clear();
+    const auto new_q4_dir = new_store.acquire("qwen4-35b-q4-engram-q4", running);
+    assert(full_fetches.empty());
+    assert(range_fetches.empty());
+    assert(new_store.complete(new_store.entry("qwen4-35b-q4-engram-q4")));
+    assert(!fs::exists(old_q4_dir));
+    assert(
+        fs::equivalent(
+            new_q4_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            new_q8_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        )
+    );
+
+    // 4. Graft fallback safety: range failure, header mismatch, or trunk mismatch
+    //    must cleanly discard .graft.tmp and fall back to full download.
+    for (int mode = 0; mode < 3; ++mode) {
+        Directory fb_tmp;
+        const auto fb_data = fb_tmp.path / "data";
+        const auto fb_root = fb_tmp.path / "models";
+        catalog(
+            fb_data,
+            Json::array({make_entry("qwen4-35b-q4-engram-q8", old_rev, old_m_q8)})
+        );
+        ModelStore seed_store(fb_root, fb_data, old_fetch);
+        const auto fb_old_dir = seed_store.acquire("qwen4-35b-q4-engram-q8", running);
+        assert(fs::exists(fb_old_dir));
+
+        const std::string changed_trunk_gguf = qwen4exp_gguf_with_mtp_payload(
+            std::string(8192, 'Z'), new_mtp_a, new_mtp_b, tail_bytes
+        );
+        const auto fb_new_gguf = (mode == 2) ? changed_trunk_gguf : new_gguf;
+        const auto fb_new_m = local_manifest(
+            fb_tmp.path / "up",
+            {{"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", fb_new_gguf},
+             {"Qwen4-35B-A3B-engram-Q8_0.gguf_file", engram_q8},
+             {"mmproj-BF16.gguf", mmproj}}
+        );
+        catalog(
+            fb_data,
+            Json::array({make_entry("qwen4-35b-q4-engram-q8", new_rev, fb_new_m)})
+        );
+        std::vector<std::string> fb_full;
+        auto fb_fetch = [&](const std::string& url,
+                            const std::function<void(std::string_view)>& sink,
+                            const std::atomic_bool&,
+                            bool,
+                            std::uint64_t offset) -> std::int64_t {
+            fb_full.push_back(url);
+            const std::string& body = url.ends_with(".gguf")        ? fb_new_gguf
+                                      : url.ends_with(".gguf_file") ? engram_q8
+                                                                    : mmproj;
+            sink(std::string_view(body).substr(offset));
+            return std::int64_t(body.size() - offset);
+        };
+        auto fb_range = [&](const std::string&,
+                            std::uint64_t start,
+                            std::uint64_t end_excl,
+                            const std::function<void(std::string_view)>& sink,
+                            const std::atomic_bool&) -> bool {
+            if (mode == 0)
+                return false;  // server refused Range (non-206)
+            std::string chunk = fb_new_gguf.substr(start, end_excl - start);
+            if (mode == 1 && start == 0 && !chunk.empty())
+                chunk[chunk.size() - 1] ^= 0x55;  // header mismatch
+            sink(chunk);
+            return true;
+        };
+        ModelStore fb_store(fb_root, fb_data, fb_fetch, {}, fb_range);
+        const auto fb_new_dir = fb_store.acquire("qwen4-35b-q4-engram-q8", running);
+        // Must have fallen back ONLY for the primary .gguf (engram & mmproj still
+        // reused!)
+        assert(fb_full.size() == 1);
+        assert(fb_full[0].ends_with("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"));
+        assert(fb_store.complete(fb_store.entry("qwen4-35b-q4-engram-q8")));
+        assert(!fs::exists(
+            fb_new_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf.graft.tmp"
+        ));
+        assert(!fs::exists(fb_old_dir));
+    }
+
+    // 5. Cancellation during graft discards temporary file cleanly and throws 499.
+    {
+        Directory c_tmp;
+        const auto c_data = c_tmp.path / "data";
+        const auto c_root = c_tmp.path / "models";
+        catalog(
+            c_data,
+            Json::array({make_entry("qwen4-35b-q4-engram-q8", old_rev, old_m_q8)})
+        );
+        ModelStore seed_store(c_root, c_data, old_fetch);
+        (void)seed_store.acquire("qwen4-35b-q4-engram-q8", running);
+        catalog(
+            c_data,
+            Json::array({make_entry("qwen4-35b-q4-engram-q8", new_rev, new_m_q8)})
+        );
+        std::atomic_bool stop{false};
+        auto c_range = [&](const std::string&,
+                           std::uint64_t start,
+                           std::uint64_t end_excl,
+                           const std::function<void(std::string_view)>& sink,
+                           const std::atomic_bool&) -> bool {
+            if (start == 0) {
+                sink(std::string_view(new_gguf).substr(0, end_excl));
+                return true;
+            }
+            stop.store(true);
+            sink(std::string_view(new_gguf).substr(start, 16));
+            return true;
+        };
+        ModelStore c_store(c_root, c_data, new_fetch, {}, c_range);
+        bool cancelled_499 = false;
+        try {
+            (void)c_store.acquire("qwen4-35b-q4-engram-q8", stop);
+        } catch (const RequestError& err) {
+            cancelled_499 = (err.status == 499);
+        }
+        assert(cancelled_499);
+        assert(!fs::exists(
+            c_root / ".qwen4-35b-q4-engram-q8.partial"
+            / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf.graft.tmp"
+        ));
+    }
+}
 }  // namespace
 
 #ifdef _WIN32
@@ -2751,5 +3222,6 @@ int main() {
     tokenizer_asset_units();
     qwen4exp_metadata_and_assets_units();
     qwen4_shared_file_dedup_and_selection_units();
+    qwen4_revision_upgrade_and_mtp_graft_units();
     std::cout << "C++ preparation units passed; no network or model execution.\n";
 }

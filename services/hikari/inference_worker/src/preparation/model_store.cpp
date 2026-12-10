@@ -132,6 +132,95 @@ curl_off_t transfer(
     return length;
 }
 
+bool transfer_range(
+    const std::string& url,
+    std::uint64_t start,
+    std::uint64_t end_exclusive,
+    Transfer& target,
+    const std::atomic_bool& cancel
+) {
+    preparation_cancel(cancel);
+    if (end_exclusive <= start || !url.starts_with("https://"))
+        return false;
+    static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (initialized != CURLE_OK)
+        return false;
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(
+        curl_easy_init(), curl_easy_cleanup
+    );
+    if (!curl)
+        return false;
+    const std::string range =
+        std::to_string(start) + "-" + std::to_string(end_exclusive - 1);
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
+        curl_slist_append(nullptr, "Accept-Encoding: identity"), curl_slist_free_all
+    );
+    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(curl.get(), CURLOPT_RANGE, range.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, receive);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &target);
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, interrupted);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &cancel);
+    const auto status = curl_easy_perform(curl.get());
+    preparation_cancel(cancel);
+    if (status != CURLE_OK)
+        return false;
+    long http_code = 0;
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &http_code);
+    return http_code == 206L && target.received == (end_exclusive - start);
+}
+
+bool fetch_range(
+    const ModelStore::Fetch& full_source,
+    const ModelStore::RangeFetch& range_source,
+    const std::string& url,
+    std::uint64_t start,
+    std::uint64_t end_exclusive,
+    Transfer& target,
+    const std::atomic_bool& cancel
+) {
+    if (end_exclusive <= start)
+        return false;
+    const auto expected = end_exclusive - start;
+    target.received = 0;
+    target.maximum = expected;
+    if (range_source) {
+        preparation_cancel(cancel);
+        bool write_ok = true;
+        const bool ok = range_source(
+            url,
+            start,
+            end_exclusive,
+            [&](std::string_view chunk) {
+                preparation_cancel(cancel);
+                if (!write_ok)
+                    return;
+                if (receive(const_cast<char*>(chunk.data()), 1, chunk.size(), &target)
+                    != chunk.size()) {
+                    write_ok = false;
+                }
+            },
+            cancel
+        );
+        preparation_cancel(cancel);
+        return ok && write_ok && target.received == expected;
+    }
+    if (full_source)
+        return false;
+    return transfer_range(url, start, end_exclusive, target, cancel);
+}
+
 std::int64_t fetch(
     const ModelStore::Fetch& source,
     const std::string& url,
@@ -385,6 +474,404 @@ bool materialize_shared_file(
     fs::rename(temporary, target);
     return true;
 }
+
+bool read_u32_le(const std::string& buf, std::size_t& pos, std::uint32_t& out) {
+    if (pos > buf.size() || buf.size() - pos < 4)
+        return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(buf.data() + pos);
+    out = std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16)
+          | (std::uint32_t(p[3]) << 24);
+    pos += 4;
+    return true;
+}
+
+bool read_u64_le(const std::string& buf, std::size_t& pos, std::uint64_t& out) {
+    if (pos > buf.size() || buf.size() - pos < 8)
+        return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(buf.data() + pos);
+    out = std::uint64_t(p[0]) | (std::uint64_t(p[1]) << 8) | (std::uint64_t(p[2]) << 16)
+          | (std::uint64_t(p[3]) << 24) | (std::uint64_t(p[4]) << 32)
+          | (std::uint64_t(p[5]) << 40) | (std::uint64_t(p[6]) << 48)
+          | (std::uint64_t(p[7]) << 56);
+    pos += 8;
+    return true;
+}
+
+std::size_t gguf_fixed_value_size(std::uint32_t type) {
+    switch (type) {
+    case 0:
+    case 1:
+    case 7:
+        return 1;
+    case 2:
+    case 3:
+        return 2;
+    case 4:
+    case 5:
+    case 6:
+        return 4;
+    case 10:
+    case 11:
+    case 12:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
+bool skip_gguf_value(
+    const std::string& buf, std::size_t& pos, std::uint32_t type, unsigned depth = 0
+) {
+    if (depth > 8)
+        return false;
+    if (const auto fixed = gguf_fixed_value_size(type)) {
+        if (pos > buf.size() || buf.size() - pos < fixed)
+            return false;
+        pos += fixed;
+        return true;
+    }
+    if (type == 8) {
+        std::uint64_t len = 0;
+        if (!read_u64_le(buf, pos, len) || len > buf.size() - pos)
+            return false;
+        pos += std::size_t(len);
+        return true;
+    }
+    if (type == 9) {
+        std::uint32_t elem_type = 0;
+        std::uint64_t count = 0;
+        if (!read_u32_le(buf, pos, elem_type) || !read_u64_le(buf, pos, count)
+            || count > 10000000ULL)
+            return false;
+        if (const auto fixed = gguf_fixed_value_size(elem_type)) {
+            if (count > (buf.size() - pos) / fixed)
+                return false;
+            pos += std::size_t(count) * fixed;
+            return true;
+        }
+        for (std::uint64_t i = 0; i < count; ++i) {
+            if (!skip_gguf_value(buf, pos, elem_type, depth + 1))
+                return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+struct ParsedGgufMtpRange {
+    std::uint64_t header_end = 0;
+    std::uint64_t range_lo = 0;
+    std::uint64_t range_hi = 0;
+};
+
+// Parses a GGUF v2/v3 header to locate a contiguous `blk.40.*` MTP tensor payload
+// slice `[range_lo, range_hi)` for verified byte-range upgrades.
+std::optional<ParsedGgufMtpRange>
+parse_gguf_mtp_range(const fs::path& path, std::uint64_t file_size) {
+    if (file_size < 24)
+        return std::nullopt;
+    constexpr std::array<std::uint64_t, 2> kCaps = {
+        16ULL * 1024 * 1024, 64ULL * 1024 * 1024
+    };
+    for (const auto cap : kCaps) {
+        const auto read_len = std::min(file_size, cap);
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+            return std::nullopt;
+        std::string buf(std::size_t(read_len), '\0');
+        input.read(buf.data(), static_cast<std::streamsize>(read_len));
+        if (!input)
+            return std::nullopt;
+        if (buf.compare(0, 4, "GGUF") != 0)
+            return std::nullopt;
+        std::size_t pos = 4;
+        std::uint32_t version = 0;
+        std::uint64_t n_tensors = 0;
+        std::uint64_t n_kv = 0;
+        if (!read_u32_le(buf, pos, version) || !read_u64_le(buf, pos, n_tensors)
+            || !read_u64_le(buf, pos, n_kv))
+            return std::nullopt;
+        if ((version != 2 && version != 3) || n_tensors == 0 || n_tensors > 65536
+            || n_kv > 65536)
+            return std::nullopt;
+        std::uint64_t alignment = 32;
+        bool truncated = false;
+        for (std::uint64_t i = 0; i < n_kv; ++i) {
+            std::uint64_t key_len = 0;
+            if (!read_u64_le(buf, pos, key_len) || key_len > buf.size() - pos) {
+                truncated = true;
+                break;
+            }
+            const std::string_view key(buf.data() + pos, std::size_t(key_len));
+            pos += std::size_t(key_len);
+            std::uint32_t val_type = 0;
+            if (!read_u32_le(buf, pos, val_type)) {
+                truncated = true;
+                break;
+            }
+            if (key == "general.alignment" && val_type == 4) {
+                std::size_t peek = pos;
+                std::uint32_t parsed_align = 0;
+                if (!read_u32_le(buf, peek, parsed_align)) {
+                    truncated = true;
+                    break;
+                }
+                if (parsed_align == 0 || parsed_align > 1048576
+                    || (parsed_align & (parsed_align - 1)) != 0)
+                    return std::nullopt;
+                alignment = parsed_align;
+            }
+            if (!skip_gguf_value(buf, pos, val_type)) {
+                truncated = true;
+                break;
+            }
+        }
+        if (truncated) {
+            if (read_len < file_size)
+                continue;
+            return std::nullopt;
+        }
+
+        struct TensorSlice {
+            std::uint64_t offset = 0;
+            bool is_mtp = false;
+        };
+
+        std::vector<TensorSlice> slices;
+        slices.reserve(std::size_t(n_tensors));
+        for (std::uint64_t i = 0; i < n_tensors; ++i) {
+            std::uint64_t name_len = 0;
+            if (!read_u64_le(buf, pos, name_len) || name_len > buf.size() - pos) {
+                truncated = true;
+                break;
+            }
+            const std::string_view name(buf.data() + pos, std::size_t(name_len));
+            pos += std::size_t(name_len);
+            std::uint32_t n_dims = 0;
+            if (!read_u32_le(buf, pos, n_dims) || n_dims > 8) {
+                truncated = true;
+                break;
+            }
+            const std::uint64_t skip_dims = std::uint64_t(n_dims) * 8ULL + 4ULL;
+            if (skip_dims > buf.size() - pos) {
+                truncated = true;
+                break;
+            }
+            pos += std::size_t(skip_dims);
+            std::uint64_t rel_offset = 0;
+            if (!read_u64_le(buf, pos, rel_offset)) {
+                truncated = true;
+                break;
+            }
+            slices.push_back({rel_offset, name.starts_with("blk.40.")});
+        }
+        if (truncated) {
+            if (read_len < file_size)
+                continue;
+            return std::nullopt;
+        }
+        const std::uint64_t header_end = pos;
+        if (header_end == 0 || header_end > file_size)
+            return std::nullopt;
+        const std::uint64_t rem = header_end % alignment;
+        const std::uint64_t pad = rem == 0 ? 0 : (alignment - rem);
+        if (pad > file_size - header_end)
+            return std::nullopt;
+        const std::uint64_t data_start = header_end + pad;
+        std::stable_sort(
+            slices.begin(),
+            slices.end(),
+            [](const TensorSlice& a, const TensorSlice& b) {
+                return a.offset < b.offset;
+            }
+        );
+        std::vector<std::size_t> mtp_indices;
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            if (slices[i].is_mtp)
+                mtp_indices.push_back(i);
+        }
+        if (mtp_indices.empty())
+            return std::nullopt;
+        if (mtp_indices.back() - mtp_indices.front() + 1 != mtp_indices.size())
+            return std::nullopt;
+        const auto first_off = slices[mtp_indices.front()].offset;
+        if (first_off > file_size - data_start)
+            return std::nullopt;
+        const std::uint64_t range_lo = data_start + first_off;
+        std::uint64_t range_hi = file_size;
+        if (mtp_indices.back() + 1 < slices.size()) {
+            const auto next_off = slices[mtp_indices.back() + 1].offset;
+            if (next_off > file_size - data_start)
+                return std::nullopt;
+            range_hi = data_start + next_off;
+        }
+        if (range_lo < data_start || range_hi <= range_lo || range_hi > file_size)
+            return std::nullopt;
+        const std::uint64_t patch_bytes = range_hi - range_lo;
+        if (patch_bytes > file_size - header_end
+            || header_end + patch_bytes >= file_size)
+            return std::nullopt;
+        return ParsedGgufMtpRange{header_end, range_lo, range_hi};
+    }
+    return std::nullopt;
+}
+
+bool stream_local_slice(
+    std::ifstream& input,
+    std::uint64_t offset,
+    std::uint64_t length,
+    std::ofstream& output,
+    EVP_MD_CTX* digest,
+    const std::atomic_bool& cancel,
+    const std::function<void(std::size_t)>& progress
+) {
+    if (length == 0)
+        return true;
+    input.clear();
+    input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    if (!input)
+        return false;
+    // Keep 1 MiB copy buffer off the limited Windows thread stack.
+    std::vector<char> buffer(1024 * 1024);
+    std::uint64_t remaining = length;
+    while (remaining > 0) {
+        preparation_cancel(cancel);
+        const auto count = std::min<std::uint64_t>(remaining, buffer.size());
+        input.read(buffer.data(), static_cast<std::streamsize>(count));
+        if (!input)
+            return false;
+        output.write(buffer.data(), static_cast<std::streamsize>(count));
+        if (!output || EVP_DigestUpdate(digest, buffer.data(), count) != 1)
+            return false;
+        remaining -= count;
+        if (progress)
+            progress(std::size_t(count));
+    }
+    return true;
+}
+
+// Upgrades a prior-revision GGUF file into a brand-new staged target by fetching
+// only its header (for exact layout verification) and contiguous `blk.40.*` byte
+// range, streaming all unchanged bytes locally and verifying the full-file SHA-256.
+// Never mutates `source`. Returns false on any mismatch/range failure so callers
+// can fall back cleanly to a full download.
+bool try_graft_gguf_mtp(
+    const std::string& url,
+    const fs::path& source,
+    const fs::path& target,
+    const ManifestFile& item,
+    std::uint64_t header_end,
+    std::uint64_t range_lo,
+    std::uint64_t range_hi,
+    const std::atomic_bool& cancel,
+    const ModelStore::Fetch& full_source,
+    const ModelStore::RangeFetch& range_source,
+    const std::function<void(std::size_t)>& progress
+) {
+    if (item.algorithm != "sha256" || header_end == 0 || range_lo < header_end
+        || range_hi <= range_lo || range_hi > item.size)
+        return false;
+    preparation_cancel(cancel);
+
+    std::ifstream input(source, std::ios::binary);
+    if (!input)
+        return false;
+    std::string local_header(std::size_t(header_end), '\0');
+    input.read(local_header.data(), static_cast<std::streamsize>(header_end));
+    if (!input)
+        return false;
+
+    Transfer remote_header;
+    if (!fetch_range(
+            full_source, range_source, url, 0, header_end, remote_header, cancel
+        )
+        || remote_header.bytes != local_header) {
+        return false;
+    }
+
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(
+        EVP_MD_CTX_new(), EVP_MD_CTX_free
+    );
+    if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
+        return false;
+
+    fs::create_directories(target.parent_path());
+    auto temporary = target;
+    temporary += ".graft.tmp";
+    std::error_code rm_ec;
+    fs::remove(temporary, rm_ec);
+
+    auto cleanup = [&]() {
+        std::error_code ec;
+        fs::remove(temporary, ec);
+    };
+
+    try {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            cleanup();
+            return false;
+        }
+        if (!stream_local_slice(
+                input, 0, range_lo, output, digest.get(), cancel, progress
+            )) {
+            output.close();
+            cleanup();
+            return false;
+        }
+        Transfer mtp_patch;
+        mtp_patch.output = &output;
+        mtp_patch.digest = digest.get();
+        mtp_patch.progress = progress;
+        if (!fetch_range(
+                full_source, range_source, url, range_lo, range_hi, mtp_patch, cancel
+            )) {
+            output.close();
+            cleanup();
+            return false;
+        }
+        if (!stream_local_slice(
+                input,
+                range_hi,
+                item.size - range_hi,
+                output,
+                digest.get(),
+                cancel,
+                progress
+            )) {
+            output.close();
+            cleanup();
+            return false;
+        }
+        output.close();
+        if (output.fail()) {
+            cleanup();
+            return false;
+        }
+        std::array<unsigned char, EVP_MAX_MD_SIZE> bytes{};
+        unsigned count = 0;
+        if (EVP_DigestFinal_ex(digest.get(), bytes.data(), &count) != 1) {
+            cleanup();
+            return false;
+        }
+        constexpr char hex[] = "0123456789abcdef";
+        std::string actual;
+        actual.reserve(count * 2);
+        for (unsigned i = 0; i < count; ++i) {
+            actual += hex[bytes[i] >> 4];
+            actual += hex[bytes[i] & 15];
+        }
+        if (actual != item.digest) {
+            cleanup();
+            return false;
+        }
+        fs::rename(temporary, target);
+        return true;
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+}
 }  // namespace
 
 void ManifestFile::validate() const {
@@ -490,10 +977,14 @@ CatalogEntry CatalogEntry::parse(const Json& value) {
 }
 
 ModelStore::ModelStore(
-    fs::path root, fs::path data, Fetch fetch, DownloadProgress progress
+    fs::path root,
+    fs::path data,
+    Fetch fetch,
+    DownloadProgress progress,
+    RangeFetch range_fetch
 )
     : root_(std::move(root)), data_(std::move(data)), fetch_(std::move(fetch)),
-      progress_(std::move(progress)) {
+      progress_(std::move(progress)), range_fetch_(std::move(range_fetch)) {
     const auto document = read_document(data_ / "catalog.json");
     assets_ = document.at("assets").get<std::vector<std::string>>();
     std::set<std::string> identities;
@@ -679,16 +1170,17 @@ std::optional<fs::path> ModelStore::find_shared_file(
 ) const {
     if (item.algorithm != "sha256" || !fs::exists(root_))
         return std::nullopt;
-    for (const auto& other : catalog_) {
-        const auto dir = root_ / (other.id + "-" + other.revision);
+    auto check_dir = [&](const fs::path& dir,
+                         const std::string& expected_rev) -> std::optional<fs::path> {
         if (dir == exclude_dir || !fs::exists(dir / "complete.json"))
-            continue;
+            return std::nullopt;
         try {
             if (!has_no_symlink_ancestors(dir / "complete.json", root_))
-                continue;
+                return std::nullopt;
             const auto marker = read_document(dir / "complete.json");
-            if (marker.value("revision", std::string{}) != other.revision)
-                continue;
+            const auto rev = marker.value("revision", std::string{});
+            if (rev.empty() || rev != expected_rev)
+                return std::nullopt;
             const auto recorded = parse_manifest(marker.at("files"));
             for (const auto& existing : recorded) {
                 if (existing.algorithm != "sha256" || existing.size != item.size
@@ -704,10 +1196,173 @@ std::optional<fs::path> ModelStore::find_shared_file(
                 }
             }
         } catch (const std::exception&) {
+            return std::nullopt;
+        }
+        return std::nullopt;
+    };
+
+    std::set<std::string> visited;
+    for (const auto& other : catalog_) {
+        const auto name = other.id + "-" + other.revision;
+        visited.insert(name);
+        if (auto found = check_dir(root_ / name, other.revision))
+            return found;
+    }
+
+    // Also scan prior verified `<catalog_id>-<old_revision>` directories so
+    // catalog revision upgrades reuse unchanged files without re-downloading.
+    std::error_code dir_ec;
+    for (const auto& entry : fs::directory_iterator(root_, dir_ec)) {
+        if (dir_ec)
+            break;
+        std::error_code st_ec;
+        if (entry.is_symlink(st_ec) || st_ec || !entry.is_directory(st_ec) || st_ec)
             continue;
+        const auto name = entry.path().filename().string();
+        if (name.empty() || name.starts_with('.') || visited.contains(name))
+            continue;
+        for (const auto& other : catalog_) {
+            const auto prefix = other.id + "-";
+            if (!name.starts_with(prefix) || name.size() <= prefix.size())
+                continue;
+            const auto old_rev = name.substr(prefix.size());
+            if (auto found = check_dir(entry.path(), old_rev))
+                return found;
         }
     }
     return std::nullopt;
+}
+
+std::optional<ModelStore::PriorGgufGraftSource>
+ModelStore::find_prior_gguf_graft_source(
+    const CatalogEntry& model, const ManifestFile& item, const fs::path& exclude_dir
+) const {
+    if (model.layout != "gguf" || item.algorithm != "sha256"
+        || !item.name.ends_with(".gguf") || item.name.starts_with("mmproj-")
+        || !fs::exists(root_))
+        return std::nullopt;
+
+    auto check_dir = [&](
+                         const fs::path& dir, const std::string& expected_rev
+                     ) -> std::optional<PriorGgufGraftSource> {
+        if (dir == exclude_dir || !fs::exists(dir / "complete.json"))
+            return std::nullopt;
+        try {
+            if (!has_no_symlink_ancestors(dir / "complete.json", root_))
+                return std::nullopt;
+            const auto marker = read_document(dir / "complete.json");
+            const auto rev = marker.value("revision", std::string{});
+            if (rev.empty() || rev != expected_rev)
+                return std::nullopt;
+            const auto recorded = parse_manifest(marker.at("files"));
+            for (const auto& existing : recorded) {
+                if (existing.name != item.name || existing.algorithm != "sha256"
+                    || existing.size != item.size || existing.digest == item.digest)
+                    continue;
+                auto candidate = dir / existing.name;
+                std::error_code ec;
+                if (!has_no_symlink_ancestors(candidate, root_))
+                    continue;
+                if (!fs::is_regular_file(candidate, ec) || ec
+                    || fs::file_size(candidate, ec) != item.size || ec)
+                    continue;
+                if (const auto range = parse_gguf_mtp_range(candidate, item.size)) {
+                    return PriorGgufGraftSource{
+                        std::move(candidate),
+                        GgufMtpRange{
+                            range->header_end, range->range_lo, range->range_hi
+                        }
+                    };
+                }
+            }
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+        return std::nullopt;
+    };
+
+    std::vector<std::pair<fs::path, std::string>> same_model;
+    std::vector<std::pair<fs::path, std::string>> other_models;
+    std::error_code dir_ec;
+    for (const auto& entry : fs::directory_iterator(root_, dir_ec)) {
+        if (dir_ec)
+            break;
+        std::error_code st_ec;
+        if (entry.is_symlink(st_ec) || st_ec || !entry.is_directory(st_ec) || st_ec)
+            continue;
+        const auto name = entry.path().filename().string();
+        if (name.empty() || name.starts_with('.'))
+            continue;
+        const auto own_prefix = model.id + "-";
+        if (name.starts_with(own_prefix) && name.size() > own_prefix.size()) {
+            same_model.emplace_back(entry.path(), name.substr(own_prefix.size()));
+            continue;
+        }
+        for (const auto& other : catalog_) {
+            if (other.id == model.id)
+                continue;
+            const auto prefix = other.id + "-";
+            if (name.starts_with(prefix) && name.size() > prefix.size()) {
+                other_models.emplace_back(entry.path(), name.substr(prefix.size()));
+                break;
+            }
+        }
+    }
+    for (const auto& [dir, rev] : same_model) {
+        if (auto found = check_dir(dir, rev))
+            return found;
+    }
+    for (const auto& [dir, rev] : other_models) {
+        if (auto found = check_dir(dir, rev))
+            return found;
+    }
+    return std::nullopt;
+}
+
+void ModelStore::prune_superseded_revisions(
+    const CatalogEntry& model, const fs::path& keep_dir
+) {
+    if (!fs::exists(root_))
+        return;
+    std::set<std::string> active_dirs;
+    for (const auto& other : catalog_)
+        active_dirs.insert(other.id + "-" + other.revision);
+    if (!keep_dir.empty())
+        active_dirs.insert(keep_dir.filename().string());
+
+    const auto prefix = model.id + "-";
+    std::error_code dir_ec;
+    std::vector<fs::path> stale;
+    for (const auto& entry : fs::directory_iterator(root_, dir_ec)) {
+        if (dir_ec)
+            break;
+        std::error_code st_ec;
+        if (entry.is_symlink(st_ec) || st_ec || !entry.is_directory(st_ec) || st_ec)
+            continue;
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(prefix) || name.size() <= prefix.size()
+            || active_dirs.contains(name))
+            continue;
+        const auto old_rev = name.substr(prefix.size());
+        const auto marker_path = entry.path() / "complete.json";
+        if (!has_no_symlink_ancestors(marker_path, root_)
+            || !fs::is_regular_file(marker_path, st_ec) || st_ec)
+            continue;
+        try {
+            const auto marker = read_document(marker_path);
+            if (marker.value("revision", std::string{}) != old_rev)
+                continue;
+        } catch (const std::exception&) {
+            continue;
+        }
+        stale.push_back(entry.path());
+    }
+    for (const auto& path : stale) {
+        std::error_code rm_ec;
+        fs::remove_all(path, rm_ec);
+        std::lock_guard guard(gguf_mutex_);
+        gguf_validations_.erase(path.string());
+    }
 }
 
 std::uint64_t ModelStore::remaining_download_bytes(const CatalogEntry& model) const {
@@ -735,6 +1390,11 @@ std::uint64_t ModelStore::remaining_download_bytes(const CatalogEntry& model) co
             }
         } else if (find_shared_file(file, destination).has_value()) {
             need_bytes = 0;
+        } else if (
+            const auto graft = find_prior_gguf_graft_source(model, file, destination)
+        ) {
+            need_bytes = graft->range.header_end
+                         + (graft->range.range_hi - graft->range.range_lo);
         }
         if (need_bytes > UINT64_MAX - remaining)
             return UINT64_MAX;
@@ -1051,6 +1711,35 @@ fs::path ModelStore::acquire(const std::string& model, const std::atomic_bool& c
                     progress(file.size);
             }
         }
+        if (!reused && !fs::exists(target) && catalog.layout == "gguf") {
+            if (const auto graft =
+                    find_prior_gguf_graft_source(catalog, file, destination)) {
+                std::uint64_t graft_reported = 0;
+                auto graft_progress = [&](std::size_t bytes) {
+                    graft_reported += bytes;
+                    progress(bytes);
+                };
+                reused = try_graft_gguf_mtp(
+                    file.url,
+                    graft->path,
+                    target,
+                    file,
+                    graft->range.header_end,
+                    graft->range.range_lo,
+                    graft->range.range_hi,
+                    cancel,
+                    fetch_,
+                    range_fetch_,
+                    graft_progress
+                );
+                if (!reused && graft_reported > 0) {
+                    downloaded = downloaded >= graft_reported
+                                     ? (downloaded - graft_reported)
+                                     : 0;
+                    reported = std::min(reported, downloaded);
+                }
+            }
+        }
         if (!reused) {
             const auto url = (catalog.layout == "composite" || catalog.layout == "gguf")
                                  ? file.url
@@ -1085,6 +1774,7 @@ fs::path ModelStore::acquire(const std::string& model, const std::atomic_bool& c
     preparation_cancel(cancel);
     write_document(stage / "complete.json", {{"revision", revision}, {"files", files}});
     fs::rename(stage, destination);
+    prune_superseded_revisions(catalog, destination);
     return destination;
 }
 

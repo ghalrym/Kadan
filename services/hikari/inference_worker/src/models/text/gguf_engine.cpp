@@ -888,6 +888,10 @@ bool Engine::supports_mtp() const noexcept {
     return impl_ && impl_->model && impl_->model->supports_mtp();
 }
 
+std::size_t Engine::mtp_draft_limit() const noexcept {
+    return (impl_ && impl_->model) ? impl_->model->mtp_draft_limit() : 0;
+}
+
 std::optional<Engine::MtpStepResult> Engine::step_mtp(
     unsigned token,
     std::size_t n_max,

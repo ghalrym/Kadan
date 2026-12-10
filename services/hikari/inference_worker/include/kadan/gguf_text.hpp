@@ -285,6 +285,7 @@ public:
     // Optional built-in blk.40 MTP speculative decoding (greedy when temperature <= 0,
     // lossless Leviathan rejection sampling when temperature > 0).
     bool supports_mtp() const noexcept;
+    std::size_t mtp_draft_limit() const noexcept;
     std::optional<MtpStepResult> step_mtp(
         unsigned token,
         std::size_t n_max,

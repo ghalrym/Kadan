@@ -81,10 +81,21 @@ public:
         bool,
         std::uint64_t
     )>;
+    using RangeFetch = std::function<bool(
+        const std::string&,
+        std::uint64_t,
+        std::uint64_t,
+        const std::function<void(std::string_view)>&,
+        const std::atomic_bool&
+    )>;
     using DownloadProgress =
         std::function<void(const std::string&, std::uint64_t, std::uint64_t)>;
     ModelStore(
-        fs::path root, fs::path data, Fetch fetch = {}, DownloadProgress progress = {}
+        fs::path root,
+        fs::path data,
+        Fetch fetch = {},
+        DownloadProgress progress = {},
+        RangeFetch range_fetch = {}
     );
     const CatalogEntry& entry(const std::string& model) const;
     fs::path acquire(const std::string& model, const std::atomic_bool& cancel);
@@ -115,9 +126,25 @@ public:
     ) const;
 
 private:
+    struct GgufMtpRange {
+        std::uint64_t header_end = 0;
+        std::uint64_t range_lo = 0;
+        std::uint64_t range_hi = 0;
+    };
+
+    struct PriorGgufGraftSource {
+        fs::path path;
+        GgufMtpRange range;
+    };
+
     std::optional<Bytes> completed_bytes(const CatalogEntry& entry) const;
     std::optional<fs::path>
     find_shared_file(const ManifestFile& item, const fs::path& exclude_dir) const;
+    std::optional<PriorGgufGraftSource> find_prior_gguf_graft_source(
+        const CatalogEntry& model, const ManifestFile& item, const fs::path& exclude_dir
+    ) const;
+    void
+    prune_superseded_revisions(const CatalogEntry& model, const fs::path& keep_dir);
     void
     prepare_gguf(const CatalogEntry&, const fs::path&, const std::atomic_bool& cancel);
     std::vector<ManifestFile>
@@ -127,6 +154,7 @@ private:
     std::vector<std::string> assets_;
     Fetch fetch_;
     DownloadProgress progress_;
+    RangeFetch range_fetch_;
     std::mutex gguf_mutex_;
     std::map<std::string, GgufAssetValidation> gguf_validations_;
 };

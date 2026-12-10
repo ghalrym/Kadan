@@ -618,6 +618,10 @@ public:
         return false;
     }
 
+    virtual std::size_t mtp_draft_limit() const noexcept {
+        return 0;
+    }
+
     virtual std::optional<Qwen4MtpStepResult> forward_mtp(
         unsigned /*input_token*/,
         std::size_t /*position*/,
@@ -683,7 +687,11 @@ std::size_t qwen4exp_state_bytes(std::size_t context);
 
 // Device bytes of QSA FP16 KV + lightning indexer K caches, DeltaNet recurrent
 // state, resident parameters, and optional blk.40 MTP QSA cache.
-std::size_t qwen4exp_device_state_bytes(std::size_t context, bool include_mtp = true);
+std::size_t qwen4exp_device_state_bytes(
+    std::size_t context,
+    bool include_mtp = true,
+    std::size_t mtp_draft_len = Qwen4Geometry::default_mtp_draft_len
+);
 
 std::unique_ptr<Model> qwen4exp_model(
     const GgufWeights&,

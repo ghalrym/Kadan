@@ -393,7 +393,7 @@ class ImageProgressTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "id": "qwen4-35b-q4-engram-q8",
                         "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
-                        "revision": "3ef64303abd0e81681d257437fc35d1ab0d49519",
+                        "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
                         "license": "apache-2.0",
                         "estimated_bytes": 47382415904,
                         "kind": "llm",

@@ -80,7 +80,8 @@ struct Qwen4Geometry {
         (ple_conv_kernel - 1) * ple_ngram_size;  // 9
 
     static constexpr float rms_eps = 1e-6f;
-    static constexpr std::size_t default_mtp_draft_len = 2;
+    static constexpr std::size_t default_mtp_draft_len = 3;
+    static constexpr std::size_t hybrid_mtp_draft_len = 2;
     static constexpr std::size_t max_mtp_draft_len = 4;
 
     static constexpr bool is_recurrent_layer(std::size_t il) {
@@ -980,6 +981,11 @@ public:
     virtual bool is_hybrid() const noexcept = 0;
     virtual const Qwen4HybridPlan& hybrid_plan() const noexcept = 0;
     virtual bool supports_mtp() const noexcept = 0;
+
+    virtual std::size_t mtp_draft_limit() const noexcept {
+        return supports_mtp() ? Qwen4Geometry::default_mtp_draft_len : 0;
+    }
+
     virtual Qwen4MtpStats mtp_stats() const noexcept = 0;
 
     // Prefill `rows` tokens starting at `position`.
