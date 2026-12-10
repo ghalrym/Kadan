@@ -105,16 +105,17 @@ inline double next_unit_double(std::uint64_t& state) noexcept {
     return static_cast<double>(state >> 11) * (1.0 / 9007199254740992.0);
 }
 
-inline unsigned sample_logits(
+struct SparseProb {
+    unsigned token = 0;
+    float prob = 0.0f;
+};
+
+inline void apply_sampling_penalties(
     std::span<float> logits,
     const SamplingConfig& config,
     std::span<const unsigned> recent_tokens,
-    std::uint64_t& rng_state,
     std::span<const unsigned> dry_breakers = {}
 ) {
-    if (logits.empty())
-        throw std::runtime_error("text_sampling_empty_logits");
-
     if (config.has_token_penalties() && !recent_tokens.empty()) {
         const std::size_t start =
             (config.penalty_window > 0 && recent_tokens.size() > config.penalty_window)
@@ -197,6 +198,21 @@ inline unsigned sample_logits(
             }
         }
     }
+}
+
+// Applies configured penalties in-place on `logits` and returns the exact
+// normalized sparse target distribution used by `sample_logits` (and by
+// lossless Leviathan speculative verification when host penalties/filters run).
+inline std::vector<SparseProb> build_sampling_distribution(
+    std::span<float> logits,
+    const SamplingConfig& config,
+    std::span<const unsigned> recent_tokens,
+    std::span<const unsigned> dry_breakers = {}
+) {
+    if (logits.empty())
+        throw std::runtime_error("text_sampling_empty_logits");
+
+    apply_sampling_penalties(logits, config, recent_tokens, dry_breakers);
 
     if (config.temperature <= 0.0f) {
         std::optional<unsigned> best;
@@ -209,7 +225,7 @@ inline unsigned sample_logits(
         }
         if (!best)
             throw std::runtime_error("text_sampling_nonfinite_logits");
-        return *best;
+        return {{*best, 1.0f}};
     }
 
     const float inv_temp = 1.0f / config.temperature;
@@ -278,7 +294,7 @@ inline unsigned sample_logits(
         total += probs[i];
     }
     if (total <= 0.0 || !std::isfinite(total))
-        return candidates.front().second;
+        return {{candidates.front().second, 1.0f}};
     for (double& p : probs)
         p /= total;
 
@@ -297,15 +313,84 @@ inline unsigned sample_logits(
     double kept_sum = 0.0;
     for (std::size_t i = 0; i < kept; ++i)
         kept_sum += probs[i];
+    const double inv_kept = kept_sum > 0.0 ? (1.0 / kept_sum) : 1.0;
 
+    std::vector<SparseProb> dist;
+    dist.reserve(kept);
+    for (std::size_t i = 0; i < kept; ++i) {
+        dist.push_back({candidates[i].second, static_cast<float>(probs[i] * inv_kept)});
+    }
+    return dist;
+}
+
+inline unsigned
+sample_from_distribution(std::span<const SparseProb> dist, std::uint64_t& rng_state) {
+    if (dist.empty())
+        throw std::runtime_error("text_sampling_no_candidates");
+    if (dist.size() == 1)
+        return dist.front().token;
+    double kept_sum = 0.0;
+    for (const auto& e : dist)
+        kept_sum += static_cast<double>(e.prob);
     const double u = next_unit_double(rng_state) * kept_sum;
     double acc = 0.0;
-    for (std::size_t i = 0; i < kept; ++i) {
-        acc += probs[i];
+    for (const auto& e : dist) {
+        acc += static_cast<double>(e.prob);
         if (u < acc)
-            return candidates[i].second;
+            return e.token;
     }
-    return candidates[kept - 1].second;
+    return dist.back().token;
+}
+
+// Lossless Leviathan residual draw from normalize(max(0, p_target - p_draft)).
+// Because `target_dist` holds the full non-zero support of `p_target`, any
+// token outside `target_dist` has max(0, 0 - q) == 0 and contributes zero mass.
+inline unsigned sample_leviathan_residual(
+    std::span<const SparseProb> target_dist,
+    std::span<const float> draft_probs_full,
+    std::uint64_t& rng_state
+) {
+    if (target_dist.empty())
+        throw std::runtime_error("text_sampling_no_candidates");
+    double sum = 0.0;
+    for (const auto& e : target_dist) {
+        const float q =
+            e.token < draft_probs_full.size() ? draft_probs_full[e.token] : 0.0f;
+        const float diff = e.prob - q;
+        if (diff > 0.0f)
+            sum += static_cast<double>(diff);
+    }
+    if (sum <= 0.0 || !std::isfinite(sum))
+        return sample_from_distribution(target_dist, rng_state);
+    const double u = next_unit_double(rng_state) * sum;
+    double acc = 0.0;
+    unsigned chosen = target_dist.front().token;
+    for (const auto& e : target_dist) {
+        const float q =
+            e.token < draft_probs_full.size() ? draft_probs_full[e.token] : 0.0f;
+        const float diff = e.prob - q;
+        if (diff > 0.0f) {
+            acc += static_cast<double>(diff);
+            chosen = e.token;
+            if (u < acc)
+                return chosen;
+        }
+    }
+    return chosen;
+}
+
+inline unsigned sample_logits(
+    std::span<float> logits,
+    const SamplingConfig& config,
+    std::span<const unsigned> recent_tokens,
+    std::uint64_t& rng_state,
+    std::span<const unsigned> dry_breakers = {}
+) {
+    const auto dist =
+        build_sampling_distribution(logits, config, recent_tokens, dry_breakers);
+    if (config.temperature <= 0.0f)
+        return dist.front().token;
+    return sample_from_distribution(dist, rng_state);
 }
 
 }  // namespace kadan::text

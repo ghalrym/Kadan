@@ -183,11 +183,15 @@ Json worker_requirement(
             cpu_only_tables += tensor.bytes;
     }
     Bytes vision_bytes = 0;
+    Bytes mtp_bytes = 0;
     for (const auto& item : fs::directory_iterator(root)) {
         const auto name = item.path().filename().string();
-        if (item.is_regular_file() && name.starts_with("mmproj-")
-            && name.ends_with(".gguf"))
+        if (item.is_symlink() || !item.is_regular_file())
+            continue;
+        if (name.starts_with("mmproj-") && name.ends_with(".gguf"))
             vision_bytes += item.file_size();
+        else if (name == "mtp.safetensors")
+            mtp_bytes += item.file_size();
     }
     const Bytes off_gpu = experts + cpu_only_tables;
 #ifdef KADAN_UNIFIED_MEMORY
@@ -220,12 +224,18 @@ Json worker_requirement(
         ),
         sat_add(extra_pool_pref, swap_cache_pref)
     );
+    // Optional MTP drafter (`mtp.safetensors`) adds to preferred VRAM only so
+    // constrained GPUs still admit cleanly and automatically disable MTP.
+    const Bytes device_pref = sat_add(
+        sat_add(layout.packed, vision_bytes),
+        sat_add(sat_add(device_state, mtp_bytes), device_headroom)
+    );
     return footprint(
         model,
         layout.host + vision_bytes + text_host_headroom,
         host_pref,
         pinned + device_state + device_headroom,
-        layout.packed + vision_bytes + device_state + device_headroom,
+        device_pref,
         device_headroom
     );
 }

@@ -1081,11 +1081,13 @@ void ModelStore::validate_files(
             std::size_t primary_files = 0;
             for (const auto& file : files)
                 if (!file.name.starts_with("mmproj-")
-                    && !file.name.ends_with(".gguf_file"))
+                    && !file.name.ends_with(".gguf_file")
+                    && file.name != "mtp.safetensors")
                     ++primary_files;
             for (const auto& file : files)
                 preparation_check(
-                    (file.name.ends_with(".gguf") || file.name.ends_with(".gguf_file"))
+                    (file.name.ends_with(".gguf") || file.name.ends_with(".gguf_file")
+                     || file.name == "mtp.safetensors")
                         && !fs::path(file.name).has_parent_path()
                         && file.url.starts_with("https://")
                         && (primary_files == 1 || file.name != model.asset_name

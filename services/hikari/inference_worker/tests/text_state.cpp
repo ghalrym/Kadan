@@ -1261,6 +1261,100 @@ void qwen4_vision_mrope_ple_and_fallback() {
         );
     }
 }
+
+void inkling_mtp_descriptor_and_admission_units() {
+    using M = kadan::InklingMtpGeometry;
+    // 1. Official Thinking Machines mtp.safetensors requires exactly 54 BF16 tensors.
+    const auto specs = kadan::inkling_mtp_required_tensors();
+    check(specs.size() == 54u, "inkling_mtp_54_tensors");
+    std::size_t total_params = 0;
+    for (const auto& s : specs) {
+        check(s.rank >= 1u && s.rank <= 2u, "inkling_mtp_tensor_rank");
+        const std::size_t elems =
+            (s.rank == 1u) ? s.shape[0] : (s.shape[0] * s.shape[1]);
+        check(elems > 0u, "inkling_mtp_tensor_nonempty");
+        total_params += elems;
+    }
+    // Official mtp.safetensors has 317,897,872 BF16 elements (635,795,744 bytes
+    // of tensor payloads + 5,672-byte safetensors header = 635,801,416 bytes).
+    check(total_params == 317897872ULL, "inkling_mtp_param_count");
+    check(
+        total_params * sizeof(std::uint16_t) + 5672ULL == 635801416ULL,
+        "inkling_mtp_file_size_match"
+    );
+    check(
+        M::is_swa_layer(0) && !M::is_swa_layer(1) && M::is_swa_layer(2),
+        "inkling_mtp_swa"
+    );
+    check(M::layer_ring_capacity(0, 65536) == 2048u, "inkling_mtp_swa_ring");
+    check(M::layer_ring_capacity(1, 65536) == 65536u, "inkling_mtp_full_ring");
+
+    // 2. fuse_weight [4, 4] row-wise softmax (including large-logit stability).
+    const std::array<float, 16> raw_fuse = {
+        100.0f,
+        100.0f,
+        100.0f,
+        100.0f,
+        -10.0f,
+        0.0f,
+        10.0f,
+        0.0f,
+        0.0f,
+        0.0f,
+        0.0f,
+        1000.0f,
+        1.0f,
+        2.0f,
+        3.0f,
+        4.0f,
+    };
+    const auto alpha = kadan::inkling_mtp_softmax_fuse_weights(raw_fuse);
+    for (std::size_t r = 0; r < 4; ++r) {
+        double sum = 0.0;
+        for (std::size_t c = 0; c < 4; ++c) {
+            check(
+                alpha[r][c] >= 0.0f && alpha[r][c] <= 1.0f, "inkling_mtp_alpha_range"
+            );
+            sum += double(alpha[r][c]);
+        }
+        check(std::abs(sum - 1.0) < 1e-5, "inkling_mtp_alpha_sum");
+    }
+    check(std::abs(alpha[0][0] - 0.25f) < 1e-5f, "inkling_mtp_alpha_uniform");
+    check(alpha[2][3] > 0.9999f, "inkling_mtp_alpha_dominant");
+
+    // Reject wrong size or non-finite fuse_weight cleanly.
+    bool threw_short = false;
+    try {
+        (void)kadan::inkling_mtp_softmax_fuse_weights(
+            std::span<const float>(raw_fuse.data(), 12)
+        );
+    } catch (const std::exception&) {
+        threw_short = true;
+    }
+    check(threw_short, "inkling_mtp_fuse_reject_short");
+
+    // 3. VRAM footprint sizing & graceful admission fallback.
+    const std::size_t w_q8 = kadan::inkling_mtp_weight_bytes(true);
+    const std::size_t w_bf16 = kadan::inkling_mtp_weight_bytes(false);
+    check(w_q8 > (350ULL << 20) && w_q8 < (480ULL << 20), "inkling_mtp_q8_size");
+    check(w_bf16 > (680ULL << 20) && w_bf16 < (820ULL << 20), "inkling_mtp_bf16_size");
+    const std::size_t kv_64k = kadan::inkling_mtp_kv_bytes(65536);
+    check(kv_64k > (256ULL << 20) && kv_64k < (320ULL << 20), "inkling_mtp_kv_64k");
+
+    // Full-resident with comfortable spare VRAM admits; hybrid or tight VRAM declines.
+    check(
+        kadan::inkling_mtp_should_admit(2ULL << 30, 65536, false, true),
+        "inkling_mtp_admit_roomy"
+    );
+    check(
+        !kadan::inkling_mtp_should_admit(2ULL << 30, 65536, true, true),
+        "inkling_mtp_decline_hybrid"
+    );
+    check(
+        !kadan::inkling_mtp_should_admit(300ULL << 20, 65536, false, true),
+        "inkling_mtp_decline_tight_vram"
+    );
+}
 }  // namespace
 
 int main() {
@@ -1269,6 +1363,7 @@ int main() {
         checkpoint_copy();
         round_trip();
         inkling_gpu_geometry_and_scratch();
+        inkling_mtp_descriptor_and_admission_units();
         hybrid_host_cache_lru_and_variant_eviction();
         chat_host_memory_plan_scales_checkpoint_pool_and_swap_headroom();
         qwen4_state_memory_and_compact();

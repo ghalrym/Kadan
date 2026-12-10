@@ -800,26 +800,40 @@ void checkpoint_catalog_units() {
         )
         != klein.required_files.end()
     );
-    // Inkling 2 Mini standard Apache 2.0 checkpoints.
+    // Inkling 2 Mini standard Apache 2.0 checkpoints (GGUF + mmproj + official
+    // Thinking Machines DSpark mtp.safetensors).
     for (const auto* id : {"inkling-2-mini-iq4-nl", "inkling-2-mini-q8-0"}) {
         const auto& model = store.entry(id);
         assert(
             model.kind == "llm" && model.layout == "gguf" && model.inference_available
         );
         assert(model.license == "apache-2.0");
-        assert(model.manifest.size() == 2);
-        assert(model.manifest.front().name == model.asset_name);
-        assert(model.manifest.back().name.starts_with("mmproj-"));
+        assert(model.manifest.size() == 3);
+        assert(model.manifest[0].name == model.asset_name);
+        assert(model.manifest[1].name.starts_with("mmproj-"));
+        assert(model.manifest[2].name == "mtp.safetensors");
+        assert(model.manifest[2].size == 635801416ULL);
+        assert(
+            model.manifest[2].digest
+            == "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2"
+        );
+        assert(
+            model.manifest[2].url
+            == "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/"
+               "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9/mtp.safetensors"
+        );
         store.validate_files(model, model.manifest);
         std::uint64_t bytes = 0;
         for (const auto& file : model.manifest) {
             bytes += file.size;
-            assert(file.url.starts_with(
-                "https://huggingface.co/" + model.repo_id + "/resolve/" + model.revision
-                + "/"
-            ));
+            if (file.name != "mtp.safetensors") {
+                assert(file.url.starts_with(
+                    "https://huggingface.co/" + model.repo_id + "/resolve/"
+                ));
+            }
         }
         assert(bytes == model.estimated_bytes);
+        assert(store.allowed("mtp.safetensors", model));
         assert(!store.allowed("config.json", model));
         assert(!store.allowed("model.safetensors", model));
     }
@@ -3159,6 +3173,141 @@ void qwen4_revision_upgrade_and_mtp_graft_units() {
         ));
     }
 }
+
+void inkling_mtp_upgrade_and_requirement_units() {
+    Directory tmp;
+    const auto data = tmp.path / "data";
+    const auto root = tmp.path / "models";
+    const auto upstream = tmp.path / "upstream";
+
+    const std::string backbone_bytes = inkling2_loop_metadata(true);
+    const std::string mmproj_bytes = "synthetic-inkling-mmproj-bf16-payload";
+    const std::string mtp_bytes(4096, 'M');
+
+    const auto m_v1 = local_manifest(
+        upstream / "v1",
+        {{"Inkling-2-Mini-IQ4_NL.gguf", backbone_bytes},
+         {"mmproj-BF16.gguf", mmproj_bytes}}
+    );
+    const auto m_v2 = local_manifest(
+        upstream / "v2",
+        {{"Inkling-2-Mini-IQ4_NL.gguf", backbone_bytes},
+         {"mmproj-BF16.gguf", mmproj_bytes},
+         {"mtp.safetensors", mtp_bytes}}
+    );
+
+    auto make_inkling_entry = [&](const std::string& revision, const Json& unsorted) {
+        Json ordered = Json::array();
+        for (const auto& f : unsorted)
+            if (f.at("name") == "Inkling-2-Mini-IQ4_NL.gguf")
+                ordered.push_back(f);
+        for (const auto& f : unsorted)
+            if (f.at("name") != "Inkling-2-Mini-IQ4_NL.gguf")
+                ordered.push_back(f);
+        Json req = Json::array();
+        std::uint64_t total = 0;
+        for (const auto& f : ordered) {
+            req.push_back(f.at("name"));
+            total += f.at("size").get<std::uint64_t>();
+        }
+        return Json{
+            {"id", "inkling-2-mini-iq4-nl"},
+            {"repo_id", "unsloth/Inkling-2-Mini-GGUF"},
+            {"revision", revision},
+            {"license", "apache-2.0"},
+            {"estimated_bytes", total},
+            {"kind", "llm"},
+            {"layout", "gguf"},
+            {"inference_available", true},
+            {"asset_name", "Inkling-2-Mini-IQ4_NL.gguf"},
+            {"required_files", req},
+            {"manifest", ordered}
+        };
+    };
+
+    const std::map<std::string, std::string> payloads{
+        {"https://unit.invalid/Inkling-2-Mini-IQ4_NL.gguf", backbone_bytes},
+        {"https://unit.invalid/mmproj-BF16.gguf", mmproj_bytes},
+        {"https://unit.invalid/mtp.safetensors", mtp_bytes}
+    };
+    std::vector<std::string> fetched_urls;
+    auto fetch = [&](const std::string& url,
+                     const std::function<void(std::string_view)>& sink,
+                     const std::atomic_bool&,
+                     bool,
+                     std::uint64_t offset) -> std::int64_t {
+        fetched_urls.push_back(url);
+        const auto& body = payloads.at(url);
+        assert(offset <= body.size());
+        sink(std::string_view(body).substr(offset));
+        return std::int64_t(body.size() - offset);
+    };
+
+    // 1. Pre-download worker_requirement before vs after adding mtp.safetensors:
+    //    minimum host/device requirements stay fixed while preferred bytes grow
+    //    by mtp.safetensors (optional drafter never raises minimum admission).
+    const std::string old_rev = "e8a2cecf0e78914f07cc27b9be711a9b2c7561d9";
+    const std::string new_rev = old_rev + "-mtp1";
+    const auto empty_root = tmp.path / "empty-models";
+    catalog(data, Json::array({make_inkling_entry(old_rev, m_v1)}));
+    ModelStore empty_v1(empty_root, data, fetch);
+    const auto req_without_mtp =
+        worker_requirement(kadan::Workload::llm, "inkling-2-mini-iq4-nl", empty_v1);
+
+    // 2. Acquire v1 (pre-MTP revision: GGUF + mmproj only).
+    ModelStore store_v1(root, data, fetch);
+    const auto p_v1 = store_v1.acquire("inkling-2-mini-iq4-nl", running);
+    assert(fetched_urls.size() == 2);
+    assert(fs::exists(p_v1 / "complete.json"));
+
+    // Place an unrelated directory in `root` to confirm pruning only removes
+    // superseded revisions of the same model ID.
+    const auto unrelated = root / "other-model-rev1";
+    bytes(unrelated / "complete.json", R"({"revision":"rev1","files":[]})");
+
+    // 3. Upgrade catalog to v2 (adds mtp.safetensors): remaining bytes must count
+    //    ONLY mtp.safetensors, and acquire must reuse GGUF + mmproj without
+    //    re-downloading them, then prune the superseded v1 directory.
+    catalog(data, Json::array({make_inkling_entry(new_rev, m_v2)}));
+    ModelStore empty_v2(empty_root, data, fetch);
+    const auto req_with_mtp =
+        worker_requirement(kadan::Workload::llm, "inkling-2-mini-iq4-nl", empty_v2);
+    assert(req_with_mtp.at("minimum") == req_without_mtp.at("minimum"));
+    assert(
+        req_with_mtp.at("preferred").at(0).get<kadan::Bytes>()
+        == req_without_mtp.at("preferred").at(0).get<kadan::Bytes>() + mtp_bytes.size()
+    );
+    assert(
+        req_with_mtp.at("preferred").at(1).get<kadan::Bytes>()
+        == req_without_mtp.at("preferred").at(1).get<kadan::Bytes>() + mtp_bytes.size()
+    );
+
+    ModelStore store_v2(root, data, fetch);
+    assert(
+        store_v2.remaining_download_bytes("inkling-2-mini-iq4-nl") == mtp_bytes.size()
+    );
+
+    fetched_urls.clear();
+    const auto p_v2 = store_v2.acquire("inkling-2-mini-iq4-nl", running);
+    assert(fetched_urls.size() == 1);
+    assert(fetched_urls[0] == "https://unit.invalid/mtp.safetensors");
+    assert(p_v2 == root / ("inkling-2-mini-iq4-nl-" + new_rev));
+    assert(store_v2.complete(store_v2.entry("inkling-2-mini-iq4-nl")));
+    assert(store_v2.remaining_download_bytes("inkling-2-mini-iq4-nl") == 0);
+    assert(!fs::is_symlink(p_v2 / "Inkling-2-Mini-IQ4_NL.gguf"));
+    assert(!fs::is_symlink(p_v2 / "mmproj-BF16.gguf"));
+    assert(!fs::is_symlink(p_v2 / "mtp.safetensors"));
+    assert(
+        file_digest(p_v2 / "Inkling-2-Mini-IQ4_NL.gguf", running)
+        == file_digest(upstream / "v1" / "Inkling-2-Mini-IQ4_NL.gguf", running)
+    );
+    assert(
+        file_digest(p_v2 / "mtp.safetensors", running)
+        == file_digest(upstream / "v2" / "mtp.safetensors", running)
+    );
+    assert(!fs::exists(p_v1));
+    assert(fs::exists(unrelated / "complete.json"));
+}
 }  // namespace
 
 #ifdef _WIN32
@@ -3223,5 +3372,6 @@ int main() {
     qwen4exp_metadata_and_assets_units();
     qwen4_shared_file_dedup_and_selection_units();
     qwen4_revision_upgrade_and_mtp_graft_units();
+    inkling_mtp_upgrade_and_requirement_units();
     std::cout << "C++ preparation units passed; no network or model execution.\n";
 }

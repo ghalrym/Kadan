@@ -892,13 +892,18 @@ std::size_t Engine::mtp_draft_limit() const noexcept {
     return (impl_ && impl_->model) ? impl_->model->mtp_draft_limit() : 0;
 }
 
+bool Engine::supports_mtp_host_verify() const noexcept {
+    return impl_ && impl_->model && impl_->model->supports_mtp_host_verify();
+}
+
 std::optional<Engine::MtpStepResult> Engine::step_mtp(
     unsigned token,
     std::size_t n_max,
     float temperature,
     std::uint64_t rng_seed,
     float top_p,
-    std::size_t top_k
+    std::size_t top_k,
+    const MtpHostVerifyFn* host_verify
 ) {
     auto& m = *impl_;
     if (m.async_pending)
@@ -906,9 +911,14 @@ std::optional<Engine::MtpStepResult> Engine::step_mtp(
     if (!m.active || m.poisoned || n_max == 0 || m.tokens + 1 + n_max > m.p.context)
         return std::nullopt;
     try {
-        const auto res = m.model->forward_mtp(
-            token, m.tokens, n_max, temperature, rng_seed, top_p, top_k
-        );
+        const auto res =
+            host_verify
+                ? m.model->forward_mtp_host_verified(
+                      token, m.tokens, n_max, temperature, rng_seed, *host_verify
+                  )
+                : m.model->forward_mtp(
+                      token, m.tokens, n_max, temperature, rng_seed, top_p, top_k
+                  );
         if (!res || res->tokens.empty())
             return std::nullopt;
         const std::size_t committed = 1 + res->accepted;

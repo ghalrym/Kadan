@@ -2,7 +2,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -10,6 +12,7 @@
 
 #include "cpu_matvec.hpp"
 #include "gguf_model.hpp"
+#include "kadan/checkpoint.hpp"
 
 namespace kadan::text {
 namespace {
@@ -619,6 +622,7 @@ public:
 
         init_state();
         refresh_host_moe_handles();
+        load_optional_mtp();
     }
 
     static constexpr std::size_t kHostDecodeGuUnitCols = 64;
@@ -927,6 +931,69 @@ public:
 
     bool supports_verify_greedy() const noexcept override {
         return gpu_ && !gpu_->is_hybrid();
+    }
+
+    bool supports_mtp() const noexcept override {
+        return gpu_ && gpu_->supports_mtp();
+    }
+
+    std::size_t mtp_draft_limit() const noexcept override {
+        return gpu_ ? gpu_->max_mtp_draft_tokens() : 0u;
+    }
+
+    bool supports_mtp_host_verify() const noexcept override {
+        return gpu_ && gpu_->supports_mtp();
+    }
+
+    Qwen4MtpStats mtp_stats() const noexcept override {
+        if (!gpu_)
+            return {};
+        const auto s = gpu_->mtp_stats();
+        return {
+            static_cast<std::size_t>(s.rounds),
+            static_cast<std::size_t>(s.drafted_tokens),
+            static_cast<std::size_t>(s.accepted_tokens)
+        };
+    }
+
+    std::optional<Qwen4MtpStepResult> forward_mtp(
+        unsigned input_token,
+        std::size_t position,
+        std::size_t n_max,
+        float temperature,
+        std::uint64_t rng_seed,
+        float top_p = 1.0f,
+        std::size_t top_k = 0
+    ) override {
+        return run_mtp_step(
+            input_token, position, n_max, temperature, rng_seed, top_p, top_k, nullptr
+        );
+    }
+
+    std::optional<Qwen4MtpStepResult> forward_mtp_host_verified(
+        unsigned input_token,
+        std::size_t position,
+        std::size_t n_max,
+        float temperature,
+        std::uint64_t rng_seed,
+        const Engine::MtpHostVerifyFn& host_verify
+    ) override {
+        const InklingMtpHostVerifyFn adapter =
+            [&host_verify](
+                std::span<const unsigned> draft_tokens,
+                std::span<const float> draft_q_picked,
+                std::span<float> target_logits,
+                const std::function<std::span<const float>(std::size_t)>&
+                    fetch_draft_probs_row
+            ) -> InklingMtpHostVerifyOutcome {
+            const auto res = host_verify(
+                draft_tokens, draft_q_picked, target_logits, fetch_draft_probs_row
+            );
+            return {res.accepted, res.next_token};
+        };
+        return run_mtp_step(
+            input_token, position, n_max, temperature, rng_seed, 1.0f, 0u, &adapter
+        );
     }
 
     std::optional<VerifyGreedyResult> forward_verify_greedy(
@@ -2664,6 +2731,42 @@ private:
                 phys_layer, experts, is_down, expert_bytes, out_ptrs, out_pinned, cancel
             );
         };
+        if (mtp_.shard) {
+            InklingMtpModelDesc mdesc{};
+            mdesc.quantize_q8 = mtp_.quantize_q8;
+            mdesc.max_draft_tokens = mtp_.max_draft_tokens;
+            mdesc.fuse_alpha = mtp_.fuse_alpha;
+            mdesc.mask_embed = mtp_.mask_embed;
+            mdesc.norm_weight = mtp_.norm_weight;
+            mdesc.markov_dflare_norm = mtp_.markov_dflare_norm;
+            mdesc.rnn_proj_bias = mtp_.rnn_proj_bias;
+            mdesc.hidden_out_weight = mtp_.hidden_out_weight;
+            mdesc.hidden_out_bias = mtp_.hidden_out_bias;
+            for (std::size_t il = 0; il < InklingMtpGeometry::n_layers; ++il) {
+                mdesc.layers[il].dflare_norm = mtp_.layers[il].dflare_norm;
+                mdesc.layers[il].input_layernorm = mtp_.layers[il].input_layernorm;
+                mdesc.layers[il].post_attention_layernorm =
+                    mtp_.layers[il].post_attention_layernorm;
+                mdesc.layers[il].q_norm = mtp_.layers[il].q_norm;
+                mdesc.layers[il].k_norm = mtp_.layers[il].k_norm;
+                mdesc.layers[il].k_norm_ctx = mtp_.layers[il].k_norm_ctx;
+            }
+            auto shard = mtp_.shard;
+            mdesc.read_raw_bf16 = [shard](
+                                      std::string_view name,
+                                      std::size_t byte_offset,
+                                      std::span<std::byte> dst
+                                  ) {
+                shard->read_tensor(
+                    name,
+                    byte_offset,
+                    std::span<std::uint8_t>(
+                        reinterpret_cast<std::uint8_t*>(dst.data()), dst.size()
+                    )
+                );
+            };
+            desc.mtp = std::move(mdesc);
+        }
         auto gpu = compute_.create_inkling_gpu(std::move(desc), weights_.cancel());
         if (gpu && gpu->is_hybrid()) {
             const Bytes pin_cap =
@@ -2675,6 +2778,168 @@ private:
         return gpu;
     }
 
+    struct HostMtpLayer {
+        Vec dflare_norm;
+        Vec input_layernorm;
+        Vec post_attention_layernorm;
+        Vec q_norm;
+        Vec k_norm;
+        Vec k_norm_ctx;
+    };
+
+    struct HostMtpWeights {
+        std::shared_ptr<checkpoint::Shard> shard;
+        bool quantize_q8 = true;
+        std::size_t max_draft_tokens = InklingMtpGeometry::default_draft_tokens;
+        std::array<
+            std::array<float, InklingMtpGeometry::n_target_layers>,
+            InklingMtpGeometry::n_layers + 1>
+            fuse_alpha{};
+        Vec mask_embed;
+        Vec norm_weight;
+        Vec markov_dflare_norm;
+        Vec rnn_proj_bias;
+        Vec hidden_out_weight;
+        Vec hidden_out_bias;
+        std::array<HostMtpLayer, InklingMtpGeometry::n_layers> layers{};
+    };
+
+    void load_optional_mtp() {
+        using M = InklingMtpGeometry;
+        if (const char* env = std::getenv("HIKARI_INKLING_MTP")) {
+            const std::string_view v(env);
+            if (v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF")
+                return;
+        }
+        if (weights_.root().empty())
+            return;
+        const std::filesystem::path mtp_path =
+            std::filesystem::path(weights_.root()) / "mtp.safetensors";
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(mtp_path, ec);
+        if (ec || !std::filesystem::exists(st) || std::filesystem::is_symlink(st)
+            || !std::filesystem::is_regular_file(st)) {
+            return;
+        }
+
+        if (const char* bf16_env = std::getenv("HIKARI_INKLING_MTP_BF16")) {
+            const std::string_view v(bf16_env);
+            if (v == "1" || v == "true" || v == "TRUE" || v == "on" || v == "ON")
+                mtp_.quantize_q8 = false;
+        }
+        if (const char* n_env = std::getenv("HIKARI_INKLING_MTP_DRAFT_TOKENS")) {
+            char* end = nullptr;
+            const long parsed = std::strtol(n_env, &end, 10);
+            if (end && *end == '\0' && parsed >= 1
+                && parsed <= static_cast<long>(M::max_draft_tokens)) {
+                mtp_.max_draft_tokens = static_cast<std::size_t>(parsed);
+            }
+        }
+
+        auto budget = std::make_shared<checkpoint::MemoryBudget>(16ULL << 20);
+        auto shard = std::make_shared<checkpoint::Shard>(
+            weights_.root().c_str(), "mtp.safetensors", std::move(budget)
+        );
+        const auto specs = inkling_mtp_required_tensors();
+        for (const auto& spec : specs) {
+            const auto info = shard->tensor(spec.name);
+            need(
+                info.dtype == checkpoint::Dtype::bf16 && info.rank == spec.rank,
+                "inkling_mtp_tensor_contract"
+            );
+            for (std::size_t d = 0; d < spec.rank; ++d) {
+                need(info.shape[d] == spec.shape[d], "inkling_mtp_tensor_shape");
+            }
+        }
+
+        auto read_f32 = [&](std::string_view name, std::size_t count) -> Vec {
+            Vec out(count);
+            shard->read_float_tensor(name, 0, out, weights_.cancel());
+            for (float v : out)
+                need(std::isfinite(v), "inkling_mtp_nonfinite_weight");
+            return out;
+        };
+
+        const Vec raw_fuse =
+            read_f32("fuse_weight", (M::n_layers + 1) * M::n_target_layers);
+        mtp_.fuse_alpha = inkling_mtp_softmax_fuse_weights(raw_fuse);
+        mtp_.mask_embed = read_f32("mask_embed", M::n_embd);
+        mtp_.norm_weight = read_f32("norm.weight", M::n_embd);
+        mtp_.markov_dflare_norm = read_f32("markov_head.dflare_norm.weight", M::n_embd);
+        mtp_.rnn_proj_bias = read_f32("markov_head.rnn_proj.bias", M::rnn_out_dim);
+        mtp_.hidden_out_weight =
+            read_f32("markov_head.hidden_out.weight", M::n_embd * M::markov_rank);
+        mtp_.hidden_out_bias = read_f32("markov_head.hidden_out.bias", M::n_embd);
+        for (std::size_t il = 0; il < M::n_layers; ++il) {
+            const std::string p = "layers." + std::to_string(il) + ".";
+            auto& dst = mtp_.layers[il];
+            dst.dflare_norm = read_f32(p + "dflare_norm.weight", M::n_embd);
+            dst.input_layernorm = read_f32(p + "input_layernorm.weight", M::n_embd);
+            dst.post_attention_layernorm =
+                read_f32(p + "post_attention_layernorm.weight", M::n_embd);
+            dst.q_norm = read_f32(p + "self_attn.q_norm.weight", M::head_dim);
+            dst.k_norm = read_f32(p + "self_attn.k_norm.weight", M::head_dim);
+            dst.k_norm_ctx = read_f32(p + "self_attn.k_norm_ctx.weight", M::head_dim);
+        }
+        mtp_.shard = std::move(shard);
+    }
+
+    std::optional<Qwen4MtpStepResult> run_mtp_step(
+        unsigned input_token,
+        std::size_t position,
+        std::size_t n_max,
+        float temperature,
+        std::uint64_t rng_seed,
+        float top_p,
+        std::size_t top_k,
+        const InklingMtpHostVerifyFn* host_verify
+    ) {
+        if (!gpu_ || !gpu_->supports_mtp() || n_max == 0 || position == 0
+            || gpu_needs_upload_ || gpu_valid_tokens_ != position)
+            return std::nullopt;
+        const std::size_t eff_max = std::min(n_max, gpu_->max_mtp_draft_tokens());
+        if (eff_max == 0 || position + 1 + eff_max > context_)
+            return std::nullopt;
+        if (!host_verify && temperature > 0.0f && top_k == 0 && top_p < 1.0f)
+            return std::nullopt;
+
+        const auto anchor_emb = embed_single_row(input_token);
+        const InklingMtpEmbedFn embed_fn =
+            [this](std::span<const unsigned> toks, std::span<float> dst) {
+                need(dst.size() == toks.size() * n_embd, "inkling_mtp_embed_shape");
+                for (std::size_t r = 0; r < toks.size(); ++r) {
+                    const auto row = embed_single_row(toks[r]);
+                    std::memcpy(
+                        dst.data() + r * n_embd, row.data(), n_embd * sizeof(float)
+                    );
+                }
+            };
+        InklingMtpStepResult gpu_out{};
+        if (!gpu_->step_mtp(
+                input_token,
+                anchor_emb,
+                position,
+                eff_max,
+                temperature,
+                rng_seed,
+                top_p,
+                top_k,
+                embed_fn,
+                host_verify,
+                gpu_out,
+                weights_.cancel()
+            ))
+            return std::nullopt;
+        gpu_succeeded_once_ = true;
+        gpu_valid_tokens_ = position + 1 + gpu_out.accepted;
+        host_state_stale_ = true;
+        Qwen4MtpStepResult out{};
+        out.tokens = std::move(gpu_out.tokens);
+        out.drafted = gpu_out.drafted;
+        out.accepted = gpu_out.accepted;
+        return out;
+    }
+
     const GgufWeights& weights_;
     DenseCompute& compute_;
     std::size_t context_ = 0;
@@ -2683,6 +2948,7 @@ private:
     std::vector<PhysLayer> layers_;
     std::vector<LoopLayer> loop_layers_;
     std::vector<InklingLayerState> slots_;
+    HostMtpWeights mtp_;
 
     static constexpr std::size_t kEmbedCacheSlots = 4096;
 

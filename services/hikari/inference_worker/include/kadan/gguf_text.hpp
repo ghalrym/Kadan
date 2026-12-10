@@ -282,17 +282,34 @@ public:
         std::uint64_t accepted_tokens = 0;
     };
 
-    // Optional built-in blk.40 MTP speculative decoding (greedy when temperature <= 0,
-    // lossless Leviathan rejection sampling when temperature > 0).
+    struct MtpHostVerifyOutcome {
+        std::size_t accepted = 0;
+        unsigned next_token = 0;
+    };
+
+    using MtpHostVerifyFn = std::function<MtpHostVerifyOutcome(
+        std::span<const unsigned> draft_tokens,
+        std::span<const float> draft_q_picked,
+        std::span<float> target_logits,
+        const std::function<std::span<const float>(std::size_t)>& fetch_draft_probs_row
+    )>;
+
+    // Optional native MTP speculative decoding (Qwen 4 built-in `blk.40` or
+    // Inkling 2 Mini official `mtp.safetensors` DSpark): greedy when
+    // `temperature <= 0`, lossless Leviathan rejection sampling when
+    // `temperature > 0` (including optional host-penalty verification via
+    // `host_verify`).
     bool supports_mtp() const noexcept;
     std::size_t mtp_draft_limit() const noexcept;
+    bool supports_mtp_host_verify() const noexcept;
     std::optional<MtpStepResult> step_mtp(
         unsigned token,
         std::size_t n_max,
         float temperature,
         std::uint64_t rng_seed,
         float top_p = 1.0f,
-        std::size_t top_k = 0
+        std::size_t top_k = 0,
+        const MtpHostVerifyFn* host_verify = nullptr
     );
     MtpStats mtp_stats() const noexcept;
     // Optional isolated GPU batch decision evaluation that preserves live chat
