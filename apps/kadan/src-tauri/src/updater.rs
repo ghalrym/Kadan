@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
@@ -373,7 +374,7 @@ pub async fn check_for_update() -> Result<DesktopUpdateCheck, String> {
 }
 
 pub async fn download_and_install(
-    app_handle: Option<tauri::AppHandle>,
+    app_handle: Option<Arc<tauri::AppHandle>>,
 ) -> Result<DesktopInstallResponse, String> {
     let check = check_for_update().await?;
     if !check.update_available {

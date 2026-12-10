@@ -36,7 +36,6 @@ use host_updater::AppUpdater;
 use proxy::ProxyState;
 #[cfg(desktop)]
 use std::path::{Path, PathBuf};
-#[cfg(desktop)]
 use std::sync::Arc;
 #[cfg(desktop)]
 use std::time::Duration;
@@ -82,7 +81,7 @@ fn run_desktop() {
             None,
         ))
         .setup(|app| {
-            let handle = app.handle().clone();
+            let handle = Arc::new(app.handle().clone());
             let cfg = config::load_config();
             let path = config::config_path();
             let computer = Arc::new(ComputerConfig::load(
@@ -104,7 +103,7 @@ fn run_desktop() {
             let control_endpoint = tauri::async_runtime::block_on(control::start_control_server(
                 host_updater.clone(),
                 supervisor.clone(),
-                Some(handle.clone()),
+                Some(Arc::clone(&handle)),
             ))
             .map_err(std::io::Error::other)?;
             supervisor.set_control_endpoint(control_endpoint);
@@ -144,7 +143,7 @@ fn run_desktop() {
             let (addr, desktop) = tauri::async_runtime::block_on(proxy::start_loopback_proxy(
                 cfg,
                 web_root,
-                Some(handle.clone()),
+                Some(Arc::clone(&handle)),
                 WorkSidecar::new(
                     resource_dir,
                     path.parent()
@@ -212,7 +211,7 @@ fn run_desktop() {
 fn run_mobile() {
     let app = tauri::Builder::default()
         .setup(|app| {
-            let handle = app.handle().clone();
+            let handle = Arc::new(app.handle().clone());
             let data_dir = handle
                 .path()
                 .app_data_dir()
@@ -222,14 +221,13 @@ fn run_mobile() {
             } else {
                 "android"
             };
-            let (addr, mobile_state) = tauri::async_runtime::block_on(
-                mobile::start_mobile_loopback_proxy(
+            let (addr, mobile_state) =
+                tauri::async_runtime::block_on(mobile::start_mobile_loopback_proxy(
                     data_dir,
                     platform_os,
-                    mobile::AssetSource::TauriResolver(handle.clone()),
-                ),
-            )
-            .map_err(std::io::Error::other)?;
+                    mobile::AssetSource::TauriResolver(handle),
+                ))
+                .map_err(std::io::Error::other)?;
             app.manage(mobile_state);
 
             let url: url::Url = format!("http://{addr}/")

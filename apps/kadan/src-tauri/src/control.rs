@@ -21,7 +21,7 @@ struct ControlState {
     token: String,
     updater: Arc<AppUpdater>,
     supervisor: Arc<ServerSupervisor>,
-    app_handle: Option<tauri::AppHandle>,
+    app_handle: Option<Arc<tauri::AppHandle>>,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +75,7 @@ fn authorize(
 pub async fn start_control_server(
     updater: Arc<AppUpdater>,
     supervisor: Arc<ServerSupervisor>,
-    app_handle: Option<tauri::AppHandle>,
+    app_handle: Option<Arc<tauri::AppHandle>>,
 ) -> Result<ControlEndpoint, String> {
     let token = Uuid::new_v4().to_string();
     let state = ControlState {

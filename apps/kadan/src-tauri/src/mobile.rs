@@ -29,7 +29,7 @@ const MOBILE_TOKENS_FILE: &str = "mobile-tokens.json";
 #[derive(Clone)]
 pub enum AssetSource {
     #[cfg(mobile)]
-    TauriResolver(tauri::AppHandle),
+    TauriResolver(Arc<tauri::AppHandle>),
     #[cfg(test)]
     StaticMap(Arc<HashMap<String, Vec<u8>>>),
 }

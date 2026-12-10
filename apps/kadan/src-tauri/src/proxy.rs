@@ -108,7 +108,7 @@ pub struct ProxyState {
     pub web_root: PathBuf,
     pub proxy_origin: String,
     pub client: reqwest::Client,
-    pub app_handle: Option<tauri::AppHandle>,
+    pub app_handle: Option<Arc<tauri::AppHandle>>,
     computer: Arc<ComputerConfig>,
     work: Arc<Mutex<WorkComputer>>,
     work_sidecar: WorkSidecar,
@@ -366,7 +366,7 @@ struct TestResponse {
 pub async fn start_loopback_proxy(
     config: DesktopConfig,
     web_root: PathBuf,
-    app_handle: Option<tauri::AppHandle>,
+    app_handle: Option<Arc<tauri::AppHandle>>,
     work_sidecar: WorkSidecar,
     computer: Arc<ComputerConfig>,
     supervisor: Arc<ServerSupervisor>,

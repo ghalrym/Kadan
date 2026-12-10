@@ -705,7 +705,7 @@ impl AppUpdater {
     pub fn apply_update(
         self: &Arc<Self>,
         supervisor: Arc<ServerSupervisor>,
-        app_handle: Option<tauri::AppHandle>,
+        app_handle: Option<Arc<tauri::AppHandle>>,
         target_version: Option<String>,
         include_desktop: bool,
     ) -> Result<ApplyResult, String> {
