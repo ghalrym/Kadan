@@ -77,6 +77,10 @@ public:
         return *gguf_;
     }
 
+    const std::string& root() const noexcept {
+        return root_;
+    }
+
     void set_cancel(const std::atomic_bool& cancel) {
         cancel_ = &cancel;
     }
@@ -341,6 +345,7 @@ private:
         mutable std::unique_ptr<std::atomic<const std::byte*>[]> host_ptrs;
     };
 
+    std::string root_;
     std::unique_ptr<checkpoint::GgufCheckpoint> gguf_;
     std::map<std::string, Matrix, std::less<>> matrices_;
     std::map<std::string, std::size_t, std::less<>> vectors_;
@@ -613,13 +618,17 @@ public:
         return std::nullopt;
     }
 
-    // Optional built-in blk.40 MTP speculative step (draft + verify + rollback).
+    // Optional native MTP speculative step (draft + verify + rollback).
     virtual bool supports_mtp() const noexcept {
         return false;
     }
 
     virtual std::size_t mtp_draft_limit() const noexcept {
         return 0;
+    }
+
+    virtual bool supports_mtp_host_verify() const noexcept {
+        return false;
     }
 
     virtual std::optional<Qwen4MtpStepResult> forward_mtp(
@@ -630,6 +639,17 @@ public:
         std::uint64_t /*rng_seed*/,
         float /*top_p*/ = 1.0f,
         std::size_t /*top_k*/ = 0
+    ) {
+        return std::nullopt;
+    }
+
+    virtual std::optional<Qwen4MtpStepResult> forward_mtp_host_verified(
+        unsigned /*input_token*/,
+        std::size_t /*position*/,
+        std::size_t /*n_max*/,
+        float /*temperature*/,
+        std::uint64_t /*rng_seed*/,
+        const Engine::MtpHostVerifyFn& /*host_verify*/
     ) {
         return std::nullopt;
     }

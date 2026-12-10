@@ -763,7 +763,10 @@ public:
             };
 
             const auto mtp_before = model_->mtp_stats();
-            const bool can_mtp = is_qwen4_ && model_->supports_mtp();
+            const bool can_mtp = model_->supports_mtp();
+            const std::size_t mtp_max_draft = can_mtp ? model_->mtp_draft_limit() : 0u;
+            const bool can_mtp_host_verify =
+                can_mtp && model_->supports_mtp_host_verify();
 
             InferenceTrace tracing(request.trace, "decode");
             const std::string suspend_conv =
@@ -875,19 +878,31 @@ public:
                     return tool_sampling;
                 };
 
-                // Built-in blk.40 MTP speculative decoding for Qwen4 (greedy or
-                // lossless Leviathan stochastic rejection sampling, including
-                // CUDA-Graph GPU Top-K/Top-P for chat and tightened tool calls).
-                if (can_mtp && valid_non_special && !will_force_close
-                    && generated + 1 < max_output_) {
+                // Native MTP speculative decoding (Qwen 4 built-in blk.40 or
+                // Inkling 2 Mini official DSpark `mtp.safetensors`):
+                // - Greedy (`temperature == 0`), GPU full-softmax stochastic, and
+                //   GPU Top-K/Top-P run 100% on GPU.
+                // - Host-penalty stochastic modes (presence_penalty, DRY, min_p,
+                //   top_p without GPU top_k) run lossless Leviathan rejection
+                //   sampling on the host against Inkling's batched verify logits.
+                if (can_mtp && mtp_max_draft > 0 && valid_non_special
+                    && !will_force_close && generated + 1 < max_output_) {
                     const auto eff_sampling = (is_qwen4_ && next_in_tool_json)
                                                   ? effective_qwen4_tool_sampling()
                                                   : sampling_;
                     const auto next_mode =
                         text::select_decode_step_mode(eff_sampling, next_in_tool_json);
-                    if (next_mode == text::DecodeStepMode::greedy
-                        || next_mode == text::DecodeStepMode::gpu_temperature
-                        || next_mode == text::DecodeStepMode::gpu_topk_topp) {
+                    const bool gpu_mtp_mode =
+                        is_qwen4_
+                            ? (next_mode == text::DecodeStepMode::greedy
+                               || next_mode == text::DecodeStepMode::gpu_temperature
+                               || next_mode == text::DecodeStepMode::gpu_topk_topp)
+                            : (next_mode == text::DecodeStepMode::greedy
+                               || (next_mode == text::DecodeStepMode::gpu_temperature
+                                   && !eff_sampling.has_penalties()));
+                    const bool host_mtp_mode =
+                        !gpu_mtp_mode && can_mtp_host_verify && !is_qwen4_;
+                    if (gpu_mtp_mode || host_mtp_mode) {
                         const std::size_t draft_limit = model_->mtp_draft_limit();
                         std::size_t n_max = std::min<std::size_t>(
                             draft_limit, max_output_ - generated - 1
@@ -918,14 +933,200 @@ public:
                                 rng_state = text::splitmix64(rng_state);
                                 mtp_seed = rng_state;
                             }
-                            if (const auto mres = model_->step_mtp(
+                            std::optional<text::Engine::MtpStepResult> mres;
+                            if (gpu_mtp_mode) {
+                                mres = model_->step_mtp(
                                     selected.id,
                                     n_max,
                                     mtp_temp,
                                     mtp_seed,
                                     mtp_top_p,
                                     mtp_top_k
-                                )) {
+                                );
+                            } else {
+                                const std::size_t vocab_size =
+                                    model_->info().vocabulary;
+                                const std::size_t hist_keep = std::max(
+                                    sampling_.penalty_window,
+                                    sampling_.dry_penalty_last_n
+                                );
+                                auto tail_copy = [&](const std::vector<unsigned>& src) {
+                                    const std::size_t start =
+                                        src.size() > hist_keep
+                                            ? (src.size() - hist_keep)
+                                            : 0u;
+                                    std::vector<unsigned> out(
+                                        src.begin() + std::ptrdiff_t(start), src.end()
+                                    );
+                                    out.reserve(out.size() + n_max + 2u);
+                                    return out;
+                                };
+                                std::uint64_t verify_rng = rng_state;
+                                const text::Engine::MtpHostVerifyFn host_verify =
+                                    [&](
+                                        std::span<const unsigned> draft_tokens,
+                                        std::span<const float> draft_q_picked,
+                                        std::span<float> target_logits,
+                                        const std::function<
+                                            std::span<const float>(std::size_t)>&
+                                            fetch_draft_probs_row
+                                    ) -> text::Engine::MtpHostVerifyOutcome {
+                                    bool shadow_think = parser_in_thinking();
+                                    bool shadow_tool = parser_in_tool();
+                                    auto shadow_think_hist =
+                                        tail_copy(thinking_history);
+                                    auto shadow_conv_hist =
+                                        tail_copy(conversation_history);
+
+                                    auto advance_shadow = [&](unsigned tok) {
+                                        const auto tsp = match_special(tok);
+                                        if (tsp) {
+                                            switch (*tsp) {
+                                            case StreamSpecial::
+                                                inkling_content_thinking:
+                                                shadow_think = true;
+                                                shadow_tool = false;
+                                                shadow_think_hist.push_back(
+                                                    text::kPenaltyBreakToken
+                                                );
+                                                break;
+                                            case StreamSpecial::inkling_content_text:
+                                                shadow_think = false;
+                                                shadow_tool = false;
+                                                shadow_conv_hist.push_back(
+                                                    text::kPenaltyBreakToken
+                                                );
+                                                break;
+                                            case StreamSpecial::
+                                                inkling_content_invoke_tool_json:
+                                                shadow_think = false;
+                                                shadow_tool = true;
+                                                break;
+                                            case StreamSpecial::inkling_message_model:
+                                            case StreamSpecial::inkling_end_message:
+                                                shadow_think = false;
+                                                shadow_tool = false;
+                                                break;
+                                            default:
+                                                break;
+                                            }
+                                        } else if (shadow_think) {
+                                            shadow_think_hist.push_back(tok);
+                                        } else if (!shadow_tool) {
+                                            shadow_conv_hist.push_back(tok);
+                                        }
+                                    };
+
+                                    advance_shadow(selected.id);
+                                    std::size_t accepted = 0;
+                                    for (std::size_t i = 0; i < draft_tokens.size();
+                                         ++i) {
+                                        auto row_logits = target_logits.subspan(
+                                            i * vocab_size, vocab_size
+                                        );
+                                        const std::span<const unsigned> active_hist =
+                                            shadow_tool
+                                                ? std::span<const unsigned>{}
+                                                : (shadow_think
+                                                       ? std::span<const unsigned>(
+                                                             shadow_think_hist
+                                                         )
+                                                       : std::span<const unsigned>(
+                                                             shadow_conv_hist
+                                                         ));
+                                        const auto dist =
+                                            text::build_sampling_distribution(
+                                                row_logits,
+                                                sampling_,
+                                                active_hist,
+                                                dry_breakers_
+                                            );
+                                        const unsigned d = draft_tokens[i];
+                                        bool accept = false;
+                                        if (sampling_.temperature <= 0.0f) {
+                                            accept = !dist.empty()
+                                                     && dist.front().token == d;
+                                        } else {
+                                            float p_d = 0.0f;
+                                            for (const auto& entry : dist) {
+                                                if (entry.token == d) {
+                                                    p_d = entry.prob;
+                                                    break;
+                                                }
+                                            }
+                                            const float q_d = draft_q_picked[i];
+                                            const double u =
+                                                text::next_unit_double(verify_rng);
+                                            accept =
+                                                p_d > 0.0f
+                                                && (q_d <= 0.0f
+                                                    || u * static_cast<double>(q_d)
+                                                           < static_cast<double>(p_d));
+                                        }
+                                        if (accept) {
+                                            if (model_->eos(d)
+                                                || (!match_special(d)
+                                                    && tokenizer_->is_special(d))) {
+                                                return {i, d};
+                                            }
+                                            accepted = i + 1;
+                                            advance_shadow(d);
+                                        } else {
+                                            unsigned next_tok = 0;
+                                            if (sampling_.temperature <= 0.0f) {
+                                                next_tok = dist.front().token;
+                                            } else {
+                                                const auto q_row =
+                                                    fetch_draft_probs_row(i);
+                                                next_tok =
+                                                    text::sample_leviathan_residual(
+                                                        dist, q_row, verify_rng
+                                                    );
+                                            }
+                                            return {accepted, next_tok};
+                                        }
+                                    }
+
+                                    auto bonus_logits = target_logits.subspan(
+                                        draft_tokens.size() * vocab_size, vocab_size
+                                    );
+                                    const std::span<const unsigned> bonus_hist =
+                                        shadow_tool
+                                            ? std::span<const unsigned>{}
+                                            : (shadow_think ? std::span<const unsigned>(
+                                                                  shadow_think_hist
+                                                              )
+                                                            : std::span<const unsigned>(
+                                                                  shadow_conv_hist
+                                                              ));
+                                    const auto bonus_dist =
+                                        text::build_sampling_distribution(
+                                            bonus_logits,
+                                            sampling_,
+                                            bonus_hist,
+                                            dry_breakers_
+                                        );
+                                    const unsigned bonus_tok =
+                                        (sampling_.temperature <= 0.0f)
+                                            ? bonus_dist.front().token
+                                            : text::sample_from_distribution(
+                                                  bonus_dist, verify_rng
+                                              );
+                                    return {accepted, bonus_tok};
+                                };
+                                mres = model_->step_mtp(
+                                    selected.id,
+                                    n_max,
+                                    mtp_temp,
+                                    mtp_seed,
+                                    1.0f,
+                                    0u,
+                                    &host_verify
+                                );
+                                if (mres)
+                                    rng_state = verify_rng;
+                            }
+                            if (mres) {
                                 emit_token_body(selected.id, sp);
                                 bool hit_eos = false;
                                 for (std::size_t j = 0; j < mres->accepted; ++j) {

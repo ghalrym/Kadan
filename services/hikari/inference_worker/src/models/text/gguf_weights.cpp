@@ -171,7 +171,8 @@ void Workers::run(std::size_t count, const std::function<void(std::size_t)>& bod
 
 GgufWeights::GgufWeights(
     const char* root, const std::atomic_bool* cancel, const char* companion_ple
-) {
+)
+    : root_(root ? root : "") {
     if (cancel)
         cancel_ = cancel;
     check_cancel();

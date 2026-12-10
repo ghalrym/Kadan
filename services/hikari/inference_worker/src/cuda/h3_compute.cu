@@ -28,6 +28,7 @@
 #include "kadan/gguf_quantization.hpp"
 #include "kadan/image_vae.hpp"
 #include "kadan/quantization.hpp"
+#include "kadan/text_sampling.hpp"
 #include "kadan/weight_slab_pool.hpp"
 
 namespace kadan::video {
@@ -1272,6 +1273,16 @@ public:
         bool operator==(const InklingGraphKey&) const = default;
     };
 
+    struct InklingVerifyGraphKey {
+        const void* scratch = nullptr;
+        std::uint64_t kv_gen = 0;
+        std::size_t full_cap = 0;
+        std::size_t rows = 0;
+        bool greedy_gpu = false;
+        bool draft_stochastic = false;
+        bool operator==(const InklingVerifyGraphKey&) const = default;
+    };
+
     struct InklingHybridStep {
         cudaGraphExec_t graph = nullptr;
         std::size_t moe_ip = 0;
@@ -1283,8 +1294,10 @@ public:
     cudaEvent_t inkling_h2d_ev[2]{};
     cudaEvent_t inkling_compute_ev[2]{};
     cudaGraphExec_t inkling_graph = nullptr;
+    cudaGraphExec_t inkling_verify_graph = nullptr;
     std::vector<InklingHybridStep> inkling_hybrid_steps;
     InklingGraphKey inkling_graph_key{};
+    InklingVerifyGraphKey inkling_verify_graph_key{};
     std::uint64_t inkling_kv_gen = 0;
 
     cudaStream_t ensure_inkling_stream() {
@@ -1315,11 +1328,15 @@ public:
     }
 
     void invalidate_inkling_graph() {
-        if (inkling_graph || !inkling_hybrid_steps.empty()) {
+        if (inkling_graph || inkling_verify_graph || !inkling_hybrid_steps.empty()) {
             sync_inkling_stream();
             if (inkling_graph) {
                 checked(cudaGraphExecDestroy(inkling_graph));
                 inkling_graph = nullptr;
+            }
+            if (inkling_verify_graph) {
+                checked(cudaGraphExecDestroy(inkling_verify_graph));
+                inkling_verify_graph = nullptr;
             }
             for (auto& step : inkling_hybrid_steps) {
                 if (step.graph)
@@ -1327,12 +1344,17 @@ public:
             }
             inkling_hybrid_steps.clear();
             inkling_graph_key = {};
+            inkling_verify_graph_key = {};
         }
         ++inkling_kv_gen;
     }
 
     void destroy_inkling_runtime() {
         invalidate_inkling_graph();
+        sync_inkling_stream();
+        for (auto& [k, r] : mtp_buffers)
+            release_recurrent(r);
+        mtp_buffers.clear();
         for (auto& e : inkling_h2d_ev) {
             if (e) {
                 checked(cudaEventDestroy(e));
@@ -1436,6 +1458,7 @@ public:
 
     std::map<std::uint64_t, Recurrent> recurrent;
     std::map<std::uint64_t, Recurrent> rel_biases;
+    std::map<std::uint64_t, Recurrent> mtp_buffers;
 
     // A zeroed buffer of `floats` for a layer's first step, otherwise the one
     // that step created. Nullptr when it cannot be admitted or no longer exists.
@@ -1617,6 +1640,9 @@ public:
 
     void release_weights() override {
         release_mirrors();
+        for (auto& [k, r] : mtp_buffers)
+            release_recurrent(r);
+        mtp_buffers.clear();
         weights.release();
     }
 
@@ -2082,15 +2108,16 @@ class Compute final : public DenseCompute {
         for (std::size_t i = 0; i < threads_.size(); ++i)
             threads_[i]
                 ->submit([&, i](DeviceWorkspace& workspace) {
-                    const auto bytes =
-                        static_cast<CudaDeviceOperations&>(workspace.operations())
-                            .weights.reserved();
+                    const auto& ops =
+                        static_cast<CudaDeviceOperations&>(workspace.operations());
+                    const Bytes weight_bytes = ops.weights.reserved();
+                    Bytes bytes = weight_bytes;
+                    for (const auto& [layer, mtp] : ops.mtp_buffers)
+                        bytes += mtp.floats * sizeof(float);
                     weight_reservations_[devices_[i] + 1] = bytes;
-                    if (bytes)
+                    if (weight_bytes)
                         weight_reservations_[0] += DeviceWeights::metadata_bytes;
                     if (retain_prefix) {
-                        const auto& ops =
-                            static_cast<CudaDeviceOperations&>(workspace.operations());
                         state[devices_[i] + 1] += workspace.retained_bytes();
                         for (const auto& [layer, mirror] : ops.mirrors) {
                             const std::size_t rbytes =
@@ -3506,7 +3533,7 @@ private:
                          granted}
                     );
                     if (!ops.mirrors.empty() || !ops.recurrent.empty()
-                        || !ops.rel_biases.empty())
+                        || !ops.rel_biases.empty() || !ops.mtp_buffers.empty())
                         locked_state_device = i;
                 })
                 .get();

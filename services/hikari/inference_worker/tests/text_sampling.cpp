@@ -10,12 +10,17 @@
 #include <set>
 #include <vector>
 
+using kadan::text::build_sampling_distribution;
 using kadan::text::DecodeStepMode;
 using kadan::text::is_default_dry_breaker_text;
 using kadan::text::kPenaltyBreakToken;
+using kadan::text::next_unit_double;
+using kadan::text::sample_from_distribution;
+using kadan::text::sample_leviathan_residual;
 using kadan::text::sample_logits;
 using kadan::text::SamplingConfig;
 using kadan::text::select_decode_step_mode;
+using kadan::text::SparseProb;
 using kadan::text::splitmix64;
 
 int main() {
@@ -310,6 +315,90 @@ int main() {
         assert(!is_default_dry_breaker_text(" morning"));
         assert(!is_default_dry_breaker_text("7:00"));
         assert(!is_default_dry_breaker_text(","));
+    }
+
+    // 12. Lossless Leviathan rejection + residual sampling recovers exact target
+    //     distribution (with penalties, top_p/top_k, and degenerate p == q ties).
+    {
+        SamplingConfig cfg;
+        cfg.temperature = 0.9f;
+        cfg.top_p = 1.0f;
+        cfg.presence_penalty = 0.25f;
+        const std::vector<float> base_logits = {2.1f, 1.4f, 0.3f, -0.5f};
+        const std::array<unsigned, 1> history = {0u};
+
+        auto logits_copy = base_logits;
+        const auto p_dist = build_sampling_distribution(logits_copy, cfg, history);
+        assert(p_dist.size() == 4u);
+        double sum_p = 0.0;
+        std::array<double, 4> p_exact{};
+        for (const auto& e : p_dist) {
+            sum_p += double(e.prob);
+            p_exact[e.token] = double(e.prob);
+        }
+        assert(std::abs(sum_p - 1.0) < 1e-5);
+
+        // Exact seed parity between sample_logits and build_sampling_distribution +
+        // sample_from_distribution.
+        std::uint64_t rng1 = splitmix64(9001);
+        std::uint64_t rng2 = splitmix64(9001);
+        for (int i = 0; i < 32; ++i) {
+            auto l1 = base_logits;
+            auto l2 = base_logits;
+            const unsigned t1 = sample_logits(l1, cfg, history, rng1);
+            const auto d2 = build_sampling_distribution(l2, cfg, history);
+            const unsigned t2 = sample_from_distribution(d2, rng2);
+            assert(t1 == t2);
+        }
+
+        // Skewed draft q that both over-estimates and under-estimates target p:
+        // Leviathan accept/reject + residual must recover exact p_exact!
+        const std::array<float, 4> q = {0.10f, 0.65f, 0.20f, 0.05f};
+        std::array<std::size_t, 4> counts{};
+        constexpr std::size_t kTrials = 40000;
+        std::uint64_t rng = splitmix64(20260820);
+        for (std::size_t trial = 0; trial < kTrials; ++trial) {
+            // Draw d ~ q.
+            const double ud = next_unit_double(rng);
+            unsigned d = 3u;
+            double acc = 0.0;
+            for (unsigned v = 0; v < 4u; ++v) {
+                acc += double(q[v]);
+                if (ud < acc) {
+                    d = v;
+                    break;
+                }
+            }
+            const double u_acc = next_unit_double(rng);
+            unsigned emitted = 0u;
+            if (p_exact[d] > 0.0
+                && (q[d] <= 0.0f || u_acc * double(q[d]) < p_exact[d])) {
+                emitted = d;
+            } else {
+                emitted = sample_leviathan_residual(p_dist, q, rng);
+            }
+            ++counts[emitted];
+        }
+        for (unsigned v = 0; v < 4u; ++v) {
+            const double empirical = double(counts[v]) / double(kTrials);
+            assert(std::abs(empirical - p_exact[v]) < 0.012);
+        }
+
+        // Residual support: tokens where p <= q receive zero mass when positive
+        // residual exists, and out-of-support tokens are never drawn.
+        const std::vector<SparseProb> sparse_p = {{0u, 0.7f}, {2u, 0.3f}};
+        const std::array<float, 4> over_q = {0.2f, 0.4f, 0.4f, 0.0f};
+        for (int i = 0; i < 64; ++i) {
+            const unsigned r = sample_leviathan_residual(sparse_p, over_q, rng);
+            assert(r == 0u);  // only token 0 has p > q (0.7 - 0.2 = 0.5)
+        }
+
+        // Degenerate p == q tie falls back safely to in-support token from p.
+        const std::array<float, 4> equal_q = {0.7f, 0.0f, 0.3f, 0.0f};
+        for (int i = 0; i < 32; ++i) {
+            const unsigned r = sample_leviathan_residual(sparse_p, equal_q, rng);
+            assert(r == 0u || r == 2u);
+        }
     }
 
     std::cout << "Text sampling units passed\n";

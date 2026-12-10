@@ -1,12 +1,17 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "kadan/gguf_quantization.hpp"
@@ -76,6 +81,291 @@ struct InklingGeometry {
                                             : context;
     }
 };
+
+// Compile-time geometry and pure-C++ admission/math contracts for Thinking
+// Machines' official first-party Inkling 2 Mini DSpark drafter (`mtp.safetensors`).
+// Kept cleanly separated from `InklingGeometry` so alternative draft modules can
+// reuse the target verification boundary without pulling third-party weights.
+struct InklingMtpGeometry {
+    static constexpr std::size_t n_layers = 3;
+    static constexpr std::size_t n_embd = InklingGeometry::n_embd;          // 2304
+    static constexpr std::size_t n_heads = InklingGeometry::n_heads;        // 24
+    static constexpr std::size_t n_kv_heads = InklingGeometry::n_kv_heads;  // 8
+    static constexpr std::size_t head_dim = InklingGeometry::head_dim;      // 128
+    static constexpr std::size_t n_embd_q = n_heads * head_dim;             // 3072
+    static constexpr std::size_t n_embd_k_gqa = n_kv_heads * head_dim;      // 1024
+    static constexpr std::size_t n_ff = 9216;
+    static constexpr std::size_t block_size = 8;
+    static constexpr std::size_t max_draft_tokens = block_size - 1;  // 7
+    // Empirically optimal default draft count for Inkling's 128-expert top-8 MoE
+    // verification (B = 4 fits 100%-occupancy MaxM=4 verify kernels and balances
+    // unique-expert HBM reads against accepted tokens/round; overridable 1..7 via
+    // HIKARI_INKLING_MTP_DRAFT_TOKENS).
+    static constexpr std::size_t default_draft_tokens = 3;
+    static constexpr std::size_t markov_rank = 256;
+    static constexpr std::size_t rnn_in_dim = 2 * markov_rank + 2 * n_embd;  // 5120
+    static constexpr std::size_t rnn_out_dim = 3 * markov_rank;              // 768
+    static constexpr std::size_t n_target_layers = 4;
+    static constexpr std::array<std::size_t, n_target_layers> target_layer_ids = {
+        5, 23, 41, 48
+    };
+    static constexpr std::size_t swa_window = 1024;
+    static constexpr std::size_t swa_ring_capacity = 2 * swa_window;  // 2048
+    static constexpr std::size_t n_vocab_padded = InklingGeometry::n_vocab_padded;
+    static constexpr std::size_t n_vocab_unpadded = InklingGeometry::n_vocab_unpadded;
+    static constexpr float rms_eps = 1e-6f;
+    static constexpr float rope_theta = 1000000.0f;
+    static constexpr float final_logit_softcap = 30.0f;
+
+    static constexpr bool is_swa_layer(std::size_t il) noexcept {
+        return il == 0 || il == 2;
+    }
+
+    static constexpr std::size_t
+    layer_kv_capacity(std::size_t il, std::size_t context) noexcept {
+        return is_swa_layer(il) ? std::min(context, swa_window) : context;
+    }
+
+    static constexpr std::size_t
+    layer_ring_capacity(std::size_t il, std::size_t context) noexcept {
+        return is_swa_layer(il) ? 2 * layer_kv_capacity(il, context) : context;
+    }
+};
+
+struct InklingMtpTensorSpec {
+    std::string name;
+    std::array<std::uint64_t, 2> shape{};
+    std::size_t rank = 0;
+};
+
+// Exact 54-tensor BF16 contract for official `thinkingmachines/Inkling-2-Mini`
+// `mtp.safetensors`.
+inline std::vector<InklingMtpTensorSpec> inkling_mtp_required_tensors() {
+    using M = InklingMtpGeometry;
+    std::vector<InklingMtpTensorSpec> specs;
+    specs.reserve(54);
+    auto add1 = [&](std::string n, std::uint64_t d0) {
+        specs.push_back({std::move(n), {d0, 0}, 1});
+    };
+    auto add2 = [&](std::string n, std::uint64_t d0, std::uint64_t d1) {
+        specs.push_back({std::move(n), {d0, d1}, 2});
+    };
+    add2("fuse_weight", M::n_layers + 1, M::n_target_layers);
+    add1("mask_embed", M::n_embd);
+    add1("norm.weight", M::n_embd);
+    for (std::size_t il = 0; il < M::n_layers; ++il) {
+        const std::string p = "layers." + std::to_string(il) + ".";
+        add1(p + "dflare_norm.weight", M::n_embd);
+        add1(p + "input_layernorm.weight", M::n_embd);
+        add1(p + "post_attention_layernorm.weight", M::n_embd);
+        add2(p + "self_attn.q_proj.weight", M::n_embd_q, M::n_embd);
+        add2(p + "self_attn.k_proj.weight", M::n_embd_k_gqa, M::n_embd);
+        add2(p + "self_attn.v_proj.weight", M::n_embd_k_gqa, M::n_embd);
+        add2(p + "self_attn.o_proj.weight", M::n_embd, M::n_embd_q);
+        add1(p + "self_attn.q_norm.weight", M::head_dim);
+        add1(p + "self_attn.k_norm.weight", M::head_dim);
+        add2(p + "self_attn.k_proj_ctx.weight", M::n_embd_k_gqa, M::n_embd);
+        add2(p + "self_attn.v_proj_ctx.weight", M::n_embd_k_gqa, M::n_embd);
+        add1(p + "self_attn.k_norm_ctx.weight", M::head_dim);
+        add2(p + "mlp.gate_proj.weight", M::n_ff, M::n_embd);
+        add2(p + "mlp.up_proj.weight", M::n_ff, M::n_embd);
+        add2(p + "mlp.down_proj.weight", M::n_embd, M::n_ff);
+    }
+    add1("markov_head.dflare_norm.weight", M::n_embd);
+    add2("markov_head.markov_w1.weight", M::n_vocab_padded, M::markov_rank);
+    add2("markov_head.rnn_proj.weight", M::rnn_out_dim, M::rnn_in_dim);
+    add1("markov_head.rnn_proj.bias", M::rnn_out_dim);
+    add2("markov_head.hidden_out.weight", M::n_embd, M::markov_rank);
+    add1("markov_head.hidden_out.bias", M::n_embd);
+    return specs;
+}
+
+// Row-wise softmax of `fuse_weight [4, 4]` into per-layer context mix weights
+// (rows 0..2 for draft layers 0..2, row 3 for the Markov RNN context `f_rnn`).
+inline std::array<
+    std::array<float, InklingMtpGeometry::n_target_layers>,
+    InklingMtpGeometry::n_layers + 1>
+inkling_mtp_softmax_fuse_weights(std::span<const float> raw_4x4) {
+    using M = InklingMtpGeometry;
+    if (raw_4x4.size() != (M::n_layers + 1) * M::n_target_layers)
+        throw std::runtime_error("inkling_mtp_fuse_weight_shape");
+    std::array<std::array<float, M::n_target_layers>, M::n_layers + 1> out{};
+    for (std::size_t r = 0; r < M::n_layers + 1; ++r) {
+        float max_v = -std::numeric_limits<float>::infinity();
+        for (std::size_t c = 0; c < M::n_target_layers; ++c) {
+            const float v = raw_4x4[r * M::n_target_layers + c];
+            if (!std::isfinite(v))
+                throw std::runtime_error("inkling_mtp_fuse_weight_nonfinite");
+            max_v = std::max(max_v, v);
+        }
+        double sum = 0.0;
+        std::array<double, M::n_target_layers> exps{};
+        for (std::size_t c = 0; c < M::n_target_layers; ++c) {
+            exps[c] = std::exp(
+                static_cast<double>(raw_4x4[r * M::n_target_layers + c] - max_v)
+            );
+            sum += exps[c];
+        }
+        const double inv = sum > 0.0 ? (1.0 / sum) : 0.0;
+        for (std::size_t c = 0; c < M::n_target_layers; ++c)
+            out[r][c] = static_cast<float>(exps[c] * inv);
+    }
+    return out;
+}
+
+// Exact GPU VRAM footprint of DSpark weights (27 attention+MLP linear projections
+// either repacked to SoA Q8_0 or kept BF16, plus BF16 markov_w1, folded
+// markov_w2 + bias, BF16 rnn_proj, and F32 norms/biases).
+inline std::size_t inkling_mtp_weight_bytes(bool quantize_q8 = true) noexcept {
+    using M = InklingMtpGeometry;
+    constexpr std::size_t align = 256;
+    auto up = [](std::size_t n) noexcept {
+        return (n + align - 1) / align * align;
+    };
+    auto mat_bytes = [&](std::size_t out_dim, std::size_t in_dim) noexcept {
+        if (quantize_q8)
+            return up(out_dim * (in_dim / 32u) * 34u);
+        return up(out_dim * in_dim * sizeof(std::uint16_t));
+    };
+    std::size_t per_layer = 0;
+    per_layer += mat_bytes(M::n_embd_q, M::n_embd);      // q_proj
+    per_layer += mat_bytes(M::n_embd_k_gqa, M::n_embd);  // k_proj
+    per_layer += mat_bytes(M::n_embd_k_gqa, M::n_embd);  // v_proj
+    per_layer += mat_bytes(M::n_embd, M::n_embd_q);      // o_proj
+    per_layer += mat_bytes(M::n_embd_k_gqa, M::n_embd);  // k_proj_ctx
+    per_layer += mat_bytes(M::n_embd_k_gqa, M::n_embd);  // v_proj_ctx
+    per_layer += mat_bytes(M::n_ff, M::n_embd);          // gate_proj
+    per_layer += mat_bytes(M::n_ff, M::n_embd);          // up_proj
+    per_layer += mat_bytes(M::n_embd, M::n_ff);          // down_proj
+
+    std::size_t total = M::n_layers * per_layer;
+    // markov_w1 [n_vocab_unpadded, 256] BF16
+    total += up(M::n_vocab_unpadded * M::markov_rank * sizeof(std::uint16_t));
+    // folded markov_w2 [n_vocab_unpadded, 256] (Q8_0 SoA or BF16) + F32 bias
+    total += mat_bytes(M::n_vocab_unpadded, M::markov_rank);
+    total += up(M::n_vocab_unpadded * sizeof(float));
+    // rnn_proj.weight [768, 5120] BF16 + small F32 norms/biases/fuse/mask
+    total += up(M::rnn_out_dim * M::rnn_in_dim * sizeof(std::uint16_t));
+    total += up(2ULL << 20);  // norms, biases, alignment & runtime state slack
+    return total;
+}
+
+// Exact GPU VRAM footprint of DSpark's 3-layer FP16 KV caches + boundary
+// snapshots for `context` tokens.
+inline std::size_t
+inkling_mtp_kv_bytes(std::size_t context, bool include_boundaries = true) noexcept {
+    using M = InklingMtpGeometry;
+    std::size_t total = 0;
+    for (std::size_t il = 0; il < M::n_layers; ++il) {
+        const std::size_t cap = M::layer_ring_capacity(il, context);
+        total += 2u * cap * M::n_embd_k_gqa * sizeof(std::uint16_t);
+    }
+    if (include_boundaries) {
+        const std::size_t swa_win = std::min(context, M::swa_window);
+        // 2 SWA layers (0 and 2) x 2 boundary slots + f_rnn snapshots.
+        total += InklingGeometry::n_gpu_boundary_slots
+                 * (2u * 2u * swa_win * M::n_embd_k_gqa * sizeof(std::uint16_t)
+                    + M::n_embd * sizeof(float));
+    }
+    return total;
+}
+
+inline std::size_t inkling_mtp_vram_bytes(
+    std::size_t context, bool quantize_q8 = true, bool include_boundaries = true
+) noexcept {
+    return inkling_mtp_weight_bytes(quantize_q8)
+           + inkling_mtp_kv_bytes(context, include_boundaries);
+}
+
+// Pure-C++ admission policy for Inkling DSpark MTP: never displaces routed
+// experts (disabled in hybrid mode) and requires spare VRAM headroom above the
+// drafter weights + initial KV allocation so constrained GPUs degrade cleanly
+// instead of failing admission.
+inline bool inkling_mtp_should_admit(
+    std::size_t spare_vram_bytes,
+    std::size_t context,
+    bool hybrid_mode,
+    bool quantize_q8 = true,
+    std::size_t min_headroom_bytes = 256ULL << 20
+) noexcept {
+    if (hybrid_mode || context == 0)
+        return false;
+    const std::size_t weights = inkling_mtp_weight_bytes(quantize_q8);
+    // Reserve full SWA KV + initial 2048-row full-attention KV + boundary reserve.
+    const std::size_t initial_ctx = std::min<std::size_t>(context, 2048u);
+    const std::size_t initial_kv = inkling_mtp_kv_bytes(initial_ctx, true);
+    if (weights > std::numeric_limits<std::size_t>::max() - initial_kv)
+        return false;
+    const std::size_t need = weights + initial_kv;
+    if (need > std::numeric_limits<std::size_t>::max() - min_headroom_bytes)
+        return false;
+    return spare_vram_bytes >= need + min_headroom_bytes;
+}
+
+// Descriptor for official Inkling 2 Mini DSpark drafter (`mtp.safetensors`).
+struct InklingMtpLayerParams {
+    std::span<const float> dflare_norm;
+    std::span<const float> input_layernorm;
+    std::span<const float> post_attention_layernorm;
+    std::span<const float> q_norm;
+    std::span<const float> k_norm;
+    std::span<const float> k_norm_ctx;
+};
+
+struct InklingMtpModelDesc {
+    bool quantize_q8 = true;
+    std::size_t max_draft_tokens = InklingMtpGeometry::default_draft_tokens;
+    std::array<
+        std::array<float, InklingMtpGeometry::n_target_layers>,
+        InklingMtpGeometry::n_layers + 1>
+        fuse_alpha{};
+    std::span<const float> mask_embed;          // [2304]
+    std::span<const float> norm_weight;         // [2304]
+    std::span<const float> markov_dflare_norm;  // [2304]
+    std::span<const float> rnn_proj_bias;       // [768]
+    std::span<const float> hidden_out_weight;   // [2304, 256] row-major F32
+    std::span<const float> hidden_out_bias;     // [2304]
+    std::array<InklingMtpLayerParams, InklingMtpGeometry::n_layers> layers{};
+    // Reads raw BF16 bytes `[byte_offset .. byte_offset + dst.size())` of a
+    // named tensor directly from `mtp.safetensors` without retaining a 636 MB
+    // host copy.
+    std::function<void(std::string_view, std::size_t, std::span<std::byte>)>
+        read_raw_bf16;
+};
+
+struct InklingMtpStats {
+    std::uint64_t rounds = 0;
+    std::uint64_t drafted_tokens = 0;
+    std::uint64_t accepted_tokens = 0;
+};
+
+struct InklingMtpStepResult {
+    // Committed accepted draft tokens followed by the bonus/resampled next token.
+    // Always has 1 <= tokens.size() <= 1 + n_max.
+    std::vector<unsigned> tokens;
+    std::size_t drafted = 0;
+    std::size_t accepted = 0;
+};
+
+struct InklingMtpHostVerifyOutcome {
+    std::size_t accepted = 0;
+    unsigned next_token = 0;
+};
+
+// Host-side lossless Leviathan verifier callback used when sampling penalties
+// (presence_penalty, repetition_penalty, DRY, min_p, or top_p without GPU top_k)
+// are active. `target_logits` holds `(1 + draft_tokens.size()) * n_vocab_unpadded`
+// softcapped F32 logits; `fetch_draft_probs_row(i)` lazily copies ONLY the single
+// rejected row `i`'s full-vocab draft probability vector from GPU on demand.
+using InklingMtpHostVerifyFn = std::function<InklingMtpHostVerifyOutcome(
+    std::span<const unsigned> draft_tokens,
+    std::span<const float> draft_q_picked,
+    std::span<float> target_logits,
+    const std::function<std::span<const float>(std::size_t)>& fetch_draft_probs_row
+)>;
+
+using InklingMtpEmbedFn =
+    std::function<void(std::span<const unsigned>, std::span<float>)>;
 
 // Descriptor for one immutable packed (or F32) matrix loaded into the device
 // weight bank. `encoding` empty means raw F32 rows.
@@ -200,6 +490,8 @@ struct InklingGpuModelDesc {
         const std::atomic_bool& cancel
     )>
         host_pin_experts_batch;
+    // Optional official first-party DSpark MTP drafter (`mtp.safetensors`).
+    std::optional<InklingMtpModelDesc> mtp;
 };
 
 // Pure-C++ hybrid VRAM expert placement plan (unit-testable without CUDA).
@@ -515,6 +807,40 @@ public:
         std::size_t /*position*/,
         std::span<const unsigned> /*tokens*/,
         InklingGpuVerifyResult& /*out*/,
+        const std::atomic_bool& /*cancel*/
+    ) {
+        return false;
+    }
+
+    // Optional official first-party DSpark MTP speculative decoding
+    // (`mtp.safetensors`). Supports greedy (`temperature <= 0`), GPU full-softmax /
+    // top-k+top-p Leviathan rejection sampling (`host_verify == nullptr`), and
+    // host-penalty Leviathan rejection sampling (`host_verify != nullptr`) with exact
+    // KV/conv rollback.
+    virtual bool supports_mtp() const noexcept {
+        return false;
+    }
+
+    virtual std::size_t max_mtp_draft_tokens() const noexcept {
+        return 0;
+    }
+
+    virtual InklingMtpStats mtp_stats() const noexcept {
+        return {};
+    }
+
+    virtual bool step_mtp(
+        unsigned /*input_token*/,
+        std::span<const float> /*input_embedding*/,
+        std::size_t /*position*/,
+        std::size_t /*n_max*/,
+        float /*temperature*/,
+        std::uint64_t /*rng_seed*/,
+        float /*top_p*/,
+        std::size_t /*top_k*/,
+        const InklingMtpEmbedFn& /*embed_tokens*/,
+        const InklingMtpHostVerifyFn* /*host_verify*/,
+        InklingMtpStepResult& /*out*/,
         const std::atomic_bool& /*cancel*/
     ) {
         return false;
