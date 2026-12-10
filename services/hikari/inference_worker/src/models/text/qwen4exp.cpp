@@ -522,6 +522,16 @@ public:
         clear_gpu_executor();
     }
 
+    void prepare_prefill(std::size_t total_tokens) override {
+        if (total_tokens == 0 || total_tokens > context_)
+            return;
+        if (auto* gpu = ensure_gpu()) {
+            gpu->prepare_prefill(
+                total_tokens, gpu_valid_tokens_ == 0, weights_.cancel()
+            );
+        }
+    }
+
     void reset() override {
         for (auto& layer : state_.layers) {
             std::visit(

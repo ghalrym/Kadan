@@ -988,6 +988,16 @@ public:
 
     virtual Qwen4MtpStats mtp_stats() const noexcept = 0;
 
+    // Pre-sizes QSA KV + indexer mirrors once for the full prefill length
+    // before chunked execution begins, reclaiming optional hot-expert cache
+    // slots if desktop VRAM pressure shrank available headroom after load.
+    virtual void prepare_prefill(
+        std::size_t /*total_tokens*/,
+        bool /*fresh_reset*/,
+        const std::atomic_bool& /*cancel*/
+    ) {
+    }
+
     // Prefill `rows` tokens starting at `position`.
     // `embeddings`: [rows, 2048], `ple_emb`: [rows, 2048] (or empty if no PLE table).
     // `mrope_pos`: optional per-token 3D `(t, h, w)` coordinates (when empty,

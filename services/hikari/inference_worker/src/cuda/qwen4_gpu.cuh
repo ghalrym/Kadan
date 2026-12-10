@@ -3431,6 +3431,26 @@ public:
         return mtp_stats_;
     }
 
+    void prepare_prefill(
+        std::size_t total_tokens, bool fresh_reset, const std::atomic_bool& cancel
+    ) override {
+        if (total_tokens == 0 || total_tokens > desc_.context)
+            return;
+        run_on_device_(
+            cancel, [&](DeviceWorkspace& ws, const std::atomic_bool& failed) {
+                ws.activate();
+                auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
+                stop(cancel, failed);
+                require(ensure_runtime_state(arena), "qwen4_gpu_state_oom");
+                if (ensure_qsa_mirrors(
+                        arena, total_tokens, mtp_.present, false, fresh_reset
+                    )) {
+                    destroy_graphs(arena);
+                }
+            }
+        );
+    }
+
     unsigned prefill(
         std::span<const unsigned> tokens,
         std::span<const float> embeddings,
@@ -4462,6 +4482,10 @@ private:
             }
         }
 
+        // Return any unallocated weight-bank slack to the resource ledger so
+        // KV/indexer mirrors and DeltaNet state can use every free byte.
+        (void)arena.weights.shrink_to_allocated();
+
         // 4. Allocate small pinned host staging buffers BEFORE ensure_runtime_state so
         // upload_expert_ptrs can use pinned memory immediately.
         const std::size_t stage_bytes =
@@ -4612,6 +4636,13 @@ private:
                 --mtp_snap_slots_;
                 want_delta_floats =
                     (1u + mtp_snap_slots_) * one_delta_floats + h_nextn_floats;
+                delta_rec =
+                    arena.recurrent_state(kQwen4DeltaStateKey, want_delta_floats, true);
+            }
+            if ((!delta_rec || !delta_rec->data)
+                && reclaim_hot_cache_for_kv(
+                    arena, want_delta_floats * sizeof(float) + (32ULL << 20)
+                )) {
                 delta_rec =
                     arena.recurrent_state(kQwen4DeltaStateKey, want_delta_floats, true);
             }
@@ -4862,6 +4893,65 @@ private:
         }
     }
 
+    // Reclaims optional GPU hot-expert cache slots from zero-copy-backed
+    // spilled layers (in reverse routing-entropy order) when desktop VRAM
+    // pressure shrinks available headroom below what long-context QSA KV/idx
+    // mirrors require. Every reclaimed layer falls back seamlessly to its
+    // already-mapped pinned host slab, preserving CUDA Graph decode and MTP.
+    bool reclaim_hot_cache_for_kv(CudaDeviceOperations& arena, std::size_t need_bytes) {
+        bool reclaimed_any = arena.weights.shrink_to_allocated() > 0;
+        if (arena.spare_vram_bytes() >= need_bytes)
+            return reclaimed_any;
+
+        bool synced = false;
+        for (std::size_t idx = G::n_main_layers; idx > 0; --idx) {
+            const std::size_t il = G::kLayerEntropyOrder[idx - 1];
+            auto& lg = layers_[il];
+            if (lg.all_experts_resident || lg.hot_slot_ptrs.empty()
+                || !lg.d_mapped_experts)
+                continue;
+            if (!synced) {
+                destroy_graphs(arena);
+                arena.sync_inkling_stream();
+                synced = true;
+            }
+            const std::size_t triple =
+                lg.gate_expert_bytes + lg.up_expert_bytes + lg.down_expert_bytes;
+            for (std::size_t e = 0; e < G::n_experts; ++e) {
+                const unsigned char* eb = lg.d_mapped_experts + e * triple;
+                lg.gate_ptrs[e] = eb;
+                lg.up_ptrs[e] =
+                    lg.merged_gate_up_exps ? nullptr : (eb + lg.gate_expert_bytes);
+                lg.down_ptrs[e] = eb + lg.gate_expert_bytes + lg.up_expert_bytes;
+            }
+            if (lg.d_gate_ptrs)
+                upload_expert_ptrs(lg, cudaStreamLegacy);
+
+            std::vector<kadan::WeightIdentity> slot_ids;
+            slot_ids.reserve(lg.hot_slot_ptrs.size());
+            for (std::size_t s = 0; s < lg.hot_slot_ptrs.size(); ++s) {
+                slot_ids.push_back(
+                    kadan::WeightIdentity{
+                        0x5134484300000000ULL | (std::uint64_t(il) << 16) | s, 0
+                    }
+                );
+            }
+            lg.hot_slot_ptrs.clear();
+            lg.hot_cache_slots = 0u;
+            lg.slot_to_expert.clear();
+            lg.slot_last_use.clear();
+            lg.expert_to_slot.fill(-1);
+
+            if (arena.weights.release_sources(slot_ids) > 0)
+                reclaimed_any = true;
+            if (arena.weights.shrink_to_allocated() > 0)
+                reclaimed_any = true;
+            if (arena.spare_vram_bytes() >= need_bytes)
+                break;
+        }
+        return reclaimed_any;
+    }
+
     // Ensures all QSA KV + indexer mirrors have capacity >= `need_pos`.
     // When `fresh_reset` is true (`position == 0`), releases any undersized mirror
     // BEFORE reallocating so growing to 16K ctx never incurs double-peak VRAM!
@@ -4926,12 +5016,47 @@ private:
             if (need_sync)
                 arena.sync_inkling_stream();
         }
+        auto estimate_remaining_bytes = [&](std::size_t from_q) -> std::size_t {
+            const std::size_t target_cap =
+                std::min(desc_.context, ((need_pos + 255u) / 256u) * 256u);
+            const std::size_t kv_full =
+                2u * target_cap * G::n_embd_kv * sizeof(std::uint16_t);
+            const std::size_t idx_full =
+                2u * target_cap * G::idx_dim * sizeof(std::uint16_t);
+            std::size_t total =
+                kv_full + (32ULL << 20);  // 1-mirror resize overlap + slab slack
+            for (std::size_t r = from_q; r < n_qsa; ++r) {
+                if (auto it = arena.mirrors.find(kv_base + r);
+                    it == arena.mirrors.end()) {
+                    total += kv_full;
+                } else if (it->second.capacity < need_pos) {
+                    const std::size_t old_b =
+                        2u * it->second.capacity * G::n_embd_kv * sizeof(std::uint16_t);
+                    total += kv_full > old_b ? (kv_full - old_b) : 0u;
+                }
+                if (auto it = arena.mirrors.find(idx_base + r);
+                    it == arena.mirrors.end()) {
+                    total += idx_full;
+                } else if (it->second.capacity < need_pos) {
+                    const std::size_t old_b =
+                        2u * it->second.capacity * G::idx_dim * sizeof(std::uint16_t);
+                    total += idx_full > old_b ? (idx_full - old_b) : 0u;
+                }
+            }
+            return total;
+        };
         for (std::size_t q = 0; q < n_qsa; ++q) {
             auto* prev_kv = arena.mirrors.contains(kv_base + q)
                                 ? arena.mirrors[kv_base + q].data
                                 : nullptr;
             auto* kv =
                 arena.mirror(kv_base + q, need_pos, G::n_embd_kv, true, desc_.context);
+            if (!kv && !decision_overlay
+                && reclaim_hot_cache_for_kv(arena, estimate_remaining_bytes(q))) {
+                kv = arena.mirror(
+                    kv_base + q, need_pos, G::n_embd_kv, true, desc_.context
+                );
+            }
             require(kv != nullptr, "qwen4_gpu_kv_oom");
             if (kv->data != prev_kv)
                 reallocated = true;
@@ -4940,6 +5065,12 @@ private:
                                  : nullptr;
             auto* idx =
                 arena.mirror(idx_base + q, need_pos, G::idx_dim, true, desc_.context);
+            if (!idx && !decision_overlay
+                && reclaim_hot_cache_for_kv(arena, estimate_remaining_bytes(q))) {
+                idx = arena.mirror(
+                    idx_base + q, need_pos, G::idx_dim, true, desc_.context
+                );
+            }
             require(idx != nullptr, "qwen4_gpu_idx_oom");
             if (idx->data != prev_idx)
                 reallocated = true;

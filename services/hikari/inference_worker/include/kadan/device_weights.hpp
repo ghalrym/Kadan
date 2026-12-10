@@ -156,6 +156,29 @@ public:
         return before - allocated_;
     }
 
+    // Shrinks the bank's reserved ledger envelope down to currently allocated
+    // bytes so unused headroom or retired optional caches immediately return
+    // VRAM budget to KV/state allocations.
+    Bytes shrink_to_allocated() {
+        healthy();
+        if (!reservation_ || allocated_ >= limit_)
+            return 0;
+        const Bytes reclaimed = limit_ - allocated_;
+        if (allocated_ == 0) {
+            resources_.released(reservation_);
+            reservation_ = 0;
+            limit_ = 0;
+            return reclaimed;
+        }
+        auto footprint = resources_.snapshot().capacity;
+        std::fill(footprint.begin(), footprint.end(), 0);
+        footprint[0] = metadata_bytes;
+        footprint[device_ + 1] = allocated_;
+        resources_.resize_loading(reservation_, std::move(footprint));
+        limit_ = allocated_;
+        return reclaimed;
+    }
+
     void release() {
         healthy();
         try {

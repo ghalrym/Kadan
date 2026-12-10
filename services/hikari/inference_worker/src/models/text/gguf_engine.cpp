@@ -1005,6 +1005,7 @@ serving::Token Engine::prefill(
         };
         Vec logits;
         std::optional<unsigned> chosen_last;
+        m.model->prepare_prefill(m.tokens + prompt.size());
         for (std::size_t done = 0; done < prompt.size();) {
             auto count = std::min(chunk_rows, prompt.size() - done);
             // A chunk ends at a requested checkpoint boundary so the state is
@@ -1085,6 +1086,7 @@ std::vector<float> Engine::prefill_logits(
                 progress("prefill_layer", ++completed_layers);
         };
         Vec logits;
+        m.model->prepare_prefill(m.tokens + prompt.size());
         for (std::size_t done = 0; done < prompt.size();) {
             auto count = std::min(chunk_rows, prompt.size() - done);
             if (m.static_boundary > m.tokens && m.static_boundary < m.tokens + count)

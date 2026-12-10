@@ -772,6 +772,39 @@ int main() {
         fails([&] { bank.retain(invalid, bytes, cancel); });
         check(r.snapshot().residents == 0);
     }
+    {
+        // Releasing optional weight entries and shrinking the bank envelope must
+        // return both ledger budget and device capacity immediately.
+        Resources r({host, 1024});
+        Fake gpu(r);
+        DeviceWeights bank(r, 0, Workload::llm, 256, gpu);
+        const DeviceWeights::Key keep_key{{.device = 1, .inode = 1}, 0, 16, 4};
+        const DeviceWeights::Key drop_key{{.device = 1, .inode = 2}, 0, 16, 4};
+        std::array<std::byte, 64> slab{};
+        check(bank.retain(keep_key, slab, cancel) != nullptr);
+        check(bank.retain(drop_key, slab, cancel) != nullptr);
+        check(bank.allocated() == 128 && r.snapshot().used == Footprint({host, 256}));
+        check(bank.shrink_to_allocated() == 128);
+        check(
+            bank.capacity() == 128 && bank.reserved() == 128
+            && r.snapshot().used == Footprint({host, 128})
+        );
+        const std::array<WeightIdentity, 1> to_drop{drop_key.source};
+        check(bank.release_sources(to_drop) == 64);
+        check(bank.allocated() == 64 && bank.shrink_to_allocated() == 64);
+        check(
+            bank.capacity() == 64 && bank.reserved() == 64
+            && r.snapshot().used == Footprint({host, 64})
+            && bank.find(keep_key) != nullptr && bank.find(drop_key) == nullptr
+        );
+        const std::array<WeightIdentity, 1> drop_last{keep_key.source};
+        check(bank.release_sources(drop_last) == 64);
+        check(bank.shrink_to_allocated() == 64);
+        check(
+            bank.capacity() == 0 && bank.reserved() == 0
+            && r.snapshot().used == Footprint({0, 0}) && r.snapshot().residents == 0
+        );
+    }
     std::cout
         << "Mock immutable device-weight ownership passed (no CUDA or inference)\n";
 }

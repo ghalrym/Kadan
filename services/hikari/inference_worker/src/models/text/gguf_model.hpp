@@ -527,6 +527,11 @@ public:
     // Rows at positions position..position+tokens.size()-1. Image spans whose
     // offset falls within [position, position+tokens.size()) override those
     // rows' input embeddings without applying token_embd_norm. Returns the last
+    // Optional pre-allocation hook called once before chunked prefill so GPU
+    // KV/indexer mirrors can size directly to the full prompt length.
+    virtual void prepare_prefill(std::size_t /*total_tokens*/) {
+    }
+
     // row's logits when requested, else an empty vector.
     virtual Vec forward(
         std::span<const unsigned> tokens,
