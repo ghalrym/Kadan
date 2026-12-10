@@ -888,8 +888,10 @@ public:
                     if (next_mode == text::DecodeStepMode::greedy
                         || next_mode == text::DecodeStepMode::gpu_temperature
                         || next_mode == text::DecodeStepMode::gpu_topk_topp) {
-                        std::size_t n_max =
-                            std::min<std::size_t>(2, max_output_ - generated - 1);
+                        const std::size_t draft_limit = model_->mtp_draft_limit();
+                        std::size_t n_max = std::min<std::size_t>(
+                            draft_limit, max_output_ - generated - 1
+                        );
                         if (!forced_close_thinking && reasoning_tokens_.has_value()
                             && next_in_thinking) {
                             const std::size_t rem_think =

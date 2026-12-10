@@ -607,10 +607,21 @@ void qwen4_state_memory_and_compact() {
     const std::size_t expected_dev_qsa_extra =
         (10ULL * ctx * 128 * 3 / 4) * sizeof(std::uint16_t) + expected_dev_qsa_layer;
     const std::size_t dev_with_mtp = qwen4exp_device_state_bytes(ctx, true);
+    const std::size_t dev_with_hybrid_mtp = qwen4exp_device_state_bytes(
+        ctx, true, kadan::Qwen4Geometry::hybrid_mtp_draft_len
+    );
     const std::size_t dev_no_mtp = qwen4exp_device_state_bytes(ctx, false);
     check(
-        dev_with_mtp == dev_no_mtp + expected_dev_qsa_layer + 2ULL * expected_deltanet,
+        dev_with_mtp
+            == dev_no_mtp + expected_dev_qsa_layer
+                   + kadan::Qwen4Geometry::default_mtp_draft_len * expected_deltanet,
         "qwen4_device_state_mtp"
+    );
+    check(
+        dev_with_hybrid_mtp
+            == dev_no_mtp + expected_dev_qsa_layer
+                   + kadan::Qwen4Geometry::hybrid_mtp_draft_len * expected_deltanet,
+        "qwen4_device_state_hybrid_mtp"
     );
     check(
         dev_no_mtp == expected_host + expected_dev_qsa_extra + 32ULL * 1024 * 1024,

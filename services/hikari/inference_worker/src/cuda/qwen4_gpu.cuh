@@ -3420,7 +3420,11 @@ public:
     }
 
     bool supports_mtp() const noexcept override {
-        return mtp_.present && mtp_snap_slots_ >= G::default_mtp_draft_len;
+        return mtp_.present && mtp_snap_slots_ >= 1u;
+    }
+
+    std::size_t mtp_draft_limit() const noexcept override {
+        return mtp_.present ? std::size_t(mtp_snap_slots_) : 0u;
     }
 
     kadan::Qwen4MtpStats mtp_stats() const noexcept override {
@@ -4476,7 +4480,16 @@ private:
         ));
 
         // 5. Allocate runtime params and DeltaNet state + MTP snapshots.
-        mtp_snap_slots_ = mtp_.present ? unsigned(G::default_mtp_draft_len) : 0u;
+        // Full-resident GPUs (zero PCIe misses) use 3-step drafting to capture
+        // the Dec 7 MTP draft-3 acceptance jump (~3.05 tok/round); hybrid GPUs
+        // keep 2-step drafting to avoid extra PCIe miss amplification per verify
+        // round and preserve +63 MiB of VRAM for hot-cache experts.
+        mtp_snap_slots_ =
+            mtp_.present ? unsigned(
+                               hybrid_plan_.full_resident ? G::default_mtp_draft_len
+                                                          : G::hybrid_mtp_draft_len
+                           )
+                         : 0u;
         if (!ensure_runtime_state(arena))
             return false;
 
@@ -4595,9 +4608,10 @@ private:
             rebuilt = true;
             delta_rec =
                 arena.recurrent_state(kQwen4DeltaStateKey, want_delta_floats, true);
-            if ((!delta_rec || !delta_rec->data) && mtp_snap_slots_ > 0u) {
-                mtp_snap_slots_ = 0u;
-                want_delta_floats = one_delta_floats + h_nextn_floats;
+            while ((!delta_rec || !delta_rec->data) && mtp_snap_slots_ > 0u) {
+                --mtp_snap_slots_;
+                want_delta_floats =
+                    (1u + mtp_snap_slots_) * one_delta_floats + h_nextn_floats;
                 delta_rec =
                     arena.recurrent_state(kQwen4DeltaStateKey, want_delta_floats, true);
             }
@@ -6859,6 +6873,19 @@ private:
                         bids,
                         nf
                     );
+            } else if (rows == 4u) {
+                q4_lm_head_argmax_batch_stage1_kernel<Kind, 4>
+                    <<<kMaxArgmaxBlocks, 128, 0, stream>>>(
+                        output_chunk_ptrs_dev_,
+                        output_row_bytes_,
+                        x_q8,
+                        cur,
+                        rows,
+                        unsigned(G::n_vocab),
+                        bvals,
+                        bids,
+                        nf
+                    );
             } else {
                 q4_lm_head_argmax_batch_stage1_kernel<Kind, kMaxBatchArgmaxRows>
                     <<<kMaxArgmaxBlocks, 128, 0, stream>>>(
@@ -6920,6 +6947,18 @@ private:
                     );
             } else if (rows <= 3u) {
                 q4_lm_head_logits_batch_kernel<Kind, 3>
+                    <<<kMaxArgmaxBlocks, 128, 0, stream>>>(
+                        output_chunk_ptrs_dev_,
+                        output_row_bytes_,
+                        x_q8,
+                        cur,
+                        rows,
+                        unsigned(G::n_vocab),
+                        logits_dev,
+                        nf
+                    );
+            } else if (rows == 4u) {
+                q4_lm_head_logits_batch_kernel<Kind, 4>
                     <<<kMaxArgmaxBlocks, 128, 0, stream>>>(
                         output_chunk_ptrs_dev_,
                         output_row_bytes_,

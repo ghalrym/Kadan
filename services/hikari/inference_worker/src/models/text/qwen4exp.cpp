@@ -500,11 +500,15 @@ public:
     }
 
     std::size_t device_state_bytes() const override {
-        return qwen4exp_device_state_bytes(context_, block_count_ > n_main_layers);
+        return qwen4exp_device_state_bytes(
+            context_, block_count_ > n_main_layers, Qwen4Geometry::default_mtp_draft_len
+        );
     }
 
     std::size_t hybrid_device_state_bytes() const override {
-        return qwen4exp_device_state_bytes(context_, block_count_ > n_main_layers);
+        return qwen4exp_device_state_bytes(
+            context_, block_count_ > n_main_layers, Qwen4Geometry::hybrid_mtp_draft_len
+        );
     }
 
     Bytes device_weight_bytes() const override {
@@ -796,6 +800,10 @@ public:
 
     bool supports_mtp() const noexcept override {
         return gpu_ && gpu_->supports_mtp();
+    }
+
+    std::size_t mtp_draft_limit() const noexcept override {
+        return gpu_ ? gpu_->mtp_draft_limit() : 0;
     }
 
     Qwen4MtpStats mtp_stats() const noexcept override {
@@ -1620,8 +1628,16 @@ private:
             });
             need(!cancel.load(), "gguf_text_cancelled");
         };
-        desc.host_pinned_moe_budget =
-            std::min<Bytes>(weights_.ram_budget() / 2, 24ULL << 30);
+        // Prioritize zero-copy mapped host slabs for spilled MoE layers so all 40
+        // layers stay GPU-addressable (preserving CUDA Graph decode/MTP verify),
+        // keeping a bounded reserve for fallback host-side expert caching.
+        const Bytes ram_budget = weights_.ram_budget();
+        const Bytes fallback_reserve = std::min<Bytes>(ram_budget / 4, 2ULL << 30);
+        desc.host_pinned_moe_budget = std::min<Bytes>(
+            ram_budget > fallback_reserve ? (ram_budget - fallback_reserve)
+                                          : (ram_budget / 2),
+            24ULL << 30
+        );
         desc.host_moe_decode = [this](
                                    std::size_t il,
                                    std::span<const unsigned> experts,
@@ -1639,8 +1655,7 @@ private:
 
         gpu_ = compute_.create_qwen4_gpu(std::move(desc), weights_.cancel());
         if (gpu_ && gpu_->is_hybrid()) {
-            const Bytes pin_cap =
-                std::min<Bytes>(weights_.ram_budget() / 2, 8ULL << 30);
+            const Bytes pin_cap = std::min<Bytes>(fallback_reserve, 8ULL << 30);
             weights_.set_hybrid_pin_compute(&compute_, pin_cap);
         } else {
             weights_.set_hybrid_pin_compute(nullptr, 0);
@@ -2699,7 +2714,9 @@ std::size_t qwen4exp_state_bytes(std::size_t context) {
     return deltanet_bytes + n_qsa * qsa_layer_bytes + sizeof(Qwen4TokenHistoryState);
 }
 
-std::size_t qwen4exp_device_state_bytes(std::size_t context, bool include_mtp) {
+std::size_t qwen4exp_device_state_bytes(
+    std::size_t context, bool include_mtp, std::size_t mtp_draft_len
+) {
     const std::size_t base = qwen4exp_state_bytes(context);
     constexpr std::size_t n_recr = 30;
     const std::size_t deltanet_bytes =
@@ -2718,10 +2735,10 @@ std::size_t qwen4exp_device_state_bytes(std::size_t context, bool include_mtp) {
     // Small F32 norm/SSM/conv parameters + pointer tables + activation reserve on
     // device.
     constexpr std::size_t resident_param_bytes = 32ULL * 1024 * 1024;
-    // When MTP is enabled, reserve blk.40 QSA mirror + 2 DeltaNet/PLE rollback
-    // snapshots.
+    // When MTP is enabled, reserve blk.40 QSA mirror + `mtp_draft_len`
+    // DeltaNet/PLE rollback snapshots.
     const std::size_t mtp_extra =
-        include_mtp ? (qsa_layer_bytes + 2 * deltanet_bytes) : 0;
+        include_mtp ? (qsa_layer_bytes + mtp_draft_len * deltanet_bytes) : 0;
     return base + device_qsa_extra + mtp_extra + resident_param_bytes;
 }
 
