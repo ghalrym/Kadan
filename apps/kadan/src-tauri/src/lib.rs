@@ -36,7 +36,6 @@ use host_updater::AppUpdater;
 use proxy::ProxyState;
 #[cfg(desktop)]
 use std::path::{Path, PathBuf};
-#[cfg(desktop)]
 use std::sync::Arc;
 #[cfg(desktop)]
 use std::time::Duration;
@@ -82,7 +81,9 @@ fn run_desktop() {
             None,
         ))
         .setup(|app| {
-            let handle = app.handle().clone();
+            // Share one main-thread-created AppHandle via Arc so background tasks and
+            // per-request Axum handlers never clone or drop Tauri's runtime handle off-thread.
+            let handle = Arc::new(app.handle().clone());
             let cfg = config::load_config();
             let path = config::config_path();
             let computer = Arc::new(ComputerConfig::load(
@@ -104,7 +105,7 @@ fn run_desktop() {
             let control_endpoint = tauri::async_runtime::block_on(control::start_control_server(
                 host_updater.clone(),
                 supervisor.clone(),
-                Some(handle.clone()),
+                Some(Arc::clone(&handle)),
             ))
             .map_err(std::io::Error::other)?;
             supervisor.set_control_endpoint(control_endpoint);
@@ -144,7 +145,7 @@ fn run_desktop() {
             let (addr, desktop) = tauri::async_runtime::block_on(proxy::start_loopback_proxy(
                 cfg,
                 web_root,
-                Some(handle.clone()),
+                Some(Arc::clone(&handle)),
                 WorkSidecar::new(
                     resource_dir,
                     path.parent()
@@ -212,7 +213,7 @@ fn run_desktop() {
 fn run_mobile() {
     let app = tauri::Builder::default()
         .setup(|app| {
-            let handle = app.handle().clone();
+            let handle = Arc::new(app.handle().clone());
             let data_dir = handle
                 .path()
                 .app_data_dir()
@@ -222,14 +223,13 @@ fn run_mobile() {
             } else {
                 "android"
             };
-            let (addr, mobile_state) = tauri::async_runtime::block_on(
-                mobile::start_mobile_loopback_proxy(
+            let (addr, mobile_state) =
+                tauri::async_runtime::block_on(mobile::start_mobile_loopback_proxy(
                     data_dir,
                     platform_os,
-                    mobile::AssetSource::TauriResolver(handle.clone()),
-                ),
-            )
-            .map_err(std::io::Error::other)?;
+                    mobile::AssetSource::TauriResolver(Arc::clone(&handle)),
+                ))
+                .map_err(std::io::Error::other)?;
             app.manage(mobile_state);
 
             let url: url::Url = format!("http://{addr}/")
@@ -285,4 +285,35 @@ fn run_mobile() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    fn parse_major_minor(version: &str) -> (u64, u64) {
+        let mut parts = version.split('.');
+        let major = parts
+            .next()
+            .and_then(|part| part.parse::<u64>().ok())
+            .expect("Tauri major version");
+        let minor = parts
+            .next()
+            .and_then(|part| part.split('-').next())
+            .and_then(|part| part.parse::<u64>().ok())
+            .expect("Tauri minor version");
+        (major, minor)
+    }
+
+    #[test]
+    fn tauri_runtime_includes_off_thread_window_target_fix() {
+        // tauri-runtime-wry < 2.13.0 owns tao's EventLoopWindowTarget inside
+        // DispatcherMainThreadContext, causing a cross-thread data race on
+        // tao's non-atomic Rc (and glibc heap corruption) whenever AppHandle
+        // or its runtime handle is cloned/dropped on worker threads.
+        let (major, minor) = parse_major_minor(tauri::VERSION);
+        assert!(
+            (major, minor) >= (2, 13),
+            "tauri >= 2.13.0 is required for thread-safe EventLoopWindowTarget Weak storage; found {}",
+            tauri::VERSION
+        );
+    }
 }

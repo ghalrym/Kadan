@@ -21,7 +21,7 @@ struct ControlState {
     token: String,
     updater: Arc<AppUpdater>,
     supervisor: Arc<ServerSupervisor>,
-    app_handle: Option<tauri::AppHandle>,
+    app_handle: Option<Arc<tauri::AppHandle>>,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +75,7 @@ fn authorize(
 pub async fn start_control_server(
     updater: Arc<AppUpdater>,
     supervisor: Arc<ServerSupervisor>,
-    app_handle: Option<tauri::AppHandle>,
+    app_handle: Option<Arc<tauri::AppHandle>>,
 ) -> Result<ControlEndpoint, String> {
     let token = Uuid::new_v4().to_string();
     let state = ControlState {
@@ -235,5 +235,51 @@ mod tests {
         let body: serde_json::Value = hb.json().await.unwrap();
         assert_eq!(body["desktop"]["connected"], true);
         assert_eq!(body["desktop"]["current_version"], "0.1.0");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn control_server_handles_concurrent_requests_across_workers() {
+        let updater = Arc::new(AppUpdater::new(std::env::temp_dir()));
+        let supervisor = Arc::new(ServerSupervisor::new(ServerConfig::default(), None, None));
+        let app_handle: Option<Arc<tauri::AppHandle>> = None;
+        let endpoint = start_control_server(updater, supervisor, app_handle)
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for idx in 0..24 {
+            let client = client.clone();
+            let url = endpoint.url.clone();
+            let token = endpoint.token.clone();
+            tasks.spawn(async move {
+                let resp = if idx % 2 == 0 {
+                    client
+                        .post(format!("{url}/updates/desktop/heartbeat"))
+                        .bearer_auth(&token)
+                        .json(&serde_json::json!({ "version": "0.1.0", "can_self_update": true }))
+                        .send()
+                        .await
+                        .unwrap()
+                } else {
+                    client
+                        .get(format!("{url}/updates/status"))
+                        .bearer_auth(&token)
+                        .send()
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                resp.json::<serde_json::Value>().await.unwrap()
+            });
+        }
+
+        let mut completed = 0;
+        while let Some(res) = tasks.join_next().await {
+            let body = res.unwrap();
+            assert!(body.is_object());
+            completed += 1;
+        }
+        assert_eq!(completed, 24);
     }
 }

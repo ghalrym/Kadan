@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
@@ -373,7 +374,7 @@ pub async fn check_for_update() -> Result<DesktopUpdateCheck, String> {
 }
 
 pub async fn download_and_install(
-    app_handle: Option<tauri::AppHandle>,
+    app_handle: Option<Arc<tauri::AppHandle>>,
 ) -> Result<DesktopInstallResponse, String> {
     let check = check_for_update().await?;
     if !check.update_available {
@@ -416,7 +417,7 @@ pub async fn download_and_install(
         use tauri::Manager;
         tokio::time::sleep(Duration::from_millis(800)).await;
         if let Some(desktop) = app_handle
-            .as_ref()
+            .as_deref()
             .and_then(|handle| handle.try_state::<crate::proxy::ProxyState>())
         {
             desktop.prepare_work_for_restart().await;
@@ -428,7 +429,7 @@ pub async fn download_and_install(
                 std::process::exit(0);
             }
         } else if let Some(desktop) = app_handle
-            .as_ref()
+            .as_deref()
             .and_then(|handle| handle.try_state::<crate::proxy::ProxyState>())
         {
             desktop.cancel_work_restart();

@@ -705,7 +705,7 @@ impl AppUpdater {
     pub fn apply_update(
         self: &Arc<Self>,
         supervisor: Arc<ServerSupervisor>,
-        app_handle: Option<tauri::AppHandle>,
+        app_handle: Option<Arc<tauri::AppHandle>>,
         target_version: Option<String>,
         include_desktop: bool,
     ) -> Result<ApplyResult, String> {
@@ -768,7 +768,7 @@ impl AppUpdater {
                 use tauri::Manager;
                 tokio::time::sleep(delay).await;
                 if let Some(desktop) = app_handle
-                    .as_ref()
+                    .as_deref()
                     .and_then(|handle| handle.try_state::<crate::proxy::ProxyState>())
                 {
                     desktop.prepare_work_for_restart().await;
@@ -776,7 +776,7 @@ impl AppUpdater {
                 supervisor.stop_all().await;
                 if let Err(err) = install_and_relaunch(&staged_update) {
                     if let Some(desktop) = app_handle
-                        .as_ref()
+                        .as_deref()
                         .and_then(|handle| handle.try_state::<crate::proxy::ProxyState>())
                     {
                         desktop.cancel_work_restart();

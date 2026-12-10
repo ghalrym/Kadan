@@ -1,5 +1,5 @@
 use crate::config::RunMode;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
@@ -105,7 +105,7 @@ fn status_text(
 }
 
 pub fn update_status(
-    app: &AppHandle,
+    app: &Arc<AppHandle>,
     mode: RunMode,
     has_server: bool,
     keep_available_in_background: bool,
@@ -118,8 +118,7 @@ pub fn update_status(
     let Some(previous) = status.tracker.take_update(text) else {
         return;
     };
-    let app = app.clone();
-    let handle = app.clone();
+    let handle = Arc::clone(app);
     if let Err(error) = app.run_on_main_thread(move || {
         if let Some(status) = handle.try_state::<TrayStatus>() {
             if let Err(error) = status.item.set_text(text) {
