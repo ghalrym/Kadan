@@ -686,6 +686,8 @@ void Engine::park() {
     need(!impl_->active, "gguf_text_active_park");
     impl_->qwen4_vision.reset();
     impl_->vision.reset();
+    if (impl_->model)
+        impl_->model->release_device_executors();
     impl_->execution.park();
     impl_->pool.clear();
     impl_->live_images.clear();
@@ -1161,6 +1163,8 @@ void Engine::close() {
     impl_->active = false;
     impl_->qwen4_vision.reset();
     impl_->vision.reset();
+    if (impl_->model)
+        impl_->model->release_device_executors();
     impl_->model.reset();
     impl_->execution.park();
     impl_.reset();

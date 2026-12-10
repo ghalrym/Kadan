@@ -1428,6 +1428,7 @@ public:
         }
         const auto valid = m.valid;
         if (valid) {
+            sync_inkling_stream();
             auto* dst_bytes = reinterpret_cast<std::byte*>(data);
             const auto* src_bytes = reinterpret_cast<const std::byte*>(m.data);
             checked(
@@ -1559,6 +1560,7 @@ public:
 
     void release_recurrent(Recurrent& r) {
         if (r.data) {
+            sync_inkling_stream();
             checked(cuda_trace::synchronize(cudaStreamLegacy));
             checked(cudaFree(r.data));
         }
@@ -1572,6 +1574,7 @@ public:
 
     void release_mirror(KvMirror& m) {
         if (m.data) {
+            sync_inkling_stream();
             checked(cuda_trace::synchronize(cudaStreamLegacy));
             checked(cudaFree(m.data));
         }
@@ -1635,6 +1638,7 @@ public:
     }
 
     void synchronize_weights() override {
+        sync_inkling_stream();
         checked(cuda_trace::synchronize(cudaStreamLegacy));
     }
 
@@ -1696,12 +1700,15 @@ public:
     }
 
     void destroy_handle() override {
+        sync_inkling_stream();
+        checked(cuda_trace::synchronize(cudaStreamLegacy));
         checked(cublasDestroy(blas));
         blas = nullptr;
     }
 
     void synchronize() override {
         checked(cuda_trace::synchronize(cudaStreamLegacy));
+        sync_inkling_stream();
     }
 
     void reset() override {

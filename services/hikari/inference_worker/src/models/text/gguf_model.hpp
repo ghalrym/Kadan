@@ -555,6 +555,12 @@ public:
         return false;
     }
 
+    // Tears down any GPU executor and CUDA-pinned host caches while the device
+    // context is still alive (called before Engine::park() / Engine::close()
+    // resets devices).
+    virtual void release_device_executors() {
+    }
+
     // Optional GPU-side argmax fast path (avoids copying full vocab logits to host).
     // Returns std::nullopt when unsupported so Engine falls back to forward() +
     // select().

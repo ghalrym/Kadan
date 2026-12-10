@@ -4917,12 +4917,10 @@ private:
             bool need_sync = false;
             for (std::size_t q = 0; q < n_qsa && !need_sync; ++q) {
                 if (auto it = arena.mirrors.find(kv_base + q);
-                    it != arena.mirrors.end() && it->second.valid > 0
-                    && it->second.capacity < need_pos)
+                    it != arena.mirrors.end() && it->second.capacity < need_pos)
                     need_sync = true;
                 if (auto it = arena.mirrors.find(idx_base + q);
-                    it != arena.mirrors.end() && it->second.valid > 0
-                    && it->second.capacity < need_pos)
+                    it != arena.mirrors.end() && it->second.capacity < need_pos)
                     need_sync = true;
             }
             if (need_sync)
@@ -7565,7 +7563,7 @@ private:
     //   5. Roll back DeltaNet + PLE conv state in ~0.065 ms via D2D memcpy if
     //      `accepted < n_max`, update `pending_h`, and refresh `blk.40` KV for any
     //      accepted drafts (`pos+1 .. pos+accepted`).
-    kadan::Qwen4MtpStepResult step_mtp_on_device(
+    std::optional<kadan::Qwen4MtpStepResult> step_mtp_on_device(
         DeviceWorkspace& ws,
         unsigned input_token,
         std::span<const float> input_embedding,
@@ -7585,6 +7583,11 @@ private:
         auto& arena = static_cast<CudaDeviceOperations&>(ws.operations());
         stop(cancel, failed);
         require(ensure_runtime_state(arena), "qwen4_gpu_state_oom");
+        // `ensure_runtime_state()` may shrink `mtp_snap_slots_` under VRAM
+        // pressure; fall back cleanly to single-token decode if snapshot storage
+        // can no longer hold `n_max` rollback slots.
+        if (!mtp_.present || mtp_snap_slots_ < n_max || !delta_snaps_dev_)
+            return std::nullopt;
         const unsigned batch_m = unsigned(1u + n_max);
         if (ensure_qsa_mirrors(arena, position + batch_m, true, false))
             destroy_graphs(arena);
@@ -8268,6 +8271,10 @@ private:
                 rope_delta
             );
         }
+        // Wait for rollback copies and blk.40 catch-up on non-blocking
+        // `inkling_stream` before returning (protects stack H2D buffers, cuBLAS
+        // handle teardown, and subsequent scratch/mirror reallocations).
+        checked(cudaStreamSynchronize(stream));
         if (!hybrid_plan_.full_resident && all_layers_gpu_addressable_
             && (++mtp_rounds_since_promote_ >= (hot_cache_warm_ ? 16u : 2u))) {
             mtp_rounds_since_promote_ = 0u;
@@ -8669,6 +8676,32 @@ private:
                         stream
                     ));
                 }
+            }
+        }
+        // Host checkpoints do not serialize MTP state (`pending_h_nextn_dev_`
+        // or blk.40 QSA KV/indexer mirrors). Zero them so subsequent MTP steps
+        // never read uninitialized VRAM or stale tokens from another request.
+        checked(
+            cudaMemsetAsync(pending_h_nextn_dev_, 0, G::hc_dim * sizeof(float), stream)
+        );
+        if (mtp_.present && valid_tokens > 0) {
+            auto& mtp_kv = arena.mirrors.at(kQwen4QsaKvKeyBase + G::n_qsa_layers);
+            auto* mtp_k_dev = reinterpret_cast<std::uint16_t*>(mtp_kv.data);
+            auto* mtp_v_dev = mtp_k_dev + mtp_kv.capacity * G::n_embd_kv;
+            const std::size_t kv_bytes =
+                valid_tokens * G::n_embd_kv * sizeof(std::uint16_t);
+            checked(cudaMemsetAsync(mtp_k_dev, 0, kv_bytes, stream));
+            checked(cudaMemsetAsync(mtp_v_dev, 0, kv_bytes, stream));
+            auto& mtp_idx = arena.mirrors.at(kQwen4QsaIdxKeyBase + G::n_qsa_layers);
+            auto* mtp_r_dev = reinterpret_cast<std::uint16_t*>(mtp_idx.data);
+            auto* mtp_p_dev = mtp_r_dev + mtp_idx.capacity * G::idx_dim;
+            checked(cudaMemsetAsync(
+                mtp_r_dev, 0, valid_tokens * G::idx_dim * sizeof(std::uint16_t), stream
+            ));
+            if (n_pools > 0) {
+                checked(cudaMemsetAsync(
+                    mtp_p_dev, 0, n_pools * G::idx_dim * sizeof(std::uint16_t), stream
+                ));
             }
         }
         set_qsa_mirrors_valid(arena, valid_tokens, mtp_.present, false);

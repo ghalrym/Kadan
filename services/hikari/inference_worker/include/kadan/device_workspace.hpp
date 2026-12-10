@@ -106,11 +106,12 @@ public:
             // Even a failed selection may have initialized a context. Keep its
             // ownership until a successful explicit reset or process exit.
             activate();
+            release_buffer();
             if (handle_) {
+                synchronize();
                 operations_->destroy_handle();
                 handle_ = false;
             }
-            release_buffer();
             auto footprint = resources_.snapshot().capacity;
             std::fill(footprint.begin(), footprint.end(), 0);
             footprint[device_ + 1] = bytes;
@@ -129,6 +130,8 @@ public:
             }
         } catch (...) {
             const auto error = std::current_exception();
+            if (quarantined_)
+                throw;
             rethrow_after_cleanup(error, [&] { release(); });
         }
     }

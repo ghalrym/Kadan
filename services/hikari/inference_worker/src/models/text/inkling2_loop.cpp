@@ -625,6 +625,10 @@ public:
         load_optional_mtp();
     }
 
+    ~Inkling2LoopModel() override {
+        clear_gpu_executor();
+    }
+
     static constexpr std::size_t kHostDecodeGuUnitCols = 64;
 
     void refresh_host_moe_handles() {
@@ -864,6 +868,10 @@ public:
 
     bool has_gpu_executor() const override {
         return bool(gpu_);
+    }
+
+    void release_device_executors() override {
+        clear_gpu_executor();
     }
 
     std::optional<unsigned> forward_argmax(
@@ -2960,6 +2968,22 @@ private:
     std::vector<EmbedCacheEntry> embed_cache_;
     Vec decode_emb_buf_;
     std::size_t async_position_ = 0;
+
+    void clear_gpu_executor() {
+        if (gpu_) {
+            gpu_->release_weights();
+            gpu_.reset();
+        }
+        weights_.set_hybrid_pin_compute(nullptr, 0);
+        weights_.clear_hybrid_host_cache();
+        weights_.reset_placement();
+        gpu_tried_ = false;
+        gpu_succeeded_once_ = false;
+        gpu_fallback_recoverable_ = false;
+        host_state_stale_ = false;
+        gpu_needs_upload_ = false;
+        gpu_valid_tokens_ = 0;
+    }
 
     void fall_back_to_strata() {
         if (host_state_stale_ && gpu_) {

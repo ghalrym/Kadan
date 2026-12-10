@@ -486,8 +486,7 @@ public:
     }
 
     ~Qwen4ExpModel() override {
-        gpu_.reset();
-        weights_.set_hybrid_pin_compute(nullptr, 0);
+        clear_gpu_executor();
     }
 
     std::size_t vocabulary() const override {
@@ -517,6 +516,10 @@ public:
 
     bool has_gpu_executor() const override {
         return gpu_ != nullptr;
+    }
+
+    void release_device_executors() override {
+        clear_gpu_executor();
     }
 
     void reset() override {
@@ -2427,6 +2430,18 @@ private:
             1
         );
         return std::move(head_mix.mixed);
+    }
+
+    void clear_gpu_executor() {
+        gpu_.reset();
+        weights_.set_hybrid_pin_compute(nullptr, 0);
+        weights_.clear_hybrid_host_cache();
+        weights_.reset_placement();
+        gpu_attempted_ = false;
+        gpu_state_dirty_ = false;
+        gpu_valid_tokens_ = 0;
+        gpu_boundary_tokens_ = {0, 0};
+        gpu_boundary_tag_ = {0, 0};
     }
 
     const GgufWeights& weights_;

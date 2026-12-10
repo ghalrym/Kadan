@@ -633,6 +633,56 @@ void joining_failed_devices() {
         check(resources.snapshot().residents == 0);
     }
 }
+
+void growth_synchronizes_before_handle_destroy_and_free() {
+    Resources r({1024, 512});
+    auto c = std::make_shared<Counters>();
+    DeviceWorkspace w(r, 0, Workload::llm, fake(r, c));
+    w.ensure(128);
+    c->events.clear();
+
+    // Growing scratch must synchronize all streams before tearing down the
+    // BLAS handle and freeing the previous device buffer.
+    w.ensure(256);
+    check(
+        c->events
+        == std::vector<std::string>{
+            "select",
+            "synchronize",
+            "destroy",
+            "free",
+            "allocate",
+            "create",
+            "configure"
+        }
+    );
+
+    // If synchronization fails during growth, quarantine immediately without
+    // destroying the handle or freeing the in-use buffer.
+    c->events.clear();
+    c->fail = "synchronize";
+    fails([&] { w.ensure(512); });
+    check(
+        w.quarantined() && c->allocated == 256 && c->handle
+        && r.snapshot().used[1] == 256
+        && c->events == std::vector<std::string>{"select", "synchronize"}
+    );
+
+    // If handle destruction fails during growth, quarantine immediately and do
+    // not retry destroy_handle() inside the exception cleanup path.
+    Resources r2({1024, 512});
+    auto c2 = std::make_shared<Counters>();
+    DeviceWorkspace w2(r2, 0, Workload::llm, fake(r2, c2));
+    w2.ensure(128);
+    c2->events.clear();
+    c2->fail = "destroy";
+    fails([&] { w2.ensure(256); });
+    check(
+        w2.quarantined() && c2->allocated == 128 && c2->handle
+        && r2.snapshot().used[1] == 128
+        && c2->events == std::vector<std::string>{"select", "synchronize", "destroy"}
+    );
+}
 }  // namespace
 
 int main() {
@@ -652,5 +702,6 @@ int main() {
     telemetry_context_follows_device_tasks();
     bounded_mailbox();
     joining_failed_devices();
+    growth_synchronizes_before_handle_destroy_and_free();
     std::cout << "Mock device workspace lifecycle passed (no CUDA or inference)\n";
 }
